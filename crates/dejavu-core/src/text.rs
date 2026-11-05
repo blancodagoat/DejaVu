@@ -48,4 +48,19 @@ mod tests {
         assert_eq!(tail_utf16("abc", 9), "abc");
         assert_eq!(utf16_len("a😀é"), 4);
     }
+
+    #[test]
+    fn fit_utf16_balloon_limits() {
+        // Review Focus 5: long balloon text never splits a surrogate pair.
+        assert_eq!(
+            fit_utf16(&"\u{e9}".repeat(300), 255).encode_utf16().count(),
+            255
+        );
+        assert_eq!(
+            fit_utf16(&"\u{1F600}".repeat(200), 255)
+                .encode_utf16()
+                .count(),
+            254
+        );
+    }
 }

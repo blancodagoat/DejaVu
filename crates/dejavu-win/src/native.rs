@@ -99,11 +99,24 @@ fn window_pid(h: HWND) -> u32 {
 /// Sanitised name of the foreground window's process; `unknown` on any failure.
 /// Must run first in a hotkey handler, before any overlay takes the foreground.
 pub fn foreground_app() -> String {
+    app_name(foreground_pid())
+}
+
+/// The foreground window's pid, 0 when there is none. Cheap (no snapshot), so a hotkey
+/// handler can capture it on its critical path and resolve the name with [`app_name`]
+/// on a worker.
+pub fn foreground_pid() -> u32 {
     let h = unsafe { GetForegroundWindow() };
     if h.is_invalid() {
-        return UNKNOWN.into();
+        return 0;
     }
-    match window_pid(h) {
+    window_pid(h)
+}
+
+/// Sanitised process name of `pid` (a Toolhelp snapshot); `unknown` for 0 or a pid that
+/// is no longer running.
+pub fn app_name(pid: u32) -> String {
+    match pid {
         0 => UNKNOWN.into(),
         pid => sanitise(process_name(pid).as_deref()),
     }

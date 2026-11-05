@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chime;
+mod hotkeys;
 mod panic;
 mod single_instance;
 mod theme;
@@ -29,7 +31,7 @@ fn main() {
     }
 
     // 3. A second launch pokes the first and leaves without logging.
-    let Some(_instance) = single_instance::acquire() else {
+    let Some(instance) = single_instance::acquire() else {
         single_instance::signal_existing();
         return;
     };
@@ -46,6 +48,9 @@ fn main() {
 
     // 6.
     panic::install();
+
+    // The shell listens for later launches once its hotkey window exists.
+    ui::adopt_instance(instance);
 
     // 7-9. Nothing after this needs to outlive the shell: a leftover thread must not
     // keep the process alive with no tray icon left to close it.

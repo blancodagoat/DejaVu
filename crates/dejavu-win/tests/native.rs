@@ -1,6 +1,6 @@
 use dejavu_win::native::{
-    find_exclude_pid, foreground_app, is_window, list_displays, list_windows, max_display_refresh,
-    monitor_from_device_name, primary_monitor, process_list, process_name,
+    app_name, find_exclude_pid, foreground_app, is_window, list_displays, list_windows,
+    max_display_refresh, monitor_from_device_name, primary_monitor, process_list, process_name,
 };
 
 fn stem() -> String {
@@ -37,6 +37,13 @@ fn exclude_finds_self_case_insensitively() {
 #[test]
 fn foreground_app_never_empty() {
     assert!(!foreground_app().is_empty());
+}
+
+#[test]
+fn app_name_of_pid() {
+    // The hotkey thread captures only the pid; the save worker resolves the name.
+    assert_eq!(app_name(0), "unknown");
+    assert_eq!(app_name(std::process::id()), stem().to_lowercase());
 }
 
 #[test]
