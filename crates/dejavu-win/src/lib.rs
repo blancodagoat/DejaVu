@@ -5,5 +5,6 @@ pub mod dll;
 pub mod mf;
 pub mod native;
 pub mod paths;
+pub mod remux;
 #[doc(hidden)]
 pub mod testutil;

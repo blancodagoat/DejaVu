@@ -1,0 +1,190 @@
+//! Pass-through concat and parallel mux. Run with
+//! `cargo test -p dejavu-win --test remux -- --ignored --test-threads=1`.
+
+use std::path::{Path, PathBuf};
+
+use dejavu_core::capture_math::frame_ticks;
+use dejavu_win::com::ComGuard;
+use dejavu_win::mf::{measure_audio_level, probe_video};
+use dejavu_win::remux::{concat, mux_parallel};
+use dejavu_win::testutil::{FixtureSpec, write_fixture};
+
+fn dir(test: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dejavu-remux-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn spec(width: u32, height: u32, audio: bool) -> FixtureSpec {
+    FixtureSpec {
+        width,
+        height,
+        frames: 30,
+        fps: 30,
+        luma: 200,
+        fragmented: true,
+        audio,
+    }
+}
+
+fn fixture(d: &Path, name: &str, s: &FixtureSpec) -> PathBuf {
+    let p = d.join(name);
+    write_fixture(&p, s).unwrap();
+    p
+}
+
+fn garbage(d: &Path) -> PathBuf {
+    let p = d.join("garbage.mp4");
+    std::fs::write(&p, b"this is not an mp4 file at all, just bytes".repeat(20)).unwrap();
+    p
+}
+
+/// Top-level MP4 box types, in file order.
+fn top_boxes(p: &Path) -> Vec<String> {
+    let b = std::fs::read(p).unwrap();
+    let (mut at, mut out) = (0usize, Vec::new());
+    while at + 8 <= b.len() {
+        let mut size = u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as u64;
+        out.push(String::from_utf8_lossy(&b[at + 4..at + 8]).into_owned());
+        if size == 1 {
+            size = u64::from_be_bytes(b[at + 8..at + 16].try_into().unwrap());
+        } else if size == 0 {
+            size = (b.len() - at) as u64;
+        }
+        at += size.max(8) as usize;
+    }
+    out
+}
+
+fn frames(p: &Path) -> u32 {
+    probe_video(p, 1000).unwrap().frames
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_two_segments() {
+    let _g = ComGuard::mta();
+    let d = dir("two");
+    let a = fixture(&d, "a.mp4", &spec(320, 240, false));
+    let b = fixture(&d, "b.mp4", &spec(320, 240, false));
+    let out = d.join("clip.mp4");
+    concat(&[a, b], &out).unwrap();
+    let p = probe_video(&out, 1000).unwrap();
+    assert_eq!(p.frames, 60);
+    let want = 59 * frame_ticks(30);
+    assert!(
+        (p.duration_100ns - want).abs() <= frame_ticks(30),
+        "duration {}",
+        p.duration_100ns
+    );
+    let parts = std::fs::read_dir(&d)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".part.mp4")
+        })
+        .count();
+    assert_eq!(parts, 0);
+    let boxes = top_boxes(&out);
+    assert_eq!(
+        boxes.iter().filter(|t| *t == "moov").count(),
+        1,
+        "{boxes:?}"
+    );
+    assert!(!boxes.iter().any(|t| t == "moof"), "{boxes:?}");
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_drops_older_mismatch() {
+    let _g = ComGuard::mta();
+    let d = dir("mismatch");
+    let log = d.join("log.txt");
+    dejavu_core::log::init(log.clone());
+    let a = fixture(&d, "a.mp4", &spec(320, 240, false));
+    let b = fixture(&d, "b.mp4", &spec(640, 480, false));
+    let out = d.join("clip.mp4");
+    concat(&[a, b.clone()], &out).unwrap();
+    assert_eq!(frames(&out), frames(&b));
+    let tail = dejavu_core::log::tail_of(&log, 10_000);
+    assert!(tail.contains("dropped 1 older segment(s)"), "{tail}");
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_audio_appears_later() {
+    let _g = ComGuard::mta();
+    let d = dir("later");
+    let a = fixture(&d, "a.mp4", &spec(320, 240, false));
+    let b = fixture(&d, "b.mp4", &spec(320, 240, true));
+    let out = d.join("clip.mp4");
+    concat(&[a, b], &out).unwrap();
+    let level = measure_audio_level(&out).unwrap();
+    assert!(level > 0.005, "level {level}");
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_skips_unreadable() {
+    let _g = ComGuard::mta();
+    let d = dir("skip");
+    let g = garbage(&d);
+    let b = fixture(&d, "b.mp4", &spec(320, 240, false));
+    let out = d.join("clip.mp4");
+    concat(&[g, b.clone()], &out).unwrap();
+    assert_eq!(frames(&out), frames(&b));
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_none_readable() {
+    let _g = ComGuard::mta();
+    let d = dir("none");
+    let g = garbage(&d);
+    let out = d.join("clip.mp4");
+    assert_eq!(
+        concat(&[g], &out),
+        Err("None of the buffered segments are readable.".to_string())
+    );
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_nonascii_path() {
+    let _g = ComGuard::mta();
+    let d = dir("nonascii");
+    let a = fixture(&d, "a.mp4", &spec(320, 240, false));
+    let root = d.join("Vidéos Ω");
+    std::fs::create_dir_all(&root).unwrap();
+    let out = root.join("José clip.mp4");
+    concat(&[a], &out).unwrap();
+    assert_eq!(frames(&out), 30);
+}
+
+#[test]
+#[ignore = "media"]
+fn mux_parallel_joins() {
+    let _g = ComGuard::mta();
+    let d = dir("mux");
+    let v = fixture(&d, "v.mp4", &spec(320, 240, false));
+    let a = fixture(&d, "a.mp4", &spec(320, 240, true));
+    let out = d.join("clip.mp4");
+    mux_parallel(&v, &a, &out).unwrap();
+    assert!(frames(&out) > 0);
+    let level = measure_audio_level(&out).unwrap();
+    assert!(level > 0.005, "level {level}");
+}
+
+#[test]
+#[ignore = "media"]
+fn mux_parallel_missing_audio() {
+    let _g = ComGuard::mta();
+    let d = dir("mux-missing");
+    let v = fixture(&d, "v.mp4", &spec(320, 240, false));
+    let out = d.join("clip.mp4");
+    assert!(mux_parallel(&v, &v, &out).is_err());
+}

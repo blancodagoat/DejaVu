@@ -1,0 +1,265 @@
+//! Pass-through remuxing (port of `Mp4Concat.cs`): compressed H.264/AAC samples are
+//! copied between containers with retimed timestamps — fast, lossless, no transforms.
+//! `concat` appends files end to end; `mux_parallel` joins a video file and an audio
+//! file onto one timeline.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use dejavu_core::remux_plan::{ConcatPlan, Retimer, StreamInfo, mux_take_video, plan_concat};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::core::{GUID, HSTRING, Result};
+
+use crate::mf::{ensure_started, hr_text, sink_writer_attrs};
+
+const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
+const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const FIRST_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+const EOS: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
+
+/// MF URLs are wide strings; a path never goes through ANSI.
+fn open(path: &Path) -> Result<IMFSourceReader> {
+    unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None) }
+}
+
+/// A sink writer for file-to-file remuxing. Throttling MUST be disabled: it paces
+/// WriteSample for live pipelines, and on 60-second inputs it blocks the call for
+/// minutes — killed mid-crawl, the output is a full-size file with no index that
+/// nothing can play. Caught live in a memory dump.
+fn file_writer(output: &Path) -> Result<IMFSinkWriter> {
+    let attrs = sink_writer_attrs(false, None, false);
+    unsafe { MFCreateSinkWriterFromURL(&HSTRING::from(output), None, &attrs) }
+}
+
+/// Native media types of a reader's streams, in index order, until the first failure.
+fn native_types(reader: &IMFSourceReader) -> impl Iterator<Item = (u32, IMFMediaType)> + '_ {
+    (0u32..).map_while(move |i| {
+        unsafe { reader.GetNativeMediaType(i, 0) }
+            .ok()
+            .map(|t| (i, t))
+    })
+}
+
+pub fn concat(inputs: &[PathBuf], output: &Path) -> std::result::Result<(), String> {
+    ensure_started().map_err(hr_text)?;
+
+    // Every readable input is opened before the sink writer exists, and unreadable
+    // ones (still locked by a dying recorder, truncated by a crash) are skipped
+    // rather than fatal. A writer is only created once there is something to write,
+    // so no failed attempt ever leaves a half-open output file behind.
+    let readers: Vec<IMFSourceReader> = inputs.iter().filter_map(|p| open(p).ok()).collect();
+    if readers.is_empty() {
+        return Err("None of the buffered segments are readable.".to_string());
+    }
+
+    // Write aside, move once: the save root can be a OneDrive-synced folder, and the
+    // sync engine grabs a growing MP4 that has no moov box yet — uploading garbage
+    // and sometimes holding the handle mid-write.
+    let mut temp = OsString::from(output.as_os_str());
+    temp.push(".part.mp4");
+    let temp = PathBuf::from(temp);
+    let result = write_all(&readers, &temp)
+        .and_then(|()| std::fs::rename(&temp, output).map_err(|e| e.to_string()));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Pre-scans one reader: the last video stream wins, any audio stream counts.
+fn scan(reader: &IMFSourceReader) -> Result<StreamInfo> {
+    let mut info = StreamInfo {
+        has_video: false,
+        subtype: 0,
+        frame_size: 0,
+        has_audio: false,
+    };
+    for (_, t) in native_types(reader) {
+        let major = unsafe { t.GetMajorType()? };
+        if major == MFMediaType_Video {
+            info.has_video = true;
+            info.subtype = unsafe { t.GetGUID(&MF_MT_SUBTYPE)? }.to_u128();
+            info.frame_size = unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE)? };
+        } else if major == MFMediaType_Audio {
+            info.has_audio = true;
+        }
+    }
+    Ok(info)
+}
+
+/// The writer is dropped before this returns, so the part file is closed for the
+/// rename or the delete.
+fn write_all(readers: &[IMFSourceReader], output: &Path) -> std::result::Result<(), String> {
+    // Pre-scan every input before declaring the writer's streams. Declaring from the
+    // first input broke two real-world ways: audio appearing in a later segment
+    // (autostart before the endpoint wakes → AddStream after BeginWriting throws and
+    // the save fails), and a resolution change mid-buffer (auto mode crossing
+    // mixed-resolution monitors → the clip decodes as garbage past the seam). Video is
+    // declared from the NEWEST segment's type; older segments with a different video
+    // format are dropped — recent footage wins.
+    let meta = readers
+        .iter()
+        .map(scan)
+        .collect::<Result<Vec<_>>>()
+        .map_err(hr_text)?;
+    let plan = plan_concat(&meta);
+    if plan.dropped > 0 {
+        dejavu_core::log::write(&format!(
+            "save: dropped {} older segment(s) with a different video format",
+            plan.dropped
+        ));
+    }
+
+    let writer = file_writer(output).map_err(hr_text)?;
+    let declare = |r: Option<usize>, major| match r {
+        Some(r) => declare_stream(&writer, &readers[r], major),
+        None => Ok(None),
+    };
+    let video_out = declare(plan.newest, MFMediaType_Video).map_err(hr_text)?;
+    let audio_out = declare(plan.audio_from, MFMediaType_Audio).map_err(hr_text)?;
+    if video_out.is_none() && audio_out.is_none() {
+        return Err("None of the buffered segments hold usable streams.".to_string());
+    }
+    copy_all(readers, &plan, &writer, video_out, audio_out).map_err(hr_text)
+}
+
+fn copy_all(
+    readers: &[IMFSourceReader],
+    plan: &ConcatPlan,
+    writer: &IMFSinkWriter,
+    video_out: Option<u32>,
+    audio_out: Option<u32>,
+) -> Result<()> {
+    unsafe { writer.BeginWriting()? };
+    let mut retimer = Retimer::default();
+    for (reader, _) in readers.iter().zip(&plan.include).filter(|(_, inc)| **inc) {
+        unsafe { reader.SetStreamSelection(ALL_STREAMS, true)? };
+
+        let mut stream_map = HashMap::new();
+        for (i, t) in native_types(reader) {
+            let major = unsafe { t.GetMajorType()? };
+            let out = if major == MFMediaType_Video {
+                video_out
+            } else if major == MFMediaType_Audio {
+                audio_out
+            } else {
+                None
+            };
+            if let Some(o) = out {
+                stream_map.insert(i, o);
+            }
+        }
+        if stream_map.is_empty() {
+            continue;
+        }
+
+        let mut ended = 0;
+        while ended < stream_map.len() {
+            let (mut index, mut flags, mut sample) = (0u32, 0u32, None::<IMFSample>);
+            unsafe {
+                reader.ReadSample(
+                    ANY_STREAM,
+                    0,
+                    Some(&mut index),
+                    Some(&mut flags),
+                    None,
+                    Some(&mut sample),
+                )?
+            };
+            if flags & EOS != 0 {
+                ended += 1;
+            }
+            let Some(sample) = sample else { continue };
+            if let Some(&out) = stream_map.get(&index) {
+                unsafe {
+                    let time = sample.GetSampleTime()?;
+                    // Duration is optional on compressed samples; absent counts as zero.
+                    let duration = sample.GetSampleDuration().unwrap_or(0);
+                    sample.SetSampleTime(retimer.sample(time, duration))?;
+                    writer.WriteSample(out, &sample)?;
+                }
+            }
+        }
+        retimer.end_file();
+    }
+    unsafe { writer.Finalize() }
+}
+
+/// Adds a writer stream from the reader's first native type of the wanted major
+/// type; `None` when the reader has none.
+fn declare_stream(
+    writer: &IMFSinkWriter,
+    reader: &IMFSourceReader,
+    wanted: GUID,
+) -> Result<Option<u32>> {
+    for (_, t) in native_types(reader) {
+        if unsafe { t.GetMajorType()? } == wanted {
+            return add_stream(writer, &t).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Pass-through: the output type is the input type.
+fn add_stream(writer: &IMFSinkWriter, t: &IMFMediaType) -> Result<u32> {
+    unsafe {
+        let index = writer.AddStream(t)?;
+        writer.SetInputMediaType(index, t, None)?;
+        Ok(index)
+    }
+}
+
+/// Joins a video-only file and an audio-only file onto one timeline, timestamps
+/// untouched. Samples are fed in timestamp order so the sink writer interleaves as it
+/// goes instead of buffering a whole stream.
+pub fn mux_parallel(video: &Path, audio: &Path, output: &Path) -> std::result::Result<(), String> {
+    let run = || -> Result<()> {
+        ensure_started()?;
+        let video = open(video)?;
+        let audio = open(audio)?;
+        let writer = file_writer(output)?;
+        unsafe {
+            let video_out = add_stream(&writer, &video.GetNativeMediaType(FIRST_VIDEO, 0)?)?;
+            let audio_out = add_stream(&writer, &audio.GetNativeMediaType(FIRST_AUDIO, 0)?)?;
+            writer.BeginWriting()?;
+
+            let mut next_video = read(&video, FIRST_VIDEO)?;
+            let mut next_audio = read(&audio, FIRST_AUDIO)?;
+            while let Some(take_video) = mux_take_video(
+                next_video.as_ref().map(|s| s.1),
+                next_audio.as_ref().map(|s| s.1),
+            ) {
+                if take_video {
+                    if let Some((s, _)) = next_video.take() {
+                        writer.WriteSample(video_out, &s)?;
+                    }
+                    next_video = read(&video, FIRST_VIDEO)?;
+                } else {
+                    if let Some((s, _)) = next_audio.take() {
+                        writer.WriteSample(audio_out, &s)?;
+                    }
+                    next_audio = read(&audio, FIRST_AUDIO)?;
+                }
+            }
+            writer.Finalize()
+        }
+    };
+    run().map_err(hr_text)
+}
+
+/// The next sample of `stream` and its time; `None` at end of stream.
+fn read(reader: &IMFSourceReader, stream: u32) -> Result<Option<(IMFSample, i64)>> {
+    loop {
+        let (mut flags, mut sample) = (0u32, None::<IMFSample>);
+        unsafe { reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))? };
+        if let Some(s) = sample {
+            let time = unsafe { s.GetSampleTime()? };
+            return Ok(Some((s, time)));
+        }
+        if flags & EOS != 0 {
+            return Ok(None);
+        }
+    }
+}
