@@ -11,13 +11,12 @@ use dejavu_core::remux_plan::{ConcatPlan, Retimer, StreamInfo, mux_take_video, p
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{GUID, HSTRING, Result};
 
-use crate::mf::{ensure_started, hr_text, sink_writer_attrs};
+use crate::mf::{EOS, ensure_started, hr_text, read_sample, sink_writer_attrs};
 
 const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
 const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const FIRST_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
-const EOS: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
 
 /// MF URLs are wide strings; a path never goes through ANSI.
 fn open(path: &Path) -> Result<IMFSourceReader> {
@@ -155,36 +154,37 @@ fn copy_all(
             continue;
         }
 
-        let mut ended = 0;
-        while ended < stream_map.len() {
-            let (mut index, mut flags, mut sample) = (0u32, 0u32, None::<IMFSample>);
-            unsafe {
-                reader.ReadSample(
-                    ANY_STREAM,
-                    0,
-                    Some(&mut index),
-                    Some(&mut flags),
-                    None,
-                    Some(&mut sample),
-                )?
-            };
-            if flags & EOS != 0 {
-                ended += 1;
-            }
-            let Some(sample) = sample else { continue };
-            if let Some(&out) = stream_map.get(&index) {
-                unsafe {
-                    let time = sample.GetSampleTime()?;
-                    // Duration is optional on compressed samples; absent counts as zero.
-                    let duration = sample.GetSampleDuration().unwrap_or(0);
-                    sample.SetSampleTime(retimer.sample(time, duration))?;
-                    writer.WriteSample(out, &sample)?;
-                }
-            }
-        }
+        copy_file(reader, &stream_map, |out, sample| unsafe {
+            let time = sample.GetSampleTime()?;
+            // Duration is optional on compressed samples; absent counts as zero.
+            let duration = sample.GetSampleDuration().unwrap_or(0);
+            sample.SetSampleTime(retimer.sample(time, duration))?;
+            writer.WriteSample(out, sample)
+        })?;
         retimer.end_file();
     }
     unsafe { writer.Finalize() }
+}
+
+/// Reads every selected stream of one input to its end, handing each sample of a
+/// mapped stream to `write` with its output stream index.
+fn copy_file(
+    reader: &IMFSourceReader,
+    stream_map: &HashMap<u32, u32>,
+    mut write: impl FnMut(u32, &IMFSample) -> Result<()>,
+) -> Result<()> {
+    let mut ended = 0;
+    while ended < stream_map.len() {
+        let r = read_sample(reader, ANY_STREAM)?;
+        if r.flags & EOS != 0 {
+            ended += 1;
+        }
+        let Some(sample) = r.sample else { continue };
+        if let Some(&out) = stream_map.get(&r.index) {
+            write(out, &sample)?;
+        }
+    }
+    Ok(())
 }
 
 /// Adds a writer stream from the reader's first native type of the wanted major
@@ -252,14 +252,60 @@ pub fn mux_parallel(video: &Path, audio: &Path, output: &Path) -> std::result::R
 /// The next sample of `stream` and its time; `None` at end of stream.
 fn read(reader: &IMFSourceReader, stream: u32) -> Result<Option<(IMFSample, i64)>> {
     loop {
-        let (mut flags, mut sample) = (0u32, None::<IMFSample>);
-        unsafe { reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample))? };
-        if let Some(s) = sample {
+        let r = read_sample(reader, stream)?;
+        if let Some(s) = r.sample {
             let time = unsafe { s.GetSampleTime()? };
             return Ok(Some((s, time)));
         }
-        if flags & EOS != 0 {
+        if r.flags & EOS != 0 {
             return Ok(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mf::tests::fake;
+    use windows::Win32::Foundation::E_FAIL;
+
+    const READER_ERROR: u32 = MF_SOURCE_READERF_ERROR.0 as u32;
+
+    #[test]
+    fn copy_file_stops_on_reader_error() {
+        // Two mapped streams, error with no sample and no EOS: the concat loop used to
+        // read again forever.
+        let (reader, calls) = fake(READER_ERROR);
+        let map = HashMap::from([(0, 0), (1, 1)]);
+        let mut written = 0;
+        let r = copy_file(&reader, &map, |_, _| {
+            written += 1;
+            Ok(())
+        });
+        assert_eq!(r.err().map(|e| e.code()), Some(E_FAIL));
+        assert_eq!((calls(), written), (1, 0));
+    }
+
+    #[test]
+    fn copy_file_counts_eos_per_stream() {
+        let (reader, calls) = fake(EOS);
+        let map = HashMap::from([(0, 0), (1, 1)]);
+        assert!(copy_file(&reader, &map, |_, _| Ok(())).is_ok());
+        assert_eq!(calls(), 2);
+    }
+
+    #[test]
+    fn mux_read_stops_on_reader_error() {
+        let (reader, calls) = fake(READER_ERROR);
+        let r = read(&reader, FIRST_AUDIO);
+        assert_eq!(r.err().map(|e| e.code()), Some(E_FAIL));
+        assert_eq!(calls(), 1);
+    }
+
+    #[test]
+    fn mux_read_none_at_eos() {
+        let (reader, calls) = fake(EOS);
+        assert!(read(&reader, FIRST_VIDEO).unwrap().is_none());
+        assert_eq!(calls(), 1);
     }
 }

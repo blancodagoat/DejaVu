@@ -173,7 +173,45 @@ pub fn sink_writer_attrs(
 const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const FIRST_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
-const EOS: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
+pub(crate) const EOS: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
+const READER_ERROR: u32 = MF_SOURCE_READERF_ERROR.0 as u32;
+
+/// One synchronous `ReadSample`.
+pub(crate) struct Read {
+    pub index: u32,
+    pub flags: u32,
+    pub time: i64,
+    pub sample: Option<IMFSample>,
+}
+
+/// `ReadSample` with `MF_SOURCE_READERF_ERROR` turned into an error. After that flag the
+/// reader is dead: it never reports end of stream, so a read loop that only stops on
+/// EOS would spin forever on the save path.
+pub(crate) fn read_sample(reader: &IMFSourceReader, stream: u32) -> Result<Read> {
+    let mut r = Read {
+        index: 0,
+        flags: 0,
+        time: 0,
+        sample: None,
+    };
+    unsafe {
+        reader.ReadSample(
+            stream,
+            0,
+            Some(&mut r.index),
+            Some(&mut r.flags),
+            Some(&mut r.time),
+            Some(&mut r.sample),
+        )?
+    };
+    if r.flags & READER_ERROR != 0 {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "source reader error (MF_SOURCE_READERF_ERROR)",
+        ));
+    }
+    Ok(r)
+}
 
 /// A reader with only `stream` (`FIRST_VIDEO`/`FIRST_AUDIO`) selected, set to the
 /// partial `current` type when one is given.
@@ -198,23 +236,13 @@ fn read_samples(
     mut f: impl FnMut(&IMFSample, i64) -> Result<bool>,
 ) -> Result<()> {
     loop {
-        let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
-        unsafe {
-            reader.ReadSample(
-                stream,
-                0,
-                None,
-                Some(&mut flags),
-                Some(&mut ts),
-                Some(&mut sample),
-            )?
-        };
-        if let Some(s) = sample
-            && !f(&s, ts)?
+        let r = read_sample(reader, stream)?;
+        if let Some(s) = r.sample
+            && !f(&s, r.time)?
         {
             return Ok(());
         }
-        if flags & EOS != 0 {
+        if r.flags & EOS != 0 {
             return Ok(());
         }
     }
@@ -316,4 +344,130 @@ pub fn audio_duration_100ns(path: &Path) -> std::result::Result<i64, String> {
         Ok(end)
     };
     run().map_err(hr_text)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::Win32::Foundation::{E_NOTIMPL, E_UNEXPECTED};
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::core::{BOOL, OutRef, Ref, implement};
+
+    /// A source reader whose every `ReadSample` returns `flags` and no sample. After
+    /// `limit` calls it fails, so a loop that ignores the flags ends instead of hanging
+    /// the test; `calls` shows how many reads the loop made.
+    #[implement(IMFSourceReader)]
+    pub(crate) struct FakeReader {
+        pub flags: u32,
+        pub limit: u32,
+        pub calls: Arc<AtomicU32>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IMFSourceReader_Impl for FakeReader_Impl {
+        fn GetStreamSelection(&self, _: u32) -> Result<BOOL> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetStreamSelection(&self, _: u32, _: BOOL) -> Result<()> {
+            Ok(())
+        }
+        fn GetNativeMediaType(&self, _: u32, _: u32) -> Result<IMFMediaType> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetCurrentMediaType(&self, _: u32) -> Result<IMFMediaType> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetCurrentMediaType(&self, _: u32, _: *const u32, _: Ref<IMFMediaType>) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn SetCurrentPosition(&self, _: *const GUID, _: *const PROPVARIANT) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn ReadSample(
+            &self,
+            stream: u32,
+            _: u32,
+            index: *mut u32,
+            flags: *mut u32,
+            time: *mut i64,
+            _: OutRef<IMFSample>,
+        ) -> Result<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) >= self.limit {
+                return Err(E_UNEXPECTED.into());
+            }
+            unsafe {
+                if !index.is_null() {
+                    *index = stream;
+                }
+                if !flags.is_null() {
+                    *flags = self.flags;
+                }
+                if !time.is_null() {
+                    *time = 0;
+                }
+            }
+            Ok(())
+        }
+        fn Flush(&self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn GetServiceForStream(
+            &self,
+            _: u32,
+            _: *const GUID,
+            _: *const GUID,
+            _: *mut *mut core::ffi::c_void,
+        ) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+        fn GetPresentationAttribute(&self, _: u32, _: *const GUID) -> Result<PROPVARIANT> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    /// The reader and its call counter.
+    pub(crate) fn fake(flags: u32) -> (IMFSourceReader, impl Fn() -> u32) {
+        let calls = Arc::new(AtomicU32::new(0));
+        let reader: IMFSourceReader = FakeReader {
+            flags,
+            limit: 100,
+            calls: calls.clone(),
+        }
+        .into();
+        (reader, move || calls.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn read_sample_reader_error_is_an_error() {
+        let (reader, calls) = fake(READER_ERROR);
+        let e = read_sample(&reader, FIRST_VIDEO).err().expect("error flag");
+        assert_eq!(e.code(), windows::Win32::Foundation::E_FAIL);
+        assert!(hr_text(e).contains("MF_SOURCE_READERF_ERROR"));
+        assert_eq!(calls(), 1);
+    }
+
+    #[test]
+    fn read_samples_stops_on_reader_error() {
+        // Error with no sample and no EOS: the loop used to read again forever.
+        let (reader, calls) = fake(READER_ERROR);
+        let mut seen = 0;
+        let r = read_samples(&reader, FIRST_AUDIO, |_, _| {
+            seen += 1;
+            Ok(true)
+        });
+        assert_eq!(
+            r.err().map(|e| e.code()),
+            Some(windows::Win32::Foundation::E_FAIL)
+        );
+        assert_eq!((calls(), seen), (1, 0));
+    }
+
+    #[test]
+    fn read_samples_ends_on_eos() {
+        let (reader, calls) = fake(EOS);
+        assert!(read_samples(&reader, FIRST_AUDIO, |_, _| Ok(true)).is_ok());
+        assert_eq!(calls(), 1);
+    }
 }

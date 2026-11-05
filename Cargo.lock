@@ -79,6 +79,7 @@ version = "2.0.0-beta.1"
 dependencies = [
  "dejavu-core",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
