@@ -13,7 +13,7 @@ fn main() {
     let app_ico = icon("app.ico");
     let tray_light = icon("tray-light.ico");
     let tray_dark = icon("tray-dark.ico");
-    // Embedded for the tray tasks that show a recording state; nothing loads them yet.
+    // The tray glyph while buffering (theme::tray_icon).
     let rec_light = icon("tray-recording-light.ico");
     let rec_dark = icon("tray-recording-dark.ico");
     let manifest = manifest_dir.join("app.manifest");

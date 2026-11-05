@@ -6,6 +6,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -13,34 +14,44 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
-use dejavu_core::config::{self, Config};
+use dejavu_core::config::{self, Config, Quality};
 use dejavu_core::log;
 use dejavu_core::panic::payload_text;
 use dejavu_core::text::fit_utf16;
-use dejavu_core::ui::{BalloonState, Click, tray_tip};
+use dejavu_core::ui::{
+    BACKENDS, BalloonState, Click, INDICATOR_CHOICES, apply_indicator_choice, backend_label,
+    display_label, indicator_choice, target_checked, tray_tip, window_label,
+};
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::{ComGuard, lock, spawn_mta};
 use dejavu_win::{native, paths};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::{
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_NONE, NIIF_WARNING,
     NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFY_ICON_INFOTIP_FLAGS,
     NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, MB_ICONWARNING, MB_OK,
-    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetMenuDefaultItem, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_MBUTTONDBLCLK,
-    WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
-    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    AppendMenuW, ChangeWindowMessageFilterEx, CheckMenuItem, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DeleteMenu, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMenuItemCount, GetMenuItemID, GetMessageW, HMENU, MB_ICONWARNING, MB_OK, MENUITEMINFOW,
+    MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    MFT_RADIOCHECK, MFT_STRING, MIIM_FTYPE, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
+    SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_INITMENUPOPUP,
+    WM_LBUTTONDBLCLK, WM_MBUTTONDBLCLK, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
@@ -53,9 +64,9 @@ const WM_APP_POST: u32 = WM_APP + 30;
 /// The tray icon's callback message.
 const WM_APP_TRAY: u32 = WM_APP + 31;
 const TRAY_ID: u32 = 1;
-const ID_EXIT: i32 = 1;
-const ID_SAVE: i32 = 2;
-const ID_PAUSE: i32 = 3;
+const ID_EXIT: u32 = 1;
+const ID_SAVE: u32 = 2;
+const ID_PAUSE: u32 = 3;
 const WATCHDOG: Duration = Duration::from_secs(10);
 /// The pulse that re-syncs the pause UI with the buffer's real state.
 const PULSE_TIMER: usize = 1;
@@ -212,7 +223,10 @@ pub fn failure_balloon(title: &str, text: &str, icon: Icon) {
 /// shares the same buffer, config and hotkey thread.
 #[derive(Clone)]
 pub struct App {
-    config: Arc<RwLock<Config>>,
+    settings: Settings,
+    /// `build_fps_choices(max_display_refresh())`, computed once at startup as 1.4's
+    /// static `FpsChoices` was.
+    fps_choices: Arc<Vec<u32>>,
     buffer: ReplayBuffer,
     saving: Arc<AtomicBool>,
     hotkeys: Arc<Mutex<Option<HotkeyThread>>>,
@@ -230,20 +244,20 @@ impl Drop for SavingReset {
 impl App {
     /// Loads the config and creates the buffer (TrayContext ctor, first steps).
     fn new() -> App {
-        let (config, _first_run) = config::load(
-            &paths::config_path(),
-            &expand_env,
-            &paths::default_save_root(),
-        );
-        let config = Arc::new(RwLock::new(config));
+        let path = paths::config_path();
+        let (config, _first_run) = config::load(&path, &expand_env, &paths::default_save_root());
+        // An existing file that could not be read left defaults in memory.
+        let trusted = config_readable(&path);
+        let settings = Settings::new(config, path, trusted);
         let buffer = ReplayBuffer::new(
-            config.clone(),
+            settings.config.clone(),
             paths::buffer_dir(),
             SEGMENT_SECONDS,
             Arc::new(|msg: String| failure_balloon("Recording failed", &msg, Icon::Error)),
         );
         App {
-            config,
+            settings,
+            fps_choices: Arc::new(config::build_fps_choices(native::max_display_refresh())),
             buffer,
             saving: Arc::new(AtomicBool::new(false)),
             hotkeys: Arc::new(Mutex::new(None)),
@@ -251,7 +265,45 @@ impl App {
     }
 
     fn cfg(&self) -> RwLockReadGuard<'_, Config> {
-        self.config.read().unwrap_or_else(PoisonError::into_inner)
+        self.settings.read()
+    }
+
+    /// A Choice or Toggle pick (1.4 order: set, restart where marked, then save). The
+    /// restart is synchronous and bounded by two engine ops.
+    fn apply_setting(&self, cmd: &Command) {
+        let restart = self.settings.update(|c| apply(cmd, c));
+        if restart {
+            self.buffer.restart();
+        }
+        self.settings.persist();
+    }
+
+    /// `SetCaptureTarget`: save, then leave a pinned window or restart. Picking the
+    /// current target again still restarts, as in 1.4. Task 23 moves the indicator to
+    /// the target here (`auto` → none).
+    fn set_capture_target(&self, target: &str) {
+        self.settings
+            .update(|c| c.capture_target = target.to_string());
+        self.settings.persist();
+        if self.buffer.window_target() != 0 {
+            self.buffer.set_window_target(0);
+        } else {
+            self.buffer.restart();
+        }
+    }
+
+    /// `ChangeSaveFolder`: the picker opens on the current root if it exists; OK with a
+    /// non-blank path saves it.
+    fn change_save_folder(&self, owner: HWND) {
+        let root = self.cfg().save_root.clone();
+        let Some(picked) = pick_folder(owner, &root) else {
+            return;
+        };
+        if picked.as_os_str().to_string_lossy().trim().is_empty() {
+            return;
+        }
+        self.settings.update(|c| c.save_root = picked);
+        self.settings.persist();
     }
 
     /// The rest of the TrayContext ctor: hotkeys, signals, recovery, the pulse.
@@ -548,6 +600,10 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             }
             LRESULT(0)
         }
+        WM_INITMENUPOPUP => {
+            init_popup(HMENU(wparam.0 as *mut _));
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == PULSE_TIMER => {
             sync_pause_ui();
             LRESULT(0)
@@ -620,7 +676,7 @@ fn notify(hwnd: HWND, message: NOTIFY_ICON_MESSAGE) -> bool {
         uID: TRAY_ID,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_APP_TRAY,
-        hIcon: theme::tray_icon(LIGHT.with(Cell::get)),
+        hIcon: theme::tray_icon(LIGHT.with(Cell::get), RUNNING.with(Cell::get)),
         ..Default::default()
     };
     fill(&mut data.szTip, TIP.with(Cell::get), TIP_UNITS);
@@ -730,14 +786,14 @@ fn open_save_folder(hwnd: HWND) {
     }
 }
 
-/// Re-syncs the pause item and the tooltip with the buffer's real state. Task 23 adds
-/// the indicator calls.
+/// Re-syncs the pause item, the tray glyph and the tooltip with the buffer's real state.
+/// Task 23 adds the indicator calls.
 fn sync_pause_ui() {
     let Some(app) = app() else { return };
     let running = app.buffer.running();
-    RUNNING.with(|r| r.set(running));
+    let flipped = RUNNING.with(|r| r.replace(running)) != running;
     let tip = tray_tip(running);
-    if TIP.with(|t| t.replace(tip)) != tip {
+    if TIP.with(|t| t.replace(tip)) != tip || flipped {
         let hwnd = SHELL_HWND.load(Ordering::SeqCst);
         if hwnd != 0 {
             notify(HWND(hwnd as *mut _), NIM_MODIFY);
@@ -757,27 +813,591 @@ fn toggle_pause() {
     sync_pause_ui();
 }
 
-/// The right-click menu for this stage: save, pause, exit (Task 21 builds the rest).
-fn show_menu(hwnd: HWND) {
-    let app = app();
-    let hotkey = app
-        .as_ref()
-        .map(|a| a.cfg().save_hotkey.to_string())
-        .unwrap_or_default();
-    let save = HSTRING::from(format!("Save replay\t{hotkey}"));
-    let pause = if RUNNING.with(Cell::get) {
-        w!("Pause buffering")
+// ---------------------------------------------------------------------------------
+// The tray menu: TrayContext's BuildMenu, RebuildCaptureMenu, SetCaptureTarget,
+// ChangeSaveFolder and the Choice/Toggle helpers.
+// ---------------------------------------------------------------------------------
+
+const ID_OPEN_FOLDER: u32 = 4;
+const ID_CHANGE_FOLDER: u32 = 5;
+const ID_TOGGLE: u32 = 10;
+const ID_BUFFER: u32 = 100;
+const ID_QUALITY: u32 = 200;
+const ID_FPS: u32 = 300;
+const ID_BACKEND: u32 = 400;
+const ID_INDICATOR: u32 = 500;
+const ID_CAPTURE_AUTO: u32 = 999;
+const ID_CAPTURE: u32 = 1000;
+/// Room for every display plus the windows.
+const CAPTURE_IDS: u32 = 4096;
+/// 1.4 listed the first 12 windows.
+const CAPTURE_WINDOWS: usize = 12;
+
+/// The "Quality" choices, in menu order (`Enum.GetValues<Quality>()`).
+const QUALITIES: [Quality; 3] = [Quality::Low, Quality::Medium, Quality::High];
+
+fn quality_label(q: Quality) -> String {
+    match q {
+        Quality::Low => "Low".into(),
+        Quality::Medium => "Medium".into(),
+        Quality::High => "High".into(),
+        Quality::Other(n) => n.to_string(),
+    }
+}
+
+/// The on/off settings, each bound to one config value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Toggle {
+    SystemAudio,
+    Microphone,
+    KeepDiscordOut,
+    AppAudioOnly,
+    SaveSound,
+    UpdateNotify,
+}
+
+impl Toggle {
+    const ALL: [Toggle; 6] = [
+        Toggle::SystemAudio,
+        Toggle::Microphone,
+        Toggle::KeepDiscordOut,
+        Toggle::AppAudioOnly,
+        Toggle::SaveSound,
+        Toggle::UpdateNotify,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Toggle::SystemAudio => "System audio",
+            Toggle::Microphone => "Microphone",
+            Toggle::KeepDiscordOut => "Keep Discord out of clips",
+            Toggle::AppAudioOnly => "Captured app audio only",
+            Toggle::SaveSound => "Save sound",
+            Toggle::UpdateNotify => "Notify about new versions",
+        }
+    }
+
+    fn get(self, c: &Config) -> bool {
+        match self {
+            Toggle::SystemAudio => c.system_audio,
+            Toggle::Microphone => c.microphone,
+            Toggle::KeepDiscordOut => !c.audio_exclude.is_empty(),
+            Toggle::AppAudioOnly => c.app_audio_only,
+            Toggle::SaveSound => c.save_sound,
+            Toggle::UpdateNotify => c.update_notify,
+        }
+    }
+
+    fn set(self, c: &mut Config, v: bool) {
+        match self {
+            Toggle::SystemAudio => c.system_audio = v,
+            Toggle::Microphone => c.microphone = v,
+            // The simple path to the audioExclude list: on resets a hand-customized list
+            // to a fresh copy of the Discord defaults; the config key remains the place
+            // for custom exclusions.
+            Toggle::KeepDiscordOut => {
+                c.audio_exclude = if v {
+                    config::DEFAULT_AUDIO_EXCLUDE
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            // Include-mode loopback for a window target: the clean answer to virtual
+            // mixers re-rendering the mic into an exclude-mode mix.
+            Toggle::AppAudioOnly => c.app_audio_only = v,
+            Toggle::SaveSound => c.save_sound = v,
+            Toggle::UpdateNotify => c.update_notify = v,
+        }
+    }
+
+    /// Whether a change needs a fresh segment chain to take effect.
+    fn restarts(self) -> bool {
+        !matches!(self, Toggle::SaveSound | Toggle::UpdateNotify)
+    }
+}
+
+/// One menu command; its id is what `TrackPopupMenuEx` returns.
+#[derive(Debug, Clone, PartialEq)]
+enum Command {
+    Exit,
+    Save,
+    Pause,
+    OpenFolder,
+    ChangeFolder,
+    Toggle(Toggle),
+    BufferMinutes(u32),
+    Quality(Quality),
+    Fps(u32),
+    Backend(&'static str),
+    Indicator(&'static str),
+    CaptureAuto,
+    /// An index into the capture submenu's current entries.
+    Capture(usize),
+}
+
+fn position<T: PartialEq>(items: &[T], x: &T) -> Option<u32> {
+    items.iter().position(|i| i == x).map(|i| i as u32)
+}
+
+impl Command {
+    /// The menu id; 0 (no command) for a value outside its choices.
+    fn id(&self, fps: &[u32]) -> u32 {
+        let at = |base: u32, i: Option<u32>| i.map_or(0, |i| base + i);
+        match self {
+            Command::Exit => ID_EXIT,
+            Command::Save => ID_SAVE,
+            Command::Pause => ID_PAUSE,
+            Command::OpenFolder => ID_OPEN_FOLDER,
+            Command::ChangeFolder => ID_CHANGE_FOLDER,
+            Command::Toggle(t) => at(ID_TOGGLE, position(&Toggle::ALL, t)),
+            Command::BufferMinutes(m) => at(ID_BUFFER, position(&config::BUFFER_CHOICES, m)),
+            Command::Quality(q) => at(ID_QUALITY, position(&QUALITIES, q)),
+            Command::Fps(f) => at(ID_FPS, position(fps, f)),
+            Command::Backend(b) => at(ID_BACKEND, position(&BACKENDS, b)),
+            Command::Indicator(s) => at(ID_INDICATOR, position(&INDICATOR_CHOICES, s)),
+            Command::CaptureAuto => ID_CAPTURE_AUTO,
+            Command::Capture(i) => at(
+                ID_CAPTURE,
+                u32::try_from(*i).ok().filter(|&i| i < CAPTURE_IDS),
+            ),
+        }
+    }
+
+    fn from_id(id: u32, fps: &[u32]) -> Option<Command> {
+        let pick = |base: u32, len: usize| {
+            id.checked_sub(base)
+                .map(|i| i as usize)
+                .filter(|&i| i < len)
+        };
+        Some(match id {
+            ID_EXIT => Command::Exit,
+            ID_SAVE => Command::Save,
+            ID_PAUSE => Command::Pause,
+            ID_OPEN_FOLDER => Command::OpenFolder,
+            ID_CHANGE_FOLDER => Command::ChangeFolder,
+            ID_CAPTURE_AUTO => Command::CaptureAuto,
+            ID_TOGGLE..ID_BUFFER => {
+                Command::Toggle(Toggle::ALL[pick(ID_TOGGLE, Toggle::ALL.len())?])
+            }
+            ID_BUFFER..ID_QUALITY => Command::BufferMinutes(
+                config::BUFFER_CHOICES[pick(ID_BUFFER, config::BUFFER_CHOICES.len())?],
+            ),
+            ID_QUALITY..ID_FPS => Command::Quality(QUALITIES[pick(ID_QUALITY, QUALITIES.len())?]),
+            ID_FPS..ID_BACKEND => Command::Fps(fps[pick(ID_FPS, fps.len())?]),
+            ID_BACKEND..ID_INDICATOR => {
+                Command::Backend(BACKENDS[pick(ID_BACKEND, BACKENDS.len())?])
+            }
+            ID_INDICATOR..ID_CAPTURE_AUTO => {
+                Command::Indicator(INDICATOR_CHOICES[pick(ID_INDICATOR, INDICATOR_CHOICES.len())?])
+            }
+            _ => Command::Capture(pick(ID_CAPTURE, CAPTURE_IDS as usize)?),
+        })
+    }
+}
+
+/// One top-level menu entry.
+#[derive(Debug)]
+enum Entry {
+    Item(Command, String),
+    Sep,
+    /// A radio-checked submenu bound to one config value.
+    Choice(String, Vec<(Command, String)>),
+    /// The capture submenu, refilled on each open.
+    Capture,
+}
+
+/// The tray menu in `BuildMenu` order, minus the dropped "Clip folder cap". Later tasks
+/// add "Check for updates", "Start with Windows", "Change save hotkey…" and "Restart as
+/// administrator".
+fn menu_entries(c: &Config, fps: &[u32], running: bool) -> Vec<Entry> {
+    let toggle = |t: Toggle| Entry::Item(Command::Toggle(t), t.label().to_string());
+    let pause = if running {
+        "Pause buffering"
     } else {
-        w!("Resume buffering")
+        "Resume buffering"
     };
-    let cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, ID_SAVE as usize, &save);
+    vec![
+        Entry::Item(Command::Save, format!("Save replay\t{}", c.save_hotkey)),
+        Entry::Item(Command::Pause, pause.to_string()),
+        Entry::Sep,
+        Entry::Capture,
+        Entry::Choice(
+            "Buffer length".into(),
+            config::BUFFER_CHOICES
+                .iter()
+                .map(|&m| (Command::BufferMinutes(m), format!("{m} minutes")))
+                .collect(),
+        ),
+        Entry::Choice(
+            "Quality".into(),
+            QUALITIES
+                .iter()
+                .map(|&q| (Command::Quality(q), quality_label(q)))
+                .collect(),
+        ),
+        Entry::Choice(
+            "Frame rate".into(),
+            fps.iter()
+                .map(|&f| (Command::Fps(f), format!("{f} fps")))
+                .collect(),
+        ),
+        // Windows 10 paints a yellow border around anything WGC records and offers no
+        // API to turn it off (1.4 #6). Desktop Duplication predates that indicator, at
+        // the cost of recording whole displays only; a window target keeps using WGC
+        // whichever is selected here.
+        Entry::Choice(
+            "Capture method".into(),
+            BACKENDS
+                .iter()
+                .map(|&b| (Command::Backend(b), backend_label(b).to_string()))
+                .collect(),
+        ),
+        toggle(Toggle::SystemAudio),
+        toggle(Toggle::Microphone),
+        toggle(Toggle::KeepDiscordOut),
+        toggle(Toggle::AppAudioOnly),
+        toggle(Toggle::SaveSound),
+        Entry::Choice(
+            "Corner indicator".into(),
+            INDICATOR_CHOICES
+                .iter()
+                .map(|&s| (Command::Indicator(s), s.to_string()))
+                .collect(),
+        ),
+        toggle(Toggle::UpdateNotify),
+        Entry::Sep,
+        Entry::Item(Command::OpenFolder, "Open replays folder".into()),
+        // Without this, a Controlled-Folder-Access-blocked Videos folder left users with
+        // every save failing and hand-editing config.json as the only way out.
+        Entry::Item(
+            Command::ChangeFolder,
+            "Change replays folder\u{2026}".into(),
+        ),
+        Entry::Item(Command::Exit, "Exit".into()),
+    ]
+}
+
+/// The check a setting item shows; `None` for an item that is not a setting.
+fn setting_checked(cmd: &Command, c: &Config) -> Option<bool> {
+    Some(match cmd {
+        Command::Toggle(t) => t.get(c),
+        Command::BufferMinutes(m) => c.buffer_minutes == *m,
+        Command::Quality(q) => c.quality == *q,
+        Command::Fps(f) => c.fps == *f,
+        Command::Backend(b) => c.capture_backend == *b,
+        Command::Indicator(s) => indicator_choice(c.show_indicator, &c.indicator_style) == *s,
+        _ => return None,
+    })
+}
+
+/// Applies a setting pick to the config; true when the buffer must restart for it.
+fn apply(cmd: &Command, c: &mut Config) -> bool {
+    match cmd {
+        Command::Toggle(t) => {
+            let v = !t.get(c);
+            t.set(c, v);
+            t.restarts()
+        }
+        Command::BufferMinutes(m) => {
+            c.buffer_minutes = *m;
+            false
+        }
+        Command::Quality(q) => {
+            c.quality = *q;
+            true
+        }
+        Command::Fps(f) => {
+            c.fps = *f;
+            true
+        }
+        Command::Backend(b) => {
+            c.capture_backend = b.to_string();
+            true
+        }
+        Command::Indicator(s) => {
+            apply_indicator_choice(s, &mut c.show_indicator, &mut c.indicator_style);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// One capture-submenu entry.
+#[derive(Debug, Clone, PartialEq)]
+enum CaptureEntry {
+    Auto,
+    /// GDI device name, label.
+    Display(String, String),
+    Sep,
+    /// Window handle, label. A pick lasts for the session only: handles do not survive
+    /// restarts.
+    Window(isize, String),
+}
+
+/// The capture picker: auto (follow the active window's display), a pinned display, or
+/// one window. `displays` are `(friendly, device)`.
+fn capture_entries(
+    displays: Vec<(String, String)>,
+    windows: Vec<(isize, String)>,
+) -> Vec<CaptureEntry> {
+    let mut out = vec![CaptureEntry::Auto];
+    out.extend(displays.into_iter().map(|(friendly, device)| {
+        let label = display_label(&friendly, &device);
+        CaptureEntry::Display(device, label)
+    }));
+    if !windows.is_empty() {
+        out.push(CaptureEntry::Sep);
+    }
+    out.extend(
+        windows
+            .into_iter()
+            .map(|(h, title)| CaptureEntry::Window(h, window_label(&title))),
+    );
+    out
+}
+
+fn capture_checked(e: &CaptureEntry, target: &str, window: isize) -> bool {
+    let on_displays = window == 0;
+    match e {
+        CaptureEntry::Auto => target_checked(on_displays, target, "auto"),
+        CaptureEntry::Display(device, _) => target_checked(on_displays, target, device),
+        CaptureEntry::Window(h, _) => window == *h,
+        CaptureEntry::Sep => false,
+    }
+}
+
+/// Whether the config file can be read right now; a missing one can be written freely.
+fn config_readable(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The live config and where it is saved. Cheap to clone; clones share it.
+///
+/// Untrusted means the file existed but could not be read at startup, so memory holds
+/// defaults, and saving them would overwrite the user's settings. The next change
+/// re-reads the file first; while it stays unreadable, changes last for the session.
+#[derive(Clone)]
+struct Settings {
+    config: Arc<RwLock<Config>>,
+    path: PathBuf,
+    trusted: Arc<AtomicBool>,
+}
+
+impl Settings {
+    fn new(config: Config, path: PathBuf, trusted: bool) -> Settings {
+        Settings {
+            config: Arc::new(RwLock::new(config)),
+            path,
+            trusted: Arc::new(AtomicBool::new(trusted)),
+        }
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Config> {
+        self.config.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the in-memory config, after a re-read if it is untrusted.
+    fn update<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
+        self.reconcile();
+        let mut c = self.config.write().unwrap_or_else(PoisonError::into_inner);
+        f(&mut c)
+    }
+
+    /// `config.Save()`, but never with untrusted defaults.
+    fn persist(&self) {
+        if !self.trusted.load(Ordering::SeqCst) {
+            log::write("config.json unreadable; setting kept for this session only");
+            return;
+        }
+        let snapshot = self.read().clone();
+        config::save(&snapshot, &self.path);
+    }
+
+    fn reconcile(&self) {
+        if self.trusted.load(Ordering::SeqCst) || !config_readable(&self.path) {
+            return;
+        }
+        let (fresh, _) = config::load(&self.path, &expand_env, &paths::default_save_root());
+        *self.config.write().unwrap_or_else(PoisonError::into_inner) = fresh;
+        self.trusted.store(true, Ordering::SeqCst);
+        log::write("config.json re-read");
+    }
+}
+
+/// The popup menu being shown, and its capture submenu. Only the shell thread uses them.
+struct OpenMenu {
+    capture: isize,
+    entries: Vec<CaptureEntry>,
+}
+
+thread_local! {
+    static OPEN_MENU: RefCell<Option<OpenMenu>> = const { RefCell::new(None) };
+}
+
+fn wide(s: &str) -> HSTRING {
+    HSTRING::from(s)
+}
+
+/// Appends a command item; radio items draw a bullet when checked.
+fn append_item(menu: HMENU, id: u32, label: &str, radio: bool) {
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING, id as usize, &wide(label));
+        if radio {
+            let info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE,
+                fType: MFT_STRING | MFT_RADIOCHECK,
+                ..Default::default()
+            };
+            let _ = SetMenuItemInfoW(menu, id, false, &info);
+        }
+    }
+}
+
+fn append_submenu(menu: HMENU, sub: HMENU, label: &str) {
+    unsafe {
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &wide(label));
+    }
+}
+
+/// Builds the popup. Checks are left to `WM_INITMENUPOPUP`.
+fn build_menu(c: &Config, fps: &[u32], running: bool) -> Option<(HMENU, HMENU)> {
+    let entries = menu_entries(c, fps, running);
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let mut capture = HMENU::default();
+        for e in entries {
+            match e {
+                Entry::Item(cmd, label) => append_item(menu, cmd.id(fps), &label, false),
+                Entry::Sep => {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+                Entry::Choice(label, items) => {
+                    let Ok(sub) = CreatePopupMenu() else { continue };
+                    for (cmd, l) in items {
+                        append_item(sub, cmd.id(fps), &l, true);
+                    }
+                    append_submenu(menu, sub, &label);
+                }
+                Entry::Capture => {
+                    let Ok(sub) = CreatePopupMenu() else { continue };
+                    capture = sub;
+                    append_submenu(menu, sub, "Capture");
+                }
+            }
+        }
         // The default item is drawn bold, as 1.4's was.
-        let _ = SetMenuDefaultItem(menu, ID_SAVE as u32, 0);
-        let _ = AppendMenuW(menu, MF_STRING, ID_PAUSE as usize, pause);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT as usize, w!("Exit"));
+        let _ = SetMenuDefaultItem(menu, ID_SAVE, 0);
+        Some((menu, capture))
+    }
+}
+
+/// Refills the capture submenu: displays and windows come and go.
+fn rebuild_capture(menu: HMENU) {
+    unsafe {
+        while GetMenuItemCount(Some(menu)) > 0 {
+            if DeleteMenu(menu, 0, MF_BYPOSITION).is_err() {
+                break;
+            }
+        }
+    }
+    // No display list is not fatal (auto still works), and the window list is a
+    // convenience: a failure in either leaves the rest of the submenu.
+    let displays = catch_unwind(native::list_displays).unwrap_or_default();
+    let windows = catch_unwind(|| native::list_windows(CAPTURE_WINDOWS)).unwrap_or_default();
+    let entries = capture_entries(displays, windows);
+    for (i, e) in entries.iter().enumerate() {
+        let id = Command::Capture(i).id(&[]);
+        match e {
+            CaptureEntry::Auto => append_item(
+                menu,
+                Command::CaptureAuto.id(&[]),
+                "Auto (active display)",
+                true,
+            ),
+            CaptureEntry::Display(_, label) => append_item(menu, id, label, true),
+            CaptureEntry::Window(_, label) => append_item(menu, id, label, true),
+            CaptureEntry::Sep => unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            },
+        }
+    }
+    OPEN_MENU.with(|m| {
+        if let Some(open) = m.borrow_mut().as_mut() {
+            open.entries = entries;
+        }
+    });
+}
+
+/// `WM_INITMENUPOPUP`: refills the capture submenu, then recomputes every check in the
+/// popup about to open.
+fn init_popup(menu: HMENU) {
+    let Some(app) = app() else { return };
+    let is_capture = OPEN_MENU.with(|m| {
+        m.borrow()
+            .as_ref()
+            .is_some_and(|o| o.capture == menu.0 as isize)
+    });
+    if is_capture {
+        rebuild_capture(menu);
+    }
+    let window = app.buffer.window_target();
+    let c = app.settings.read().clone();
+    let count = unsafe { GetMenuItemCount(Some(menu)) };
+    for pos in 0..count.max(0) {
+        let id = unsafe { GetMenuItemID(menu, pos) };
+        let Some(cmd) = Command::from_id(id, &app.fps_choices) else {
+            continue;
+        };
+        let checked = match &cmd {
+            Command::CaptureAuto => Some(capture_checked(
+                &CaptureEntry::Auto,
+                &c.capture_target,
+                window,
+            )),
+            Command::Capture(i) => OPEN_MENU.with(|m| {
+                m.borrow()
+                    .as_ref()
+                    .and_then(|o| o.entries.get(*i))
+                    .map(|e| capture_checked(e, &c.capture_target, window))
+            }),
+            other => setting_checked(other, &c),
+        };
+        if let Some(on) = checked {
+            let state = if on { MF_CHECKED } else { MF_UNCHECKED };
+            unsafe {
+                CheckMenuItem(menu, id, (MF_BYCOMMAND | state).0);
+            }
+        }
+    }
+}
+
+/// The right-click menu. Commands run after it closes, on the shell thread, as 1.4's
+/// click handlers did; the hotkey lives on its own thread, so a restart here never
+/// delays a save.
+fn show_menu(hwnd: HWND) {
+    let Some(app) = app() else { return };
+    let built = build_menu(&app.cfg(), &app.fps_choices, RUNNING.with(Cell::get));
+    let Some((menu, capture)) = built else {
+        return;
+    };
+    OPEN_MENU.with(|m| {
+        *m.borrow_mut() = Some(OpenMenu {
+            capture: capture.0 as isize,
+            entries: Vec::new(),
+        })
+    });
+    // Filled up front too, so the submenu arrow shows before the first open.
+    if !capture.is_invalid() {
+        rebuild_capture(capture);
+    }
+    let cmd = unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // Without the foreground switch the menu does not close on an outside click;
@@ -792,18 +1412,61 @@ fn show_menu(hwnd: HWND) {
             None,
         );
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        // Destroys the submenus with it.
         let _ = DestroyMenu(menu);
-        cmd.0
+        cmd.0 as u32
+    };
+    let open = OPEN_MENU.with(|m| m.borrow_mut().take());
+    let Some(cmd) = Command::from_id(cmd, &app.fps_choices) else {
+        return;
     };
     match cmd {
-        ID_SAVE => {
-            if let Some(app) = app {
-                app.request_save();
+        Command::Save => app.request_save(),
+        Command::Pause => toggle_pause(),
+        Command::Exit => unsafe { PostQuitMessage(0) },
+        Command::OpenFolder => open_save_folder(hwnd),
+        Command::ChangeFolder => app.change_save_folder(hwnd),
+        Command::CaptureAuto => app.set_capture_target("auto"),
+        Command::Capture(i) => match open.and_then(|o| o.entries.into_iter().nth(i)) {
+            Some(CaptureEntry::Display(device, _)) => app.set_capture_target(&device),
+            // Not saved: a handle means nothing after a restart. Task 23 moves the
+            // indicator to `native::window_display_device(h)` here.
+            Some(CaptureEntry::Window(h, _)) => app.buffer.set_window_target(h),
+            _ => {}
+        },
+        setting => app.apply_setting(&setting),
+    }
+}
+
+/// `IFileOpenDialog` in folder mode, as .NET's FolderBrowserDialog drives it: `None` on
+/// cancel or any failure.
+fn pick_folder(owner: HWND, initial: &Path) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        let _ = dialog.SetTitle(w!("Where saved replays go"));
+        if initial.is_dir() {
+            let item: Result<IShellItem> =
+                SHCreateItemFromParsingName(&HSTRING::from(initial.as_os_str()), None);
+            if let Ok(item) = item {
+                let _ = dialog.SetFolder(&item);
             }
         }
-        ID_PAUSE => toggle_pause(),
-        ID_EXIT => unsafe { PostQuitMessage(0) },
-        _ => {}
+        // Cancel is an error HRESULT (ERROR_CANCELLED).
+        dialog.Show(Some(owner)).ok()?;
+        let path = dialog
+            .GetResult()
+            .ok()?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()?;
+        // From the raw units: a path is not always well-formed UTF-16.
+        let picked = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0 as *const _));
+        Some(picked)
     }
 }
 
@@ -838,6 +1501,10 @@ fn allow_dark_menus() {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GET_MENU_DEFAULT_ITEM_FLAGS, GetMenuDefaultItem, GetMenuItemInfoW, GetSubMenu, MIIM_ID,
+        MIIM_STRING,
+    };
 
     /// One test at a time owns the process-wide shell statics.
     static SERIAL: StdMutex<()> = StdMutex::new(());
@@ -874,6 +1541,352 @@ mod tests {
         fill(&mut text, &"x".repeat(1000), TEXT_UNITS);
         assert_eq!(text[254], b'x' as u16);
         assert_eq!(text[255], 0);
+    }
+
+    fn cfg() -> Config {
+        Config::defaults(PathBuf::from(r"C:\V\DejaVu"))
+    }
+
+    const FPS: [u32; 4] = [30, 60, 90, 120];
+
+    fn labels(entries: &[Entry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| match e {
+                Entry::Item(_, l) => l.clone(),
+                Entry::Sep => "-".into(),
+                Entry::Choice(l, _) => format!("{l} >"),
+                Entry::Capture => "Capture >".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn menu_order_and_labels_follow_1_4_without_the_cap() {
+        let c = cfg();
+        let entries = menu_entries(&c, &FPS, true);
+        assert_eq!(
+            labels(&entries),
+            [
+                "Save replay\tAlt+F10",
+                "Pause buffering",
+                "-",
+                "Capture >",
+                "Buffer length >",
+                "Quality >",
+                "Frame rate >",
+                "Capture method >",
+                "System audio",
+                "Microphone",
+                "Keep Discord out of clips",
+                "Captured app audio only",
+                "Save sound",
+                "Corner indicator >",
+                "Notify about new versions",
+                "-",
+                "Open replays folder",
+                "Change replays folder\u{2026}",
+                "Exit",
+            ]
+        );
+        assert_eq!(
+            labels(&menu_entries(&c, &FPS, false))[1],
+            "Resume buffering"
+        );
+        let sub = |name: &str| -> Vec<String> {
+            entries
+                .iter()
+                .find_map(|e| match e {
+                    Entry::Choice(l, items) if l == name => {
+                        Some(items.iter().map(|(_, l)| l.clone()).collect())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            sub("Buffer length"),
+            [
+                "5 minutes",
+                "10 minutes",
+                "15 minutes",
+                "20 minutes",
+                "25 minutes"
+            ]
+        );
+        assert_eq!(sub("Quality"), ["Low", "Medium", "High"]);
+        assert_eq!(sub("Frame rate"), ["30 fps", "60 fps", "90 fps", "120 fps"]);
+        assert_eq!(
+            sub("Capture method"),
+            [
+                "Windows Graphics Capture",
+                "Desktop Duplication (no border)"
+            ]
+        );
+        assert_eq!(sub("Corner indicator"), ["Off", "Red dot", "App icon"]);
+    }
+
+    #[test]
+    fn every_command_id_round_trips_and_ids_are_unique() {
+        let c = cfg();
+        let mut cmds = Vec::new();
+        for e in menu_entries(&c, &FPS, true) {
+            match e {
+                Entry::Item(cmd, _) => cmds.push(cmd),
+                Entry::Choice(_, items) => cmds.extend(items.into_iter().map(|(c, _)| c)),
+                _ => {}
+            }
+        }
+        cmds.extend([
+            Command::CaptureAuto,
+            Command::Capture(0),
+            Command::Capture(11),
+        ]);
+        let mut ids: Vec<u32> = cmds.iter().map(|c| c.id(&FPS)).collect();
+        for (cmd, id) in cmds.iter().zip(&ids) {
+            assert_eq!(Command::from_id(*id, &FPS).as_ref(), Some(cmd), "{id}");
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), cmds.len());
+        assert_eq!(Command::from_id(0, &FPS), None);
+        assert_eq!(Command::from_id(u32::MAX, &FPS), None);
+        // An fps index past the choices is not a command.
+        assert_eq!(Command::from_id(Command::Fps(30).id(&FPS) + 4, &FPS), None);
+    }
+
+    #[test]
+    fn settings_apply_with_the_1_4_restart_rules() {
+        let mut c = cfg();
+        // Restarting settings.
+        assert!(apply(&Command::Quality(Quality::Low), &mut c));
+        assert_eq!(c.quality, Quality::Low);
+        assert!(apply(&Command::Fps(120), &mut c));
+        assert_eq!(c.fps, 120);
+        assert!(apply(&Command::Backend("duplication"), &mut c));
+        assert_eq!(c.capture_backend, "duplication");
+        for t in [
+            Toggle::SystemAudio,
+            Toggle::Microphone,
+            Toggle::KeepDiscordOut,
+            Toggle::AppAudioOnly,
+        ] {
+            let before = t.get(&c);
+            assert!(apply(&Command::Toggle(t), &mut c), "{t:?}");
+            assert_eq!(t.get(&c), !before, "{t:?}");
+        }
+        // Not restarting.
+        assert!(!apply(&Command::BufferMinutes(20), &mut c));
+        assert_eq!(c.buffer_minutes, 20);
+        for t in [Toggle::SaveSound, Toggle::UpdateNotify] {
+            let before = t.get(&c);
+            assert!(!apply(&Command::Toggle(t), &mut c), "{t:?}");
+            assert_eq!(t.get(&c), !before, "{t:?}");
+        }
+        assert!(!apply(&Command::Indicator("Off"), &mut c));
+        assert!(!c.show_indicator);
+        assert_eq!(c.indicator_style, "dot");
+        assert!(!apply(&Command::Indicator("App icon"), &mut c));
+        assert!(c.show_indicator);
+        assert_eq!(c.indicator_style, "icon");
+    }
+
+    #[test]
+    fn discord_toggle_resets_a_custom_list_to_the_defaults() {
+        let mut c = cfg();
+        c.audio_exclude = vec!["Custom".into()];
+        assert!(Toggle::KeepDiscordOut.get(&c));
+        apply(&Command::Toggle(Toggle::KeepDiscordOut), &mut c);
+        assert!(c.audio_exclude.is_empty());
+        assert!(!Toggle::KeepDiscordOut.get(&c));
+        apply(&Command::Toggle(Toggle::KeepDiscordOut), &mut c);
+        assert_eq!(c.audio_exclude, config::DEFAULT_AUDIO_EXCLUDE);
+    }
+
+    #[test]
+    fn checks_follow_the_config() {
+        let c = cfg();
+        let checked = |cmd: Command| setting_checked(&cmd, &c);
+        assert_eq!(checked(Command::Quality(Quality::High)), Some(true));
+        assert_eq!(checked(Command::Quality(Quality::Low)), Some(false));
+        assert_eq!(checked(Command::Fps(60)), Some(true));
+        assert_eq!(checked(Command::Fps(30)), Some(false));
+        assert_eq!(checked(Command::BufferMinutes(5)), Some(true));
+        assert_eq!(checked(Command::Backend("wgc")), Some(true));
+        assert_eq!(checked(Command::Indicator("Red dot")), Some(true));
+        assert_eq!(checked(Command::Toggle(Toggle::SystemAudio)), Some(true));
+        assert_eq!(checked(Command::Toggle(Toggle::Microphone)), Some(false));
+        assert_eq!(checked(Command::Save), None);
+        assert_eq!(checked(Command::CaptureAuto), None);
+        // A hand-edited quality outside the choices checks nothing.
+        let mut odd = cfg();
+        odd.quality = Quality::Other(7);
+        for q in QUALITIES {
+            assert_eq!(setting_checked(&Command::Quality(q), &odd), Some(false));
+        }
+    }
+
+    #[test]
+    fn capture_entries_list_auto_displays_then_windows() {
+        let displays = vec![
+            (
+                "Generic PnP Monitor".to_string(),
+                "\\\\.\\DISPLAY1".to_string(),
+            ),
+            ("LG".to_string(), "\\\\.\\DISPLAY2".to_string()),
+        ];
+        let windows = vec![(42isize, "R&D notes".to_string())];
+        let e = capture_entries(displays.clone(), windows.clone());
+        assert_eq!(
+            e,
+            [
+                CaptureEntry::Auto,
+                CaptureEntry::Display(
+                    "\\\\.\\DISPLAY1".into(),
+                    "Generic PnP Monitor (\\\\.\\DISPLAY1)".into()
+                ),
+                CaptureEntry::Display("\\\\.\\DISPLAY2".into(), "LG (\\\\.\\DISPLAY2)".into()),
+                CaptureEntry::Sep,
+                CaptureEntry::Window(42, "R&&D notes".into()),
+            ]
+        );
+        // No windows, no separator.
+        assert_eq!(capture_entries(displays, Vec::new()).last(), e.get(2));
+        // Checks: a pinned window unchecks every display item.
+        assert!(capture_checked(&e[0], "auto", 0));
+        assert!(!capture_checked(&e[0], "auto", 42));
+        assert!(!capture_checked(&e[4], "auto", 0));
+        assert!(capture_checked(&e[4], "auto", 42));
+        assert!(capture_checked(&e[2], "\\\\.\\DISPLAY2", 0));
+        assert!(!capture_checked(&e[1], "\\\\.\\DISPLAY2", 0));
+    }
+
+    /// A unique temp dir per test: settings tests never touch the real config.json.
+    fn temp_config(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dejavu-t21-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        assert_ne!(path, paths::config_path());
+        path
+    }
+
+    #[test]
+    fn a_trusted_config_is_saved() {
+        let path = temp_config("trusted");
+        let store = Settings::new(cfg(), path.clone(), true);
+        store.update(|c| c.fps = 120);
+        store.persist();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("\"fps\": 120") || text.contains("\"fps\":120"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_config_is_never_overwritten_with_defaults() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temp_config("locked");
+        let mut user = cfg();
+        user.fps = 144;
+        user.buffer_minutes = 25;
+        config::save(&user, &path);
+        let original = std::fs::read(&path).unwrap();
+
+        // Started while the file could not be read: defaults in memory.
+        let store = Settings::new(cfg(), path.clone(), false);
+        {
+            // Share mode 0: every other open fails with a sharing violation.
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            assert!(!config_readable(&path));
+            store.update(|c| c.quality = Quality::Low);
+            store.persist();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(store.read().quality, Quality::Low);
+
+        // Readable again: the next change re-reads the user's file first, then saves.
+        store.update(|c| c.quality = Quality::Medium);
+        store.persist();
+        let c = store.read().clone();
+        assert_eq!(
+            (c.fps, c.buffer_minutes, c.quality),
+            (144, 25, Quality::Medium)
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("144") && saved.contains("Medium"), "{saved}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn item(menu: HMENU, pos: u32) -> (u32, String, bool) {
+        let mut text = [0u16; 128];
+        let mut info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE | MIIM_ID | MIIM_STRING,
+            dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
+            cch: text.len() as u32,
+            ..Default::default()
+        };
+        unsafe { GetMenuItemInfoW(menu, pos, true, &mut info) }.unwrap();
+        let label = String::from_utf16_lossy(&text[..info.cch as usize]);
+        (info.wID, label, (info.fType & MFT_RADIOCHECK).0 != 0)
+    }
+
+    #[test]
+    #[ignore = "desktop"]
+    fn builds_the_native_menu_and_the_capture_submenu() {
+        let (menu, capture) = build_menu(&cfg(), &FPS, true).unwrap();
+        unsafe {
+            assert_eq!(GetMenuItemCount(Some(menu)), 19);
+            assert_eq!(
+                GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
+                ID_SAVE
+            );
+            assert_eq!(item(menu, 0).1, "Save replay	Alt+F10");
+            assert_eq!(item(menu, 3).1, "Capture");
+            assert_eq!(GetSubMenu(menu, 3), capture);
+            // Choice submenus are radio items; toggles are plain checks.
+            let quality = GetSubMenu(menu, 5);
+            let (id, label, radio) = item(quality, 2);
+            assert_eq!((label.as_str(), radio), ("High", true));
+            assert_eq!(
+                Command::from_id(id, &FPS),
+                Some(Command::Quality(Quality::High))
+            );
+            let (id, label, radio) = item(menu, 8);
+            assert_eq!((label.as_str(), radio), ("System audio", false));
+            assert_eq!(
+                Command::from_id(id, &FPS),
+                Some(Command::Toggle(Toggle::SystemAudio))
+            );
+
+            rebuild_capture(capture);
+            let displays = native::list_displays();
+            let windows = native::list_windows(CAPTURE_WINDOWS);
+            let expected = capture_entries(displays, windows);
+            assert_eq!(GetMenuItemCount(Some(capture)) as usize, expected.len());
+            let (id, label, radio) = item(capture, 0);
+            assert_eq!(
+                (id, label.as_str(), radio),
+                (ID_CAPTURE_AUTO, "Auto (active display)", true)
+            );
+            // A second open replaces the items instead of appending.
+            rebuild_capture(capture);
+            assert!(GetMenuItemCount(Some(capture)) as usize <= expected.len() + 1);
+            let _ = DestroyMenu(menu);
+        }
     }
 
     #[test]

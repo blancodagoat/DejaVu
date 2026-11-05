@@ -19,6 +19,8 @@ use windows::core::{PCWSTR, w};
 const APP_ICON: u16 = 1;
 const TRAY_LIGHT: u16 = 101;
 const TRAY_DARK: u16 = 102;
+const TRAY_RECORDING_LIGHT: u16 = 103;
+const TRAY_RECORDING_DARK: u16 = 104;
 
 /// True when the shell chrome is light, i.e. the tray needs the dark glyph.
 pub fn light_taskbar() -> bool {
@@ -29,15 +31,18 @@ pub fn light_taskbar() -> bool {
 }
 
 /// The glyph that contrasts with the taskbar: the pale mark on dark chrome, the
-/// near-black mark on light chrome. Cached and shared: callers must never destroy it.
-pub fn tray_icon(light_taskbar: bool) -> HICON {
-    static LIGHT: OnceLock<isize> = OnceLock::new();
-    static DARK: OnceLock<isize> = OnceLock::new();
-    let cached = if light_taskbar {
-        DARK.get_or_init(|| load(TRAY_DARK, SM_CXSMICON, SM_CYSMICON).0 as isize)
-    } else {
-        LIGHT.get_or_init(|| load(TRAY_LIGHT, SM_CXSMICON, SM_CYSMICON).0 as isize)
+/// near-black mark on light chrome. While buffering it is the recording cut (the dot lit
+/// red and enlarged); paused, the plain mark. Cached and shared: callers must never
+/// destroy it.
+pub fn tray_icon(light_taskbar: bool, recording: bool) -> HICON {
+    static ICONS: [OnceLock<isize>; 4] = [const { OnceLock::new() }; 4];
+    let (slot, id) = match (light_taskbar, recording) {
+        (true, false) => (0, TRAY_DARK),
+        (false, false) => (1, TRAY_LIGHT),
+        (true, true) => (2, TRAY_RECORDING_DARK),
+        (false, true) => (3, TRAY_RECORDING_LIGHT),
     };
+    let cached = ICONS[slot].get_or_init(|| load(id, SM_CXSMICON, SM_CYSMICON).0 as isize);
     HICON(*cached as *mut _)
 }
 
@@ -96,12 +101,21 @@ mod tests {
 
     #[test]
     fn tray_icons_are_embedded_and_cached() {
-        let (dark, light) = (tray_icon(true), tray_icon(false));
-        assert!(!dark.is_invalid() && !light.is_invalid());
-        // Distinct handles: neither fell back to the shared stock icon.
-        assert_ne!(dark, light);
-        assert_eq!(tray_icon(true), dark);
-        assert_eq!(tray_icon(false), light);
+        let all = [
+            tray_icon(true, false),
+            tray_icon(false, false),
+            tray_icon(true, true),
+            tray_icon(false, true),
+        ];
+        for (i, h) in all.iter().enumerate() {
+            assert!(!h.is_invalid(), "{i}");
+            // Distinct handles: none fell back to the shared stock icon.
+            for other in &all[i + 1..] {
+                assert_ne!(h, other);
+            }
+        }
+        assert_eq!(tray_icon(true, false), all[0]);
+        assert_eq!(tray_icon(false, true), all[3]);
         assert!(!window_icon().is_invalid());
     }
 
