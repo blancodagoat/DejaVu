@@ -1,0 +1,9 @@
+[package]
+name = "dejavu-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dejavu-core.workspace = true
+windows.workspace = true

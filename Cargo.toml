@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/dejavu-core", "crates/dejavu-win", "crates/dejavu"]
+
+[workspace.package]
+version = "2.0.0-beta.1"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+dejavu-core = { path = "crates/dejavu-core" }
+dejavu-win = { path = "crates/dejavu-win" }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+] }
+windows-core = "0.62.2"
+windows-registry = "0.6.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+embed-resource = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "unwind"

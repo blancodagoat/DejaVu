@@ -1,0 +1,13 @@
+[package]
+name = "dejavu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "DejaVu"
+path = "src/main.rs"
+
+[dependencies]
+dejavu-core.workspace = true
+dejavu-win.workspace = true

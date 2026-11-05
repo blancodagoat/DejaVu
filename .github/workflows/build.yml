@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2-rust]
     tags: ["v*"]
   pull_request:
 
@@ -28,7 +28,8 @@ jobs:
         run: dotnet publish src/DejaVu/DejaVu.csproj -c Release -o publish/self-contained
 
       - name: Release
-        if: github.event_name == 'push'
+        # v2 tags belong to the rust job; a v2-rust branch push must never move `latest`.
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || (github.ref_type == 'tag' && !startsWith(github.ref_name, 'v2')))
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
@@ -53,7 +54,7 @@ jobs:
         # setup: a WINGET_TOKEN secret (classic PAT, public_repo scope) and an initial
         # `wingetcreate new` submission of blancodagoat.DejaVu; from then on every tag
         # auto-submits the update.
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && !startsWith(github.ref_name, 'v2')
         env:
           TAG: ${{ github.ref_name }}
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
@@ -70,3 +71,21 @@ jobs:
             exit 0
           }
           exit $LASTEXITCODE
+
+  rust:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --release --locked -p dejavu
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DejaVu-rust
+          path: target/release/DejaVu.exe
