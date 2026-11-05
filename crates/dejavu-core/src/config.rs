@@ -52,7 +52,10 @@ impl Config {
             microphone: false,
             capture_target: "auto".into(),
             capture_backend: "wgc".into(),
-            audio_exclude: DEFAULT_AUDIO_EXCLUDE.iter().map(|s| s.to_string()).collect(),
+            audio_exclude: DEFAULT_AUDIO_EXCLUDE
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             app_audio_only: true,
             save_sound: true,
             update_notify: false,
@@ -72,7 +75,10 @@ impl Config {
 /// 30 and 60 always; higher steps only up to what an attached display can show
 /// (1 Hz tolerance for panels reporting 59/143).
 pub fn build_fps_choices(max_refresh: u32) -> Vec<u32> {
-    [30, 60, 90, 120, 144, 165, 240].into_iter().filter(|&f| f <= 60 || f <= max_refresh + 1).collect()
+    [30, 60, 90, 120, 144, 165, 240]
+        .into_iter()
+        .filter(|&f| f <= 60 || f <= max_refresh + 1)
+        .collect()
 }
 
 /// .NET `Path.IsPathFullyQualified` on Windows.
@@ -117,7 +123,9 @@ impl Keys<'_> {
         self.0.get(k).filter(|v| !v.is_null())
     }
     fn int(&self, k: &str) -> Result<Option<i32>, Mismatch> {
-        self.get(k).map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or(())).transpose()
+        self.get(k)
+            .map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or(()))
+            .transpose()
     }
     fn str(&self, k: &str) -> Result<Option<&str>, Mismatch> {
         self.get(k).map(|v| v.as_str().ok_or(())).transpose()
@@ -140,15 +148,25 @@ impl Keys<'_> {
 
 /// Returns the config and whether the file must be rewritten. Rewrite ONLY to fill in
 /// missing keys: an out-of-range value is clamped in memory but stays on disk untouched.
-pub fn parse(json: &str, expand: &dyn Fn(&str) -> String, default_save_root: &Path) -> (Config, bool) {
+pub fn parse(
+    json: &str,
+    expand: &dyn Fn(&str) -> String,
+    default_save_root: &Path,
+) -> (Config, bool) {
     let defaults = || Config::defaults(default_save_root.to_path_buf());
     match serde_json::from_str::<Value>(json) {
-        Ok(Value::Object(o)) => parse_object(&Keys(&o), expand, defaults()).unwrap_or_else(|()| (defaults(), true)),
+        Ok(Value::Object(o)) => {
+            parse_object(&Keys(&o), expand, defaults()).unwrap_or_else(|()| (defaults(), true))
+        }
         _ => (defaults(), true),
     }
 }
 
-fn parse_object(k: &Keys, expand: &dyn Fn(&str) -> String, mut c: Config) -> Result<(Config, bool), Mismatch> {
+fn parse_object(
+    k: &Keys,
+    expand: &dyn Fn(&str) -> String,
+    mut c: Config,
+) -> Result<(Config, bool), Mismatch> {
     let minutes = k.int("bufferMinutes")?;
     let quality = k.str("quality")?;
     let fps = k.int("fps")?;
@@ -197,7 +215,12 @@ fn parse_object(k: &Keys, expand: &dyn Fn(&str) -> String, mut c: Config) -> Res
         Some(t) if !t.trim().is_empty() => t.into(),
         _ => "auto".into(),
     };
-    c.capture_backend = if capture_backend == Some("duplication") { "duplication" } else { "wgc" }.into();
+    c.capture_backend = if capture_backend == Some("duplication") {
+        "duplication"
+    } else {
+        "wgc"
+    }
+    .into();
     if let Some(a) = &audio_exclude {
         c.audio_exclude = a.clone();
     }
@@ -272,7 +295,10 @@ pub fn to_json(c: &Config) -> String {
 /// Decodes as .NET `File.ReadAllText`: UTF-8 BOM stripped, UTF-16 LE/BE by BOM, else UTF-8.
 fn decode(b: &[u8]) -> String {
     let utf16 = |rest: &[u8], f: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = rest.chunks(2).map(|c| f([c[0], *c.get(1).unwrap_or(&0)])).collect();
+        let units: Vec<u16> = rest
+            .chunks(2)
+            .map(|c| f([c[0], *c.get(1).unwrap_or(&0)]))
+            .collect();
         String::from_utf16_lossy(&units)
     };
     match b {
@@ -285,7 +311,11 @@ fn decode(b: &[u8]) -> String {
 
 /// Never fails. Unreadable or malformed collapses to defaults and the file is rewritten.
 /// Returns the config and whether this is the first run (no file existed).
-pub fn load(path: &Path, expand: &dyn Fn(&str) -> String, default_save_root: &Path) -> (Config, bool) {
+pub fn load(
+    path: &Path,
+    expand: &dyn Fn(&str) -> String,
+    default_save_root: &Path,
+) -> (Config, bool) {
     let first_run = !path.exists();
     let (config, rewrite) = match (first_run, fs::read(path)) {
         (false, Ok(bytes)) => parse(&decode(&bytes), expand, default_save_root),
@@ -353,7 +383,12 @@ mod tests {
 
     #[test]
     fn clamps_without_rewrite() {
-        for (k, v, want) in [("bufferMinutes", 0, 1), ("bufferMinutes", 99, 60), ("fps", 10, 15), ("fps", 500, 360)] {
+        for (k, v, want) in [
+            ("bufferMinutes", 0, 1),
+            ("bufferMinutes", 99, 60),
+            ("fps", 10, 15),
+            ("fps", 500, 360),
+        ] {
             let (c, r) = p(&set(k, json!(v)));
             assert!(!r, "{k}={v}");
             assert_eq!(if k == "fps" { c.fps } else { c.buffer_minutes }, want);
@@ -363,9 +398,21 @@ mod tests {
     #[test]
     fn missing_or_null_rewrites() {
         for k in [
-            "showIndicator", "indicatorStyle", "systemAudio", "microphone", "captureTarget", "captureBackend",
-            "audioExclude", "appAudioOnly", "saveSound", "updateNotify", "bufferMinutes", "fps", "quality",
-            "saveHotkey", "saveRoot",
+            "showIndicator",
+            "indicatorStyle",
+            "systemAudio",
+            "microphone",
+            "captureTarget",
+            "captureBackend",
+            "audioExclude",
+            "appAudioOnly",
+            "saveSound",
+            "updateNotify",
+            "bufferMinutes",
+            "fps",
+            "quality",
+            "saveHotkey",
+            "saveRoot",
         ] {
             assert!(p(&remove(k)).1, "missing {k}");
             assert!(p(&set(k, Value::Null)).1, "null {k}");
@@ -377,7 +424,18 @@ mod tests {
     #[test]
     fn failures_give_defaults() {
         let d = Config::defaults(root());
-        for bad in ["{", "{\"fps\":\"60\"}", "{\"fps\":60.5}", "[1]", "{\"fps\":60,}", "// c\n{}", "null", "{\"fps\":3000000000}", "{\"audioExclude\":[1]}", "{\"saveSound\":\"yes\"}"] {
+        for bad in [
+            "{",
+            "{\"fps\":\"60\"}",
+            "{\"fps\":60.5}",
+            "[1]",
+            "{\"fps\":60,}",
+            "// c\n{}",
+            "null",
+            "{\"fps\":3000000000}",
+            "{\"audioExclude\":[1]}",
+            "{\"saveSound\":\"yes\"}",
+        ] {
             let (c, r) = p(bad);
             assert!(r, "{bad}");
             assert_eq!(c, d, "{bad}");
@@ -386,7 +444,13 @@ mod tests {
 
     #[test]
     fn quality_enum_parse() {
-        for (s, q) in [("medium", Quality::Medium), (" HIGH ", Quality::High), ("0", Quality::Low), ("7", Quality::Other(7)), ("Low, High", Quality::High)] {
+        for (s, q) in [
+            ("medium", Quality::Medium),
+            (" HIGH ", Quality::High),
+            ("0", Quality::Low),
+            ("7", Quality::Other(7)),
+            ("Low, High", Quality::High),
+        ] {
             let (c, r) = p(&set("quality", json!(s)));
             assert_eq!(c.quality, q, "{s}");
             assert!(!r);
@@ -406,13 +470,42 @@ mod tests {
 
     #[test]
     fn string_fields() {
-        assert_eq!(p(&set("indicatorStyle", json!("Icon"))).0.indicator_style, "dot");
-        assert_eq!(p(&set("indicatorStyle", json!("icon"))).0.indicator_style, "icon");
-        assert_eq!(p(&set("captureBackend", json!("Duplication"))).0.capture_backend, "wgc");
-        assert_eq!(p(&set("captureBackend", json!("duplication"))).0.capture_backend, "duplication");
-        assert_eq!(p(&set("captureTarget", json!("  "))).0.capture_target, "auto");
-        assert_eq!(p(&set("captureTarget", json!(r"\\.\DISPLAY2"))).0.capture_target, r"\\.\DISPLAY2");
-        assert!(p(&set("audioExclude", json!([]))).0.audio_exclude.is_empty());
+        assert_eq!(
+            p(&set("indicatorStyle", json!("Icon"))).0.indicator_style,
+            "dot"
+        );
+        assert_eq!(
+            p(&set("indicatorStyle", json!("icon"))).0.indicator_style,
+            "icon"
+        );
+        assert_eq!(
+            p(&set("captureBackend", json!("Duplication")))
+                .0
+                .capture_backend,
+            "wgc"
+        );
+        assert_eq!(
+            p(&set("captureBackend", json!("duplication")))
+                .0
+                .capture_backend,
+            "duplication"
+        );
+        assert_eq!(
+            p(&set("captureTarget", json!("  "))).0.capture_target,
+            "auto"
+        );
+        assert_eq!(
+            p(&set("captureTarget", json!(r"\\.\DISPLAY2")))
+                .0
+                .capture_target,
+            r"\\.\DISPLAY2"
+        );
+        assert!(
+            p(&set("audioExclude", json!([])))
+                .0
+                .audio_exclude
+                .is_empty()
+        );
         let (c, r) = p(&set("saveHotkey", json!("Ctrl+Bogus")));
         assert_eq!((c.save_hotkey, r), (HotkeyBinding::DEFAULT_SAVE, false));
     }
@@ -421,7 +514,10 @@ mod tests {
     fn save_root_rules() {
         let expand = |s: &str| s.replace("%X%", r"C:\Users\a");
         let (c, r) = parse(&set("saveRoot", json!(r"%X%\clips")), &expand, &root());
-        assert_eq!((c.save_root, r), (PathBuf::from(r"C:\Users\a\clips"), false));
+        assert_eq!(
+            (c.save_root, r),
+            (PathBuf::from(r"C:\Users\a\clips"), false)
+        );
         for bad in ["C:x", r"\x", "rel", "  ", ""] {
             let (c, r) = p(&set("saveRoot", json!(bad)));
             assert_eq!((c.save_root, r), (root(), false), "{bad}");
@@ -439,11 +535,26 @@ mod tests {
         let d = Config::defaults(root());
         let j = to_json(&d);
         let keys = [
-            "bufferMinutes", "quality", "fps", "saveHotkey", "saveRoot", "showIndicator", "indicatorStyle",
-            "systemAudio", "microphone", "captureTarget", "captureBackend", "audioExclude", "appAudioOnly",
-            "saveSound", "updateNotify",
+            "bufferMinutes",
+            "quality",
+            "fps",
+            "saveHotkey",
+            "saveRoot",
+            "showIndicator",
+            "indicatorStyle",
+            "systemAudio",
+            "microphone",
+            "captureTarget",
+            "captureBackend",
+            "audioExclude",
+            "appAudioOnly",
+            "saveSound",
+            "updateNotify",
         ];
-        let pos: Vec<usize> = keys.iter().map(|k| j.find(&format!("\"{k}\":")).unwrap()).collect();
+        let pos: Vec<usize> = keys
+            .iter()
+            .map(|k| j.find(&format!("\"{k}\":")).unwrap())
+            .collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{j}");
         assert!(j.starts_with("{\n  \"bufferMinutes\": 5,"));
         assert_eq!(p(&j), (d, false));
@@ -494,8 +605,14 @@ mod tests {
         c.fps = 90;
         let j = to_json(&c);
         let utf8: Vec<u8> = [&[0xEF, 0xBB, 0xBF][..], j.as_bytes()].concat();
-        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain(j.encode_utf16().flat_map(u16::to_le_bytes)).collect();
-        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(j.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        let le: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(j.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain(j.encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
         for bytes in [utf8, le, be] {
             fs::write(&path, &bytes).unwrap();
             let (got, first) = load(&path, &no_expand, &root());
@@ -513,6 +630,9 @@ mod tests {
     #[test]
     fn constants() {
         assert_eq!(BUFFER_CHOICES, [5, 10, 15, 20, 25]);
-        assert_eq!(DEFAULT_AUDIO_EXCLUDE, ["Discord", "DiscordCanary", "DiscordPTB", "Vesktop"]);
+        assert_eq!(
+            DEFAULT_AUDIO_EXCLUDE,
+            ["Discord", "DiscordCanary", "DiscordPTB", "Vesktop"]
+        );
     }
 }
