@@ -1,3 +1,63 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() {}
+mod panic;
+mod single_instance;
+mod theme;
+mod ui;
+
+use dejavu_core::{log, shell};
+use dejavu_win::{dll, paths};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+/// How long a `--takeover` relaunch waits for the old instance to finish its segment.
+const TAKEOVER_WAIT_MS: u32 = 15_000;
+
+fn main() {
+    // 1. Before anything can load a game-folder dxgi.dll or d3d11.dll.
+    dll::pin_system_dlls();
+
+    // 2. "Restart as administrator" hands over the old instance's pid: it needs seconds
+    // to finalize its in-flight segment, and grabbing the mutex before it dies used to
+    // end the relaunch as "already running".
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some(pid) = shell::takeover_pid(&args) {
+        wait_for_exit(pid);
+    }
+
+    // 3. A second launch pokes the first and leaves without logging.
+    let Some(_instance) = single_instance::acquire() else {
+        single_instance::signal_existing();
+        return;
+    };
+
+    // 5. Version, elevation and location up front: log tails in issue reports span
+    // updates, and "runs from a game folder" is invisible without the path.
+    log::init(paths::log_path());
+    let elevated = false; // Task 24 reads the real elevation state.
+    log::write(&shell::startup_line(
+        env!("CARGO_PKG_VERSION"),
+        elevated,
+        &paths::exe_path(),
+    ));
+
+    // 6.
+    panic::install();
+
+    // 7-9. Nothing after this needs to outlive the shell: a leftover thread must not
+    // keep the process alive with no tray icon left to close it.
+    std::process::exit(ui::run_shell());
+}
+
+/// Waits up to 15 s for `pid` to exit; a process that cannot be opened is already gone.
+fn wait_for_exit(pid: u32) {
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(h, TAKEOVER_WAIT_MS);
+            let _ = CloseHandle(h);
+        }
+    }
+}

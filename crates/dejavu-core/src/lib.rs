@@ -9,4 +9,7 @@ pub mod naming;
 pub mod panic;
 pub mod procs;
 pub mod remux_plan;
+pub mod shell;
 pub mod text;
+pub mod ui;
+pub mod version;

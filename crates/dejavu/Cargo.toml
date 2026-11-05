@@ -11,3 +11,8 @@ path = "src/main.rs"
 [dependencies]
 dejavu-core.workspace = true
 dejavu-win.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+dejavu-core.workspace = true
+embed-resource.workspace = true

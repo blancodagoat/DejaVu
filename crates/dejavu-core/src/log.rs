@@ -4,7 +4,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, TryLockError};
+use std::time::Duration;
 
 const MAX_BYTES: usize = 256 * 1024;
 
@@ -21,6 +22,30 @@ pub fn write(msg: &str) {
     let gate = PATH.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(path) = gate.as_deref() {
         append(path, msg);
+    }
+}
+
+/// `write` that gives up after `wait` instead of blocking on the log gate. The panic
+/// hook uses it: a panic raised while this thread holds the gate would otherwise
+/// deadlock on it. Returns false when the gate stayed busy and the line was dropped.
+pub fn try_write(msg: &str, wait: Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        let gate = match PATH.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                if start.elapsed() >= wait {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+        };
+        if let Some(path) = gate.as_deref() {
+            append(path, msg);
+        }
+        return true;
     }
 }
 
@@ -159,6 +184,16 @@ mod tests {
         assert_eq!(tail_of(&path, 3), "def");
         fs::write(&path, "  x \n").unwrap();
         assert_eq!(tail_of(&path, 100), "x");
+    }
+
+    #[test]
+    fn try_write_gives_up_while_gate_is_held() {
+        let held = PATH.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = std::time::Instant::now();
+        assert!(!try_write("x", Duration::from_millis(30)));
+        assert!(start.elapsed() >= Duration::from_millis(30));
+        drop(held);
+        assert!(try_write("x", Duration::from_millis(30)));
     }
 
     #[test]

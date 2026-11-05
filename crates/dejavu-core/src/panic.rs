@@ -28,7 +28,8 @@ pub fn is_contained() -> bool {
     CONTAINED.with(Cell::get)
 }
 
-fn payload_text(payload: &(dyn Any + Send)) -> &str {
+/// The text of a panic payload (`&str` or `String`), for logs and error dialogs.
+pub fn payload_text(payload: &(dyn Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
         .copied()
