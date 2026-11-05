@@ -1,5 +1,6 @@
 //! Pure DejaVu logic: no Windows API dependency.
 
+pub mod audio_math;
 pub mod buffer_logic;
 pub mod capture_math;
 pub mod chime;
