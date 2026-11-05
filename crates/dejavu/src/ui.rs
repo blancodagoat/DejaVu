@@ -2413,7 +2413,10 @@ mod tests {
     fn builds_the_native_menu_and_the_capture_submenu() {
         let (menu, capture) = build_menu(&cfg(), &FPS, true, false).unwrap();
         unsafe {
-            assert_eq!(GetMenuItemCount(Some(menu)), 22);
+            // One native item per entry; the entry list itself is pinned by the label test.
+            let entries = menu_entries(&cfg(), &FPS, true, false).len() as i32;
+            assert_eq!(entries, 23);
+            assert_eq!(GetMenuItemCount(Some(menu)), entries);
             assert_eq!(
                 GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
                 ID_SAVE
