@@ -1,9 +1,14 @@
-//! Media Foundation process-wide startup.
+//! Media Foundation process-wide startup, codec enumeration, decode probes and the
+//! small writer helpers shared by the remuxer, the encoder and the audio path.
+//! Port of `MfInterop.cs`.
 
+use std::path::Path;
 use std::sync::OnceLock;
 
-use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
-use windows::core::Result;
+use dejavu_core::capture_math::sample_luma;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::core::{GUID, HSTRING, Result};
 
 /// `MFStartup(MF_VERSION, MFSTARTUP_FULL)` once per process; never shut down.
 /// A failure is returned and the next call retries, as 1.4's `EnsureStarted` did.
@@ -16,4 +21,299 @@ pub fn ensure_started() -> Result<()> {
         let _ = STARTED.set(());
     }
     Ok(())
+}
+
+/// `0xHHHHHHHH message`, the form every MF error is reported in.
+pub(crate) fn hr_text(e: windows::core::Error) -> String {
+    format!("0x{:08X} {}", e.code().0 as u32, e.message())
+}
+
+// HARDWARE | SYNCMFT | ASYNCMFT | SORTANDFILTER
+const ENUM_FLAGS: MFT_ENUM_FLAG = MFT_ENUM_FLAG(0x47);
+
+/// True when `MFTEnumEx` finds any MFT; releases each activate and the array.
+fn any_mft(
+    category: GUID,
+    input: Option<&MFT_REGISTER_TYPE_INFO>,
+    output: Option<&MFT_REGISTER_TYPE_INFO>,
+) -> bool {
+    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    let hr = unsafe {
+        MFTEnumEx(
+            category,
+            ENUM_FLAGS,
+            input.map(|i| i as *const _),
+            output.map(|o| o as *const _),
+            &mut activates,
+            &mut count,
+        )
+    };
+    if hr.is_err() {
+        return false;
+    }
+    if !activates.is_null() {
+        unsafe {
+            for a in std::slice::from_raw_parts_mut(activates, count as usize) {
+                drop(a.take());
+            }
+            CoTaskMemFree(Some(activates as *const _));
+        }
+    }
+    count > 0
+}
+
+fn video_info(subtype: &GUID) -> MFT_REGISTER_TYPE_INFO {
+    MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: *subtype,
+    }
+}
+
+/// True when a hardware encoder MFT for the subtype is registered.
+pub fn has_hardware_encoder(subtype: &GUID) -> bool {
+    any_mft(MFT_CATEGORY_VIDEO_ENCODER, None, Some(&video_info(subtype)))
+}
+
+/// True when any decoder MFT (hardware or software) for the subtype is registered.
+/// Encoder presence alone is not enough to pick a codec: saves are decode-verified,
+/// and Win10 ships no AV1 decoder even on AV1-encoding GPUs.
+pub fn has_decoder(subtype: &GUID) -> bool {
+    any_mft(MFT_CATEGORY_VIDEO_DECODER, Some(&video_info(subtype)), None)
+}
+
+/// An audio media type; pass 0 to skip an attribute.
+pub fn create_audio_type(
+    subtype: &GUID,
+    rate: u32,
+    ch: u32,
+    bits: u32,
+    avg_bytes: u32,
+    block_align: u32,
+) -> Result<IMFMediaType> {
+    unsafe {
+        let t = MFCreateMediaType()?;
+        t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        t.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+        for (key, v) in [
+            (MF_MT_AUDIO_SAMPLES_PER_SECOND, rate),
+            (MF_MT_AUDIO_NUM_CHANNELS, ch),
+            (MF_MT_AUDIO_BITS_PER_SAMPLE, bits),
+            (MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avg_bytes),
+            (MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align),
+        ] {
+            if v > 0 {
+                t.SetUINT32(&key, v)?;
+            }
+        }
+        Ok(t)
+    }
+}
+
+/// Writes one block of `bytes` bytes as a sample; `None` writes silence. Time and
+/// duration in 100 ns units.
+pub fn write_pcm(
+    writer: &IMFSinkWriter,
+    stream: u32,
+    data: Option<&[u8]>,
+    bytes: u32,
+    time: i64,
+    duration: i64,
+) -> Result<()> {
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(bytes)?;
+        let mut dest = std::ptr::null_mut();
+        buffer.Lock(&mut dest, None, None)?;
+        match data {
+            Some(d) => {
+                let src = &d[..bytes as usize];
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dest, src.len());
+            }
+            None => std::ptr::write_bytes(dest, 0, bytes as usize),
+        }
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(bytes)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(time)?;
+        sample.SetSampleDuration(duration)?;
+        writer.WriteSample(stream, &sample)
+    }
+}
+
+/// Sink writer attributes: throttling always disabled; optionally hardware
+/// transforms, a DXGI device manager, and the fragmented-MP4 container.
+pub fn sink_writer_attrs(
+    fragmented: bool,
+    d3d_manager: Option<&IMFDXGIDeviceManager>,
+    hw: bool,
+) -> IMFAttributes {
+    unsafe {
+        let mut attrs = None;
+        // An in-memory attribute store fails only on out-of-memory.
+        MFCreateAttributes(&mut attrs, 4).expect("MFCreateAttributes");
+        let attrs: IMFAttributes = attrs.expect("MFCreateAttributes returned null");
+        let _ = attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+        if hw {
+            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+        }
+        if let Some(m) = d3d_manager {
+            let _ = attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, m);
+        }
+        if fragmented {
+            let _ = attrs.SetGUID(
+                &MF_TRANSCODE_CONTAINERTYPE,
+                &MFTranscodeContainerType_FMPEG4,
+            );
+        }
+        attrs
+    }
+}
+
+const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const FIRST_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+const EOS: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
+
+/// A reader with only `stream` (`FIRST_VIDEO`/`FIRST_AUDIO`) selected, set to the
+/// partial `current` type when one is given.
+fn open_reader(path: &Path, stream: u32, current: Option<IMFMediaType>) -> Result<IMFSourceReader> {
+    ensure_started()?;
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+        reader.SetStreamSelection(ALL_STREAMS, false)?;
+        reader.SetStreamSelection(stream, true)?;
+        if let Some(t) = current {
+            reader.SetCurrentMediaType(stream, None, &t)?;
+        }
+        Ok(reader)
+    }
+}
+
+/// Reads `stream` until `f` returns false or EOS. `f` gets each non-null sample and
+/// its timestamp; a null sample without EOS is skipped.
+fn read_samples(
+    reader: &IMFSourceReader,
+    stream: u32,
+    mut f: impl FnMut(&IMFSample, i64) -> Result<bool>,
+) -> Result<()> {
+    loop {
+        let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+        unsafe {
+            reader.ReadSample(
+                stream,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut ts),
+                Some(&mut sample),
+            )?
+        };
+        if let Some(s) = sample
+            && !f(&s, ts)?
+        {
+            return Ok(());
+        }
+        if flags & EOS != 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Runs `f` on the locked contiguous bytes of a sample.
+fn with_bytes<R>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let (mut data, mut len) = (std::ptr::null_mut(), 0u32);
+        buffer.Lock(&mut data, None, Some(&mut len))?;
+        let r = f(std::slice::from_raw_parts(data, len as usize));
+        buffer.Unlock()?;
+        Ok(r)
+    }
+}
+
+pub struct Probe {
+    pub frames: u32,
+    pub luma: f64,
+    pub duration_100ns: i64,
+}
+
+/// Decodes up to `max_samples` frames of the first video stream and returns the
+/// decoded frame count, mean luma 0..255 and the last sample timestamp. A file that
+/// parses but decodes to nothing or to black fails here, the check the container
+/// metadata can't fake.
+pub fn probe_video(path: &Path, max_samples: u32) -> std::result::Result<Probe, String> {
+    let run = || -> Result<Probe> {
+        let nv12 = unsafe { MFCreateMediaType()? };
+        unsafe {
+            nv12.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+        }
+        let reader = open_reader(path, FIRST_VIDEO, Some(nv12))?;
+        let (mut frames, mut total, mut count, mut last) = (0u32, 0u64, 0u64, 0i64);
+        if max_samples > 0 {
+            read_samples(&reader, FIRST_VIDEO, |s, ts| {
+                // WGC delivers frames only on change, so duration, not frame count,
+                // is what length means.
+                last = last.max(ts);
+                let (sum, n) = with_bytes(s, sample_luma)?;
+                total += sum;
+                count += n;
+                frames += 1;
+                Ok(frames < max_samples)
+            })?;
+        }
+        let luma = if count == 0 {
+            0.0
+        } else {
+            total as f64 / count as f64
+        };
+        Ok(Probe {
+            frames,
+            luma,
+            duration_100ns: last,
+        })
+    };
+    run().map_err(hr_text)
+}
+
+/// Mean absolute sample level (0..1) of a file's first audio stream, decoded to
+/// 16-bit PCM. Test instrumentation for the loopback-exclusion checks.
+pub fn measure_audio_level(path: &Path) -> std::result::Result<f64, String> {
+    let run = || -> Result<f64> {
+        let pcm = create_audio_type(&MFAudioFormat_PCM, 0, 0, 16, 0, 0)?;
+        let reader = open_reader(path, FIRST_AUDIO, Some(pcm))?;
+        let (mut total, mut count) = (0u64, 0u64);
+        read_samples(&reader, FIRST_AUDIO, |s, _| {
+            with_bytes(s, |b| {
+                for c in b.chunks_exact(2) {
+                    total += i16::from_le_bytes([c[0], c[1]]).unsigned_abs() as u64;
+                    count += 1;
+                }
+            })?;
+            Ok(true)
+        })?;
+        Ok(if count == 0 {
+            0.0
+        } else {
+            total as f64 / (count as f64 * 32768.0)
+        })
+    };
+    run().map_err(hr_text)
+}
+
+/// End of the first audio stream in 100 ns: the max of sample time + duration over
+/// its native (undecoded) samples. A missing duration counts as 0. For tests and
+/// diagnostics.
+pub fn audio_duration_100ns(path: &Path) -> std::result::Result<i64, String> {
+    let run = || -> Result<i64> {
+        let reader = open_reader(path, FIRST_AUDIO, None)?;
+        let mut end = 0i64;
+        read_samples(&reader, FIRST_AUDIO, |s, ts| {
+            end = end.max(ts + unsafe { s.GetSampleDuration() }.unwrap_or(0));
+            Ok(true)
+        })?;
+        Ok(end)
+    };
+    run().map_err(hr_text)
 }
