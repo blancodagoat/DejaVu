@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod chime;
+mod elevation;
 mod hotkey_dialog;
 mod hotkeys;
 mod indicator;
@@ -41,10 +43,9 @@ fn main() {
     // 5. Version, elevation and location up front: log tails in issue reports span
     // updates, and "runs from a game folder" is invisible without the path.
     log::init(paths::log_path());
-    let elevated = false; // Task 24 reads the real elevation state.
     log::write(&shell::startup_line(
         env!("CARGO_PKG_VERSION"),
-        elevated,
+        elevation::is_elevated(),
         &paths::exe_path(),
     ));
 

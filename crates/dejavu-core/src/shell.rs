@@ -22,6 +22,49 @@ pub fn startup_line(pkg: &str, elevated: bool, exe: &Path) -> String {
     format!("startup: v{pkg} {elevation} from {}", exe.display())
 }
 
+// StartupRegistry.cs: the scheduled task an elevated install starts from. Passed to
+// schtasks.exe verbatim (`CommandExt::raw_arg`).
+pub const SCHTASKS_DELETE: &str = "/Delete /F /TN DejaVu";
+pub const SCHTASKS_QUERY: &str = "/Query /TN DejaVu";
+pub const SCHTASKS_QUERY_VERBOSE: &str = "/Query /TN DejaVu /FO LIST /V";
+
+/// A highest-run-level logon task that starts `exe`; the path is quoted inside the
+/// quoted `/TR` value.
+pub fn schtasks_create(exe: &Path) -> String {
+    format!(
+        "/Create /F /RL HIGHEST /SC ONLOGON /TN DejaVu /TR \"\\\"{}\\\"\"",
+        exe.display()
+    )
+}
+
+/// The HKCU Run value's data: the exe path, quoted.
+pub fn run_value(exe: &Path) -> String {
+    format!("\"{}\"", exe.display())
+}
+
+/// Whether a verbose task listing runs `exe`. A task left over from an exe that has
+/// since moved is worse than none (Windows runs a missing target without a word), so
+/// only a listing carrying this exact path counts. The path, not the "Task To Run"
+/// label, keeps this working on non-English Windows. Case-insensitive like .NET's
+/// `OrdinalIgnoreCase`.
+pub fn task_runs_exe(query_out: &str, exe: &Path) -> bool {
+    let needle = fold(&exe.to_string_lossy());
+    fold(query_out).contains(&needle)
+}
+
+/// Per-character simple uppercase, as `OrdinalIgnoreCase` compares.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,5 +100,37 @@ mod tests {
             startup_line("2.0.0", true, Path::new("C:\\d\\DejaVu.exe")),
             "startup: v2.0.0 elevated from C:\\d\\DejaVu.exe"
         );
+    }
+
+    #[test]
+    fn schtasks_and_run_value() {
+        assert_eq!(SCHTASKS_DELETE, "/Delete /F /TN DejaVu");
+        assert_eq!(SCHTASKS_QUERY, "/Query /TN DejaVu");
+        assert_eq!(SCHTASKS_QUERY_VERBOSE, "/Query /TN DejaVu /FO LIST /V");
+        assert_eq!(
+            schtasks_create(Path::new("C:\\a b\\DejaVu.exe")),
+            "/Create /F /RL HIGHEST /SC ONLOGON /TN DejaVu /TR \"\\\"C:\\a b\\DejaVu.exe\\\"\""
+        );
+        assert_eq!(
+            run_value(Path::new("C:\\x\\DejaVu.exe")),
+            "\"C:\\x\\DejaVu.exe\""
+        );
+    }
+
+    #[test]
+    fn task_runs_exe_matches_the_path_case_insensitively() {
+        let exe = Path::new("C:\\x\\DejaVu.exe");
+        assert!(task_runs_exe("Task To Run: \"c:\\X\\dejavu.exe\"", exe));
+        assert!(!task_runs_exe("Task To Run: C:\\old\\DejaVu.exe", exe));
+        assert!(!task_runs_exe("", exe));
+        // The path, not the label: non-English Windows names the field differently.
+        assert!(task_runs_exe(
+            "Auszuf\u{fc}hrende Aufgabe: C:\\X\\DEJAVU.EXE",
+            exe
+        ));
+        // Non-ASCII folders fold too (OrdinalIgnoreCase).
+        let jose = Path::new("C:\\Users\\Jos\u{e9}\\DejaVu.exe");
+        assert!(task_runs_exe("C:\\USERS\\JOS\u{c9}\\DEJAVU.EXE", jose));
+        assert!(!task_runs_exe("C:\\Users\\Jose\\DejaVu.exe", jose));
     }
 }

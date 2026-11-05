@@ -60,7 +60,7 @@ use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 use crate::hotkeys::{HotkeyThread, Signal};
 use crate::indicator::Indicator;
 use crate::single_instance::Instance;
-use crate::{chime, hotkey_dialog, theme};
+use crate::{autostart, chime, elevation, hotkey_dialog, theme};
 
 /// A queued `post`: runs `f` on the shell thread.
 const WM_APP_POST: u32 = WM_APP + 30;
@@ -105,6 +105,9 @@ thread_local! {
     static RUNNING: Cell<bool> = const { Cell::new(true) };
     static BALLOON: RefCell<BalloonState<Update>> = RefCell::new(BalloonState::default());
     static LAST_SAVED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// "Start with Windows" as last read off the UI thread. Unchecked until the first
+    /// read lands, as 1.4's item was.
+    static STARTUP_CHECKED: Cell<bool> = const { Cell::new(false) };
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// The corner indicator. Borrowed shared while in use: its calls can pump messages
     /// back into the shell's WndProc.
@@ -244,6 +247,8 @@ pub struct App {
     buffer: ReplayBuffer,
     saving: Arc<AtomicBool>,
     hotkeys: Arc<Mutex<Option<HotkeyThread>>>,
+    /// No config.json existed at launch: autostart is switched on.
+    first_run: bool,
 }
 
 /// Clears `saving` however the save thread ends, including a panic or a failed spawn.
@@ -261,11 +266,12 @@ impl App {
         let path = paths::config_path();
         let root = paths::default_save_root();
         // An existing file that could not be read leaves defaults in memory, untrusted.
-        let (config, trusted) = match config::try_load(&path, &expand_env, &root) {
-            Ok((config, _first_run)) => (config, true),
+        let (config, trusted, first_run) = match config::try_load(&path, &expand_env, &root) {
+            Ok((config, first_run)) => (config, true, first_run),
             Err(e) => {
                 log::write(&format!("config.json unreadable: {e}"));
-                (Config::defaults(root), false)
+                // The file exists, so this is not a first run.
+                (Config::defaults(root), false, false)
             }
         };
         let settings = Settings::new(config, path, trusted);
@@ -281,6 +287,7 @@ impl App {
             buffer,
             saving: Arc::new(AtomicBool::new(false)),
             hotkeys: Arc::new(Mutex::new(None)),
+            first_run,
         }
     }
 
@@ -397,6 +404,20 @@ impl App {
             indicator.show();
         }
         INDICATOR.with(|i| *i.borrow_mut() = Some(indicator));
+
+        // A replay tool that is not running records nothing, so starting with Windows
+        // is the default; the tray toggle still turns it off for good. Later launches
+        // re-point the entry at wherever the exe lives now, so a moved or re-downloaded
+        // exe does not silently break autostart. Off the UI thread (1.4 ran it there):
+        // schtasks can take up to 10 s.
+        let first_run = self.first_run;
+        spawn_mta("DejaVu autostart", move || {
+            if first_run {
+                autostart::try_set(true);
+            } else {
+                autostart::repair();
+            }
+        });
 
         self.spawn_startup();
 
@@ -931,6 +952,8 @@ fn toggle_pause() {
 const ID_OPEN_FOLDER: u32 = 4;
 const ID_CHANGE_FOLDER: u32 = 5;
 const ID_CHANGE_HOTKEY: u32 = 6;
+const ID_START_WITH_WINDOWS: u32 = 7;
+const ID_RESTART_ADMIN: u32 = 8;
 const ID_TOGGLE: u32 = 10;
 const ID_BUFFER: u32 = 100;
 const ID_QUALITY: u32 = 200;
@@ -1039,6 +1062,8 @@ enum Command {
     OpenFolder,
     ChangeFolder,
     ChangeHotkey,
+    StartWithWindows,
+    RestartAsAdmin,
     Toggle(Toggle),
     BufferMinutes(u32),
     Quality(Quality),
@@ -1065,6 +1090,8 @@ impl Command {
             Command::OpenFolder => ID_OPEN_FOLDER,
             Command::ChangeFolder => ID_CHANGE_FOLDER,
             Command::ChangeHotkey => ID_CHANGE_HOTKEY,
+            Command::StartWithWindows => ID_START_WITH_WINDOWS,
+            Command::RestartAsAdmin => ID_RESTART_ADMIN,
             Command::Toggle(t) => at(ID_TOGGLE, position(&Toggle::ALL, t)),
             Command::BufferMinutes(m) => at(ID_BUFFER, position(&config::BUFFER_CHOICES, m)),
             Command::Quality(q) => at(ID_QUALITY, position(&QUALITIES, q)),
@@ -1092,6 +1119,8 @@ impl Command {
             ID_OPEN_FOLDER => Command::OpenFolder,
             ID_CHANGE_FOLDER => Command::ChangeFolder,
             ID_CHANGE_HOTKEY => Command::ChangeHotkey,
+            ID_START_WITH_WINDOWS => Command::StartWithWindows,
+            ID_RESTART_ADMIN => Command::RestartAsAdmin,
             ID_CAPTURE_AUTO => Command::CaptureAuto,
             ID_TOGGLE..ID_BUFFER => {
                 Command::Toggle(Toggle::ALL[pick(ID_TOGGLE, Toggle::ALL.len())?])
@@ -1123,16 +1152,16 @@ enum Entry {
     Capture,
 }
 
-/// The tray menu in `BuildMenu` order, minus the dropped "Clip folder cap". Later tasks
-/// add "Check for updates", "Start with Windows" and "Restart as administrator".
-fn menu_entries(c: &Config, fps: &[u32], running: bool) -> Vec<Entry> {
+/// The tray menu in `BuildMenu` order, minus the dropped "Clip folder cap". Task 26
+/// adds "Check for updates". "Restart as administrator" is left out when `elevated`.
+fn menu_entries(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Vec<Entry> {
     let toggle = |t: Toggle| Entry::Item(Command::Toggle(t), t.label().to_string());
     let pause = if running {
         "Pause buffering"
     } else {
         "Resume buffering"
     };
-    vec![
+    let mut entries = vec![
         Entry::Item(Command::Save, format!("Save replay\t{}", c.save_hotkey)),
         Entry::Item(Command::Pause, pause.to_string()),
         Entry::Sep,
@@ -1181,7 +1210,18 @@ fn menu_entries(c: &Config, fps: &[u32], running: bool) -> Vec<Entry> {
                 .collect(),
         ),
         toggle(Toggle::UpdateNotify),
+        Entry::Item(Command::StartWithWindows, "Start with Windows".into()),
         Entry::Item(Command::ChangeHotkey, "Change save hotkey\u{2026}".into()),
+    ];
+    // Hotkeys are not delivered while an elevated window has focus; running elevated
+    // ourselves is the only bypass Windows allows.
+    if !elevated {
+        entries.push(Entry::Item(
+            Command::RestartAsAdmin,
+            "Restart as administrator".into(),
+        ));
+    }
+    entries.extend([
         Entry::Sep,
         Entry::Item(Command::OpenFolder, "Open replays folder".into()),
         // Without this, a Controlled-Folder-Access-blocked Videos folder left users with
@@ -1191,7 +1231,8 @@ fn menu_entries(c: &Config, fps: &[u32], running: bool) -> Vec<Entry> {
             "Change replays folder\u{2026}".into(),
         ),
         Entry::Item(Command::Exit, "Exit".into()),
-    ]
+    ]);
+    entries
 }
 
 /// The check a setting item shows; `None` for an item that is not a setting.
@@ -1412,6 +1453,7 @@ impl Settings {
 
 /// The popup menu being shown, and its capture submenu. Only the shell thread uses them.
 struct OpenMenu {
+    root: isize,
     capture: isize,
     entries: Vec<CaptureEntry>,
 }
@@ -1447,8 +1489,8 @@ fn append_submenu(menu: HMENU, sub: HMENU, label: &str) {
 }
 
 /// Builds the popup. Checks are left to `WM_INITMENUPOPUP`.
-fn build_menu(c: &Config, fps: &[u32], running: bool) -> Option<(HMENU, HMENU)> {
-    let entries = menu_entries(c, fps, running);
+fn build_menu(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Option<(HMENU, HMENU)> {
+    let entries = menu_entries(c, fps, running, elevated);
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let mut capture = HMENU::default();
@@ -1519,13 +1561,16 @@ fn rebuild_capture(menu: HMENU) {
 /// popup about to open.
 fn init_popup(menu: HMENU) {
     let Some(app) = app() else { return };
-    let is_capture = OPEN_MENU.with(|m| {
-        m.borrow()
-            .as_ref()
-            .is_some_and(|o| o.capture == menu.0 as isize)
+    let (is_root, is_capture) = OPEN_MENU.with(|m| {
+        m.borrow().as_ref().map_or((false, false), |o| {
+            (o.root == menu.0 as isize, o.capture == menu.0 as isize)
+        })
     });
     if is_capture {
         rebuild_capture(menu);
+    }
+    if is_root {
+        refresh_startup_check(menu.0 as isize);
     }
     let window = app.buffer.window_target();
     let c = app.settings.read().clone();
@@ -1547,6 +1592,7 @@ fn init_popup(menu: HMENU) {
                     .and_then(|o| o.entries.get(*i))
                     .map(|e| capture_checked(e, &c.capture_target, window))
             }),
+            Command::StartWithWindows => Some(STARTUP_CHECKED.with(Cell::get)),
             other => setting_checked(other, &c),
         };
         if let Some(on) = checked {
@@ -1558,17 +1604,60 @@ fn init_popup(menu: HMENU) {
     }
 }
 
+/// Reads "Start with Windows" off the UI thread: with no Run value, `is_enabled` asks
+/// schtasks.exe and can wait 10 s, which used to freeze the menu on every open. The
+/// answer is kept for the next open, and checks the item if this menu is still up.
+fn refresh_startup_check(root: isize) {
+    spawn_mta("DejaVu autostart read", move || {
+        let enabled = autostart::is_enabled();
+        post(move || set_startup_check(root, enabled));
+    });
+}
+
+/// A click flips the setting on a worker, then re-reads what Windows now holds.
+fn toggle_startup() {
+    spawn_mta("DejaVu autostart toggle", || {
+        let enable = !autostart::is_enabled();
+        autostart::try_set(enable);
+        let enabled = autostart::is_enabled();
+        post(move || set_startup_check(0, enabled));
+    });
+}
+
+/// Shell thread: records the state, and checks the item in `root` if that menu is the
+/// one still open (a closed menu's handle is destroyed and may be reused).
+fn set_startup_check(root: isize, enabled: bool) {
+    STARTUP_CHECKED.with(|s| s.set(enabled));
+    let open = OPEN_MENU.with(|m| m.borrow().as_ref().is_some_and(|o| o.root == root));
+    if root != 0 && open {
+        let state = if enabled { MF_CHECKED } else { MF_UNCHECKED };
+        unsafe {
+            CheckMenuItem(
+                HMENU(root as *mut _),
+                ID_START_WITH_WINDOWS,
+                (MF_BYCOMMAND | state).0,
+            );
+        }
+    }
+}
+
 /// The right-click menu. Commands run after it closes, on the shell thread, as 1.4's
 /// click handlers did; the hotkey lives on its own thread, so a restart here never
 /// delays a save.
 fn show_menu(hwnd: HWND) {
     let Some(app) = app() else { return };
-    let built = build_menu(&app.cfg(), &app.fps_choices, RUNNING.with(Cell::get));
+    let built = build_menu(
+        &app.cfg(),
+        &app.fps_choices,
+        RUNNING.with(Cell::get),
+        elevation::is_elevated(),
+    );
     let Some((menu, capture)) = built else {
         return;
     };
     OPEN_MENU.with(|m| {
         *m.borrow_mut() = Some(OpenMenu {
+            root: menu.0 as isize,
             capture: capture.0 as isize,
             entries: Vec::new(),
         })
@@ -1607,6 +1696,13 @@ fn show_menu(hwnd: HWND) {
         Command::OpenFolder => open_save_folder(hwnd),
         Command::ChangeFolder => app.change_save_folder(hwnd),
         Command::ChangeHotkey => hotkey_dialog::show(&app),
+        Command::StartWithWindows => toggle_startup(),
+        Command::RestartAsAdmin => {
+            // On success the new instance waits for this pid, so leave promptly.
+            if elevation::try_restart_elevated() {
+                exit();
+            }
+        }
         Command::CaptureAuto => app.set_capture_target("auto"),
         Command::Capture(i) => match open.and_then(|o| o.entries.into_iter().nth(i)) {
             Some(CaptureEntry::Display(device, _)) => app.set_capture_target(&device),
@@ -1759,7 +1855,7 @@ mod tests {
     #[test]
     fn menu_order_and_labels_follow_1_4_without_the_cap() {
         let c = cfg();
-        let entries = menu_entries(&c, &FPS, true);
+        let entries = menu_entries(&c, &FPS, true, false);
         assert_eq!(
             labels(&entries),
             [
@@ -1778,7 +1874,9 @@ mod tests {
                 "Save sound",
                 "Corner indicator >",
                 "Notify about new versions",
+                "Start with Windows",
                 "Change save hotkey\u{2026}",
+                "Restart as administrator",
                 "-",
                 "Open replays folder",
                 "Change replays folder\u{2026}",
@@ -1786,9 +1884,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            labels(&menu_entries(&c, &FPS, false))[1],
+            labels(&menu_entries(&c, &FPS, false, false))[1],
             "Resume buffering"
         );
+        // Elevated already: no restart item, everything else in place.
+        let elevated = labels(&menu_entries(&c, &FPS, true, true));
+        let mut expected = labels(&entries);
+        expected.retain(|l| l != "Restart as administrator");
+        assert_eq!(elevated, expected);
         let sub = |name: &str| -> Vec<String> {
             entries
                 .iter()
@@ -1826,7 +1929,7 @@ mod tests {
     fn every_command_id_round_trips_and_ids_are_unique() {
         let c = cfg();
         let mut cmds = Vec::new();
-        for e in menu_entries(&c, &FPS, true) {
+        for e in menu_entries(&c, &FPS, true, false) {
             match e {
                 Entry::Item(cmd, _) => cmds.push(cmd),
                 Entry::Choice(_, items) => cmds.extend(items.into_iter().map(|(c, _)| c)),
@@ -2186,9 +2289,9 @@ mod tests {
     #[test]
     #[ignore = "desktop"]
     fn builds_the_native_menu_and_the_capture_submenu() {
-        let (menu, capture) = build_menu(&cfg(), &FPS, true).unwrap();
+        let (menu, capture) = build_menu(&cfg(), &FPS, true, false).unwrap();
         unsafe {
-            assert_eq!(GetMenuItemCount(Some(menu)), 20);
+            assert_eq!(GetMenuItemCount(Some(menu)), 22);
             assert_eq!(
                 GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
                 ID_SAVE
