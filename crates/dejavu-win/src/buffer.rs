@@ -1,0 +1,770 @@
+//! The rolling buffer on top of [`CaptureEngine`]: capture runs continuously and the
+//! engine rotates between fixed-length segment files without stopping, so a seam costs
+//! at most one frame. Old segments are pruned as they age out, and "save" stitches the
+//! segments covering the configured window into one MP4 without re-encoding. Port of
+//! `ReplayBuffer.cs`.
+
+use std::any::Any;
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, Weak};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{Local, NaiveDateTime};
+use dejavu_core::buffer_logic::FailureState;
+use dejavu_core::capture_math::Codec;
+use dejavu_core::config::Config;
+use dejavu_core::log;
+use dejavu_core::naming::{
+    SegmentPaths, enough_space, parse_segment_start, path_too_long, prune_keep, prune_victims,
+    segment_paths, select_segments, unique_clip_path,
+};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::core::HSTRING;
+
+use crate::com::{lock, spawn_mta};
+use crate::engine::{CaptureEngine, Target};
+use crate::{mf, native, paths, remux};
+
+/// How long an engine start or teardown may block before it is abandoned. Sized
+/// between the two: ~25x the normal segment finalize (~250 ms), and clear of the 10 s
+/// shutdown watchdog that Exit runs under.
+pub const ENGINE_OP_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Quarantined buffers exist for diagnosis, not as a permanent archive.
+const QUARANTINE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// The cool-down between a give-up and the automatic retry.
+const GIVE_UP_RETRY: Duration = Duration::from_secs(60);
+
+/// Media Foundation's sink writer, sample allocator and DXGI device manager do not
+/// aggregate the free-threaded marshaler, and tray clicks arrive on the STA UI thread,
+/// so every engine-touching operation runs on a fresh MTA thread. Synchronous on
+/// purpose: callers read state (`running`, the saved path) right after.
+///
+/// Bounded as well as confined: a wedged Media Foundation call (WriteSample against an
+/// encoder the driver dropped, Finalize against a hung MFT) never returns, and it holds
+/// the engine's lock while it hangs. Every caller that waited on that lock inherited
+/// the hang: save, pause, a settings change, and Exit (#4, #5). Past the limit the
+/// engine is abandoned instead: the in-flight segment is lost, everything already on
+/// disk still saves, and the app answers again. The thread is never joined.
+pub fn on_mta(
+    what: &str,
+    work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    limit: Duration,
+) {
+    let (tx, rx) = mpsc::channel();
+    spawn_mta(&format!("DejaVu {what}"), move || {
+        let result =
+            catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|p| Err(payload_text(&*p)));
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(limit) {
+        Ok(Ok(())) => {}
+        // Teardown failing used to abort the save that asked for it, losing a clip
+        // whose segments were already safe on disk. Log and let the caller continue.
+        Ok(Err(msg)) => log::write(&format!("{what} failed: {msg}")),
+        Err(RecvTimeoutError::Timeout) => {
+            log::write(&format!("{what} timed out; abandoning the capture engine"))
+        }
+        Err(RecvTimeoutError::Disconnected) => log::write(&format!("{what} failed: (no result)")),
+    }
+}
+
+fn payload_text(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(non-string panic payload)".into())
+}
+
+enum TimerCmd {
+    Arm,
+    Disarm,
+    Quit,
+}
+
+/// Everything 1.4 guarded with `gate`.
+struct State {
+    engine: Option<CaptureEngine>,
+    engine_monitor: isize,
+    engine_window: isize,
+    paths: Option<SegmentPaths>,
+    failure: FailureState,
+    manually_paused: bool,
+    audio_warned: bool,
+}
+
+struct Inner {
+    config: Arc<RwLock<Config>>,
+    buffer_dir: PathBuf,
+    segment_seconds: u32,
+    on_failed: Arc<dyn Fn(String) + Send + Sync>,
+    // Read without the state lock: every UI-thread wait on that lock is a window where
+    // a slow engine start or rotation stalls the message pump, and a stalled pump means
+    // a queued hotkey save that looks like it did nothing until minutes later.
+    running: AtomicBool,
+    // Lock-free for the same reason; not persisted, window handles die with a session.
+    window_target: AtomicIsize,
+    // Set by `shutdown`: a give-up cool-down that wakes afterwards must not start a
+    // recorder nobody owns any more.
+    closed: AtomicBool,
+    state: Mutex<State>,
+    timer: Mutex<Sender<TimerCmd>>,
+}
+
+/// The replay buffer handle: cheap to clone, shared between the hotkey thread, the
+/// tray and the workers.
+#[derive(Clone)]
+pub struct ReplayBuffer {
+    inner: Arc<Inner>,
+}
+
+impl ReplayBuffer {
+    pub fn new(
+        config: Arc<RwLock<Config>>,
+        buffer_dir: PathBuf,
+        segment_seconds: u32,
+        on_failed: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> ReplayBuffer {
+        let segment_seconds = segment_seconds.max(1);
+        // Leftovers from a previous session are NOT cleared here: they are a crashed
+        // session's buffer, and recovery turns them into a saved clip.
+        if let Err(e) = prepare_dirs(&buffer_dir) {
+            // An unwritable LocalAppData (quota, roaming profile offline) must not kill
+            // startup here with no UI: every segment start will report it instead.
+            log::write(&format!("buffer directory unavailable: {e}"));
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let inner = Arc::new(Inner {
+            config,
+            buffer_dir,
+            segment_seconds,
+            on_failed,
+            running: AtomicBool::new(false),
+            window_target: AtomicIsize::new(0),
+            closed: AtomicBool::new(false),
+            state: Mutex::new(State {
+                engine: None,
+                engine_monitor: 0,
+                engine_window: 0,
+                paths: None,
+                failure: FailureState::default(),
+                manually_paused: false,
+                audio_warned: false,
+            }),
+            timer: Mutex::new(tx),
+        });
+
+        // Weak: the timer must not keep a dropped buffer alive. Ticks run on this one
+        // thread and never overlap, so `cycle` never blocks on anything unbounded.
+        let weak = Arc::downgrade(&inner);
+        let period = Duration::from_secs(segment_seconds as u64);
+        spawn_mta("DejaVu cycle", move || timer_loop(rx, weak, period));
+        ReplayBuffer { inner }
+    }
+
+    /// A snapshot, deliberately lock-free.
+    pub fn running(&self) -> bool {
+        self.inner.running.load(Ordering::SeqCst)
+    }
+
+    /// Pins capture to one window for this session (0 returns to the configured
+    /// display or auto target).
+    pub fn set_window_target(&self, window: isize) {
+        self.inner.window_target.store(window, Ordering::SeqCst);
+        self.restart();
+    }
+
+    pub fn window_target(&self) -> isize {
+        self.inner.window_target.load(Ordering::SeqCst)
+    }
+
+    pub fn start(&self) {
+        let me = self.clone();
+        on_mta(
+            "start",
+            move || {
+                me.start_core();
+                Ok(())
+            },
+            ENGINE_OP_TIMEOUT,
+        );
+    }
+
+    /// The user's pause: suppresses the automatic cool-down retry too.
+    pub fn pause(&self) {
+        self.state().manually_paused = true;
+        self.stop();
+    }
+
+    pub fn stop(&self) {
+        let me = self.clone();
+        on_mta(
+            "stop",
+            move || {
+                me.stop_core();
+                Ok(())
+            },
+            ENGINE_OP_TIMEOUT,
+        );
+    }
+
+    /// Applies changed settings by starting a fresh segment chain. A paused buffer
+    /// stays paused; the new settings take effect on the next start.
+    pub fn restart(&self) {
+        let was_running = self.running();
+        self.stop();
+        if was_running {
+            self.start();
+        }
+    }
+
+    /// Task 20 hook: starts the audio capture for the current segment. No audio yet.
+    pub fn start_audio(&self) {}
+
+    /// Finalizes the in-flight segment, stitches everything inside the window into one
+    /// MP4 under the save root, and resumes buffering. Blocking: call it on an MTA
+    /// worker, never the UI thread. The clip is named after `app_name`.
+    pub fn save(&self, app_name: &str) -> Result<PathBuf, String> {
+        let was_running = self.running();
+        let clock = Instant::now();
+        self.stop();
+        let finalize_ms = clock.elapsed().as_millis();
+        let result = self.save_segments(app_name, &clock, finalize_ms);
+        if was_running {
+            self.start();
+        }
+        result
+    }
+
+    fn save_segments(
+        &self,
+        app_name: &str,
+        clock: &Instant,
+        finalize_ms: u128,
+    ) -> Result<PathBuf, String> {
+        let (buffer_minutes, save_root) = {
+            let c = self.config();
+            (c.buffer_minutes, c.save_root.clone())
+        };
+        let segments = select_segments(
+            &list_segments(&self.inner.buffer_dir),
+            now(),
+            buffer_minutes as i64 * 60,
+            self.inner.segment_seconds as i64,
+        );
+        if segments.is_empty() {
+            return Err("Nothing buffered yet.".into());
+        }
+
+        fs::create_dir_all(&save_root).map_err(|e| e.to_string())?;
+
+        // The remux needs roughly the buffer's size again; failing up front with a real
+        // message beats a bare 0x80070070 halfway through the write.
+        if let Some((root, available)) = free_space(&save_root)
+            && let Some(need) = segments
+                .iter()
+                .map(|p| fs::metadata(p).map(|m| m.len()).ok())
+                .sum::<Option<u64>>()
+            && !enough_space(available, need)
+        {
+            return Err(format!(
+                "Not enough free space on {root} \u{2014} the clip needs about {} MB.",
+                need >> 20
+            ));
+        }
+
+        let output = unique_clip_path(&save_root, app_name, now(), &|p| p.exists());
+
+        // System.IO handles long paths; the Media Foundation URL APIs do not, and fail
+        // with a bare HRESULT after the folder was created just fine.
+        if path_too_long(&output) {
+            return Err("The save path is too long for Windows' media stack \u{2014} choose a shorter replays folder.".into());
+        }
+
+        // Always through the remuxer, even for a single segment: the buffer files are
+        // fragmented MP4, and this pass is what turns the save into a standard one.
+        let remux_start = clock.elapsed().as_millis();
+        if let Err(e) = remux::concat(&segments, &output) {
+            // A partial MP4 is unplayable.
+            try_delete(&output);
+            return Err(e);
+        }
+        // A field report of a slow save is unreadable without this split: a slow
+        // finalize is the encoder draining, a slow remux is disk.
+        log::write(&format!(
+            "save: {} segments, finalize {finalize_ms} ms, remux {} ms",
+            segments.len(),
+            clock.elapsed().as_millis() - remux_start
+        ));
+        Ok(output)
+    }
+
+    /// Stops buffering, ends the timer thread and clears the buffer directory: a clean
+    /// exit leaves nothing for crash recovery to find.
+    pub fn shutdown(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.stop();
+        let _ = lock(&self.inner.timer).send(TimerCmd::Quit);
+        if let Ok(entries) = fs::read_dir(&self.inner.buffer_dir) {
+            for e in entries.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_file()) {
+                    try_delete(&e.path());
+                }
+            }
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        lock(&self.inner.state)
+    }
+
+    fn config(&self) -> RwLockReadGuard<'_, Config> {
+        self.inner
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn timer(&self, cmd: TimerCmd) {
+        let _ = lock(&self.inner.timer).send(cmd);
+    }
+
+    fn start_core(&self) {
+        {
+            let mut st = self.state();
+            if self.running() || self.inner.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            self.inner.running.store(true, Ordering::SeqCst);
+            st.manually_paused = false;
+            st.failure.on_start();
+            st.audio_warned = false;
+
+            let (fps, quality, duplicate) = {
+                let c = self.config();
+                (c.fps, c.quality_value(), c.capture_backend == "duplication")
+            };
+            let (monitor, window) = self.resolve_target(&st);
+            let target = if window != 0 {
+                Target::Window(window)
+            } else {
+                Target::Monitor(monitor)
+            };
+            let weak = Arc::downgrade(&self.inner);
+            let on_error: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
+                if let Some(inner) = weak.upgrade() {
+                    ReplayBuffer { inner }.on_engine_error(msg);
+                }
+            });
+            let paths = segment_paths(&self.inner.buffer_dir, now());
+            // Inside the guard on purpose: encoder negotiation happens in `start`, not
+            // in `new`, and an unguarded failure there is a silently dead buffer with
+            // the red dot still lit.
+            let started = CaptureEngine::new(target, fps, quality, duplicate, on_error)
+                .and_then(|engine| engine.start(&paths.video).map(|()| engine));
+            let engine = match started {
+                Ok(engine) => engine,
+                Err(msg) => {
+                    // The engine (if any) was dropped inside `and_then`.
+                    self.inner.running.store(false, Ordering::SeqCst);
+                    log::write(&format!("capture could not start: {msg}"));
+                    (self.inner.on_failed)(format!("Capture could not start: {msg}"));
+                    return;
+                }
+            };
+            log::write(&format!(
+                "buffering started: codec {}, target {}{}, {fps} fps, quality {quality}",
+                if engine.codec() == Codec::Av1 {
+                    "AV1"
+                } else {
+                    "H264"
+                },
+                if window != 0 { "window" } else { "monitor" },
+                if engine.using_duplication() {
+                    " (duplication)"
+                } else {
+                    ""
+                },
+            ));
+            st.engine = Some(engine);
+            st.engine_monitor = monitor;
+            st.engine_window = window;
+            st.paths = Some(paths);
+            self.timer(TimerCmd::Arm);
+        }
+
+        // Off the lock AND off the caller's thread: audio activation can block for
+        // seconds on a wedged audio service.
+        let me = self.clone();
+        spawn_mta("DejaVu audio", move || me.start_audio());
+    }
+
+    fn stop_core(&self) {
+        let (engine, paths, frames) = {
+            let mut st = self.state();
+            if !self.running() {
+                return;
+            }
+            self.inner.running.store(false, Ordering::SeqCst);
+            self.timer(TimerCmd::Disarm);
+            let engine = st.engine.take();
+            let frames = engine.as_ref().map_or(0, |e| e.frames_in_segment());
+            (engine, st.paths.clone(), frames)
+        };
+        let Some(engine) = engine else {
+            return;
+        };
+
+        // Finalizing a corrupted writer can blow up; letting that escape here would skip
+        // the teardown below and leak a live recorder.
+        if let Err(p) = catch_unwind(AssertUnwindSafe(|| engine.stop())) {
+            log::write(&format!("engine stop failed: {}", payload_text(&*p)));
+        }
+
+        // (Task 20: the audio capture is dropped here.)
+        if let Some(p) = paths {
+            if frames > 0 {
+                join_segment(&p.video, &p.audio, &p.segment);
+            } else {
+                try_delete(&p.video);
+                try_delete(&p.audio);
+            }
+        }
+
+        drop(engine);
+        self.prune();
+    }
+
+    /// What the engine records: a window, or the monitor resolved from the configured
+    /// target. "auto" is the display hosting the active window; a dead window target
+    /// falls back to the configured display instead of erroring forever.
+    /// Returns `(monitor, window)`; exactly one is non-zero.
+    fn resolve_target(&self, st: &State) -> (isize, isize) {
+        if st.failure.source_fallback {
+            return (native::primary_monitor(), 0);
+        }
+        let window = self.window_target();
+        if window != 0 {
+            if native::is_window(window) {
+                return (0, window);
+            }
+            // Only clear the handle that proved dead, not one set meanwhile.
+            let _ = self.inner.window_target.compare_exchange(
+                window,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        let target = self.config().capture_target.clone();
+        let device = if target == "auto" {
+            native::foreground_display_device()
+        } else {
+            Some(target)
+        };
+        let monitor = device
+            .filter(|d| !d.is_empty())
+            .map_or(0, |d| native::monitor_from_device_name(&d));
+        (
+            if monitor != 0 {
+                monitor
+            } else {
+                native::primary_monitor()
+            },
+            0,
+        )
+    }
+
+    fn cycle(&self) {
+        let mut retarget = false;
+        let mut rotated = false;
+        {
+            let mut st = self.state();
+            if !self.running() || st.engine.is_none() {
+                return;
+            }
+            // Auto mode follows the active window across monitors; a target change
+            // means a fresh engine rather than a rotation. At most one segment of lag.
+            let (monitor, window) = self.resolve_target(&st);
+            if monitor != st.engine_monitor || window != st.engine_window {
+                retarget = true;
+            } else if let Some(old) = st.paths.clone() {
+                let next = segment_paths(&self.inner.buffer_dir, now());
+                // 1.4 quirk, kept: the paths advance before the rotate, so a failed
+                // rotate leaves them pointing at a file the engine never opened.
+                st.paths = Some(next.clone());
+                let me = self.clone();
+                let rotate = st.engine.as_ref().map(|e| {
+                    e.rotate(
+                        &next.video,
+                        Box::new(move |frames| me.on_segment_finalized(&old, frames)),
+                    )
+                });
+                match rotate {
+                    Some(Err(e)) => {
+                        // A writer that cannot be created mid-rotation is an engine
+                        // death, not a process death: route it into the restart
+                        // machinery.
+                        log::write(&format!("rotate failed: {e}"));
+                        let me = self.clone();
+                        spawn_mta("DejaVu rotate error", move || {
+                            me.on_engine_error(format!("rotate: {e}"))
+                        });
+                        return;
+                    }
+                    Some(Ok(())) => rotated = true,
+                    None => {}
+                }
+            }
+        }
+
+        if retarget {
+            self.restart();
+        } else if rotated {
+            // Spawned, unlike 1.4's inline call: 1.4's timer ticks ran on separate pool
+            // threads, so a hung endpoint activation never stopped rotation. Here one
+            // hung call would freeze the cycle thread and the segment would grow until
+            // the disk filled.
+            let me = self.clone();
+            spawn_mta("DejaVu audio", move || me.start_audio());
+        }
+    }
+
+    /// Runs on the finalize worker once the rotated-out segment's writer has finalized.
+    fn on_segment_finalized(&self, p: &SegmentPaths, frames: u32) {
+        // (Task 20: the segment's audio capture is dropped here.)
+
+        // Zero frames across a whole segment means the source silently delivered
+        // nothing: a sleeping or locked screen, or a dead capture source. A static
+        // desktop still yields its initial frames, so this does not misfire when idle.
+        if frames > 0 {
+            join_segment(&p.video, &p.audio, &p.segment);
+            self.state().failure.on_good_segment();
+        } else {
+            try_delete(&p.video);
+            try_delete(&p.audio);
+            let rebuild = {
+                let mut st = self.state();
+                // Keep cycling (recording resumes the moment the desktop is back) but
+                // move future capture to the main display in case the source is dead.
+                // Reported once, never silently.
+                let action = st.failure.on_empty_segment();
+                if action.report_fallback {
+                    log::write("segment had zero frames; falling back to the main display");
+                    (self.inner.on_failed)(
+                        "Capture produced no frames; watching the main display until it recovers."
+                            .into(),
+                    );
+                }
+                // A frame pool killed without an error (TDR, driver update, GPU switch,
+                // resume) delivers nothing forever, and when the target already IS the
+                // fallback display the retarget check never differs: a full rebuild is
+                // the only way back. Once per streak: a locked screen also produces
+                // empty segments.
+                action.rebuild
+            };
+            if rebuild {
+                log::write("two empty segments; rebuilding the capture engine");
+                let me = self.clone();
+                spawn_mta("DejaVu restart", move || me.restart());
+            }
+        }
+        self.prune();
+    }
+
+    fn on_engine_error(&self, message: String) {
+        log::write(&format!("engine error: {message}"));
+        let give_up = {
+            let mut st = self.state();
+            let action = st.failure.on_engine_error();
+            if action.report {
+                (self.inner.on_failed)(message.clone());
+            }
+            action.give_up
+        };
+
+        if !self.running() {
+            return;
+        }
+
+        let me = self.clone();
+        if !give_up {
+            spawn_mta("DejaVu restart", move || me.restart());
+            return;
+        }
+
+        // Repeated failures: tear down COMPLETELY, report once per streak, and retry on
+        // a cool-down instead of dying for good. "It silently stopped recording" must
+        // never be this app.
+        spawn_mta("DejaVu give-up", move || {
+            me.stop();
+            let (first, streak) = {
+                let mut st = me.state();
+                let first = st.failure.on_give_up();
+                (first, st.failure.give_up_streak)
+            };
+            log::write(&format!(
+                "buffering paused after repeated failures (streak {streak}); retrying in 60 s"
+            ));
+            if first {
+                (me.inner.on_failed)(format!(
+                    "Recording keeps failing; retrying every minute. {message}"
+                ));
+            }
+            thread::sleep(GIVE_UP_RETRY);
+            let paused = me.state().manually_paused;
+            if !me.running() && !paused {
+                me.start();
+            }
+        });
+    }
+
+    /// Deletes segments beyond the largest possible window. By count, not wall clock: a
+    /// forward clock jump (first NTP sync, dual-boot RTC offset) used to age out the
+    /// entire buffer in one sweep.
+    fn prune(&self) {
+        let buffer_minutes = self.config().buffer_minutes;
+        let keep = prune_keep(buffer_minutes, self.inner.segment_seconds);
+        for victim in prune_victims(&list_segments(&self.inner.buffer_dir), keep) {
+            try_delete(&victim);
+        }
+    }
+}
+
+fn timer_loop(rx: mpsc::Receiver<TimerCmd>, inner: Weak<Inner>, period: Duration) {
+    let mut due: Option<Instant> = None;
+    loop {
+        let cmd = match due {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        match cmd {
+            Ok(TimerCmd::Arm) => due = Some(Instant::now() + period),
+            Ok(TimerCmd::Disarm) => due = None,
+            Ok(TimerCmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                // The period runs from the tick, not from the end of a slow cycle.
+                due = due.map(|at| (at + period).max(Instant::now()));
+                dejavu_core::panic::contained("cycle", || ReplayBuffer { inner }.cycle());
+            }
+        }
+    }
+}
+
+fn prepare_dirs(buffer_dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(buffer_dir)?;
+    // On exactly the machines that crash most, quarantined buffers accumulate
+    // gigabytes forever.
+    let quarantine = paths::quarantine_dir_of(buffer_dir);
+    if quarantine.is_dir() {
+        let cutoff = SystemTime::now()
+            .checked_sub(QUARANTINE_MAX_AGE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        for e in fs::read_dir(&quarantine)?.flatten() {
+            let Ok(meta) = e.metadata() else {
+                continue;
+            };
+            if meta.is_file() && meta.modified().is_ok_and(|m| m < cutoff) {
+                try_delete(&e.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn now() -> NaiveDateTime {
+    Local::now().naive_local()
+}
+
+/// `seg_*.mp4` files with a parseable stamp. An unreadable directory lists nothing.
+pub(crate) fn list_segments(dir: &Path) -> Vec<(PathBuf, NaiveDateTime)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.starts_with("seg_") || !name.to_ascii_lowercase().ends_with(".mp4") {
+                return None;
+            }
+            parse_segment_start(&path).map(|start| (path, start))
+        })
+        .collect()
+}
+
+/// Turns a finished video (and its audio chunk, when one exists) into the final segment
+/// file. A failed mux degrades to silent video: a replay without audio beats no replay.
+pub(crate) fn join_segment(video: &Path, audio: &Path, segment: &Path) {
+    let name = segment
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if audio.is_file() {
+        let joined = remux::mux_parallel(video, audio, segment)
+            .and_then(|()| mf::probe_video(segment, 1).map(|p| p.frames > 0));
+        match joined {
+            // The parts are only discarded once the joined file provably decodes.
+            Ok(true) => {
+                try_delete(video);
+                try_delete(audio);
+                return;
+            }
+            Ok(false) => {
+                log::write(&format!(
+                    "muxed segment did not decode; keeping silent video ({name})"
+                ));
+                try_delete(segment);
+                try_delete(audio);
+            }
+            Err(e) => {
+                log::write(&format!("segment mux failed: {e} ({name})"));
+                try_delete(segment);
+                try_delete(audio);
+            }
+        }
+    }
+    // Replaces an existing segment. The video gone or locked means the segment is lost.
+    let _ = fs::rename(video, segment);
+}
+
+/// The root of `dir` as `GetPathRoot` names it (`C:\`), and the bytes free there for
+/// this user. `None` when the query fails: the write decides.
+fn free_space(dir: &Path) -> Option<(String, u64)> {
+    let full = std::path::absolute(dir).ok()?;
+    let mut root = PathBuf::new();
+    for c in full.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => root.push(c.as_os_str()),
+            _ => break,
+        }
+    }
+    let mut available = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(full.as_os_str()),
+            Some(&mut available),
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    Some((root.to_string_lossy().into_owned(), available))
+}
+
+fn try_delete(path: &Path) {
+    // Still being written or scanned; the next prune gets it.
+    let _ = fs::remove_file(path);
+}

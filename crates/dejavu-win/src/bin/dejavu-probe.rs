@@ -2,12 +2,15 @@
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use dejavu_core::config::Config;
+use dejavu_core::log;
+use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
-use dejavu_win::{dll, mf, native};
+use dejavu_win::{dll, mf, native, paths};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
 };
@@ -20,6 +23,7 @@ fn main() -> ExitCode {
         Some("pin") => report(pin()),
         Some("probe") => probe(),
         Some("probefile") if args.len() > 2 => probe_file(Path::new(&args[2])),
+        Some("soakrecord") => soak_record(),
         other => {
             eprintln!("unknown command: {other:?}");
             ExitCode::from(2)
@@ -80,5 +84,30 @@ fn probe_file(path: &Path) -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Buffers 4 s segments into `paths::buffer_dir()` (the soak test points it elsewhere
+/// with `DEJAVU_BUFFER_DIR`) until killed: the crash half of the soak test.
+/// As 1.4's soak config: clips and the log go under `%TEMP%\DejaVu.Soak`, never the
+/// user's folders, and capture is pinned to the first display.
+fn soak_record() -> ExitCode {
+    let root = std::env::temp_dir().join("DejaVu.Soak");
+    let _ = std::fs::create_dir_all(&root);
+    log::init(root.join("log.txt"));
+    let mut config = Config::defaults(root.clone());
+    if let Some((_, device)) = native::list_displays().into_iter().next() {
+        config.capture_target = device;
+    }
+    let buffer = ReplayBuffer::new(
+        Arc::new(RwLock::new(config)),
+        paths::buffer_dir(),
+        4,
+        Arc::new(|m: String| log::write(&m)),
+    );
+    buffer.start();
+    println!("      soakrecord: buffering until killed");
+    loop {
+        std::thread::park();
     }
 }
