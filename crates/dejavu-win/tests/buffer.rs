@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use dejavu_core::config::Config;
 use dejavu_core::log;
-use dejavu_win::buffer::{ENGINE_OP_TIMEOUT, ReplayBuffer, on_mta};
+use dejavu_win::buffer::{ENGINE_OP_TIMEOUT, ReplayBuffer, SHUTDOWN_BUDGET, on_mta};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
 use dejavu_win::native;
@@ -270,6 +270,70 @@ fn shutdown_clears_the_buffer_directory() {
 }
 
 #[test]
+fn shutdown_budget_fits_inside_the_watchdog() {
+    // engine op 6 s < buffer shutdown 8 s < shutdown watchdog 10 s.
+    assert!(SHUTDOWN_BUDGET > ENGINE_OP_TIMEOUT);
+    assert!(SHUTDOWN_BUDGET <= secs(8));
+}
+
+#[test]
+fn shutdown_waits_for_an_in_flight_save() {
+    // Exit during a save used to clear the buffer while the concat was still reading
+    // its segments.
+    let d = dir("save-drain");
+    let (b, _, buffer_dir) = buffer(&d, 60);
+    let seg = buffer_dir.join("seg_20260101_120000000.mp4");
+    std::fs::write(&seg, b"x").unwrap();
+    let save = b.hold_save().expect("a save may start before shutdown");
+    let released = Arc::new(AtomicBool::new(false));
+    let flag = released.clone();
+    let seg_seen = seg.clone();
+    let t = thread::spawn(move || {
+        thread::sleep(ms(700));
+        assert!(seg_seen.exists(), "segments stay while the save reads them");
+        flag.store(true, Ordering::SeqCst);
+        drop(save);
+    });
+    let clock = Instant::now();
+    b.shutdown();
+    assert!(
+        released.load(Ordering::SeqCst),
+        "shutdown returned mid-save"
+    );
+    assert!(clock.elapsed() < secs(5), "{:?}", clock.elapsed());
+    t.join().unwrap();
+    assert_eq!(std::fs::read_dir(&buffer_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn shutdown_keeps_the_buffer_when_a_save_outlasts_it() {
+    // Past the budget the process is about to exit anyway: the segments stay on disk
+    // for crash recovery instead of being deleted under the save.
+    let d = dir("save-outlasts");
+    let (b, _, buffer_dir) = buffer(&d, 60);
+    let seg = buffer_dir.join("seg_20260101_120000000.mp4");
+    std::fs::write(&seg, b"x").unwrap();
+    let save = b.hold_save().unwrap();
+    let clock = Instant::now();
+    b.shutdown_within(ms(400));
+    let took = clock.elapsed();
+    assert!(took >= ms(350) && took < secs(3), "{took:?}");
+    assert!(seg.exists(), "a save still running keeps the buffer");
+    assert!(log_text().contains("a save is still running"));
+    drop(save);
+}
+
+#[test]
+fn no_save_starts_after_shutdown() {
+    let d = dir("save-after");
+    let (b, _, _) = buffer(&d, 60);
+    b.shutdown();
+    assert!(b.hold_save().is_none());
+    let err = b.save("x").unwrap_err();
+    assert!(err.contains("shutting down"), "{err}");
+}
+
+#[test]
 fn window_target_is_stored_without_restarting_a_stopped_buffer() {
     let d = dir("target");
     let (b, failures, _) = buffer(&d, 60);
@@ -465,6 +529,43 @@ impl Drop for Tone {
             let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
         }
     }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn exit_during_a_save_keeps_the_clip() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("exit-mid-save");
+    let (b, failures, buffer_dir) = buffer(&d, 4);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(9));
+    assert!(segments(&buffer_dir).len() >= 2);
+
+    let saver = b.clone();
+    let save = thread::spawn(move || {
+        let _com = ComGuard::mta();
+        saver.save("exitmidsave")
+    });
+    // Exit lands while the save is finalizing or stitching.
+    thread::sleep(ms(50));
+    let clock = Instant::now();
+    b.shutdown();
+    let took = clock.elapsed();
+    let out = save.join().unwrap().expect("the save survives the exit");
+    assert!(took < SHUTDOWN_BUDGET + secs(1), "{took:?}");
+    assert!(!b.running(), "a save never restarts a shut-down buffer");
+    let probe = dejavu_win::mf::probe_video(&out, 3).expect("probe");
+    assert!(probe.frames > 0);
+    assert_eq!(
+        std::fs::read_dir(&buffer_dir).unwrap().count(),
+        0,
+        "cleared once the save was done"
+    );
 }
 
 #[test]

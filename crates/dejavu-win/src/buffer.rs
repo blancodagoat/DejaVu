@@ -10,7 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,6 +35,10 @@ use crate::{mf, native, paths, recovery, remux};
 /// between the two: ~25x the normal segment finalize (~250 ms), and clear of the 10 s
 /// shutdown watchdog that Exit runs under.
 pub const ENGINE_OP_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// How long `shutdown` may take in all, waiting out an in-flight save included: past
+/// one engine op, and inside the 10 s shutdown watchdog with room for the rest of Exit.
+pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
 
 /// Quarantined buffers exist for diagnosis, not as a permanent archive.
 const QUARANTINE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -118,8 +122,27 @@ struct Inner {
     // Set by `shutdown`: a give-up cool-down that wakes afterwards must not start a
     // recorder nobody owns any more.
     closed: AtomicBool,
+    // Saves in flight. The buffer directory is cleared at shutdown only once this is
+    // back to zero: the concat reads the segments long after the engine stopped.
+    saves: Mutex<usize>,
+    saves_done: Condvar,
     state: Mutex<State>,
     timer: Mutex<Sender<TimerCmd>>,
+}
+
+/// One in-flight save, registered with the buffer so `shutdown` waits for it before
+/// deleting the segments it reads. Released on drop.
+pub struct SaveGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for SaveGuard {
+    fn drop(&mut self) {
+        let mut n = lock(&self.inner.saves);
+        *n = n.saturating_sub(1);
+        drop(n);
+        self.inner.saves_done.notify_all();
+    }
 }
 
 /// The replay buffer handle: cheap to clone, shared between the hotkey thread, the
@@ -154,6 +177,8 @@ impl ReplayBuffer {
             running: AtomicBool::new(false),
             window_target: AtomicIsize::new(0),
             closed: AtomicBool::new(false),
+            saves: Mutex::new(0),
+            saves_done: Condvar::new(),
             state: Mutex::new(State {
                 engine: None,
                 engine_monitor: 0,
@@ -330,6 +355,9 @@ impl ReplayBuffer {
     /// MP4 under the save root, and resumes buffering. Blocking: call it on an MTA
     /// worker, never the UI thread. The clip is named after `app_name`.
     pub fn save(&self, app_name: &str) -> Result<PathBuf, String> {
+        let Some(_save) = self.hold_save() else {
+            return Err("DejaVu is shutting down.".into());
+        };
         let was_running = self.running();
         let clock = Instant::now();
         self.stop();
@@ -418,12 +446,61 @@ impl ReplayBuffer {
         })
     }
 
+    /// Registers a save; `None` once `shutdown` has begun. `save` takes one itself;
+    /// public so a test can stand in for a long concat.
+    #[doc(hidden)]
+    pub fn hold_save(&self) -> Option<SaveGuard> {
+        let mut n = lock(&self.inner.saves);
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        *n += 1;
+        Some(SaveGuard {
+            inner: self.inner.clone(),
+        })
+    }
+
     /// Stops buffering, ends the timer thread and clears the buffer directory: a clean
-    /// exit leaves nothing for crash recovery to find.
+    /// exit leaves nothing for crash recovery to find. Waits for an in-flight save
+    /// first, within [`SHUTDOWN_BUDGET`].
     pub fn shutdown(&self) {
-        self.inner.closed.store(true, Ordering::SeqCst);
+        self.shutdown_within(SHUTDOWN_BUDGET);
+    }
+
+    /// `shutdown` with an explicit budget. A save still running when the budget runs
+    /// out keeps the buffer directory: the process is about to exit regardless, and
+    /// the next launch recovers the segments instead of the concat losing them.
+    pub fn shutdown_within(&self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        {
+            // Under the save count's lock: no save registers after this.
+            let _n = lock(&self.inner.saves);
+            self.inner.closed.store(true, Ordering::SeqCst);
+        }
+        // A save in flight has stopped the engine already, or is stopping it; either
+        // way it cannot restart now.
         self.stop();
         let _ = lock(&self.inner.timer).send(TimerCmd::Quit);
+
+        let mut n = lock(&self.inner.saves);
+        while *n > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            n = self
+                .inner
+                .saves_done
+                .wait_timeout(n, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let pending = *n;
+        drop(n);
+        if pending > 0 {
+            log::write("shutdown: a save is still running; leaving the buffer for recovery");
+            return;
+        }
         if let Ok(entries) = fs::read_dir(&self.inner.buffer_dir) {
             for e in entries.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_file()) {
