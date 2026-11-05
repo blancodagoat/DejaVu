@@ -15,11 +15,12 @@ use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
 use dejavu_win::native;
 
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -404,6 +405,93 @@ fn restart_keeps_buffering() {
     thread::sleep(secs(2));
     b.stop();
     assert_eq!(segments(&buffer_dir).len(), 2);
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+    b.shutdown();
+}
+
+/// 2 s of a 440 Hz tone, 44100 Hz mono 16-bit, amplitude 12000 (as `WriteToneWav`).
+fn tone_wav() -> Vec<u8> {
+    const RATE: u32 = 44100;
+    let samples: Vec<i16> = (0..RATE * 2)
+        .map(|i| {
+            ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / RATE as f64).sin() * 12000.0) as i16
+        })
+        .collect();
+    let data_len = samples.len() as u32 * 2;
+    let mut w = Vec::with_capacity(44 + data_len as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&RATE.to_le_bytes());
+    w.extend_from_slice(&(RATE * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        w.extend_from_slice(&s.to_le_bytes());
+    }
+    w
+}
+
+/// Plays the tone on a loop from this process until dropped.
+struct Tone(#[allow(dead_code)] Box<[u8]>);
+
+impl Tone {
+    fn play() -> Tone {
+        let wav = tone_wav().into_boxed_slice();
+        unsafe {
+            let _ = PlaySoundW(
+                PCWSTR(wav.as_ptr() as *const u16),
+                None,
+                SND_MEMORY | SND_LOOP | SND_ASYNC,
+            );
+        }
+        Tone(wav)
+    }
+}
+
+impl Drop for Tone {
+    fn drop(&mut self) {
+        // A null sound stops playback before the memory it plays from is freed.
+        unsafe {
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+        }
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn smoke_save_has_audio() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let _tone = Tone::play();
+    let d = dir("audio");
+    // System audio is on by default; 4 s segments so the save spans a rotation and
+    // both the cycle and the stop handoffs mux audio.
+    let (b, failures, _) = buffer(&d, 4);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(10));
+    let out = b.save("audiotest").expect("save");
+    let level = dejavu_win::mf::measure_audio_level(&out).expect("clip has an audio stream");
+    let tail = log::tail_of(log_file(), 64 * 1024);
+    println!("clip audio level {level:.5}");
+    assert!(level > 0.002, "clip audio level {level:.5}\n{tail}");
+    assert!(
+        tail.contains("audio: full system mix") || tail.contains("audio: system mix excluding pid"),
+        "route line missing:\n{tail}"
+    );
     assert!(
         failures.lock().unwrap().is_empty(),
         "{:?}",

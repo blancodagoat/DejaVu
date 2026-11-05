@@ -26,7 +26,8 @@ use dejavu_core::naming::{
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
 
-use crate::com::{lock, spawn_mta};
+use crate::audio::AudioLoopback;
+use crate::com::{MtaSend, lock, spawn_mta};
 use crate::engine::{CaptureEngine, Target};
 use crate::{mf, native, paths, recovery, remux};
 
@@ -95,6 +96,9 @@ struct State {
     engine_monitor: isize,
     engine_window: isize,
     paths: Option<SegmentPaths>,
+    // The live capture writing `paths.audio`. Dropped (finalized) only off the lock:
+    // its teardown joins the pump for up to 2 s.
+    current_audio: Option<MtaSend<AudioLoopback>>,
     failure: FailureState,
     manually_paused: bool,
     audio_warned: bool,
@@ -155,6 +159,7 @@ impl ReplayBuffer {
                 engine_monitor: 0,
                 engine_window: 0,
                 paths: None,
+                current_audio: None,
                 failure: FailureState::default(),
                 manually_paused: false,
                 audio_warned: false,
@@ -226,8 +231,100 @@ impl ReplayBuffer {
         }
     }
 
-    /// Task 20 hook: starts the audio capture for the current segment. No audio yet.
-    pub fn start_audio(&self) {}
+    /// Starts the audio capture for the current segment. Call it OUTSIDE the state
+    /// lock and off the cycle thread: device activation can block for seconds, and
+    /// holding the lock through it freezes the tray menu and hotkey saves.
+    pub fn start_audio(&self) {
+        let (system, mic) = {
+            let c = self.config();
+            (c.system_audio, c.microphone)
+        };
+        if !system && !mic {
+            return;
+        }
+
+        // Restart churn (saves, retargets, resizes) can swap the segment paths while a
+        // device is still activating. Discarding and giving up left whole sessions
+        // silently audio-less in the field: retry against the fresh path instead.
+        for _ in 0..3 {
+            let (path, window) = {
+                let st = self.state();
+                if !self.running() {
+                    return;
+                }
+                let Some(p) = st.paths.as_ref() else {
+                    return;
+                };
+                (p.audio.clone(), st.engine_window)
+            };
+
+            // App-only mode needs a single process: the captured window's. Monitor and
+            // auto targets fall back to the usual mix-minus-exclusions.
+            let (app_only, exclude, system, mic) = {
+                let c = self.config();
+                (
+                    c.app_audio_only,
+                    c.audio_exclude.clone(),
+                    c.system_audio,
+                    c.microphone,
+                )
+            };
+            let audio = if app_only && window != 0 {
+                AudioLoopback::try_start(
+                    &path,
+                    native::resolve_audio_pid(window),
+                    true,
+                    system,
+                    mic,
+                )
+            } else {
+                AudioLoopback::try_start(
+                    &path,
+                    native::find_exclude_pid(&exclude),
+                    false,
+                    system,
+                    mic,
+                )
+            };
+            let route = audio
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |a| a.route().to_string());
+
+            let warn = {
+                let mut st = self.state();
+                if !self.running() {
+                    drop(st);
+                    drop(audio);
+                    return;
+                }
+                if st.paths.as_ref().map(|p| &p.audio) != Some(&path) {
+                    // A restart won the race; this capture belongs to a dead segment.
+                    drop(st);
+                    drop(audio);
+                    continue;
+                }
+                let stale = std::mem::replace(&mut st.current_audio, audio.map(MtaSend));
+                let warn = st.current_audio.is_none() && !st.audio_warned;
+                if warn {
+                    st.audio_warned = true;
+                }
+                drop(st);
+                // Only a second start for the same segment leaves one here.
+                drop(stale);
+                warn
+            };
+
+            // Every segment start, on purpose: audio bug reports are unreadable without
+            // knowing which route each session actually used.
+            log::write(&format!("audio: {route}"));
+            if warn {
+                log::write("audio capture failed to start");
+                (self.inner.on_failed)("Audio capture failed; replays will be silent.".into());
+            }
+            return;
+        }
+        log::write("audio: gave up after restart churn");
+    }
 
     /// Finalizes the in-flight segment, stitches everything inside the window into one
     /// MP4 under the save root, and resumes buffering. Blocking: call it on an MTA
@@ -422,7 +519,7 @@ impl ReplayBuffer {
     }
 
     fn stop_core(&self) {
-        let (engine, paths, frames) = {
+        let (engine, audio, paths, frames) = {
             let mut st = self.state();
             if !self.running() {
                 return;
@@ -430,10 +527,12 @@ impl ReplayBuffer {
             self.inner.running.store(false, Ordering::SeqCst);
             self.timer(TimerCmd::Disarm);
             let engine = st.engine.take();
+            let audio = st.current_audio.take();
             let frames = engine.as_ref().map_or(0, |e| e.frames_in_segment());
-            (engine, st.paths.clone(), frames)
+            (engine, audio, st.paths.clone(), frames)
         };
         let Some(engine) = engine else {
+            drop(audio);
             return;
         };
 
@@ -443,7 +542,10 @@ impl ReplayBuffer {
             log::write(&format!("engine stop failed: {}", payload_text(&*p)));
         }
 
-        // (Task 20: the audio capture is dropped here.)
+        // After the engine stop even when it failed: skipping this leaked a live
+        // loopback that kept writing for minutes after its engine died (seen in the
+        // field). Before the join, which needs the finalized audio file.
+        drop(audio);
         if let Some(p) = paths {
             if frames > 0 {
                 join_segment(&p.video, &p.audio, &p.segment);
@@ -500,6 +602,8 @@ impl ReplayBuffer {
     fn cycle(&self) {
         let mut retarget = false;
         let mut rotated = false;
+        // An audio capture the rotation did not hand on, dropped once the lock is gone.
+        let mut orphan = None;
         {
             let mut st = self.state();
             if !self.running() || st.engine.is_none() {
@@ -515,15 +619,29 @@ impl ReplayBuffer {
                 // 1.4 quirk, kept: the paths advance before the rotate, so a failed
                 // rotate leaves them pointing at a file the engine never opened.
                 st.paths = Some(next.clone());
+                // The rotated-out segment's capture rides with its finalize callback.
+                // Through a slot rather than moved in: a callback the engine drops
+                // unrun (a failed rotate) must not finalize the capture under this
+                // lock, and a failed rotate keeps it as the current one, as 1.4 did.
+                let slot = Arc::new(Mutex::new(st.current_audio.take()));
                 let me = self.clone();
+                let handed = slot.clone();
                 let rotate = st.engine.as_ref().map(|e| {
                     e.rotate(
                         &next.video,
-                        Box::new(move |frames| me.on_segment_finalized(&old, frames)),
+                        Box::new(move |frames| {
+                            let audio = lock(&handed).take();
+                            me.on_segment_finalized(&old, audio, frames)
+                        }),
                     )
                 });
+                // Gone unless the finalize worker still holds the callback.
+                let unrun = Arc::try_unwrap(slot)
+                    .ok()
+                    .and_then(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner));
                 match rotate {
                     Some(Err(e)) => {
+                        st.current_audio = unrun;
                         // A writer that cannot be created mid-rotation is an engine
                         // death, not a process death: route it into the restart
                         // machinery.
@@ -534,11 +652,15 @@ impl ReplayBuffer {
                         });
                         return;
                     }
-                    Some(Ok(())) => rotated = true,
-                    None => {}
+                    Some(Ok(())) => {
+                        orphan = unrun;
+                        rotated = true;
+                    }
+                    None => st.current_audio = unrun,
                 }
             }
         }
+        drop(orphan);
 
         if retarget {
             self.restart();
@@ -553,8 +675,16 @@ impl ReplayBuffer {
     }
 
     /// Runs on the finalize worker once the rotated-out segment's writer has finalized.
-    fn on_segment_finalized(&self, p: &SegmentPaths, frames: u32) {
-        // (Task 20: the segment's audio capture is dropped here.)
+    /// The audio chunk records marginally past the video seam; the mux does not mind a
+    /// tail.
+    fn on_segment_finalized(
+        &self,
+        p: &SegmentPaths,
+        audio: Option<MtaSend<AudioLoopback>>,
+        frames: u32,
+    ) {
+        // Finalized before the join, which reads the file it writes.
+        drop(audio);
 
         // Zero frames across a whole segment means the source silently delivered
         // nothing: a sleeping or locked screen, or a dead capture source. A static
