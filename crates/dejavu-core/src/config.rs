@@ -309,7 +309,9 @@ fn decode(b: &[u8]) -> String {
     }
 }
 
-/// Never fails. Unreadable or malformed collapses to defaults and the file is rewritten.
+/// Never fails. A missing or malformed file collapses to defaults and is rewritten. An
+/// existing file that cannot be read (sharing violation, access denied) also gives defaults
+/// but is left alone: 1.4 rewrote it, losing the user's settings over a transient error.
 /// Returns the config and whether this is the first run (no file existed).
 pub fn load(
     path: &Path,
@@ -317,9 +319,16 @@ pub fn load(
     default_save_root: &Path,
 ) -> (Config, bool) {
     let first_run = !path.exists();
-    let (config, rewrite) = match (first_run, fs::read(path)) {
-        (false, Ok(bytes)) => parse(&decode(&bytes), expand, default_save_root),
-        _ => (Config::defaults(default_save_root.to_path_buf()), true),
+    let defaults = || Config::defaults(default_save_root.to_path_buf());
+    let (config, rewrite) = if first_run {
+        (defaults(), true)
+    } else {
+        match fs::read(path) {
+            Ok(bytes) => parse(&decode(&bytes), expand, default_save_root),
+            // Deleted between the exists check and the read: nothing to lose.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (defaults(), true),
+            Err(_) => (defaults(), false),
+        }
     };
     if rewrite {
         save(&config, path);
@@ -624,6 +633,49 @@ mod tests {
         let (got, _) = load(&path, &no_expand, &root());
         assert_eq!(got, Config::defaults(root()));
         assert_eq!(fs::read_to_string(&path).unwrap(), to_json(&got));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_read_error_keeps_existing_file() {
+        let d = temp_dir("locked");
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.json");
+        let tmp = d.join("config.json.tmp");
+        let mut c = Config::defaults(root());
+        c.fps = 144;
+        let bytes = to_json(&c).into_bytes();
+        fs::write(&path, &bytes).unwrap();
+        {
+            // Share mode 0: the read fails with a sharing violation, as when another
+            // process holds the file open exclusively.
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            let (got, first) = load(&path, &no_expand, &root());
+            assert!(!first);
+            assert_eq!(got, Config::defaults(root()));
+            assert!(!tmp.exists(), "a read error must not start a rewrite");
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn load_unreadable_path_not_rewritten() {
+        // A directory where the file should be: exists, but cannot be read.
+        let d = temp_dir("dir");
+        let path = d.join("config.json");
+        fs::create_dir_all(&path).unwrap();
+        let (got, first) = load(&path, &no_expand, &root());
+        assert!(!first);
+        assert_eq!(got, Config::defaults(root()));
+        assert!(!d.join("config.json.tmp").exists());
+        assert!(path.is_dir());
         let _ = fs::remove_dir_all(&d);
     }
 
