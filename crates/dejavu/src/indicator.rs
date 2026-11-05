@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WDA_EXCLUDEFROMCAPTURE, WM_DPICHANGED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 /// The work area used when no monitor can be read.
 const FALLBACK_WORK: (i32, i32, i32, i32) = (0, 0, 800, 600);
@@ -228,7 +228,9 @@ fn create_window() -> windows::core::Result<HWND> {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
             class,
-            w!("DejaVu"),
+            // Untitled like 1.4's Form: native::list_windows skips untitled windows, so
+            // the mark never shows up in Capture > Windows.
+            PCWSTR::null(),
             WS_POPUP,
             0,
             0,
@@ -463,6 +465,7 @@ mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect,
+        GetWindowTextLengthW,
     };
 
     fn rect(hwnd: HWND) -> RECT {
@@ -532,6 +535,19 @@ mod tests {
         // Hidden: reasserting topmost does nothing and must not show it.
         ind.reassert_topmost();
         assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+
+        // Untitled, as 1.4's Form was: shown and topmost, it must stay out of the
+        // Capture > Windows list, which skips untitled windows.
+        assert_eq!(unsafe { GetWindowTextLengthW(hwnd) }, 0);
+        ind.show();
+        assert!(unsafe { IsWindowVisible(hwnd) }.as_bool());
+        assert!(
+            !dejavu_win::native::list_windows(usize::MAX)
+                .iter()
+                .any(|&(h, _)| h == hwnd.0 as isize),
+            "indicator listed as a capture window"
+        );
+        ind.hide();
         drop(ind);
         assert!(
             !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool()
