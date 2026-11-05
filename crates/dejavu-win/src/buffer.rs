@@ -28,7 +28,7 @@ use windows::core::HSTRING;
 
 use crate::com::{lock, spawn_mta};
 use crate::engine::{CaptureEngine, Target};
-use crate::{mf, native, paths, remux};
+use crate::{mf, native, paths, recovery, remux};
 
 /// How long an engine start or teardown may block before it is abandoned. Sized
 /// between the two: ~25x the normal segment finalize (~250 ms), and clear of the 10 s
@@ -305,6 +305,20 @@ impl ReplayBuffer {
             clock.elapsed().as_millis() - remux_start
         ));
         Ok(output)
+    }
+
+    /// Call once at startup, before `start`: segments on disk mean the previous session
+    /// ended without a clean exit, and whatever survived is stitched into a
+    /// `recovered_*.mp4` clip. Never trusted to return: on timeout the leftovers are
+    /// parked in the quarantine folder and `(None, true)` comes back.
+    pub fn recover_with_timeout(&self, t: Duration) -> (Option<PathBuf>, bool) {
+        let buffer_dir = self.inner.buffer_dir.clone();
+        let quarantine = paths::quarantine_dir_of(&buffer_dir);
+        let save_root = self.config().save_root.clone();
+        let dir = buffer_dir.clone();
+        recovery::with_timeout(&buffer_dir, &quarantine, t, move || {
+            recovery::recover(&dir, &save_root)
+        })
     }
 
     /// Stops buffering, ends the timer thread and clears the buffer directory: a clean

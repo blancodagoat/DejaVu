@@ -153,18 +153,23 @@ pub fn sanitise(name: Option<&str>) -> String {
     }
 }
 
+/// The key `RecoveryPlan.owned` stores a path under (C# `StringComparer.OrdinalIgnoreCase`).
+/// Every lookup into `owned` must go through this same fold.
+pub fn owned_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
 /// The joins and the owned set of `RecoverCrashedSession`. Only segments that existed
 /// at entry or were just joined from entry-time halves are ours to stitch and delete:
 /// never anything a live session wrote.
 pub fn recovery_plan(snapshot: &[PathBuf], buffer_dir: &Path) -> RecoveryPlan {
-    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
     let mut plan = RecoveryPlan::default();
     for file in snapshot {
         let Some(name) = file.file_name().map(|n| n.to_string_lossy()) else {
             continue;
         };
         if name.starts_with(SEGMENT_PREFIX) {
-            plan.owned.insert(lower(file));
+            plan.owned.insert(owned_key(file));
         } else if name.starts_with("vid_") {
             let stem = file
                 .file_stem()
@@ -176,7 +181,7 @@ pub fn recovery_plan(snapshot: &[PathBuf], buffer_dir: &Path) -> RecoveryPlan {
                 audio: buffer_dir.join(format!("aud_{stamp}.mp4")),
                 segment: segment_path(buffer_dir, stamp),
             };
-            plan.owned.insert(lower(&join.segment));
+            plan.owned.insert(owned_key(&join.segment));
             plan.joins.push(join);
         }
     }

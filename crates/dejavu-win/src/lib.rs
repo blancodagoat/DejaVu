@@ -7,6 +7,7 @@ pub mod engine;
 pub mod mf;
 pub mod native;
 pub mod paths;
+pub mod recovery;
 pub mod remux;
 #[doc(hidden)]
 pub mod testutil;

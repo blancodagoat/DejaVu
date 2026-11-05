@@ -1,0 +1,683 @@
+//! Crash recovery, quarantine and the startup prune (port of `RecoverCrashedSession`,
+//! `RecoverWithTimeout` and the Tests.cs `soak` and `smoke` phases 1-2). Pure tests run
+//! by default; the gated ones with
+//! `cargo test -p dejavu-win --test recovery -- --ignored --test-threads=1`.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use dejavu_core::config::Config;
+use dejavu_core::log;
+use dejavu_win::buffer::ReplayBuffer;
+use dejavu_win::com::ComGuard;
+use dejavu_win::engine::{CaptureEngine, Target};
+use dejavu_win::mf::{measure_audio_level, probe_video};
+use dejavu_win::native;
+use dejavu_win::paths::quarantine_dir_of;
+use dejavu_win::recovery::{recover, recover_with, with_timeout};
+use dejavu_win::testutil::{FixtureSpec, write_fixture};
+
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+use windows::core::w;
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// One log file for the whole test binary: the logger is process-global.
+fn log_file() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let p =
+            std::env::temp_dir().join(format!("dejavu-recovery-log-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        log::init(p.clone());
+        p
+    })
+}
+
+fn log_text() -> String {
+    std::fs::read_to_string(log_file()).unwrap_or_default()
+}
+
+/// `<tmp>/dejavu-recovery-<pid>-<test>` with an empty `buffer` and `clips` inside.
+fn dirs(test: &str) -> (PathBuf, PathBuf, PathBuf) {
+    log_file();
+    let d = std::env::temp_dir().join(format!("dejavu-recovery-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let (buffer, clips) = (d.join("buffer"), d.join("clips"));
+    std::fs::create_dir_all(&buffer).unwrap();
+    (d, buffer, clips)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn segs(dir: &Path) -> Vec<String> {
+    names(dir)
+        .into_iter()
+        .filter(|n| n.starts_with("seg_") && n.ends_with(".mp4"))
+        .collect()
+}
+
+fn spec(frames: u32, audio: bool) -> FixtureSpec {
+    FixtureSpec {
+        width: 320,
+        height: 240,
+        frames,
+        fps: 30,
+        luma: 200,
+        fragmented: true,
+        audio,
+    }
+}
+
+fn fixture(dir: &Path, name: &str, s: &FixtureSpec) -> PathBuf {
+    let p = dir.join(name);
+    write_fixture(&p, s).unwrap();
+    p
+}
+
+fn frames(p: &Path) -> u32 {
+    probe_video(p, 100_000).unwrap().frames
+}
+
+fn is_recovered_clip(out: &Path, clips: &Path) {
+    assert_eq!(out.parent(), Some(clips));
+    let name = out.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("recovered_") && name.ends_with(".mp4"),
+        "{name}"
+    );
+    assert!(out.is_file());
+    assert!(probe_video(out, 3).unwrap().frames > 0);
+}
+
+const A: &str = "seg_20260101_120000000.mp4";
+const B: &str = "seg_20260101_120100000.mp4";
+const C: &str = "20260101_120200000";
+
+#[test]
+#[ignore = "media"]
+fn recovers_segments_and_inflight_pair() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("pair");
+    let a = fixture(&buffer, A, &spec(30, false));
+    let b = fixture(&buffer, B, &spec(30, false));
+    let want = frames(&a) + frames(&b);
+    fixture(&buffer, &format!("vid_{C}.mp4"), &spec(30, false));
+    fixture(&buffer, &format!("aud_{C}.mp4"), &spec(30, true));
+
+    let out = recover(&buffer, &clips).expect("recovered clip");
+    is_recovered_clip(&out, &clips);
+    assert!(
+        frames(&out) > want,
+        "the joined in-flight pair is stitched in"
+    );
+    assert!(
+        measure_audio_level(&out).unwrap() > 0.005,
+        "pair's audio kept"
+    );
+    assert_eq!(names(&buffer), Vec::<String>::new(), "buffer dir now empty");
+}
+
+#[test]
+#[ignore = "media"]
+fn recovers_csharp_style_leftovers() {
+    // Review Focus 3: a 1.4 crash leaves only the in-flight halves, H.264 + AAC FMPEG4.
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("csharp");
+    let stamp = "20261104_231559871";
+    fixture(&buffer, &format!("vid_{stamp}.mp4"), &spec(60, false));
+    fixture(&buffer, &format!("aud_{stamp}.mp4"), &spec(60, true));
+
+    let out = recover(&buffer, &clips).expect("recovered clip");
+    is_recovered_clip(&out, &clips);
+    assert_eq!(frames(&out), 60);
+    assert!(measure_audio_level(&out).unwrap() > 0.005);
+    assert_eq!(names(&buffer), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "media"]
+fn truncated_newest_is_dropped() {
+    let _g = ComGuard::mta();
+    let (d, buffer, clips) = dirs("truncated");
+    fixture(&buffer, A, &spec(30, false));
+    let whole = fixture(&d, "whole.mp4", &spec(30, false));
+    let bytes = std::fs::read(&whole).unwrap();
+    std::fs::write(buffer.join(B), &bytes[..bytes.len() / 2]).unwrap();
+
+    let out = recover(&buffer, &clips).expect("recovered clip");
+    is_recovered_clip(&out, &clips);
+    assert_eq!(names(&buffer), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "media"]
+fn drop_one_retry() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("drop1");
+    let a = fixture(&buffer, A, &spec(30, false));
+    fixture(&buffer, B, &spec(45, false));
+    let a_frames = frames(&a);
+
+    let calls = RefCell::new(Vec::<PathBuf>::new());
+    let accept = |p: &Path| {
+        calls.borrow_mut().push(p.to_path_buf());
+        calls.borrow().len() > 1
+    };
+    let out = recover_with(&buffer, &clips, &accept).expect("second attempt accepted");
+    let calls = calls.into_inner();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], calls[1], "both attempts write the same output");
+    assert_eq!(calls[1], out);
+    assert!(out.is_file());
+    assert_eq!(frames(&out), a_frames, "the newest segment was dropped");
+    assert_eq!(names(&buffer), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "media"]
+fn rejected_twice_deletes_output_and_still_cleans() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("reject");
+    fixture(&buffer, A, &spec(30, false));
+    fixture(&buffer, B, &spec(30, false));
+    let calls = RefCell::new(0);
+    let accept = |_: &Path| {
+        *calls.borrow_mut() += 1;
+        false
+    };
+    assert_eq!(recover_with(&buffer, &clips, &accept), None);
+    assert_eq!(*calls.borrow(), 2);
+    assert_eq!(names(&clips), Vec::<String>::new(), "no garbage clip left");
+    assert_eq!(names(&buffer), Vec::<String>::new(), "cleanup runs anyway");
+}
+
+#[test]
+#[ignore = "media"]
+fn single_leftover_is_tried_once() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("single");
+    fixture(&buffer, A, &spec(30, false));
+    let calls = RefCell::new(0);
+    let accept = |_: &Path| {
+        *calls.borrow_mut() += 1;
+        false
+    };
+    assert_eq!(recover_with(&buffer, &clips, &accept), None);
+    assert_eq!(*calls.borrow(), 1, "drop = 1 needs more than one leftover");
+}
+
+#[test]
+#[ignore = "media"]
+fn live_session_files_survive() {
+    // Snapshot-scoped: a segment written after entry (a live session that started
+    // while recovery ran) is neither stitched nor deleted.
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("live");
+    fixture(&buffer, A, &spec(30, false));
+    let live = buffer.join("seg_20260101_130000000.mp4");
+    let accept = |p: &Path| {
+        if !live.exists() {
+            std::fs::copy(p, &live).unwrap();
+        }
+        probe_video(p, 3).is_ok_and(|r| r.frames > 0)
+    };
+    let out = recover_with(&buffer, &clips, &accept).expect("recovered clip");
+    assert!(out.is_file());
+    assert_eq!(
+        names(&buffer),
+        vec!["seg_20260101_130000000.mp4".to_string()]
+    );
+}
+
+#[test]
+#[ignore = "media"]
+fn nothing_left_keeps_strays() {
+    let _g = ComGuard::mta();
+    let (d, buffer, clips) = dirs("strays");
+    let whole = fixture(&d, "a.mp4", &spec(30, true));
+    std::fs::copy(&whole, buffer.join("aud_20260101_120000000.mp4")).unwrap();
+    std::fs::write(buffer.join("notes.txt"), b"x").unwrap();
+    assert_eq!(recover(&buffer, &clips), None);
+    assert_eq!(
+        names(&buffer),
+        vec![
+            "aud_20260101_120000000.mp4".to_string(),
+            "notes.txt".to_string()
+        ]
+    );
+    assert!(!clips.exists(), "no save folder made for nothing");
+}
+
+#[test]
+#[ignore = "media"]
+fn unreachable_save_root_keeps_buffer() {
+    let _g = ComGuard::mta();
+    let (d, buffer, _) = dirs("unreachable");
+    fixture(&buffer, A, &spec(30, false));
+    fixture(&buffer, B, &spec(30, false));
+    let file = d.join("a-file");
+    std::fs::write(&file, b"x").unwrap();
+    let before = names(&buffer);
+    assert_eq!(recover(&buffer, &file.join("clips")), None);
+    assert_eq!(names(&buffer), before, "the only copy is kept");
+    assert!(
+        log_text().contains("recovery could not reach the save folder: "),
+        "{}",
+        log_text()
+    );
+}
+
+#[test]
+fn missing_buffer_dir_recovers_nothing() {
+    let (d, _, clips) = dirs("missing");
+    assert_eq!(recover(&d.join("nope"), &clips), None);
+}
+
+#[test]
+fn timeout_quarantines() {
+    let (d, buffer, _) = dirs("timeout");
+    let q = quarantine_dir_of(&buffer);
+    std::fs::create_dir_all(&q).unwrap();
+    std::fs::write(q.join(A), b"old").unwrap();
+    std::fs::write(buffer.join(A), b"new").unwrap();
+    std::fs::write(buffer.join("vid_x.mp4"), b"v").unwrap();
+    std::fs::create_dir_all(buffer.join("sub")).unwrap();
+
+    let t = Instant::now();
+    let r = with_timeout(&buffer, &q, ms(100), || {
+        thread::sleep(secs(2));
+        None
+    });
+    assert_eq!(r, (None, true));
+    assert!(t.elapsed() < secs(1), "took {:?}", t.elapsed());
+    assert_eq!(names(&q), vec![A.to_string(), "vid_x.mp4".to_string()]);
+    assert_eq!(
+        std::fs::read(q.join(A)).unwrap(),
+        b"new",
+        "replaces existing"
+    );
+    assert_eq!(names(&buffer), vec!["sub".to_string()], "files only");
+    drop(d);
+}
+
+#[test]
+fn timeout_creates_the_quarantine_dir() {
+    let (d, buffer, _) = dirs("timeout-mkdir");
+    let q = d.join("q");
+    std::fs::write(buffer.join(A), b"x").unwrap();
+    let r = with_timeout(&buffer, &q, ms(50), || {
+        thread::sleep(secs(1));
+        None
+    });
+    assert_eq!(r, (None, true));
+    assert_eq!(names(&q), vec![A.to_string()]);
+}
+
+#[test]
+fn finished_work_returns_its_result() {
+    let (d, buffer, _) = dirs("fast");
+    let q = d.join("q");
+    std::fs::write(buffer.join(A), b"x").unwrap();
+    let clip = d.join("clip.mp4");
+    let want = clip.clone();
+    assert_eq!(
+        with_timeout(&buffer, &q, secs(5), move || Some(clip)),
+        (Some(want), false)
+    );
+    assert_eq!(with_timeout(&buffer, &q, secs(5), || None), (None, false));
+    assert!(!q.exists(), "no quarantine without a timeout");
+    assert_eq!(names(&buffer), vec![A.to_string()]);
+}
+
+#[test]
+fn panicking_work_is_not_a_timeout() {
+    let (d, buffer, _) = dirs("panic");
+    let q = d.join("q");
+    std::fs::write(buffer.join(A), b"x").unwrap();
+    let r = with_timeout(&buffer, &q, secs(5), || panic!("recovery blew up"));
+    assert_eq!(r, (None, false));
+    assert_eq!(names(&buffer), vec![A.to_string()]);
+}
+
+fn config(clips: &Path) -> Config {
+    let mut config = Config::defaults(clips.to_path_buf());
+    if let Some((_, device)) = native::list_displays().into_iter().next() {
+        config.capture_target = device;
+    }
+    config
+}
+
+type Failures = Arc<Mutex<Vec<String>>>;
+
+fn buffer_over(buffer_dir: &Path, clips: &Path) -> (ReplayBuffer, Failures) {
+    let failures: Failures = Arc::default();
+    let sink = failures.clone();
+    let b = ReplayBuffer::new(
+        Arc::new(RwLock::new(config(clips))),
+        buffer_dir.to_path_buf(),
+        4,
+        Arc::new(move |m: String| sink.lock().unwrap().push(m)),
+    );
+    (b, failures)
+}
+
+#[test]
+fn old_quarantine_pruned() {
+    let (_, buffer, clips) = dirs("prune");
+    let q = quarantine_dir_of(&buffer);
+    std::fs::create_dir_all(&q).unwrap();
+    let old = q.join("seg_old.mp4");
+    let fresh = q.join("seg_fresh.mp4");
+    std::fs::write(&old, b"x").unwrap();
+    std::fs::write(&fresh, b"x").unwrap();
+    let eight_days = SystemTime::now() - secs(8 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(eight_days)
+        .unwrap();
+
+    let (b, _) = buffer_over(&buffer, &clips);
+    assert!(!old.exists(), "older than 7 days is pruned");
+    assert!(fresh.exists());
+    b.shutdown();
+}
+
+#[test]
+#[ignore = "media"]
+fn recover_with_timeout_uses_the_configured_save_root() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("method");
+    fixture(&buffer, A, &spec(30, false));
+    let (b, failures) = buffer_over(&buffer, &clips);
+    let (clip, timed_out) = b.recover_with_timeout(secs(60));
+    assert!(!timed_out);
+    is_recovered_clip(&clip.expect("clip"), &clips);
+    assert_eq!(names(&buffer), Vec::<String>::new());
+    assert!(failures.lock().unwrap().is_empty());
+    b.shutdown();
+}
+
+/// SKIP unless the desktop delivers frames (locked or asleep screens do not).
+fn desktop_ok() -> bool {
+    let _com = ComGuard::mta();
+    let engine = CaptureEngine::new(
+        Target::Monitor(native::primary_monitor()),
+        30,
+        60,
+        false,
+        Arc::new(|_| {}),
+    );
+    match engine {
+        Ok(e) => {
+            let path = std::env::temp_dir()
+                .join(format!("dejavu-recovery-probe-{}.mp4", std::process::id()));
+            let _activity = Activity::start();
+            let ok = e.start(&path).is_ok() && {
+                thread::sleep(ms(1500));
+                e.frames_in_segment() > 0
+            };
+            drop(e);
+            let _ = std::fs::remove_file(&path);
+            if !ok {
+                println!("SKIP: the desktop is not delivering frames");
+            }
+            ok
+        }
+        Err(e) => {
+            println!("SKIP: no capture engine ({e})");
+            false
+        }
+    }
+}
+
+/// WGC delivers frames only when the screen changes. A small topmost window that keeps
+/// moving gives a static test desktop something to compose.
+struct Activity(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+impl Activity {
+    fn start() -> Activity {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let t = thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("dejavu recovery activity"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut i = 0;
+            while !flag.load(Ordering::SeqCst) {
+                i = (i + 4) % 400;
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    i,
+                    i,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                thread::sleep(ms(10));
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        Activity(stop, Some(t))
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        if let Some(t) = self.1.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn smoke_crash_and_recover() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let (_, buffer, clips) = dirs("smoke");
+
+    // Phase 1: buffer for a while, then vanish without cleanup, a simulated crash.
+    // stop() finalizes segments; only shutdown() clears the buffer directory.
+    let (crashed, failures) = buffer_over(&buffer, &clips);
+    crashed.start();
+    assert!(crashed.running(), "{:?}", failures.lock().unwrap());
+    // Long enough for two full segments even with a cold first-recorder start.
+    thread::sleep(secs(14));
+    crashed.stop();
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "no recorder failures: {:?}",
+        failures.lock().unwrap()
+    );
+    let leftovers = segs(&buffer);
+    assert!(
+        leftovers.len() >= 2,
+        "segments: {}; all files: {:?}",
+        leftovers.len(),
+        names(&buffer)
+    );
+    drop(crashed);
+
+    // Phase 2: the next launch recovers the crashed session into a clip.
+    let (next, failures) = buffer_over(&buffer, &clips);
+    let (clip, timed_out) = next.recover_with_timeout(secs(60));
+    assert!(!timed_out, "recovery timed out");
+    let clip = clip.expect("crashed session recovered");
+    is_recovered_clip(&clip, &clips);
+    assert_eq!(
+        segs(&buffer),
+        Vec::<String>::new(),
+        "buffer empty after recovery"
+    );
+    assert!(failures.lock().unwrap().is_empty());
+    next.shutdown();
+}
+
+/// Kills the child on every exit path, panics included.
+struct Victim(Child);
+
+impl Drop for Victim {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// xorshift64*: the soak only needs a spread of kill times, and prints its seed.
+struct Rng(u64);
+
+impl Rng {
+    fn next_in(&mut self, lo: u64, hi: u64) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        lo + self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % (hi - lo)
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn soak() {
+    // Crash-kill soak: record in a child process, hard-kill it mid-write at a random
+    // moment, recover, decode-probe the recovered clip. The automated version of
+    // "killing the power mid-write still leaves playable files".
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let cycles: usize = std::env::var("SOAK_CYCLES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let (_, buffer, clips) = dirs("soak");
+    std::fs::create_dir_all(&clips).unwrap();
+    let seed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as u64)
+        | 1;
+    let mut rand = Rng(seed);
+    println!("soak: {cycles} cycles, seed {seed}");
+
+    for i in 0..cycles {
+        // First cycle kills a near-empty buffer; one late cycle runs long enough for
+        // many segment rotations; the rest land anywhere, including mid-rotation.
+        let kill_ms = if i == 0 {
+            3_000
+        } else if cycles >= 6 && i == cycles - 1 {
+            120_000
+        } else {
+            rand.next_in(6_000, 40_000)
+        };
+
+        {
+            let child = Command::new(env!("CARGO_BIN_EXE_dejavu-probe"))
+                .arg("soakrecord")
+                .env("DEJAVU_BUFFER_DIR", &buffer)
+                .spawn()
+                .expect("spawn soakrecord");
+            let _victim = Victim(child);
+            thread::sleep(ms(kill_ms));
+        }
+
+        let leftovers = names(&buffer)
+            .into_iter()
+            .filter(|n| n.ends_with(".mp4"))
+            .count();
+        assert!(
+            leftovers > 0,
+            "cycle {} left files to recover: the child never wrote anything",
+            i + 1
+        );
+
+        let (recovery, _) = buffer_over(&buffer, &clips);
+        let (clip, timed_out) = recovery.recover_with_timeout(secs(90));
+        assert!(!timed_out, "cycle {}: recovery timed out", i + 1);
+        let clip = clip.unwrap_or_else(|| {
+            panic!(
+                "cycle {} recovered a clip (killed at {} s, {leftovers} files): no clip produced",
+                i + 1,
+                kill_ms / 1000
+            )
+        });
+        assert!(clip.is_file());
+        assert_eq!(
+            segs(&buffer),
+            Vec::<String>::new(),
+            "cycle {} buffer clean after recovery",
+            i + 1
+        );
+        recovery.shutdown();
+
+        // Full decode, head to tail: the truncated in-flight segment is stitched LAST,
+        // so a broken tail is the likeliest failure. Asserted on duration, not frame
+        // count: WGC delivers frames only when pixels change. The floor allows ~2 s of
+        // encoder cold start plus the unflushed tail of the in-flight fragment.
+        let probe = probe_video(&clip, 500_000).expect("probe recovered clip");
+        let duration = probe.duration_100ns as f64 / 1e7;
+        let floor = (kill_ms as f64 / 1000.0 - 6.0).max(0.5);
+        println!(
+            "      cycle {}: killed at {:.1}s, {leftovers} files -> {} KB, {duration:.1}s, {} frames, luma {:.1}",
+            i + 1,
+            kill_ms as f64 / 1000.0,
+            std::fs::metadata(&clip).map_or(0, |m| m.len()) / 1024,
+            probe.frames,
+            probe.luma
+        );
+        assert!(
+            duration >= floor,
+            "cycle {} clip covers the window to the tail: {duration:.1}s decoded of a {:.1}s buffer, floor {floor:.1}s",
+            i + 1,
+            kill_ms as f64 / 1000.0
+        );
+        let _ = std::fs::remove_file(&clip);
+    }
+}
