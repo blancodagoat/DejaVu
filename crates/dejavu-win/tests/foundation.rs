@@ -94,32 +94,38 @@ fn shadowed_dlls_do_not_break_pin() {
     std::fs::copy(decoy, dir.join("d3d11.dll")).unwrap();
     std::fs::copy(decoy, dir.join("dxgi.dll")).unwrap();
 
-    let mut child = Command::new(&exe)
-        .arg("pin")
-        .current_dir(&dir)
-        .spawn()
-        .unwrap();
-    let start = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            break s;
-        }
-        if start.elapsed() > Duration::from_secs(60) {
-            let _ = child.kill();
-            panic!("probe pin did not exit within 60 s");
-        }
-        thread::sleep(ms(50));
-    };
+    // "probe" builds a full capture engine on top of the pinned DLLs.
+    let statuses: Vec<_> = ["pin", "probe"]
+        .into_iter()
+        .map(|mode| (mode, run_within_60s(&exe, mode, &dir)))
+        .collect();
     let _ = std::fs::remove_dir_all(&dir);
-    if status.code() == Some(1) && !has_hardware_device() {
+    if !has_hardware_device() {
         println!("SKIP: no hardware D3D11 device");
         return;
     }
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "probe pin failed with shadowed DLLs"
-    );
+    for (mode, code) in statuses {
+        assert_eq!(code, Some(0), "probe {mode} failed with shadowed DLLs");
+    }
+}
+
+fn run_within_60s(exe: &Path, mode: &str, dir: &Path) -> Option<i32> {
+    let mut child = Command::new(exe)
+        .arg(mode)
+        .current_dir(dir)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            return s.code();
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("probe {mode} did not exit within 60 s");
+        }
+        thread::sleep(ms(50));
+    }
 }
 
 /// Same probe without decoys: tells "no GPU" apart from "the decoy was loaded".

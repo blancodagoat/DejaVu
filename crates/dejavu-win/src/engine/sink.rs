@@ -183,6 +183,11 @@ impl Sink {
         self.writer.take()
     }
 
+    /// Puts back a writer taken for a rotation whose replacement failed.
+    pub(crate) fn restore_writer(&mut self, w: Option<IMFSinkWriter>) {
+        self.writer = w;
+    }
+
     /// Finalizes and releases a writer; a failing Finalize is ignored.
     pub fn finalize(w: IMFSinkWriter) {
         let _ = unsafe { w.Finalize() };

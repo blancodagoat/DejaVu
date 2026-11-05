@@ -11,6 +11,7 @@ license = "MIT"
 dejavu-core = { path = "crates/dejavu-core" }
 dejavu-win = { path = "crates/dejavu-win" }
 windows = { version = "0.62.2", features = [
+    "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
     "Win32_System_Com",
@@ -20,6 +21,8 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Ole",
     "Win32_System_SystemInformation",
     "Win32_System_Variant",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D10",
     "Win32_Graphics_Direct3D11",
