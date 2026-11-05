@@ -1,0 +1,4 @@
+# Generated brand files must stay byte-identical to tools/make-icons.py output.
+brand/*.svg text eol=lf
+*.ico binary
+*.png binary
