@@ -6,11 +6,13 @@ mod elevation;
 mod hotkey_dialog;
 mod hotkeys;
 mod indicator;
+mod issue;
 mod panic;
 mod selftidy;
 mod single_instance;
 mod theme;
 mod ui;
+mod update;
 
 use dejavu_core::{log, shell};
 use dejavu_win::{dll, paths};

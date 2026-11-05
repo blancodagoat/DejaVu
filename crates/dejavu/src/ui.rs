@@ -44,23 +44,24 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CheckMenuItem, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DeleteMenu, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMenuItemCount, GetMenuItemID, GetMessageW, HMENU, MB_ICONWARNING, MB_OK, MENUITEMINFOW,
-    MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    MFT_RADIOCHECK, MFT_STRING, MIIM_FTYPE, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SPI_SETWORKAREA, SW_SHOWNORMAL,
-    SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
-    WM_DISPLAYCHANGE, WM_INITMENUPOPUP, WM_LBUTTONDBLCLK, WM_MBUTTONDBLCLK, WM_NULL,
-    WM_RBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_OVERLAPPED,
+    DefWindowProcW, DeleteMenu, DestroyMenu, DestroyWindow, DispatchMessageW, EnableMenuItem,
+    GetCursorPos, GetMenuItemCount, GetMenuItemID, GetMessageW, HMENU, MB_ICONWARNING, MB_OK,
+    MENUITEMINFOW, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MFT_RADIOCHECK, MFT_STRING, MIIM_FTYPE, MSG,
+    MSGFLT_ALLOW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SPI_SETWORKAREA, SW_SHOWNORMAL, SetForegroundWindow,
+    SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_INITMENUPOPUP, WM_LBUTTONDBLCLK, WM_MBUTTONDBLCLK, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
 use crate::hotkeys::{HotkeyThread, Signal};
 use crate::indicator::Indicator;
 use crate::single_instance::Instance;
-use crate::{autostart, chime, elevation, hotkey_dialog, theme};
+use crate::update::Notifier;
+use crate::{autostart, chime, elevation, hotkey_dialog, issue, theme, update};
 
 /// A queued `post`: runs `f` on the shell thread.
 const WM_APP_POST: u32 = WM_APP + 30;
@@ -85,7 +86,7 @@ const TEXT_UNITS: usize = 255;
 const TIP_UNITS: usize = 127;
 
 type Job = Box<dyn FnOnce() + Send>;
-/// A pending update balloon's click action (Task 26 sets it).
+/// A pending update balloon's click action.
 type Update = Box<dyn FnOnce()>;
 
 /// The shell window, 0 while none exists. Stored as `isize`: `HWND` is not `Send`.
@@ -94,6 +95,8 @@ static QUEUE: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// The first instance's mutex ownership, kept for the life of the process.
 static INSTANCE: OnceLock<Instance> = OnceLock::new();
+/// A manual "Check for updates" is running; its menu item is disabled meanwhile.
+static CHECKING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     // All shell-thread state: only the shell thread reads or writes these.
@@ -174,7 +177,7 @@ pub fn run_shell() -> i32 {
         });
 
     // Tray first, so the icon is gone the moment the user clicked Exit, then the
-    // buffer (Task 26 inserts the notifier before it), the hotkey thread, the indicator.
+    // update notifier, the buffer, the hotkey thread, the indicator.
     shell.remove_tray();
     APP.with(|a| a.borrow_mut().take());
     app.shutdown();
@@ -247,6 +250,8 @@ pub struct App {
     buffer: ReplayBuffer,
     saving: Arc<AtomicBool>,
     hotkeys: Arc<Mutex<Option<HotkeyThread>>>,
+    /// The opt-in background update check; dropped (stopped, not joined) at exit.
+    notifier: Arc<Mutex<Option<Notifier>>>,
     /// No config.json existed at launch: autostart is switched on.
     first_run: bool,
 }
@@ -287,6 +292,7 @@ impl App {
             buffer,
             saving: Arc::new(AtomicBool::new(false)),
             hotkeys: Arc::new(Mutex::new(None)),
+            notifier: Arc::new(Mutex::new(None)),
             first_run,
         }
     }
@@ -421,6 +427,14 @@ impl App {
 
         self.spawn_startup();
 
+        // Off by default and read live, so "the app never phones home" stays literally
+        // true until the user flips the tray toggle.
+        let settings = self.settings.clone();
+        *lock(&self.notifier) = Some(Notifier::start(
+            Arc::new(move || settings.read().update_notify),
+            Arc::new(|version, url| post(move || announce_update(version, &url))),
+        ));
+
         // The corner dot and the tooltip poll the real state so they can never assert
         // "recording" over a buffer that gave up, or "paused" over one that
         // auto-recovered.
@@ -542,6 +556,8 @@ impl App {
 
     /// Exit teardown after the tray is gone: the buffer, then the hotkey thread.
     fn shutdown(&self) {
+        let notifier = lock(&self.notifier).take();
+        drop(notifier);
         self.buffer.shutdown();
         let hotkeys = lock(&self.hotkeys).take();
         if let Some(h) = hotkeys {
@@ -764,7 +780,11 @@ fn drain() {
 
 /// 1.4's ThreadException dialog: the message, the app name, a warning icon.
 fn report(payload: &(dyn Any + Send)) {
-    let text = HSTRING::from(payload_text(payload));
+    error_dialog(payload_text(payload));
+}
+
+fn error_dialog(message: &str) {
+    let text = HSTRING::from(message);
     unsafe {
         MessageBoxW(None, &text, w!("DejaVu error"), MB_OK | MB_ICONWARNING);
     }
@@ -860,10 +880,97 @@ fn balloon_clicked() {
     let click = BALLOON.with(|b| b.borrow_mut().click());
     match click {
         Click::Update(update) => update(),
-        // Task 26 opens the prefilled issue here.
-        Click::Report(title) => log::write(&format!("issue report requested: {title}")),
+        Click::Report(title) => issue::open(&title),
         Click::Reveal => reveal_last_saved(),
     }
+}
+
+/// One update balloon, aimed at how this copy is actually managed (`AnnounceUpdate`): a
+/// scoop install must update through scoop (a raw exe would orphan the package), and a
+/// loose exe gets the download link plus a nudge toward being properly installed. The
+/// click action is set after the balloon, which clears any older one.
+fn announce_update(version: (u32, u32, u32), url: &str) {
+    let (a, b, c) = version;
+    let action: Update = if dejavu_core::shell::scoop_active(&paths::exe_path()) {
+        show_balloon(
+            "Update available",
+            &format!("DejaVu v{a}.{b}.{c} is out \u{2014} click to update and restart now."),
+            Icon::Info,
+        );
+        Box::new(|| match update::run_scoop_update_and_relaunch() {
+            Ok(()) => exit(),
+            // 1.4's Process.Start threw into the ThreadException dialog and the app
+            // stayed up: quitting with no relaunch coming would stop the recording.
+            Err(e) => {
+                log::write(&format!("unhandled: scoop update failed: {e}"));
+                error_dialog(&e);
+            }
+        })
+    } else {
+        show_balloon(
+            "Update available",
+            &format!(
+                "DejaVu v{a}.{b}.{c} is out \u{2014} click to download. Tip: \"scoop install dejavu\" makes updates one command."
+            ),
+            Icon::Info,
+        );
+        let url = url.to_owned();
+        Box::new(move || shell_open(&url))
+    };
+    BALLOON.with(|bs| bs.borrow_mut().set_update(action));
+}
+
+/// Opens `target` (a URL) with its default handler.
+fn shell_open(target: &str) {
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(target),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if r.0 as isize <= 32 {
+        log::write(&format!("could not open {target}"));
+    }
+}
+
+/// The manual "Check for updates": on a worker, with the item disabled until it ends.
+fn check_for_updates() {
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            CHECKING.store(false, Ordering::SeqCst);
+        }
+    }
+    let done = Done;
+    spawn_mta("DejaVu update check", move || {
+        let _done = done;
+        let result = update::find_newer();
+        post(move || match result {
+            Ok(Some((version, url))) => announce_update(version, &url),
+            Ok(None) => show_balloon(
+                "Up to date",
+                &format!(
+                    "You're on the newest release (v{}).",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                Icon::None,
+            ),
+            // Proxies, TLS inspection, rate limits and plain blocks all land here; the
+            // actual reason beats a generic "try again later".
+            Err(e) => show_balloon(
+                "Update check failed",
+                &format!("Couldn't reach GitHub: {e}"),
+                Icon::Warning,
+            ),
+        });
+    });
 }
 
 /// Selects the last saved or recovered clip in Explorer.
@@ -954,6 +1061,7 @@ const ID_CHANGE_FOLDER: u32 = 5;
 const ID_CHANGE_HOTKEY: u32 = 6;
 const ID_START_WITH_WINDOWS: u32 = 7;
 const ID_RESTART_ADMIN: u32 = 8;
+const ID_CHECK_UPDATES: u32 = 9;
 const ID_TOGGLE: u32 = 10;
 const ID_BUFFER: u32 = 100;
 const ID_QUALITY: u32 = 200;
@@ -1064,6 +1172,7 @@ enum Command {
     ChangeHotkey,
     StartWithWindows,
     RestartAsAdmin,
+    CheckUpdates,
     Toggle(Toggle),
     BufferMinutes(u32),
     Quality(Quality),
@@ -1092,6 +1201,7 @@ impl Command {
             Command::ChangeHotkey => ID_CHANGE_HOTKEY,
             Command::StartWithWindows => ID_START_WITH_WINDOWS,
             Command::RestartAsAdmin => ID_RESTART_ADMIN,
+            Command::CheckUpdates => ID_CHECK_UPDATES,
             Command::Toggle(t) => at(ID_TOGGLE, position(&Toggle::ALL, t)),
             Command::BufferMinutes(m) => at(ID_BUFFER, position(&config::BUFFER_CHOICES, m)),
             Command::Quality(q) => at(ID_QUALITY, position(&QUALITIES, q)),
@@ -1121,6 +1231,7 @@ impl Command {
             ID_CHANGE_HOTKEY => Command::ChangeHotkey,
             ID_START_WITH_WINDOWS => Command::StartWithWindows,
             ID_RESTART_ADMIN => Command::RestartAsAdmin,
+            ID_CHECK_UPDATES => Command::CheckUpdates,
             ID_CAPTURE_AUTO => Command::CaptureAuto,
             ID_TOGGLE..ID_BUFFER => {
                 Command::Toggle(Toggle::ALL[pick(ID_TOGGLE, Toggle::ALL.len())?])
@@ -1152,8 +1263,8 @@ enum Entry {
     Capture,
 }
 
-/// The tray menu in `BuildMenu` order, minus the dropped "Clip folder cap". Task 26
-/// adds "Check for updates". "Restart as administrator" is left out when `elevated`.
+/// The tray menu in `BuildMenu` order, minus the dropped "Clip folder cap". "Restart as
+/// administrator" is left out when `elevated`.
 fn menu_entries(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Vec<Entry> {
     let toggle = |t: Toggle| Entry::Item(Command::Toggle(t), t.label().to_string());
     let pause = if running {
@@ -1209,6 +1320,7 @@ fn menu_entries(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Vec<E
                 .map(|&s| (Command::Indicator(s), s.to_string()))
                 .collect(),
         ),
+        Entry::Item(Command::CheckUpdates, "Check for updates".into()),
         toggle(Toggle::UpdateNotify),
         Entry::Item(Command::StartWithWindows, "Start with Windows".into()),
         Entry::Item(Command::ChangeHotkey, "Change save hotkey\u{2026}".into()),
@@ -1571,6 +1683,14 @@ fn init_popup(menu: HMENU) {
     }
     if is_root {
         refresh_startup_check(menu.0 as isize);
+        let state = if CHECKING.load(Ordering::SeqCst) {
+            MF_GRAYED
+        } else {
+            MF_ENABLED
+        };
+        unsafe {
+            let _ = EnableMenuItem(menu, ID_CHECK_UPDATES, MF_BYCOMMAND | state);
+        }
     }
     let window = app.buffer.window_target();
     let c = app.settings.read().clone();
@@ -1697,6 +1817,7 @@ fn show_menu(hwnd: HWND) {
         Command::ChangeFolder => app.change_save_folder(hwnd),
         Command::ChangeHotkey => hotkey_dialog::show(&app),
         Command::StartWithWindows => toggle_startup(),
+        Command::CheckUpdates => check_for_updates(),
         Command::RestartAsAdmin => {
             // On success the new instance waits for this pid, so leave promptly.
             if elevation::try_restart_elevated() {
@@ -1873,6 +1994,7 @@ mod tests {
                 "Captured app audio only",
                 "Save sound",
                 "Corner indicator >",
+                "Check for updates",
                 "Notify about new versions",
                 "Start with Windows",
                 "Change save hotkey\u{2026}",

@@ -6,6 +6,7 @@ pub mod capture_math;
 pub mod chime;
 pub mod config;
 pub mod hotkey;
+pub mod issue;
 pub mod log;
 pub mod naming;
 pub mod panic;

@@ -54,15 +54,31 @@ pub fn task_runs_exe(query_out: &str, exe: &Path) -> bool {
 
 /// Per-character simple uppercase, as `OrdinalIgnoreCase` compares.
 fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            let mut up = c.to_uppercase();
-            match (up.next(), up.next()) {
-                (Some(u), None) => u,
-                _ => c,
-            }
-        })
-        .collect()
+    s.chars().map(crate::text::ordinal_upper).collect()
+}
+
+/// Whether `exe` runs from a scoop install (`ScoopInstall.Active`): a scoop install
+/// updates through scoop, since handing those users a raw exe download would orphan
+/// their package.
+pub fn scoop_active(exe: &Path) -> bool {
+    fold(&exe.to_string_lossy()).contains(&fold("\\scoop\\apps\\"))
+}
+
+/// Two commands on purpose: "scoop update <app>" alone compares against the LOCAL
+/// bucket clone and happily reports a stale version as latest; the bare "scoop update"
+/// first is what actually pulls the buckets.
+pub const SCOOP_UPDATE: &str = "scoop update; scoop update dejavu";
+
+/// powershell.exe's arguments for the scoop update: the whole update in a visible
+/// terminal, then a relaunch that passes `pid` as `--takeover`, so the new instance
+/// waits out this one's shutdown instead of concluding "already running". The exe path
+/// survives the update: scoop swaps the "current" junction underneath it. A `'` in the
+/// path is doubled for the single-quoted PowerShell string (deviation 5).
+pub fn scoop_relaunch_args(exe: &Path, pid: u32) -> String {
+    let exe = exe.to_string_lossy().replace('\'', "''");
+    format!(
+        "-NoProfile -Command \"{SCOOP_UPDATE}; Start-Process '{exe}' -ArgumentList '--takeover {pid}'\""
+    )
 }
 
 #[cfg(test)]
@@ -132,5 +148,22 @@ mod tests {
         let jose = Path::new("C:\\Users\\Jos\u{e9}\\DejaVu.exe");
         assert!(task_runs_exe("C:\\USERS\\JOS\u{c9}\\DEJAVU.EXE", jose));
         assert!(!task_runs_exe("C:\\Users\\Jose\\DejaVu.exe", jose));
+    }
+
+    #[test]
+    fn scoop() {
+        assert!(scoop_active(Path::new(
+            "C:\\Users\\a\\scoop\\apps\\dejavu\\current\\DejaVu.exe"
+        )));
+        assert!(scoop_active(Path::new(
+            "D:\\SCOOP\\Apps\\dejavu\\1.4.0\\DejaVu.exe"
+        )));
+        assert!(!scoop_active(Path::new("C:\\Users\\a\\scoop\\DejaVu.exe")));
+        assert!(!scoop_active(Path::new("C:\\Tools\\DejaVu.exe")));
+        assert_eq!(SCOOP_UPDATE, "scoop update; scoop update dejavu");
+        assert_eq!(
+            scoop_relaunch_args(Path::new("C:\\O'B\\DejaVu.exe"), 7),
+            "-NoProfile -Command \"scoop update; scoop update dejavu; Start-Process 'C:\\O''B\\DejaVu.exe' -ArgumentList '--takeover 7'\""
+        );
     }
 }

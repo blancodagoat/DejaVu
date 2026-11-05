@@ -5,6 +5,16 @@ pub fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
+/// A character's simple uppercase mapping, as .NET's `OrdinalIgnoreCase` compares;
+/// a character whose uppercase is more than one character stays as it is.
+pub fn ordinal_upper(c: char) -> char {
+    let mut up = c.to_uppercase();
+    match (up.next(), up.next()) {
+        (Some(u), None) => u,
+        _ => c,
+    }
+}
+
 /// The longest suffix of at most `n` UTF-16 units that does not split a surrogate pair.
 pub fn tail_utf16(s: &str, n: usize) -> &str {
     let mut units = 0;

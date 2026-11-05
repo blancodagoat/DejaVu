@@ -56,6 +56,81 @@ impl NetVersion {
     }
 }
 
+/// A release version and its page URL.
+pub type Release = ((u32, u32, u32), String);
+
+/// Where an update balloon leads when a release carries no `html_url`.
+pub const RELEASES_URL: &str = "https://github.com/blancodagoat/DejaVu/releases";
+
+/// The newest stable release above `current` in a GitHub releases-API response, with
+/// its page URL (`UpdateCheck.ParseNewest`). Prereleases (every 2.0 beta) never count;
+/// only lowercase `v` + a 2-4 part version does, so the rolling `latest` tag and
+/// `v2.0.0-beta.N` are skipped. Versions compare on three parts. Malformed JSON fails
+/// where `JsonDocument` would throw.
+pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Release>, String> {
+    use serde_json::Value;
+
+    let doc: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let releases = doc.as_array().ok_or_else(|| wrong_kind("Array", &doc))?;
+    let current = (
+        i64::from(current.0),
+        i64::from(current.1),
+        i64::from(current.2),
+    );
+    let mut best: Option<((i64, i64, i64), String)> = None;
+    for release in releases {
+        let fields = release
+            .as_object()
+            .ok_or_else(|| wrong_kind("Object", release))?;
+        if let Some(pre) = fields.get("prerelease")
+            && pre.as_bool().ok_or_else(|| wrong_kind("Boolean", pre))?
+        {
+            continue;
+        }
+        let tag = fields
+            .get("tag_name")
+            .ok_or("The given key was not present in the dictionary.")?;
+        let tag = match tag {
+            Value::Null => continue,
+            Value::String(s) => s.as_str(),
+            other => return Err(wrong_kind("String", other)),
+        };
+        // The rolling "latest" tag lands here.
+        let Some(version) = tag.strip_prefix('v').and_then(NetVersion::parse) else {
+            continue;
+        };
+        let [major, minor, build, _] = version.0;
+        let version = (major, minor, build.max(0));
+        if version > current && best.as_ref().is_none_or(|(b, _)| version > *b) {
+            let url = match fields.get("html_url") {
+                None | Some(Value::Null) => RELEASES_URL.to_string(),
+                Some(Value::String(u)) => u.clone(),
+                Some(other) => return Err(wrong_kind("String", other)),
+            };
+            best = Some((version, url));
+        }
+    }
+    // Components come from `i32`-range parses, so they fit `u32`.
+    Ok(best.map(|((a, b, c), url)| ((a as u32, b as u32, c as u32), url)))
+}
+
+/// `JsonElement`'s InvalidOperationException text.
+fn wrong_kind(wanted: &str, got: &serde_json::Value) -> String {
+    use serde_json::Value;
+    let kind = match got {
+        Value::Null => "Null",
+        Value::Bool(true) => "True",
+        Value::Bool(false) => "False",
+        Value::Number(_) => "Number",
+        Value::String(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Object(_) => "Object",
+    };
+    format!(
+        "The requested operation requires an element of type '{wanted}', but the target element has type '{kind}'."
+    )
+}
+
 /// `int.TryParse(c, NumberStyles.Integer, InvariantCulture)` and `>= 0`: surrounding
 /// ASCII white space (0x09-0x0D, 0x20), an optional sign, ASCII digits, within `i32`.
 fn parse_component(c: &str) -> Option<i64> {
@@ -89,5 +164,136 @@ mod tests {
     fn current_is_first_three() {
         assert_eq!(current("2.0.0-beta.3"), (1, 99, 3));
         assert_eq!(current("2.1.4"), (2, 1, 4));
+    }
+
+    const RELEASES: &str = r#"[{"tag_name":"latest","html_url":"x"},{"tag_name":"v2.0.0","prerelease":true},{"tag_name":"v1.2.0","html_url":"https://example/v120"},{"tag_name":"v1.0.0"}]"#;
+    const FALLBACK: &str = "https://github.com/blancodagoat/DejaVu/releases";
+
+    fn newest(json: &str, current: (u32, u32, u32)) -> Option<((u32, u32, u32), String)> {
+        parse_newest(json, current).unwrap()
+    }
+
+    #[test]
+    fn parse_newest_ports_the_1_4_tests() {
+        assert_eq!(
+            newest(RELEASES, (1, 0, 0)),
+            Some(((1, 2, 0), "https://example/v120".into()))
+        );
+        // The rolling "latest" tag and the prerelease are ignored.
+        assert_eq!(newest(RELEASES, (1, 2, 0)), None);
+        assert_eq!(newest(r#"[{"tag_name":"v1.0.0"}]"#, (1, 0, 0)), None);
+    }
+
+    #[test]
+    fn parse_newest_tags() {
+        // Two parts normalise to three; a fourth part is dropped.
+        assert_eq!(
+            newest(r#"[{"tag_name":"v1.2"}]"#, (1, 0, 0)).unwrap().0,
+            (1, 2, 0)
+        );
+        assert_eq!(
+            newest(r#"[{"tag_name":"v1.2.3.4"}]"#, (1, 0, 0)).unwrap().0,
+            (1, 2, 3)
+        );
+        // v1.2.3.4 equals a local 1.2.3 once normalised.
+        assert_eq!(newest(r#"[{"tag_name":"v1.2.3.4"}]"#, (1, 2, 3)), None);
+        for tag in [
+            "V1.2.0",
+            "v2.0.0-beta.1",
+            "v1",
+            "v",
+            "",
+            "1.2.0",
+            "v1.2.3.4.5",
+        ] {
+            let json = format!(r#"[{{"tag_name":"{tag}"}}]"#);
+            assert_eq!(newest(&json, (0, 0, 0)), None, "{tag}");
+        }
+        // A null tag skips.
+        assert_eq!(
+            newest(r#"[{"tag_name":null},{"tag_name":"v1.1"}]"#, (1, 0, 0))
+                .unwrap()
+                .0,
+            (1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn parse_newest_urls_and_ties() {
+        assert_eq!(
+            newest(r#"[{"tag_name":"v1.1.0","html_url":null}]"#, (1, 0, 0)),
+            Some(((1, 1, 0), FALLBACK.into()))
+        );
+        assert_eq!(
+            newest(r#"[{"tag_name":"v1.1.0"}]"#, (1, 0, 0)),
+            Some(((1, 1, 0), FALLBACK.into()))
+        );
+        // A tie keeps the first; a later greater one wins.
+        assert_eq!(
+            newest(
+                r#"[{"tag_name":"v1.1.0","html_url":"a"},{"tag_name":"v1.1","html_url":"b"}]"#,
+                (1, 0, 0)
+            ),
+            Some(((1, 1, 0), "a".into()))
+        );
+        assert_eq!(
+            newest(
+                r#"[{"tag_name":"v1.1.0","html_url":"a"},{"tag_name":"v1.3","html_url":"b"},{"tag_name":"v1.2","html_url":"c"}]"#,
+                (1, 0, 0)
+            ),
+            Some(((1, 3, 0), "b".into()))
+        );
+        // prerelease false is a stable release.
+        assert_eq!(
+            newest(r#"[{"tag_name":"v1.1","prerelease":false}]"#, (1, 0, 0))
+                .unwrap()
+                .0,
+            (1, 1, 0)
+        );
+        assert_eq!(newest("[]", (1, 0, 0)), None);
+    }
+
+    #[test]
+    fn parse_newest_errors_like_json_document() {
+        for json in [
+            "{}",
+            "",
+            "not json",
+            r#"[{"tag_name":"v1.1","prerelease":"yes"}]"#,
+            r#"[{"tag_name":"v1.1","prerelease":null}]"#,
+            r#"[{"html_url":"x"}]"#,
+            r#"[{"tag_name":5}]"#,
+            r#"[1]"#,
+            // html_url is read only for a candidate, and then it must be a string.
+            r#"[{"tag_name":"v9.0","html_url":7}]"#,
+        ] {
+            assert!(parse_newest(json, (1, 0, 0)).is_err(), "{json}");
+        }
+        // A non-string html_url on a release that is not newer is never read.
+        assert_eq!(
+            newest(r#"[{"tag_name":"v0.9","html_url":7}]"#, (1, 0, 0)),
+            None
+        );
+        // A prerelease is skipped before its tag is read.
+        assert_eq!(newest(r#"[{"prerelease":true}]"#, (1, 0, 0)), None);
+    }
+
+    #[test]
+    fn parse_newest_from_a_beta() {
+        // A beta (1.99.N) sees a final 2.0 as newer and 1.4 as older; other betas are
+        // GitHub prereleases and never count.
+        let beta = current("2.0.0-beta.1");
+        assert_eq!(
+            newest(r#"[{"tag_name":"v2.0.0"}]"#, beta).unwrap().0,
+            (2, 0, 0)
+        );
+        assert_eq!(newest(r#"[{"tag_name":"v1.4.0"}]"#, beta), None);
+        assert_eq!(
+            newest(
+                r#"[{"tag_name":"v2.0.0-beta.2","prerelease":true},{"tag_name":"v1.99.2","prerelease":true}]"#,
+                beta
+            ),
+            None
+        );
     }
 }
