@@ -340,8 +340,8 @@ pub fn measure_audio_level(path: &Path) -> std::result::Result<f64, String> {
         let (mut total, mut count) = (0u64, 0u64);
         read_samples(&reader, FIRST_AUDIO, |s, _| {
             with_bytes(s, |b| {
-                for c in b.chunks_exact(2) {
-                    total += i16::from_le_bytes([c[0], c[1]]).unsigned_abs() as u64;
+                for c in b.as_chunks::<2>().0 {
+                    total += i16::from_le_bytes(*c).unsigned_abs() as u64;
                     count += 1;
                 }
             })?;
@@ -473,9 +473,7 @@ pub(crate) mod tests {
 
     #[test]
     fn missing_dll_is_an_error_not_a_crash() {
-        let e = require_dlls(&["mfplat.dll", "dejavu-no-such-dll.dll"])
-            .err()
-            .expect("missing dll");
+        let e = require_dlls(&["mfplat.dll", "dejavu-no-such-dll.dll"]).expect_err("missing dll");
         // HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)
         assert_eq!(e.code().0 as u32, 0x8007_007E);
         let text = hr_text(e);
