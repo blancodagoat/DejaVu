@@ -3,6 +3,7 @@
 mod chime;
 mod hotkey_dialog;
 mod hotkeys;
+mod indicator;
 mod panic;
 mod single_instance;
 mod theme;

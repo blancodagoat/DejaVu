@@ -48,15 +48,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuItemCount, GetMenuItemID, GetMessageW, HMENU, MB_ICONWARNING, MB_OK, MENUITEMINFOW,
     MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     MFT_RADIOCHECK, MFT_STRING, MIIM_FTYPE, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_INITMENUPOPUP,
-    WM_LBUTTONDBLCLK, WM_MBUTTONDBLCLK, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SPI_SETWORKAREA, SW_SHOWNORMAL,
+    SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
+    WM_DISPLAYCHANGE, WM_INITMENUPOPUP, WM_LBUTTONDBLCLK, WM_MBUTTONDBLCLK, WM_NULL,
+    WM_RBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
 use crate::hotkeys::{HotkeyThread, Signal};
+use crate::indicator::Indicator;
 use crate::single_instance::Instance;
 use crate::{chime, hotkey_dialog, theme};
 
@@ -104,6 +106,9 @@ thread_local! {
     static BALLOON: RefCell<BalloonState<Update>> = RefCell::new(BalloonState::default());
     static LAST_SAVED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// The corner indicator. Borrowed shared while in use: its calls can pump messages
+    /// back into the shell's WndProc.
+    static INDICATOR: RefCell<Option<Indicator>> = const { RefCell::new(None) };
 }
 
 /// A balloon's icon (WinForms `ToolTipIcon`).
@@ -166,10 +171,12 @@ pub fn run_shell() -> i32 {
         });
 
     // Tray first, so the icon is gone the moment the user clicked Exit, then the
-    // buffer (Task 26 inserts the notifier before it), then the hotkey thread.
+    // buffer (Task 26 inserts the notifier before it), the hotkey thread, the indicator.
     shell.remove_tray();
     APP.with(|a| a.borrow_mut().take());
     app.shutdown();
+    let indicator = INDICATOR.with(|i| i.borrow_mut().take());
+    drop(indicator);
     drop(shell);
     0
 }
@@ -324,11 +331,12 @@ impl App {
     }
 
     /// `SetCaptureTarget`: save, then leave a pinned window or restart. Picking the
-    /// current target again still restarts, as in 1.4. Task 23 moves the indicator to
-    /// the target here (`auto` → none).
+    /// current target again still restarts, as in 1.4. The indicator moves to the
+    /// display being captured (`auto` keeps it on the primary).
     fn set_capture_target(&self, target: &str) {
         self.edit(|c| c.capture_target = target.to_string());
         self.settings.persist();
+        with_indicator(|i| i.set_target_device(indicator_target(target)));
         if self.buffer.window_target() != 0 {
             self.buffer.set_window_target(0);
         } else {
@@ -373,11 +381,28 @@ impl App {
         }
         *lock(&self.hotkeys) = Some(hotkeys);
 
+        // The config lock is released before any window call.
+        let (show, use_icon, target) = {
+            let c = self.cfg();
+            (
+                c.show_indicator,
+                c.indicator_style == "icon",
+                indicator_target(&c.capture_target),
+            )
+        };
+        let indicator = Indicator::new();
+        indicator.set_use_icon(use_icon);
+        indicator.set_target_device(target);
+        if show {
+            indicator.show();
+        }
+        INDICATOR.with(|i| *i.borrow_mut() = Some(indicator));
+
         self.spawn_startup();
 
-        // The corner dot (Task 23) and the tooltip poll the real state so they can
-        // never assert "recording" over a buffer that gave up, or "paused" over one
-        // that auto-recovered.
+        // The corner dot and the tooltip poll the real state so they can never assert
+        // "recording" over a buffer that gave up, or "paused" over one that
+        // auto-recovered.
         unsafe {
             SetTimer(Some(shell), PULSE_TIMER, PULSE_MS, None);
         }
@@ -507,6 +532,32 @@ impl App {
 /// The shell thread's `App`, if it is built.
 fn app() -> Option<App> {
     APP.with(|a| a.borrow().clone())
+}
+
+/// Runs `f` on the indicator, if it exists. Shell thread only.
+fn with_indicator(f: impl FnOnce(&Indicator)) {
+    INDICATOR.with(|i| {
+        if let Some(i) = i.borrow().as_ref() {
+            f(i)
+        }
+    });
+}
+
+/// The indicator's display for a `capture_target`: `auto` follows the primary.
+fn indicator_target(capture_target: &str) -> Option<String> {
+    (capture_target != "auto").then(|| capture_target.to_string())
+}
+
+/// The "Corner indicator" setting applied to the window (1.4's Choice handler).
+fn apply_indicator(show: bool, style: &str) {
+    with_indicator(|i| {
+        i.set_use_icon(style == "icon");
+        if show {
+            i.show();
+        } else {
+            i.hide();
+        }
+    });
 }
 
 /// `%VAR%` expansion for hand-edited config paths (.NET `ExpandEnvironmentVariables`:
@@ -652,7 +703,16 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             sync_pause_ui();
             LRESULT(0)
         }
+        WM_DISPLAYCHANGE => {
+            // Docking, resolution changes and unplugs used to strand the dot off-screen,
+            // and a stranded dot reads as "the app died".
+            with_indicator(Indicator::relayout);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            if msg == WM_SETTINGCHANGE && wparam.0 as u32 == SPI_SETWORKAREA.0 {
+                with_indicator(Indicator::relayout);
+            }
             refresh_theme(hwnd);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -830,12 +890,18 @@ fn open_save_folder(hwnd: HWND) {
     }
 }
 
-/// Re-syncs the pause item, the tray glyph and the tooltip with the buffer's real state.
-/// Task 23 adds the indicator calls.
+/// Re-syncs the pause item, the tray glyph, the indicator and the tooltip with the
+/// buffer's real state.
 fn sync_pause_ui() {
     let Some(app) = app() else { return };
     let running = app.buffer.running();
     let flipped = RUNNING.with(|r| r.replace(running)) != running;
+    with_indicator(|i| {
+        if i.buffering() != running {
+            i.set_buffering(running);
+        }
+        i.reassert_topmost();
+    });
     let tip = tray_tip(running);
     if TIP.with(|t| t.replace(tip)) != tip || flipped {
         let hwnd = SHELL_HWND.load(Ordering::SeqCst);
@@ -1544,12 +1610,26 @@ fn show_menu(hwnd: HWND) {
         Command::CaptureAuto => app.set_capture_target("auto"),
         Command::Capture(i) => match open.and_then(|o| o.entries.into_iter().nth(i)) {
             Some(CaptureEntry::Display(device, _)) => app.set_capture_target(&device),
-            // Not saved: a handle means nothing after a restart. Task 23 moves the
-            // indicator to `native::window_display_device(h)` here.
-            Some(CaptureEntry::Window(h, _)) => app.buffer.set_window_target(h),
+            // Not saved: a handle means nothing after a restart. The dot belongs on the
+            // display being recorded: a game on the second monitor left it on the
+            // primary, read as "no dot".
+            Some(CaptureEntry::Window(h, _)) => {
+                app.buffer.set_window_target(h);
+                with_indicator(|i| i.set_target_device(native::window_display_device(h)));
+            }
             _ => {}
         },
-        setting => app.apply_setting(&setting),
+        setting => {
+            app.apply_setting(&setting);
+            if matches!(setting, Command::Indicator(_)) {
+                // Copied out: the config lock is released before any window call.
+                let (show, style) = {
+                    let c = app.cfg();
+                    (c.show_indicator, c.indicator_style.clone())
+                };
+                apply_indicator(show, &style);
+            }
+        }
     }
 }
 
