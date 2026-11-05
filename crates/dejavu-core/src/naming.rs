@@ -1,0 +1,389 @@
+//! Segment and clip names, window selection, count pruning, app-name sanitising and
+//! crash-recovery ownership. Port of `ReplayBuffer.cs` and `SourceApp.Sanitise`.
+
+use chrono::NaiveDateTime;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+pub const UNKNOWN: &str = "unknown";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentPaths {
+    pub video: PathBuf,
+    pub audio: PathBuf,
+    pub segment: PathBuf,
+}
+
+#[derive(Debug, Default)]
+pub struct RecoveryPlan {
+    pub joins: Vec<SegmentPaths>,
+    /// Lowercased full paths (C# `StringComparer.OrdinalIgnoreCase`).
+    pub owned: HashSet<String>,
+}
+
+const SEGMENT_PREFIX: &str = "seg_";
+/// C# `yyyyMMdd_HHmmssfff`.
+const TIME_FORMAT: &str = "%Y%m%d_%H%M%S%3f";
+
+fn segment_path(dir: &Path, stamp: &str) -> PathBuf {
+    dir.join(format!("{SEGMENT_PREFIX}{stamp}.mp4"))
+}
+
+/// The video, audio and muxed paths of a new segment, one shared stamp.
+pub fn segment_paths(dir: &Path, now: NaiveDateTime) -> SegmentPaths {
+    let stamp = now.format(TIME_FORMAT).to_string();
+    SegmentPaths {
+        video: dir.join(format!("vid_{stamp}.mp4")),
+        audio: dir.join(format!("aud_{stamp}.mp4")),
+        segment: segment_path(dir, &stamp),
+    }
+}
+
+/// `seg_` + exactly `yyyyMMdd_HHmmssfff` in the stem; any extension.
+pub fn parse_segment_start(path: &Path) -> Option<NaiveDateTime> {
+    let stem = path.file_stem()?.to_str()?;
+    let stamp = stem.strip_prefix(SEGMENT_PREFIX)?;
+    // chrono's numeric fields accept fewer digits and signs; TryParseExact does not.
+    let b = stamp.as_bytes();
+    let exact = b.len() == 18
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 8 {
+                *c == b'_'
+            } else {
+                c.is_ascii_digit()
+            }
+        });
+    if !exact {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(stamp, TIME_FORMAT).ok()
+}
+
+/// The segments overlapping [anchor − window, anchor], oldest first. A segment starting
+/// at S covers up to S + segment_seconds, so anything starting after
+/// anchor − window − segment_seconds can still hold wanted frames.
+///
+/// The cutoff anchors on min(now, newest segment): after a clock jump the wall clock and
+/// the segment stamps live in different time domains, and the LOOSER cutoff keeps the
+/// fresh footage from both. Backward jump (DST fall-back): pre-jump segments are
+/// "future" but survive the wall-clock cutoff, and the post-jump ones survive it
+/// trivially. Forward jump (first NTP sync): the newest-segment cutoff keeps everything
+/// real. Normal operation: the two anchors are near-identical and nothing changes.
+pub fn select_segments(
+    segs: &[(PathBuf, NaiveDateTime)],
+    now: NaiveDateTime,
+    window_secs: i64,
+    segment_seconds: i64,
+) -> Vec<PathBuf> {
+    let anchor = segs
+        .iter()
+        .map(|s| s.1)
+        .max()
+        .filter(|n| *n < now)
+        .unwrap_or(now);
+    let cutoff = anchor - chrono::Duration::seconds(window_secs + segment_seconds);
+    let mut kept: Vec<_> = segs.iter().filter(|s| s.1 > cutoff).collect();
+    kept.sort_by_key(|s| s.1);
+    kept.into_iter().map(|s| s.0.clone()).collect()
+}
+
+/// How many segments `Prune` keeps: the buffer plus two.
+pub fn prune_keep(buffer_minutes: u32, segment_seconds: u32) -> usize {
+    (buffer_minutes * 60 / segment_seconds) as usize + 2
+}
+
+/// Everything but the `keep` newest segments.
+pub fn prune_victims(segs: &[(PathBuf, NaiveDateTime)], keep: usize) -> Vec<PathBuf> {
+    let mut sorted: Vec<_> = segs.iter().collect();
+    sorted.sort_by_key(|s| std::cmp::Reverse(s.1));
+    sorted.into_iter().skip(keep).map(|s| s.0.clone()).collect()
+}
+
+/// Timestamped clip path that never overwrites: DST fall-back replays the same
+/// wall-clock second, and the old name collided and clobbered the earlier clip.
+pub fn unique_clip_path(
+    root: &Path,
+    base: &str,
+    now: NaiveDateTime,
+    exists: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    let stamp = now.format("%Y-%m-%d_%H%M%S");
+    let mut path = root.join(format!("{base}_{stamp}.mp4"));
+    let mut n = 2;
+    while exists(&path) {
+        path = root.join(format!("{base}_{stamp}_{n}.mp4"));
+        n += 1;
+    }
+    path
+}
+
+/// Lowercase, no path, no .exe, filename-safe.
+pub fn sanitise(name: Option<&str>) -> String {
+    let Some(value) = name.map(str::trim).filter(|v| !v.is_empty()) else {
+        return UNKNOWN.into();
+    };
+    // A caller-supplied path may carry separators the invalid-char pass below would
+    // otherwise turn into dashes.
+    let value = value.rsplit(['\\', '/']).next().unwrap_or(value);
+    let value = match value
+        .len()
+        .checked_sub(4)
+        .and_then(|i| value.get(i..).map(|ext| (i, ext)))
+    {
+        Some((i, ext)) if ext.eq_ignore_ascii_case(".exe") => &value[..i],
+        _ => value,
+    };
+    let mut out = String::with_capacity(value.len());
+    for c in value.to_lowercase().chars() {
+        let bad = matches!(
+            c,
+            ' ' | '.' | '\0'..='\x1f' | '"' | '<' | '>' | '|' | ':' | '*' | '?' | '\\' | '/'
+        );
+        let mapped = if bad { '-' } else { c };
+        if mapped == '-' && out.ends_with('-') {
+            continue;
+        }
+        out.push(mapped);
+    }
+    let result = out.trim_matches('-');
+    if result.is_empty() {
+        UNKNOWN.into()
+    } else {
+        result.into()
+    }
+}
+
+/// The joins and the owned set of `RecoverCrashedSession`. Only segments that existed
+/// at entry or were just joined from entry-time halves are ours to stitch and delete:
+/// never anything a live session wrote.
+pub fn recovery_plan(snapshot: &[PathBuf], buffer_dir: &Path) -> RecoveryPlan {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    let mut plan = RecoveryPlan::default();
+    for file in snapshot {
+        let Some(name) = file.file_name().map(|n| n.to_string_lossy()) else {
+            continue;
+        };
+        if name.starts_with(SEGMENT_PREFIX) {
+            plan.owned.insert(lower(file));
+        } else if name.starts_with("vid_") {
+            let stem = file
+                .file_stem()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let stamp = stem.get("vid_".len()..).unwrap_or_default();
+            let join = SegmentPaths {
+                video: file.clone(),
+                audio: buffer_dir.join(format!("aud_{stamp}.mp4")),
+                segment: segment_path(buffer_dir, stamp),
+            };
+            plan.owned.insert(lower(&join.segment));
+            plan.joins.push(join);
+        }
+    }
+    plan
+}
+
+/// System.IO handles long paths; the Media Foundation URL APIs do not, and fail with a
+/// bare HRESULT after the folder was created just fine.
+pub fn path_too_long(output: &Path) -> bool {
+    crate::text::utf16_len(&output.to_string_lossy()) >= 248
+}
+
+/// The remux needs roughly the buffer's size again, plus 64 MB of headroom.
+pub fn enough_space(available: u64, need: u64) -> bool {
+    available >= need.saturating_add(64 << 20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, NaiveDate};
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+    fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32, ms: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, mo, d)
+            .unwrap()
+            .and_hms_milli_opt(h, mi, s, ms)
+            .unwrap()
+    }
+    fn now() -> NaiveDateTime {
+        dt(2026, 8, 11, 10, 0, 0, 0)
+    }
+    fn segs(list: &[(&str, Duration)]) -> Vec<(PathBuf, NaiveDateTime)> {
+        list.iter().map(|(n, d)| (p(n), now() + *d)).collect()
+    }
+    fn joined(v: Vec<PathBuf>) -> String {
+        v.iter()
+            .map(|x| x.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    fn pick(list: &[(&str, Duration)]) -> String {
+        joined(select_segments(&segs(list), now(), 300, 60))
+    }
+
+    #[test]
+    fn segment_paths_share_one_stamp() {
+        let s = segment_paths(Path::new(r"C:\b"), dt(2026, 8, 11, 14, 30, 52, 123));
+        assert_eq!(s.video, p(r"C:\b\vid_20260811_143052123.mp4"));
+        assert_eq!(s.audio, p(r"C:\b\aud_20260811_143052123.mp4"));
+        assert_eq!(s.segment, p(r"C:\b\seg_20260811_143052123.mp4"));
+        assert_eq!(
+            parse_segment_start(&s.segment),
+            Some(dt(2026, 8, 11, 14, 30, 52, 123))
+        );
+    }
+
+    #[test]
+    fn segment_name_parses() {
+        assert_eq!(
+            parse_segment_start(&p("seg_20260811_143052123.mp4")),
+            Some(dt(2026, 8, 11, 14, 30, 52, 123))
+        );
+        for bad in [
+            "other_20260811_143052123.mp4",
+            "SEG_20260811_143052123.mp4",
+            "vid_20260811_143052123.mp4",
+            "seg_2026.mp4",
+            "seg_20260811_143052123.mp4.part",
+            "seg_2026811_1430521234.mp4",
+            "seg_20261311_143052123.mp4",
+            "seg_+0260811_143052123.mp4",
+        ] {
+            assert_eq!(parse_segment_start(&p(bad)), None, "{bad}");
+        }
+        assert!(parse_segment_start(&p("seg_20260811_143052123.tmp")).is_some());
+    }
+
+    #[test]
+    fn selection_window() {
+        let m = Duration::minutes;
+        let base = [
+            ("a", m(-8)),
+            ("b", m(-6)),
+            ("p", Duration::seconds(-330)),
+            ("c", m(-4)),
+            ("d", m(-2)),
+            ("e", m(0)),
+        ];
+        assert_eq!(pick(&base), "p,c,d,e");
+        assert_eq!(pick(&[base[4], base[3], base[5]]), "c,d,e");
+        assert_eq!(pick(&[]), "");
+        // newest == now: anchor is now (b sits exactly on the cutoff and is dropped)
+        assert_eq!(
+            pick(&[("b", m(-6)), ("x", Duration::seconds(-359)), ("e", m(0))]),
+            "x,e"
+        );
+        // newest in the past anchors the cutoff on it
+        assert_eq!(pick(&[("y", m(-11)), ("z", m(-5))]), "z");
+        assert_eq!(pick(&[("y", Duration::seconds(-659)), ("z", m(-5))]), "y,z");
+    }
+
+    #[test]
+    fn selection_clock_jumps() {
+        let m = Duration::minutes;
+        assert_eq!(
+            pick(&[("stale", m(-70)), ("f1", m(58)), ("f2", m(59)), ("g", m(0))]),
+            "g,f1,f2"
+        );
+        assert_eq!(pick(&[("h1", m(-125)), ("h2", m(-122))]), "h1,h2");
+    }
+
+    #[test]
+    fn pruning() {
+        assert_eq!(prune_keep(5, 60), 7);
+        assert_eq!(prune_keep(25, 60), 27);
+        assert_eq!(prune_keep(5, 4), 77);
+        let list: Vec<_> = (0..9i64)
+            .rev()
+            .map(|i| (p(&format!("s{i}")), now() + Duration::minutes(i)))
+            .collect();
+        assert_eq!(joined(prune_victims(&list, 7)), "s1,s0");
+        assert!(prune_victims(&list, 9).is_empty());
+    }
+
+    #[test]
+    fn clip_path_never_overwrites() {
+        let t = dt(2026, 11, 5, 12, 0, 0, 0);
+        let root = p(r"C:\V");
+        assert_eq!(
+            unique_clip_path(&root, "game", t, &|_| false),
+            p(r"C:\V\game_2026-11-05_120000.mp4")
+        );
+        let taken = [
+            p(r"C:\V\game_2026-11-05_120000.mp4"),
+            p(r"C:\V\game_2026-11-05_120000_2.mp4"),
+        ];
+        assert_eq!(
+            unique_clip_path(&root, "game", t, &|x| taken.iter().any(|y| y == x)),
+            p(r"C:\V\game_2026-11-05_120000_3.mp4")
+        );
+    }
+
+    #[test]
+    fn sanitising() {
+        for (input, want) in [
+            ("Overwatch 2.exe", "overwatch-2"),
+            (r"C:\Games\RocketLeague.exe", "rocketleague"),
+            ("  ", UNKNOWN),
+            ("a--b", "a-b"),
+            ("--x--", "x"),
+            ("...", UNKNOWN),
+            ("FOO.EXE", "foo"),
+            ("a.exe.exe", "a-exe"),
+            ("C:/x/y.exe", "y"),
+            ("a\tb", "a-b"),
+            ("a:b*c", "a-b-c"),
+            ("a\"<>|?b", "a-b"),
+            ("ÉLDEN Ring", "élden-ring"),
+            ("é.exe", "é"),
+            ("x\\", UNKNOWN),
+        ] {
+            assert_eq!(sanitise(Some(input)), want, "{input:?}");
+        }
+        assert_eq!(sanitise(None), UNKNOWN);
+    }
+
+    #[test]
+    fn recovery_ownership() {
+        let dir = p(r"C:\Buf");
+        let snap = [
+            dir.join("vid_20260811_143052123.mp4"),
+            dir.join("aud_20260811_143052123.mp4"),
+            dir.join("SEG_X.mp4"),
+            dir.join("seg_20260811_140000000.mp4"),
+            dir.join("junk.txt"),
+        ];
+        let plan = recovery_plan(&snap, &dir);
+        assert_eq!(
+            plan.joins,
+            [SegmentPaths {
+                video: dir.join("vid_20260811_143052123.mp4"),
+                audio: dir.join("aud_20260811_143052123.mp4"),
+                segment: dir.join("seg_20260811_143052123.mp4"),
+            }]
+        );
+        let want: HashSet<String> = [
+            r"c:\buf\seg_20260811_140000000.mp4",
+            r"c:\buf\seg_20260811_143052123.mp4",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(plan.owned, want);
+    }
+
+    #[test]
+    fn save_prechecks() {
+        assert!(path_too_long(&p(&"a".repeat(248))));
+        assert!(!path_too_long(&p(&"a".repeat(247))));
+        assert!(path_too_long(&p(&"Ω".repeat(248))));
+        assert!(!path_too_long(&p(&"😀".repeat(123))));
+        assert!(path_too_long(&p(&"😀".repeat(124))));
+        assert!(!enough_space(100 << 20, 40 << 20));
+        assert!(enough_space(104 << 20, 40 << 20));
+        assert!(!enough_space(u64::MAX - 1, u64::MAX));
+    }
+}
