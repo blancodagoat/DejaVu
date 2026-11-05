@@ -14,10 +14,12 @@ use windows::Win32::Media::MediaFoundation::MFVideoFormat_AV1;
 use crate::com::{MtaSend, lock, lock_for, spawn_mta};
 use crate::mf::{self, hr_text};
 use device::GpuDevice;
+use duplication::Duplication;
 use sink::Sink;
 use wgc::{Frame, Wgc};
 
 pub mod device;
+mod duplication;
 pub mod sink;
 mod wgc;
 
@@ -139,18 +141,21 @@ impl Inner {
     }
 }
 
-/// Windows.Graphics.Capture frames straight into the sink writer. The writer rotates
-/// between segment files without stopping capture, so a seam costs one frame at most.
+/// Windows.Graphics.Capture (or Desktop Duplication) frames straight into the sink
+/// writer. The writer rotates between segment files without stopping capture, so a
+/// seam costs one frame at most.
 pub struct CaptureEngine {
-    // Option so `drop` can stop frame delivery before anything else.
+    // Options so `drop` can stop frame delivery before anything else. Exactly one is
+    // set: WGC for windows and by default, duplication when asked for on a monitor.
     wgc: Option<MtaSend<Wgc>>,
+    dup: Option<MtaSend<Duplication>>,
     inner: Arc<Inner>,
     _gpu: MtaSend<GpuDevice>,
 }
 
 impl CaptureEngine {
-    /// `duplicate` asks for the Desktop Duplication source on a monitor target; it is
-    /// not wired yet, so every target captures through WGC.
+    /// `duplicate` asks for the Desktop Duplication source, which is ignored for a
+    /// window target because DXGI duplicates outputs, not windows.
     pub fn new(
         target: Target,
         fps: u32,
@@ -158,15 +163,26 @@ impl CaptureEngine {
         duplicate: bool,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<CaptureEngine, String> {
-        let _ = duplicate;
         let gpu = GpuDevice::create()?;
         let codec = pick_codec(av1_available(), av1_rejected());
-        let item = wgc::create_item(&target).map_err(hr_text)?;
-        let size = item.Size().map_err(hr_text)?;
-        if size.Width < 2 || size.Height < 2 {
+        // A live duplication is a limited system resource: every early return below
+        // drops it (RAII), so a failed engine never leaks one.
+        let (dup, item, width, height) = match target {
+            Target::Monitor(monitor) if duplicate => {
+                let d = Duplication::new(&gpu, monitor, fps)?;
+                let (w, h) = (d.width() as i32, d.height() as i32);
+                (Some(d), None, w, h)
+            }
+            _ => {
+                let item = wgc::create_item(&target).map_err(hr_text)?;
+                let size = item.Size().map_err(hr_text)?;
+                (None, Some(item), size.Width, size.Height)
+            }
+        };
+        if width < 2 || height < 2 {
             return Err("The capture target has no visible size (minimized window?).".into());
         }
-        let (width, height) = (size.Width as u32, size.Height as u32);
+        let (width, height) = (width as u32, height as u32);
         let sink = Sink::new(&gpu, width, height, fps, quality, codec)?;
         let inner = Arc::new(Inner {
             sink: Mutex::new(MtaSend(sink)),
@@ -177,17 +193,28 @@ impl CaptureEngine {
             height,
             on_error,
         });
-        // Weak: pool -> handler -> state would otherwise be a cycle, Drop would never
-        // run, and every restart would leak a live capture session.
-        let weak = Arc::downgrade(&inner);
-        let wgc = Wgc::new(&gpu.winrt, &item, size, move |frame| {
-            if let Some(inner) = weak.upgrade() {
-                inner.on_frame(frame);
+        let wgc = match item {
+            Some(item) => {
+                // Weak: pool -> handler -> state would otherwise be a cycle, Drop would
+                // never run, and every restart would leak a live capture session.
+                let weak = Arc::downgrade(&inner);
+                let size = windows::Graphics::SizeInt32 {
+                    Width: width as i32,
+                    Height: height as i32,
+                };
+                let wgc = Wgc::new(&gpu.winrt, &item, size, move |frame| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.on_frame(frame);
+                    }
+                })
+                .map_err(hr_text)?;
+                Some(MtaSend(wgc))
             }
-        })
-        .map_err(hr_text)?;
+            None => None,
+        };
         Ok(CaptureEngine {
-            wgc: Some(MtaSend(wgc)),
+            wgc,
+            dup: dup.map(MtaSend),
             inner,
             _gpu: MtaSend(gpu),
         })
@@ -204,6 +231,28 @@ impl CaptureEngine {
         }
         if let Some(w) = &self.wgc {
             w.0.start().map_err(hr_text)?;
+        }
+        if let Some(d) = &self.dup {
+            // The size is fixed by the output, so the per-frame size check never
+            // applies; a mode change arrives through `on_failed` and rebuilds the
+            // engine. Weak for the same reason as the WGC handler.
+            let frames = Arc::downgrade(&self.inner);
+            let failed = Arc::downgrade(&self.inner);
+            d.0.start(
+                Box::new(move |texture, now| {
+                    if let Some(inner) = frames.upgrade() {
+                        inner.write(texture, now);
+                    }
+                }),
+                Box::new(move |msg| {
+                    if let Some(inner) = failed.upgrade() {
+                        let first = lock(&inner.latch).trip();
+                        if first {
+                            (inner.on_error)(msg);
+                        }
+                    }
+                }),
+            );
         }
         Ok(())
     }
@@ -276,7 +325,7 @@ impl CaptureEngine {
 
     /// True when frames come from Desktop Duplication rather than WGC.
     pub fn using_duplication(&self) -> bool {
-        false
+        self.dup.is_some()
     }
 
     #[doc(hidden)]
@@ -290,6 +339,7 @@ impl Drop for CaptureEngine {
         // Frame delivery first: finalizing a writer that another thread is still
         // writing into deadlocks in Media Foundation.
         drop(self.wgc.take());
+        drop(self.dup.take());
         self.stop();
         // The sample allocator is uninitialized and released when the last `Inner`
         // reference goes (`Sink::drop`), after any in-flight frame callback.
