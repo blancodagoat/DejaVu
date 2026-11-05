@@ -318,6 +318,19 @@ pub fn load(
     expand: &dyn Fn(&str) -> String,
     default_save_root: &Path,
 ) -> (Config, bool) {
+    try_load(path, expand, default_save_root).unwrap_or_else(|_| {
+        (Config::defaults(default_save_root.to_path_buf()), false)
+    })
+}
+
+/// `load`, except that an existing file that cannot be read is an error rather than
+/// defaults, so a caller can tell the user's settings from stand-ins. Nothing is
+/// written in that case.
+pub fn try_load(
+    path: &Path,
+    expand: &dyn Fn(&str) -> String,
+    default_save_root: &Path,
+) -> std::io::Result<(Config, bool)> {
     let first_run = !path.exists();
     let defaults = || Config::defaults(default_save_root.to_path_buf());
     let (config, rewrite) = if first_run {
@@ -327,13 +340,13 @@ pub fn load(
             Ok(bytes) => parse(&decode(&bytes), expand, default_save_root),
             // Deleted between the exists check and the read: nothing to lose.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (defaults(), true),
-            Err(_) => (defaults(), false),
+            Err(e) => return Err(e),
         }
     };
     if rewrite {
         save(&config, path);
     }
-    (config, first_run)
+    Ok((config, first_run))
 }
 
 /// Write-then-rename so a power cut mid-write cannot truncate the file. Errors are swallowed.
@@ -662,6 +675,39 @@ mod tests {
             assert!(!tmp.exists(), "a read error must not start a rewrite");
         }
         assert_eq!(fs::read(&path).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn try_load_reports_a_read_error_instead_of_defaults() {
+        let d = temp_dir("try");
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.json");
+        let mut c = Config::defaults(root());
+        c.fps = 144;
+        let bytes = to_json(&c).into_bytes();
+        fs::write(&path, &bytes).unwrap();
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            assert!(try_load(&path, &no_expand, &root()).is_err());
+            assert!(!d.join("config.json.tmp").exists());
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let (got, first) = try_load(&path, &no_expand, &root()).unwrap();
+        assert!(!first);
+        assert_eq!(got.fps, 144);
+        // A missing file is a first run, not an error.
+        let fresh = d.join("new").join("config.json");
+        let (got, first) = try_load(&fresh, &no_expand, &root()).unwrap();
+        assert!(first);
+        assert_eq!(got, Config::defaults(root()));
+        assert!(fresh.exists());
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chime;
+mod hotkey_dialog;
 mod hotkeys;
 mod panic;
 mod single_instance;

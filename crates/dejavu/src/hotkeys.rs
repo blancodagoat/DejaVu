@@ -110,7 +110,6 @@ impl HotkeyThread {
     }
 
     /// Replaces the registration with `b`. Blocks until the hotkey thread answered.
-    #[allow(dead_code)] // The rebind dialog (Task 22) swaps bindings live.
     pub fn register(&self, b: HotkeyBinding) -> bool {
         if !b.is_valid() || self.hwnd == 0 {
             return false;
@@ -127,7 +126,6 @@ impl HotkeyThread {
     }
 
     /// Releases the registration. Blocks until the hotkey thread answered.
-    #[allow(dead_code)] // The rebind dialog (Task 22) releases it while recording.
     pub fn unregister(&self) {
         if self.hwnd == 0 {
             return;

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use dejavu_core::config::{self, Config, Quality};
+use dejavu_core::hotkey::HotkeyBinding;
 use dejavu_core::log;
 use dejavu_core::panic::payload_text;
 use dejavu_core::text::fit_utf16;
@@ -57,7 +58,7 @@ use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
 use crate::hotkeys::{HotkeyThread, Signal};
 use crate::single_instance::Instance;
-use crate::{chime, theme};
+use crate::{chime, hotkey_dialog, theme};
 
 /// A queued `post`: runs `f` on the shell thread.
 const WM_APP_POST: u32 = WM_APP + 30;
@@ -199,6 +200,12 @@ pub fn post(f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// The hidden shell window, if it exists. Windows it owns get no taskbar button.
+pub(crate) fn shell_hwnd() -> Option<HWND> {
+    let hwnd = SHELL_HWND.load(Ordering::SeqCst);
+    (hwnd != 0).then_some(HWND(hwnd as *mut _))
+}
+
 /// Ends the shell's message loop, from any thread. A `PostQuitMessage` on the caller's
 /// thread would only end that thread's loop.
 pub fn exit() {
@@ -245,9 +252,15 @@ impl App {
     /// Loads the config and creates the buffer (TrayContext ctor, first steps).
     fn new() -> App {
         let path = paths::config_path();
-        let (config, _first_run) = config::load(&path, &expand_env, &paths::default_save_root());
-        // An existing file that could not be read left defaults in memory.
-        let trusted = config_readable(&path);
+        let root = paths::default_save_root();
+        // An existing file that could not be read leaves defaults in memory, untrusted.
+        let (config, trusted) = match config::try_load(&path, &expand_env, &root) {
+            Ok((config, _first_run)) => (config, true),
+            Err(e) => {
+                log::write(&format!("config.json unreadable: {e}"));
+                (Config::defaults(root), false)
+            }
+        };
         let settings = Settings::new(config, path, trusted);
         let buffer = ReplayBuffer::new(
             settings.config.clone(),
@@ -268,10 +281,42 @@ impl App {
         self.settings.read()
     }
 
+    /// The live save-hotkey registration.
+    fn keys(&self) -> AppKeys<'_> {
+        AppKeys(&self.hotkeys)
+    }
+
+    /// Every settings change goes through here, so a re-read of an untrusted config
+    /// also moves the registration to the file's hotkey.
+    fn edit<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
+        edit(&self.settings, &self.keys(), f)
+    }
+
+    /// The rebind dialog's apply step (`ShowHotkeyDialog`'s first callback).
+    pub(crate) fn rebind(&self, candidate: HotkeyBinding) -> bool {
+        rebind(&self.settings, &self.keys(), candidate)
+    }
+
+    /// The rebind dialog's armed state: while armed the global registration is
+    /// released, so the current hotkey records instead of firing a save over the dialog.
+    pub(crate) fn suspend_hotkey(&self, armed: bool) {
+        let keys = self.keys();
+        if armed {
+            keys.unregister();
+        } else {
+            keys.register(self.cfg().save_hotkey);
+        }
+    }
+
+    /// The binding the dialog opens with.
+    pub(crate) fn save_hotkey(&self) -> HotkeyBinding {
+        self.cfg().save_hotkey
+    }
+
     /// A Choice or Toggle pick (1.4 order: set, restart where marked, then save). The
     /// restart is synchronous and bounded by two engine ops.
     fn apply_setting(&self, cmd: &Command) {
-        let restart = self.settings.update(|c| apply(cmd, c));
+        let restart = self.edit(|c| apply(cmd, c));
         if restart {
             self.buffer.restart();
         }
@@ -282,8 +327,7 @@ impl App {
     /// current target again still restarts, as in 1.4. Task 23 moves the indicator to
     /// the target here (`auto` → none).
     fn set_capture_target(&self, target: &str) {
-        self.settings
-            .update(|c| c.capture_target = target.to_string());
+        self.edit(|c| c.capture_target = target.to_string());
         self.settings.persist();
         if self.buffer.window_target() != 0 {
             self.buffer.set_window_target(0);
@@ -302,7 +346,7 @@ impl App {
         if picked.as_os_str().to_string_lossy().trim().is_empty() {
             return;
         }
-        self.settings.update(|c| c.save_root = picked);
+        self.edit(|c| c.save_root = picked);
         self.settings.persist();
     }
 
@@ -820,6 +864,7 @@ fn toggle_pause() {
 
 const ID_OPEN_FOLDER: u32 = 4;
 const ID_CHANGE_FOLDER: u32 = 5;
+const ID_CHANGE_HOTKEY: u32 = 6;
 const ID_TOGGLE: u32 = 10;
 const ID_BUFFER: u32 = 100;
 const ID_QUALITY: u32 = 200;
@@ -927,6 +972,7 @@ enum Command {
     Pause,
     OpenFolder,
     ChangeFolder,
+    ChangeHotkey,
     Toggle(Toggle),
     BufferMinutes(u32),
     Quality(Quality),
@@ -952,6 +998,7 @@ impl Command {
             Command::Pause => ID_PAUSE,
             Command::OpenFolder => ID_OPEN_FOLDER,
             Command::ChangeFolder => ID_CHANGE_FOLDER,
+            Command::ChangeHotkey => ID_CHANGE_HOTKEY,
             Command::Toggle(t) => at(ID_TOGGLE, position(&Toggle::ALL, t)),
             Command::BufferMinutes(m) => at(ID_BUFFER, position(&config::BUFFER_CHOICES, m)),
             Command::Quality(q) => at(ID_QUALITY, position(&QUALITIES, q)),
@@ -978,6 +1025,7 @@ impl Command {
             ID_PAUSE => Command::Pause,
             ID_OPEN_FOLDER => Command::OpenFolder,
             ID_CHANGE_FOLDER => Command::ChangeFolder,
+            ID_CHANGE_HOTKEY => Command::ChangeHotkey,
             ID_CAPTURE_AUTO => Command::CaptureAuto,
             ID_TOGGLE..ID_BUFFER => {
                 Command::Toggle(Toggle::ALL[pick(ID_TOGGLE, Toggle::ALL.len())?])
@@ -1010,8 +1058,7 @@ enum Entry {
 }
 
 /// The tray menu in `BuildMenu` order, minus the dropped "Clip folder cap". Later tasks
-/// add "Check for updates", "Start with Windows", "Change save hotkey…" and "Restart as
-/// administrator".
+/// add "Check for updates", "Start with Windows" and "Restart as administrator".
 fn menu_entries(c: &Config, fps: &[u32], running: bool) -> Vec<Entry> {
     let toggle = |t: Toggle| Entry::Item(Command::Toggle(t), t.label().to_string());
     let pause = if running {
@@ -1068,6 +1115,7 @@ fn menu_entries(c: &Config, fps: &[u32], running: bool) -> Vec<Entry> {
                 .collect(),
         ),
         toggle(Toggle::UpdateNotify),
+        Entry::Item(Command::ChangeHotkey, "Change save hotkey\u{2026}".into()),
         Entry::Sep,
         Entry::Item(Command::OpenFolder, "Open replays folder".into()),
         // Without this, a Controlled-Folder-Access-blocked Videos folder left users with
@@ -1169,12 +1217,69 @@ fn capture_checked(e: &CaptureEntry, target: &str, window: isize) -> bool {
     }
 }
 
-/// Whether the config file can be read right now; a missing one can be written freely.
-fn config_readable(path: &Path) -> bool {
-    match std::fs::read(path) {
-        Ok(_) => true,
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+/// The save hotkey's registration, as the settings code sees it (`HotkeyThread`, or a
+/// fake in tests).
+trait Registrar {
+    /// Replaces the registration with `b`; false when Windows refused it.
+    fn register(&self, b: HotkeyBinding) -> bool;
+    fn unregister(&self);
+}
+
+/// The app's hotkey thread; before it exists nothing registers.
+struct AppKeys<'a>(&'a Mutex<Option<HotkeyThread>>);
+
+impl Registrar for AppKeys<'_> {
+    fn register(&self, b: HotkeyBinding) -> bool {
+        lock(self.0).as_ref().is_some_and(|h| h.register(b))
     }
+
+    fn unregister(&self) {
+        if let Some(h) = lock(self.0).as_ref() {
+            h.unregister();
+        }
+    }
+}
+
+/// Re-reads an untrusted config. When the user's file holds another hotkey than the
+/// stand-in that was registered at startup, that one is registered now; if Windows
+/// refuses it the old one stays, so the app is never left without a working hotkey.
+fn reread(settings: &Settings, keys: &dyn Registrar) {
+    let before = settings.read().save_hotkey;
+    if !settings.reconcile() {
+        return;
+    }
+    let now = settings.read().save_hotkey;
+    if now != before {
+        keys.unregister();
+        if !keys.register(now) {
+            log::write(&format!(
+                "hotkey {now} could not be registered; another app holds it"
+            ));
+            keys.register(before);
+        }
+    }
+}
+
+/// A settings change: re-read first if untrusted, then `f` on the live config.
+fn edit<R>(settings: &Settings, keys: &dyn Registrar, f: impl FnOnce(&mut Config) -> R) -> R {
+    reread(settings, keys);
+    settings.update(f)
+}
+
+/// Swap live (`ShowHotkeyDialog`): register the candidate; on refusal put the old one
+/// back so the app is never left without a working hotkey. Saved only on success, and
+/// never over a config that could not be read.
+fn rebind(settings: &Settings, keys: &dyn Registrar, candidate: HotkeyBinding) -> bool {
+    // Re-read first: the "old" binding below must be the one actually registered.
+    reread(settings, keys);
+    keys.unregister();
+    if keys.register(candidate) {
+        settings.update(|c| c.save_hotkey = candidate);
+        settings.persist();
+        return true;
+    }
+    keys.register(settings.read().save_hotkey);
+    false
 }
 
 /// The live config and where it is saved. Cheap to clone; clones share it.
@@ -1202,7 +1307,8 @@ impl Settings {
         self.config.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Changes the in-memory config, after a re-read if it is untrusted.
+    /// Changes the in-memory config, after a re-read if it is untrusted. App code goes
+    /// through `edit`, which also follows a re-read hotkey.
     fn update<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
         self.reconcile();
         let mut c = self.config.write().unwrap_or_else(PoisonError::into_inner);
@@ -1219,14 +1325,22 @@ impl Settings {
         config::save(&snapshot, &self.path);
     }
 
-    fn reconcile(&self) {
-        if self.trusted.load(Ordering::SeqCst) || !config_readable(&self.path) {
-            return;
+    /// Replaces untrusted stand-ins with the user's file once it reads. True only when
+    /// that happened now. A read that fails again keeps the stand-ins untrusted: one
+    /// read decides, so a file that locks between a check and a load can never be
+    /// mistaken for a good one.
+    fn reconcile(&self) -> bool {
+        if self.trusted.load(Ordering::SeqCst) {
+            return false;
         }
-        let (fresh, _) = config::load(&self.path, &expand_env, &paths::default_save_root());
+        let Ok((fresh, _)) = config::try_load(&self.path, &expand_env, &paths::default_save_root())
+        else {
+            return false;
+        };
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = fresh;
         self.trusted.store(true, Ordering::SeqCst);
         log::write("config.json re-read");
+        true
     }
 }
 
@@ -1426,6 +1540,7 @@ fn show_menu(hwnd: HWND) {
         Command::Exit => unsafe { PostQuitMessage(0) },
         Command::OpenFolder => open_save_folder(hwnd),
         Command::ChangeFolder => app.change_save_folder(hwnd),
+        Command::ChangeHotkey => hotkey_dialog::show(&app),
         Command::CaptureAuto => app.set_capture_target("auto"),
         Command::Capture(i) => match open.and_then(|o| o.entries.into_iter().nth(i)) {
             Some(CaptureEntry::Display(device, _)) => app.set_capture_target(&device),
@@ -1583,6 +1698,7 @@ mod tests {
                 "Save sound",
                 "Corner indicator >",
                 "Notify about new versions",
+                "Change save hotkey\u{2026}",
                 "-",
                 "Open replays folder",
                 "Change replays folder\u{2026}",
@@ -1810,7 +1926,7 @@ mod tests {
                 .share_mode(0)
                 .open(&path)
                 .unwrap();
-            assert!(!config_readable(&path));
+            assert!(std::fs::read(&path).is_err());
             store.update(|c| c.quality = Quality::Low);
             store.persist();
         }
@@ -1827,6 +1943,149 @@ mod tests {
         );
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("144") && saved.contains("Medium"), "{saved}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A hotkey registry that records calls and refuses the bindings in `taken`.
+    #[derive(Default)]
+    struct FakeKeys {
+        taken: Vec<HotkeyBinding>,
+        registered: StdMutex<Option<HotkeyBinding>>,
+        calls: StdMutex<Vec<String>>,
+    }
+
+    impl Registrar for FakeKeys {
+        fn register(&self, b: HotkeyBinding) -> bool {
+            lock(&self.calls).push(format!("register {b}"));
+            let ok = !self.taken.contains(&b);
+            *lock(&self.registered) = ok.then_some(b);
+            ok
+        }
+        fn unregister(&self) {
+            lock(&self.calls).push("unregister".into());
+            *lock(&self.registered) = None;
+        }
+    }
+
+    fn binding(text: &str) -> HotkeyBinding {
+        HotkeyBinding::parse(text).unwrap()
+    }
+
+    /// Holds `path` open with share mode 0: every other open fails.
+    fn lock_file(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_rebind_never_writes_defaults_over_an_unreadable_config() {
+        let path = temp_config("rebind-locked");
+        let mut user = cfg();
+        user.fps = 144;
+        user.buffer_minutes = 25;
+        user.save_hotkey = binding("Ctrl+F9");
+        config::save(&user, &path);
+        let original = std::fs::read(&path).unwrap();
+        let keys = FakeKeys::default();
+
+        // Started while the file could not be read: defaults in memory.
+        let store = Settings::new(cfg(), path.clone(), false);
+        {
+            let _lock = lock_file(&path);
+            assert!(rebind(&store, &keys, binding("Ctrl+Shift+S")));
+        }
+        // Live for the session, but the user's file is untouched.
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(*lock(&keys.registered), Some(binding("Ctrl+Shift+S")));
+        assert_eq!(store.read().save_hotkey, binding("Ctrl+Shift+S"));
+
+        // Readable again: the rebind re-reads the user's file before it saves.
+        assert!(rebind(&store, &keys, binding("Ctrl+F8")));
+        let c = store.read().clone();
+        assert_eq!(
+            (c.fps, c.buffer_minutes, c.save_hotkey),
+            (144, 25, binding("Ctrl+F8"))
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let (on_disk, _) = config::parse(&saved, &|s| s.to_string(), Path::new(r"C:\V"));
+        assert_eq!(
+            (on_disk.fps, on_disk.buffer_minutes, on_disk.save_hotkey),
+            (144, 25, binding("Ctrl+F8"))
+        );
+        assert_eq!(*lock(&keys.registered), Some(binding("Ctrl+F8")));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_refused_rebind_restores_the_old_key_and_saves_nothing() {
+        let path = temp_config("rebind-refused");
+        config::save(&cfg(), &path);
+        let original = std::fs::read(&path).unwrap();
+        let keys = FakeKeys {
+            taken: vec![binding("Win+G")],
+            ..Default::default()
+        };
+        let store = Settings::new(cfg(), path.clone(), true);
+        assert!(!rebind(&store, &keys, binding("Win+G")));
+        assert_eq!(
+            *lock(&keys.calls),
+            ["unregister", "register Win+G", "register Alt+F10"]
+        );
+        assert_eq!(*lock(&keys.registered), Some(HotkeyBinding::DEFAULT_SAVE));
+        assert_eq!(store.read().save_hotkey, HotkeyBinding::DEFAULT_SAVE);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // An accepted one saves.
+        assert!(rebind(&store, &keys, binding("Ctrl+Shift+S")));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("Ctrl+Shift+S"), "{saved}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_menu_change_after_a_reread_registers_the_files_hotkey() {
+        let path = temp_config("reread-hotkey");
+        let mut user = cfg();
+        user.save_hotkey = binding("Ctrl+F9");
+        user.fps = 144;
+        config::save(&user, &path);
+        let keys = FakeKeys::default();
+        // Defaults in memory, and the default hotkey is what got registered.
+        let store = Settings::new(cfg(), path.clone(), false);
+        edit(&store, &keys, |c| c.quality = Quality::Low);
+        assert_eq!(*lock(&keys.registered), Some(binding("Ctrl+F9")));
+        let c = store.read().clone();
+        assert_eq!((c.fps, c.quality), (144, Quality::Low));
+
+        // Trusted from here on: no further re-read, no re-registration.
+        lock(&keys.calls).clear();
+        edit(&store, &keys, |c| c.fps = 30);
+        assert!(lock(&keys.calls).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_reread_that_hits_a_read_error_stays_untrusted() {
+        let path = temp_config("reread-race");
+        let mut user = cfg();
+        user.fps = 144;
+        config::save(&user, &path);
+        let original = std::fs::read(&path).unwrap();
+        let store = Settings::new(cfg(), path.clone(), false);
+        {
+            let _lock = lock_file(&path);
+            assert!(!store.reconcile());
+            store.update(|c| c.fps = 30);
+            store.persist();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // The next change re-reads, so the session-only fps 30 gives way to the file.
+        assert!(store.reconcile());
+        assert_eq!(store.read().fps, 144);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1849,7 +2108,7 @@ mod tests {
     fn builds_the_native_menu_and_the_capture_submenu() {
         let (menu, capture) = build_menu(&cfg(), &FPS, true).unwrap();
         unsafe {
-            assert_eq!(GetMenuItemCount(Some(menu)), 19);
+            assert_eq!(GetMenuItemCount(Some(menu)), 20);
             assert_eq!(
                 GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
                 ID_SAVE
