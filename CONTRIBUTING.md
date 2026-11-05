@@ -11,6 +11,32 @@ dotnet build src/DejaVu            # build
 dotnet run --project tests/DejaVu.Tests   # run the test suite (exit code 0 = pass)
 ```
 
+## Building the Rust version
+
+DejaVu 2.0 is a Rust rewrite on the `v2-rust` branch: a cargo workspace at the repo root (`crates/dejavu-core`, `crates/dejavu-win`, `crates/dejavu`). The C# code under `src/` stays the behavioral reference.
+
+Prerequisites:
+
+- Rust stable with the `x86_64-pc-windows-msvc` toolchain (`rustup default stable-msvc`).
+- Visual Studio Build Tools with the **Desktop development with C++** workload (MSVC and a Windows SDK). Without it, cargo links with whatever `link.exe` is first on `PATH` and fails.
+
+```
+cargo test --workspace --locked            # pure tests, no desktop or GPU needed (CI runs these)
+cargo build --release --locked -p dejavu   # target/release/DejaVu.exe
+```
+
+The capture, encode and media tests need a real desktop and GPU, so they are ignored by default. Run them one suite at a time:
+
+```
+cargo test -p dejavu-win --test <suite> --locked -- --ignored --test-threads=1
+```
+
+where `<suite>` is one of `foundation`, `native`, `media`, `remux`, `encode`, `engine`, `buffer`, `recovery`, `audio`, `duplication`. A test that prints `SKIP:` did not exercise its path (no hardware AV1, no second GPU, no microphone); don't count it as covered.
+
+**Dev builds share state with an installed 1.4.** They read and write the same `%APPDATA%\DejaVu\config.json` and `log.txt`, the same `%LOCALAPPDATA%\DejaVu\buffer`, the same single-instance mutex and the same `HKCU\...\Run\DejaVu` autostart value (or, for an elevated install, its scheduled task). Quit 1.4 before running a dev build, back up `config.json` first, and afterwards check that no `DejaVu.exe` is left running and the Run value is back to what it was. Some gated tests write to the real log too.
+
+Betas are tagged `v2.0.0-beta.N`, matching `version = "2.0.0-beta.N"` in the workspace `Cargo.toml` (bump both together). A beta's file version is `1.99.N.0`, so 1.4's stale-copy tidy never deletes it. Pushing a `v2*` tag makes CI publish `DejaVu.exe` as a GitHub release: a prerelease, not marked latest and not sent to winget when the tag contains `-`; a final `v2.x.y` tag becomes the latest release and is submitted to winget.
+
 ## Ground rules
 
 - **No dependencies.** The app is stdlib + Win32 only. General Win32 P/Invoke goes in `src/DejaVu/Native.cs`; capture, encode and audio COM interop stays beside the code that owns it.

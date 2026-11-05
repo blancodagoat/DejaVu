@@ -89,3 +89,46 @@ jobs:
         with:
           name: DejaVu-rust
           path: target/release/DejaVu.exe
+
+      - name: Release
+        # v2 tags only: the rolling `latest` release from main stays the C# build. A tag
+        # with a `-` (v2.0.0-beta.N) is a prerelease and never GitHub's latest release,
+        # which the 1.4 update check, scoop and winget all read.
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v2')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          Copy-Item target/release/DejaVu.exe DejaVu.exe
+          gh release delete $env:TAG --yes --cleanup-tag
+          if ($LASTEXITCODE -ne 0) { "no previous release to replace" }
+          # Same 403 workaround as the dotnet job: the tag ref must not exist when the
+          # release is created from Actions, so the release recreates it.
+          gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$env:TAG"
+          if ($LASTEXITCODE -ne 0) { "tag ref already absent" }
+          if ($env:TAG.Contains('-')) {
+            gh release create $env:TAG DejaVu.exe --target $env:GITHUB_SHA --generate-notes --prerelease --latest=false
+          } else {
+            gh release create $env:TAG DejaVu.exe --target $env:GITHUB_SHA --generate-notes --latest=true
+          }
+          exit $LASTEXITCODE
+
+      - name: Submit to winget-pkgs
+        # Final v2 releases only; betas are prereleases and never go to winget.
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v2') && !contains(github.ref_name, '-')
+        env:
+          TAG: ${{ github.ref_name }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if (-not $env:WINGET_TOKEN) { Write-Host "WINGET_TOKEN secret not set; skipping."; exit 0 }
+          $version = $env:TAG.TrimStart("v")
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          $out = ./wingetcreate.exe update blancodagoat.DejaVu --version $version `
+            --urls "https://github.com/blancodagoat/DejaVu/releases/download/$($env:TAG)/DejaVu.exe" `
+            --submit --token $env:WINGET_TOKEN 2>&1
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0 -and "$out" -match "does not exist|not found") {
+            Write-Host "Package not in winget-pkgs yet (initial submission still in review); skipping."
+            exit 0
+          }
+          exit $LASTEXITCODE
