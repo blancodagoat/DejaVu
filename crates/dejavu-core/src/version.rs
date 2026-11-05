@@ -33,6 +33,46 @@ pub fn current(pkg: &str) -> (u32, u32, u32) {
     (a.into(), b.into(), c.into())
 }
 
+/// A .NET `System.Version`: 2 to 4 components, missing ones are -1, so `1.4 < 1.4.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct NetVersion(pub [i64; 4]);
+
+impl NetVersion {
+    /// .NET `new Version(0, 0)`, what 1.4 used for an unreadable file version.
+    pub const ZERO: NetVersion = NetVersion([0, 0, -1, -1]);
+
+    /// .NET `Version.TryParse`.
+    pub fn parse(s: &str) -> Option<NetVersion> {
+        let mut parts = [-1i64; 4];
+        let mut n = 0;
+        for component in s.split('.') {
+            if n == 4 {
+                return None;
+            }
+            parts[n] = parse_component(component)?;
+            n += 1;
+        }
+        (n >= 2).then_some(NetVersion(parts))
+    }
+}
+
+/// `int.TryParse(c, NumberStyles.Integer, InvariantCulture)` and `>= 0`: surrounding
+/// ASCII white space (0x09-0x0D, 0x20), an optional sign, ASCII digits, within `i32`.
+fn parse_component(c: &str) -> Option<i64> {
+    let c = c.trim_matches(|ch: char| ch == ' ' || ('\u{9}'..='\u{d}').contains(&ch));
+    let (negative, digits) = match c.as_bytes().first() {
+        Some(b'+') => (false, &c[1..]),
+        Some(b'-') => (true, &c[1..]),
+        _ => (false, c),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value = digits.parse::<i32>().ok()?;
+    // "-0" parses as 0, which passes the `>= 0` check; any other negative fails.
+    (!negative || value == 0).then_some(i64::from(value))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

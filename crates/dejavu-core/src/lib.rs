@@ -11,6 +11,7 @@ pub mod naming;
 pub mod panic;
 pub mod procs;
 pub mod remux_plan;
+pub mod selftidy;
 pub mod shell;
 pub mod text;
 pub mod ui;

@@ -7,6 +7,7 @@ mod hotkey_dialog;
 mod hotkeys;
 mod indicator;
 mod panic;
+mod selftidy;
 mod single_instance;
 mod theme;
 mod ui;
@@ -39,6 +40,10 @@ fn main() {
         single_instance::signal_existing();
         return;
     };
+
+    // 4. First instance only: a running old copy holds the mutex, and its file couldn't
+    // be deleted anyway. A rename lands in paths::exe_path before the startup line.
+    selftidy::run();
 
     // 5. Version, elevation and location up front: log tails in issue reports span
     // updates, and "runs from a game folder" is invisible without the path.
