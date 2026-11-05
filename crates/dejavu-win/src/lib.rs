@@ -1,5 +1,6 @@
 //! Windows capture, encode, audio, remux and buffer APIs.
 
+pub mod audio;
 pub mod buffer;
 pub mod com;
 pub mod dll;

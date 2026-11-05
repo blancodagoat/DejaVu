@@ -8,6 +8,4 @@ license.workspace = true
 dejavu-core.workspace = true
 chrono.workspace = true
 windows.workspace = true
-
-[dev-dependencies]
 windows-core.workspace = true

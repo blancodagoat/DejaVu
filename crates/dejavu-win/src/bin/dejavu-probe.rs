@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use dejavu_core::config::Config;
 use dejavu_core::log;
+use dejavu_win::audio::{AudioLoopback, dump_audio_sessions};
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
@@ -24,6 +25,13 @@ fn main() -> ExitCode {
         Some("probe") => probe(),
         Some("probefile") if args.len() > 2 => probe_file(Path::new(&args[2])),
         Some("soakrecord") => soak_record(),
+        Some("audiopid") if args.len() > 2 => match args[2].parse() {
+            Ok(pid) => audio_pid(pid),
+            Err(_) => {
+                eprintln!("audiopid needs a numeric pid");
+                ExitCode::from(2)
+            }
+        },
         other => {
             eprintln!("unknown command: {other:?}");
             ExitCode::from(2)
@@ -110,4 +118,27 @@ fn soak_record() -> ExitCode {
     loop {
         std::thread::park();
     }
+}
+
+/// Field diagnosis: the session table, then 4 s via each audio path with its level:
+/// include-tree of the pid, exclude-tree of the pid, and the plain default endpoint.
+fn audio_pid(pid: u32) -> ExitCode {
+    let level = |pid: u32, include: bool| -> f64 {
+        let path = std::env::temp_dir().join("dejavu_audiopid.mp4");
+        match AudioLoopback::try_start(&path, pid, include, true, false) {
+            Some(capture) => {
+                std::thread::sleep(Duration::from_secs(4));
+                drop(capture);
+            }
+            None => return -1.0,
+        }
+        let level = mf::measure_audio_level(&path).unwrap_or(-1.0);
+        let _ = std::fs::remove_file(&path);
+        level
+    };
+    println!("{}", dump_audio_sessions());
+    println!("include pid {pid}: {:.4}", level(pid, true));
+    println!("exclude pid {pid}: {:.4}", level(pid, false));
+    println!("endpoint (default device): {:.4}", level(0, false));
+    ExitCode::SUCCESS
 }
