@@ -161,6 +161,22 @@ The smoke test records the real screen and plays a test tone to prove exclusion 
 
 </details>
 
+<details>
+<summary><b>Icons &amp; brand files</b></summary>
+
+<br>
+
+Every icon and brand file is generated from the geometry in one stdlib-only script:
+
+```
+python tools/make-icons.py              # writes into assets/
+python tools/make-icons.py --out DIR    # or anywhere else, to compare
+```
+
+It writes `assets/app.ico` (16, 20, 24, 32, 40, 48, 64, 256), `assets/tray-light.ico` (white glyph for dark taskbars) and `assets/tray-dark.ico` (ink glyph for light taskbars), their recording twins `assets/tray-recording-light.ico` / `tray-recording-dark.ico` (red dot), all 16 to 48 including 28 for 175% scaling, `assets/logo.png`, and the SVG masters in `assets/brand/`. Sizes up to 64 are hand-tuned pixel cuts (the `TRAY` and `TILE` tables), not downscales; change the mark there, never by editing the generated files. Usage rules are in [`assets/brand/guidelines.md`](assets/brand/guidelines.md).
+
+</details>
+
 ---
 
 <div align="center">
