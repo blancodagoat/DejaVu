@@ -1,4 +1,5 @@
 bin/
+!crates/*/src/bin/
 obj/
 *.user
 publish/

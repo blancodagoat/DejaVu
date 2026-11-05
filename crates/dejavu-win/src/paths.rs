@@ -1,0 +1,91 @@
+//! App paths, shared byte for byte with 1.4 (`AppInfo.cs`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_RoamingAppData, FOLDERID_Videos, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath,
+};
+use windows::core::GUID;
+
+use crate::com::lock;
+
+const NAME: &str = "DejaVu";
+
+static RENAMED_TO: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// SelfTidy renamed the running exe; `current_exe` keeps reporting the old name.
+pub fn note_renamed(path: PathBuf) {
+    *lock(&RENAMED_TO) = Some(path);
+}
+
+/// The running executable, never canonicalised.
+pub fn exe_path() -> PathBuf {
+    lock(&RENAMED_TO)
+        .clone()
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from(format!("{NAME}.exe")))
+}
+
+/// `known\leaf...`, or `exe_dir\leaf...` when the known folder is unregistered:
+/// a relative path would resolve against the CWD, which for autostart is System32.
+pub fn known_or_exe_dir(known: &str, exe_dir: &Path, leaf: &[&str]) -> PathBuf {
+    let mut p = if known.is_empty() {
+        exe_dir.to_path_buf()
+    } else {
+        PathBuf::from(known)
+    };
+    p.extend(leaf);
+    p
+}
+
+fn known(id: &GUID, leaf: &[&str]) -> PathBuf {
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }
+        .map(|p| unsafe {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        })
+        .unwrap_or_default();
+    let exe = exe_path();
+    known_or_exe_dir(&path, exe.parent().unwrap_or(Path::new("")), leaf)
+}
+
+/// `%APPDATA%\DejaVu`
+pub fn data_dir() -> PathBuf {
+    known(&FOLDERID_RoamingAppData, &[NAME])
+}
+
+pub fn config_path() -> PathBuf {
+    data_dir().join("config.json")
+}
+
+pub fn log_path() -> PathBuf {
+    data_dir().join("log.txt")
+}
+
+/// `DEJAVU_BUFFER_DIR` verbatim when set and non-empty, else `%LOCALAPPDATA%\DejaVu\buffer`.
+pub fn buffer_dir() -> PathBuf {
+    match std::env::var_os("DEJAVU_BUFFER_DIR") {
+        Some(custom) if !custom.is_empty() => PathBuf::from(custom),
+        _ => known(&FOLDERID_LocalAppData, &[NAME, "buffer"]),
+    }
+}
+
+pub fn quarantine_dir() -> PathBuf {
+    quarantine_dir_of(&buffer_dir())
+}
+
+/// The sibling `<buffer>-quarantine`.
+pub fn quarantine_dir_of(buffer: &Path) -> PathBuf {
+    let mut s = buffer.as_os_str().to_owned();
+    s.push("-quarantine");
+    PathBuf::from(s)
+}
+
+/// `Videos\DejaVu`
+pub fn default_save_root() -> PathBuf {
+    known(&FOLDERID_Videos, &[NAME])
+}
