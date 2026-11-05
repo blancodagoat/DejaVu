@@ -1,0 +1,63 @@
+use dejavu_win::native::{
+    find_exclude_pid, foreground_app, is_window, list_displays, list_windows, max_display_refresh,
+    monitor_from_device_name, primary_monitor, process_list, process_name,
+};
+
+fn stem() -> String {
+    std::env::current_exe()
+        .unwrap()
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn own_process_name() {
+    assert_eq!(process_name(std::process::id()).unwrap(), stem());
+}
+
+#[test]
+fn own_process_listed_with_start_time() {
+    let me = std::process::id();
+    let (_, name, start) = process_list().into_iter().find(|p| p.0 == me).unwrap();
+    assert_eq!(name, stem());
+    assert!(start.is_some());
+}
+
+#[test]
+fn exclude_finds_self_case_insensitively() {
+    assert_eq!(
+        find_exclude_pid(&[stem().to_uppercase()]),
+        std::process::id()
+    );
+    assert_eq!(find_exclude_pid(&["no-such-process-dejavu".into()]), 0);
+}
+
+#[test]
+fn foreground_app_never_empty() {
+    assert!(!foreground_app().is_empty());
+}
+
+#[test]
+fn null_window_is_not_a_window() {
+    assert!(!is_window(0));
+}
+
+#[test]
+#[ignore = "desktop"]
+fn displays_and_primary() {
+    let displays = list_displays();
+    if displays.is_empty() {
+        println!("SKIP: no attached display");
+        return;
+    }
+    assert!(primary_monitor() != 0);
+    assert!(max_display_refresh() >= 60);
+    let (_, dev) = &displays[0];
+    assert!(monitor_from_device_name(&dev.to_lowercase()) != 0);
+    assert_eq!(monitor_from_device_name(r"\\.\NOPE99"), 0);
+    for (h, title) in list_windows(5) {
+        assert!(is_window(h) && !title.is_empty());
+    }
+}

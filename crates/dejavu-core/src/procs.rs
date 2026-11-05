@@ -1,0 +1,74 @@
+//! Exclude-pid choice (`ReplayBuffer.FindExcludePid`).
+
+/// The pid to exclude from loopback: the first configured name with any running
+/// process, and within it the earliest-started one (the root of the tree, which
+/// covers the children that actually render voice audio). `procs` is
+/// `(pid, name without .exe, start time)`. 0 when nothing matches.
+pub fn pick_exclude_pid(names: &[String], procs: &[(u32, String, Option<u64>)]) -> u32 {
+    for name in names {
+        // (pid, start) of the oldest so far. As in 1.4, the first candidate is taken
+        // without reading its start; a comparison with an unreadable start is skipped.
+        let mut oldest: Option<(u32, Option<u64>)> = None;
+        for (pid, proc_name, start) in procs {
+            if !proc_name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            match oldest {
+                None => oldest = Some((*pid, *start)),
+                Some((_, Some(old))) if start.is_some_and(|s| s < old) => {
+                    oldest = Some((*pid, *start))
+                }
+                _ => {}
+            }
+        }
+        if let Some((pid, _)) = oldest {
+            return pid;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn p(pid: u32, name: &str, start: Option<u64>) -> (u32, String, Option<u64>) {
+        (pid, name.into(), start)
+    }
+
+    #[test]
+    fn first_name_with_a_process_wins_then_earliest_start() {
+        let procs = [
+            p(5, "vesktop", Some(1)),
+            p(9, "Discord", Some(50)),
+            p(7, "discord", Some(10)),
+        ];
+        assert_eq!(pick_exclude_pid(&s(&["Discord", "Vesktop"]), &procs), 7);
+    }
+
+    #[test]
+    fn first_candidate_accepted_without_start() {
+        let procs = [p(3, "Discord", None), p(4, "Discord", Some(1))];
+        assert_eq!(pick_exclude_pid(&s(&["Discord"]), &procs), 3);
+    }
+
+    #[test]
+    fn later_candidate_without_start_is_skipped() {
+        let procs = [p(3, "Discord", Some(5)), p(4, "Discord", None)];
+        assert_eq!(pick_exclude_pid(&s(&["Discord"]), &procs), 3);
+    }
+
+    #[test]
+    fn no_match_is_zero() {
+        assert_eq!(pick_exclude_pid(&s(&["Discord"]), &[]), 0);
+        assert_eq!(
+            pick_exclude_pid(&s(&["Discord"]), &[p(1, "steam", Some(1))]),
+            0
+        );
+        assert_eq!(pick_exclude_pid(&[], &[p(1, "steam", Some(1))]), 0);
+    }
+}
