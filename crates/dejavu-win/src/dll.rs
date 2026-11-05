@@ -89,7 +89,8 @@ fn export(name: PCSTR) -> Result<unsafe extern "system" fn() -> isize> {
     unsafe { GetProcAddress(module, name) }.ok_or_else(windows::core::Error::from_thread)
 }
 
-fn load_system(name: &str) -> Result<HMODULE> {
+/// Loads `name` by its full System32 path; the module stays loaded.
+pub(crate) fn load_system(name: &str) -> Result<HMODULE> {
     let mut buf = [0u16; 260];
     let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
     if len == 0 || len >= buf.len() {

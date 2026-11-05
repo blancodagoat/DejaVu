@@ -13,12 +13,33 @@ use windows::core::{GUID, HSTRING, Result};
 /// `MFStartup(MF_VERSION, MFSTARTUP_FULL)` once per process; never shut down.
 /// A failure is returned and the next call retries, as 1.4's `EnsureStarted` did.
 /// Two racing first calls may both start MF; MFStartup is reference counted, so that
-/// is harmless.
+/// is harmless. Call it before any other MF function: it is what checks that the
+/// delay-loaded MF DLLs exist.
 pub fn ensure_started() -> Result<()> {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.get().is_none() {
+        require_dlls(MF_DLLS)?;
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL)? };
         let _ = STARTED.set(());
+    }
+    Ok(())
+}
+
+/// The delay-loaded MF DLLs this crate calls into.
+const MF_DLLS: &[&str] = &["mfplat.dll", "mfreadwrite.dll"];
+
+/// Loads each DLL from System32. A delay-loaded call into a missing DLL raises SEH
+/// 0xC06D007E, which `contained()` cannot catch; probing first turns it into an error.
+/// Windows N without the Media Feature Pack has no MF DLLs (1.4 got a catchable
+/// DllNotFoundException there).
+fn require_dlls(names: &[&str]) -> Result<()> {
+    for name in names {
+        crate::dll::load_system(name).map_err(|e| {
+            windows::core::Error::new(
+                e.code(),
+                format!("{name} not found in System32 (Windows N needs the Media Feature Pack)"),
+            )
+        })?;
     }
     Ok(())
 }
@@ -37,6 +58,9 @@ fn any_mft(
     input: Option<&MFT_REGISTER_TYPE_INFO>,
     output: Option<&MFT_REGISTER_TYPE_INFO>,
 ) -> bool {
+    if ensure_started().is_err() {
+        return false;
+    }
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
     let hr = unsafe {
@@ -272,6 +296,7 @@ pub struct Probe {
 /// metadata can't fake.
 pub fn probe_video(path: &Path, max_samples: u32) -> std::result::Result<Probe, String> {
     let run = || -> Result<Probe> {
+        ensure_started()?;
         let nv12 = unsafe { MFCreateMediaType()? };
         unsafe {
             nv12.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -309,6 +334,7 @@ pub fn probe_video(path: &Path, max_samples: u32) -> std::result::Result<Probe, 
 /// 16-bit PCM. Test instrumentation for the loopback-exclusion checks.
 pub fn measure_audio_level(path: &Path) -> std::result::Result<f64, String> {
     let run = || -> Result<f64> {
+        ensure_started()?;
         let pcm = create_audio_type(&MFAudioFormat_PCM, 0, 0, 16, 0, 0)?;
         let reader = open_reader(path, FIRST_AUDIO, Some(pcm))?;
         let (mut total, mut count) = (0u64, 0u64);
@@ -437,6 +463,24 @@ pub(crate) mod tests {
         }
         .into();
         (reader, move || calls.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn mf_dlls_present_here() {
+        assert!(require_dlls(MF_DLLS).is_ok());
+        assert!(ensure_started().is_ok());
+    }
+
+    #[test]
+    fn missing_dll_is_an_error_not_a_crash() {
+        let e = require_dlls(&["mfplat.dll", "dejavu-no-such-dll.dll"])
+            .err()
+            .expect("missing dll");
+        // HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)
+        assert_eq!(e.code().0 as u32, 0x8007_007E);
+        let text = hr_text(e);
+        assert!(text.contains("dejavu-no-such-dll.dll"), "{text}");
+        assert!(text.contains("Media Feature Pack"), "{text}");
     }
 
     #[test]
