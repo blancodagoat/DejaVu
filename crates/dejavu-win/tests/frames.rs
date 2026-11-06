@@ -121,6 +121,40 @@ fn decodes_every_frame_in_order() {
 
 #[test]
 #[ignore = "media"]
+fn seeks_back_on_a_decimated_source() {
+    let _com = ComGuard::mta();
+    let clip = dir("seekpace").join("strip60.mp4");
+    let extras = FixtureExtras {
+        index_strip: true,
+        ..Default::default()
+    };
+    write_fixture_ex(&clip, &spec(1280, 720, 120, 60, 100), &extras).unwrap();
+    let mut src = FrameSource::open(
+        &clip,
+        FrameSpec {
+            scale_to: None,
+            max_fps: Some(30),
+        },
+    )
+    .unwrap();
+    let full = all_frames(&mut src);
+    assert!((59..=61).contains(&full.len()), "{} frames", full.len());
+    // Read to the end, then back to a frame already emitted: the rest must follow the
+    // same decimated sequence, not stall until the pace's end-of-clip due time.
+    let key = |f: &Frame| (f.index, strip_index(f), f.pts_100ns);
+    for at in [10u32, 0, 30] {
+        src.seek_frame(at).unwrap();
+        let rest = all_frames(&mut src);
+        assert_eq!(
+            rest.iter().map(key).collect::<Vec<_>>(),
+            full[at as usize..].iter().map(key).collect::<Vec<_>>(),
+            "after a seek back to {at}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "media"]
 fn scales_and_decimates() {
     let _com = ComGuard::mta();
     let clip = dir("scale").join("flat.mp4");

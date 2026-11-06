@@ -98,6 +98,12 @@ impl Pace {
         true
     }
 
+    /// Forgets the frames kept so far (keeping the origin), so the next `mark` sets
+    /// the due time from its own pts. A seek back needs it: `mark` only moves forward.
+    fn rewind(&mut self) {
+        self.k = 0;
+    }
+
     /// Moves the next due time past `pts`, as if the frame at `pts` was kept.
     fn mark(&mut self, pts: i64) {
         let Some(fps) = self.fps else { return };
@@ -294,6 +300,7 @@ impl FrameSource {
         if let Some(&pts) = self.emitted.get(index as usize) {
             seek(&self.reader, pts).map_err(hr_text)?;
             self.ended = false;
+            self.pace.rewind();
             self.skip_before = Some(pts);
             self.index = index;
             return Ok(());
@@ -558,6 +565,19 @@ mod tests {
         // Resume at kept frame 20 as `seek_frame` does: mark it, then keep the rest.
         let mut p = Pace::new(Some(30));
         p.keep(0);
+        p.mark(full[20]);
+        let rest = kept(&mut p, all.iter().copied().filter(|&t| t > full[20]));
+        assert_eq!(rest, full[21..]);
+    }
+
+    #[test]
+    fn pace_rewind_resumes_after_reading_to_the_end() {
+        let ft = 166_667;
+        let all: Vec<i64> = (0..120).map(|i| i * ft).collect();
+        let mut p = Pace::new(Some(30));
+        let full = kept(&mut p, all.iter().copied());
+        // Seek back to kept frame 20 after the whole clip was read, as `seek_frame` does.
+        p.rewind();
         p.mark(full[20]);
         let rest = kept(&mut p, all.iter().copied().filter(|&t| t > full[20]));
         assert_eq!(rest, full[21..]);
