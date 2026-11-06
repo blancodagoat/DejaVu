@@ -246,3 +246,172 @@ fn audio_starts_with_the_video() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The first top-level boxes of `p`.
+fn top_boxes(p: &Path) -> Vec<[u8; 4]> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).unwrap();
+    let end = f.metadata().unwrap().len();
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    while at + 8 <= end && out.len() < 4 {
+        let mut h = [0u8; 16];
+        f.seek(SeekFrom::Start(at)).unwrap();
+        f.read_exact(&mut h[..8]).unwrap();
+        let mut size = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
+        if size == 1 {
+            f.read_exact(&mut h[8..]).unwrap();
+            size = u64::from_be_bytes(h[8..].try_into().unwrap());
+        }
+        out.push(h[4..8].try_into().unwrap());
+        if size < 8 {
+            break;
+        }
+        at += size;
+    }
+    out
+}
+
+#[test]
+#[ignore = "media"]
+fn trim_of_shrunk_keeps_a_marker() {
+    use dejavu_core::mp4::{read_marker_path, read_tracks_path};
+    use dejavu_core::size_policy::{
+        Candidate, Caps, Decision, Skip, SourceCodec, decide, encode_threads,
+    };
+    use dejavu_win::mf::measure_tone_level_track;
+    use dejavu_win::testutil::fixture_track_hz;
+    use dejavu_win::transcode::{Control, shrink_encode};
+
+    let _g = ComGuard::mta();
+    let d = dir("shrunk");
+    let src = d.join("game_2026-11-06_120000.mp4");
+    let spec = FixtureSpec {
+        width: 1280,
+        height: 720,
+        frames: 180,
+        fps: 30,
+        luma: 120,
+        fragmented: false,
+        audio: true,
+    };
+    let extras = FixtureExtras {
+        gop: Some(30),
+        luma_ramp: true,
+        audio_tracks: 2,
+        ..FixtureExtras::default()
+    };
+    write_fixture_ex(&src, &spec, &extras).unwrap();
+    let shrunk = d.join("game_2026-11-06_120000.shrink.mp4.part.mp4");
+    let threads =
+        encode_threads(std::thread::available_parallelism().map_or(4, |n| n.get() as u32));
+    shrink_encode(
+        &src,
+        &shrunk,
+        32,
+        threads,
+        u64::MAX,
+        &Control::default(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    // The shrunk file stands in for the clip it replaced.
+    let clip = d.join("shrunk.mp4");
+    std::fs::rename(&shrunk, &clip).unwrap();
+    let source_marker = read_marker_path(&clip).expect("shrunk clip has a marker");
+    let before = std::fs::read(&clip).unwrap();
+
+    let dst = d.join("game_2026-11-06_120000_trim.mp4");
+    // As the UI does: the start snaps to the key at or before 1 s.
+    let keys = read_info_path(&clip, Detail::Keyframes)
+        .unwrap()
+        .keyframes_100ns;
+    let start = snap_before(&keys, SEC);
+    let t = trim(&clip, start, 4 * SEC, &dst).unwrap();
+    assert!(
+        (t.start_100ns - start).abs() <= SEC / 60,
+        "start {} for key {start}",
+        t.start_100ns
+    );
+    assert_eq!(std::fs::read(&clip).unwrap(), before, "the source changed");
+    assert!(no_part_files(&d));
+
+    assert_eq!(&top_boxes(&dst)[..2], &[*b"ftyp", *b"moov"]);
+    let info = read_info_path(&dst, Detail::Keyframes).unwrap();
+    assert_eq!(&info.codec, b"av01");
+    let want = (4 * SEC - t.start_100ns) as f64 / SEC as f64;
+    let got = info.duration_100ns as f64 / SEC as f64;
+    assert!((got - want).abs() < 0.1, "duration {got} s, want {want} s");
+    let probe = probe_video(&dst, 10_000).unwrap();
+    assert_eq!(probe.frames, info.frames, "decodes end to end");
+    assert!(probe.frames >= 89, "{} frames", probe.frames);
+
+    let tracks = read_tracks_path(&dst).unwrap();
+    let src_tracks = read_tracks_path(&clip).unwrap();
+    let audio: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+    let src_audio: Vec<_> = src_tracks
+        .iter()
+        .filter(|t| &t.handler == b"soun")
+        .collect();
+    assert_eq!(audio.len(), 2);
+    for (n, (o, s)) in audio.iter().zip(&src_audio).enumerate() {
+        assert_eq!(o.name, s.name, "track {n} handler");
+        assert_eq!(o.tkhd_flags, s.tkhd_flags, "track {n} flags");
+        assert_eq!(o.alternate_group, s.alternate_group, "track {n} group");
+        assert_eq!(o.asc, s.asc, "track {n} asc");
+    }
+    for n in 0..2u32 {
+        let own = measure_tone_level_track(&dst, fixture_track_hz(n), n).unwrap();
+        let other = measure_tone_level_track(&dst, fixture_track_hz(1 - n), n).unwrap();
+        assert!(
+            own > 0.05 && own > other * 5.0,
+            "track {n}: {own} vs {other}"
+        );
+    }
+    let audio_len = audio_duration_100ns(&dst).unwrap();
+    assert!(
+        (audio_len - info.duration_100ns).abs() < SEC / 10,
+        "audio {audio_len} vs video {}",
+        info.duration_100ns
+    );
+
+    let marker = read_marker_path(&dst).expect("the trim carries a marker");
+    assert!(marker.contains(r#""derived":true"#), "{marker}");
+    assert!(marker.contains(&source_marker), "{marker}");
+    // With no shrink.json at all, the file alone keeps it from a second generation.
+    let c = Candidate {
+        file_name: "game_2026-11-06_120000_trim.mp4".into(),
+        age_secs: 3600,
+        duration_100ns: info.duration_100ns,
+        codec: SourceCodec::from_fourcc(info.codec),
+        bit_depth: 8,
+        fragmented: false,
+        marked: !marker.contains(r#""derived":true"#),
+        derived: marker.contains(r#""derived":true"#),
+        attempts: 0,
+        cloud_only: false,
+        before_backfill: false,
+    };
+    let caps = Caps {
+        hw_av1_decode: true,
+        av1_decode_any: true,
+    };
+    assert_eq!(decide(&c, &caps), Decision::Skip(Skip::DerivedFromShrunk));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+#[ignore = "media"]
+fn trim_of_unmarked_is_unchanged() {
+    let _g = ComGuard::mta();
+    let d = dir("unmarked");
+    let src = fixture(&d, "src.mp4");
+    assert!(dejavu_core::mp4::read_marker_path(&src).is_none());
+    let dst = d.join("out.mp4");
+    trim(&src, 3 * SEC, 6 * SEC, &dst).unwrap();
+    let info = read_info_path(&dst, Detail::Summary).unwrap();
+    assert_eq!(&info.codec, b"avc1", "went through the MF path");
+    assert!(dejavu_core::mp4::read_marker_path(&dst).is_none());
+    assert_eq!(info.audio_tracks, 1);
+    let _ = std::fs::remove_dir_all(&d);
+}

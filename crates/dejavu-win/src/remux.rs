@@ -470,11 +470,25 @@ fn trim_checked(
     if path_too_long(dst) {
         return Err(crate::buffer::PATH_TOO_LONG.into());
     }
-    ensure_started().map_err(hr_text)?;
-    let reader = open(src).map_err(hr_text)?;
+    // A shrunk clip (our own moov-first AV1 with a `dejv` marker) is cut from its
+    // sample tables, keeping every audio track; anything else goes through MF.
+    let marker = dejavu_core::mp4::read_marker_path(src);
+    let (reader, length) = match marker {
+        Some(_) => {
+            let info = dejavu_core::mp4::read_info_path(src, dejavu_core::mp4::Detail::Summary)
+                .map_err(|e| format!("Can't read {}: {e}", file_name(src)))?;
+            (None, info.duration_100ns)
+        }
+        None => {
+            ensure_started().map_err(hr_text)?;
+            let reader = open(src).map_err(hr_text)?;
+            let length = duration(&reader).unwrap_or(0);
+            (Some(reader), length)
+        }
+    };
 
     let file_bytes = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-    let need = estimate_bytes(file_bytes, duration(&reader).unwrap_or(0), start_key, out);
+    let need = estimate_bytes(file_bytes, length, start_key, out);
     let dir = dst.parent().unwrap_or(Path::new("."));
     if let Some((root, available)) = crate::buffer::free_space(dir)
         && !enough_space(available, need)
@@ -487,7 +501,12 @@ fn trim_checked(
     let mut part = OsString::from(dst.as_os_str());
     part.push(dejavu_core::naming::PART_SUFFIX);
     let part = PathBuf::from(part);
-    let result = write_trim(&reader, start_key, out, &part).and_then(|(start, end)| {
+    let written = match (&reader, &marker) {
+        (Some(reader), _) => write_trim(reader, start_key, out, &part),
+        (None, Some(m)) => write_marked_trim(src, start_key, out, &part, m),
+        (None, None) => Err("The clip could not be opened.".into()),
+    };
+    let result = written.and_then(|(start, end)| {
         // The writer is closed; the name was free at the start and is checked again so
         // a file that appeared meanwhile is never replaced.
         if dst.exists() {
@@ -677,6 +696,167 @@ fn write_trim(
         Ok((start, end))
     };
     run()
+}
+
+/// `pts - dts` of a track without `ctts`, in its timescale: empty edits before the
+/// first media edit delay it, that edit's `media_time` moves it earlier.
+fn edit_shift(t: &dejavu_core::mp4::TrackTable, movie_ts: u32) -> i64 {
+    let mut empty = 0u64;
+    for e in &t.edits {
+        if e.media_time >= 0 {
+            let delay = if movie_ts > 0 {
+                (empty as u128 * t.timescale as u128 / movie_ts as u128) as i64
+            } else {
+                0
+            };
+            return delay - e.media_time;
+        }
+        empty += e.segment_duration;
+    }
+    0
+}
+
+fn ticks_to_100ns(ticks: i64, timescale: u32) -> i64 {
+    (ticks as i128 * 10_000_000 / timescale.max(1) as i128) as i64
+}
+
+fn round_to_ticks(t_100ns: i64, timescale: u32) -> i64 {
+    let v = t_100ns as i128 * timescale as i128;
+    ((v + v.signum() * 5_000_000) / 10_000_000) as i64
+}
+
+/// The trim of a shrunk clip: the source is our own moov-first AV1 (closed GOPs, no
+/// `ctts`), so samples are copied straight from its sample tables into a Stage 3
+/// `Mp4Writer`. Every audio track is kept in source order with its config, handler
+/// name and `tkhd` flags, and the file gets a derived `dejv` marker so it is never
+/// shrunk again. Cut with the same `VideoCutter` and `keep_audio` as the MF trim.
+fn write_marked_trim(
+    src: &Path,
+    start_key: i64,
+    out: i64,
+    part: &Path,
+    marker: &str,
+) -> std::result::Result<(i64, i64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    use dejavu_core::mp4::{self, Detail, TrackTable};
+    use dejavu_core::mp4_write::{AudioTrack, MdatMode, Mp4Writer, VideoTrack};
+    use dejavu_core::size_policy::derived_marker_json;
+    use dejavu_core::trim_plan::{VideoCutter, keep_audio};
+
+    use crate::transcode::{channels, esds_bitrates, measured_bitrate, movie_timescale};
+
+    let read_err = |e: mp4::Mp4Error| format!("Can't read {}: {e}", file_name(src));
+    let info = mp4::read_info_path(src, Detail::Summary).map_err(read_err)?;
+    let tracks = mp4::read_tracks_path(src).map_err(read_err)?;
+    let mut file = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let movie_ts = movie_timescale(&mut file)?;
+    let video = tracks
+        .iter()
+        .find(|t| &t.handler == b"vide")
+        .ok_or("The clip has no video to trim.")?;
+    let av1c = video
+        .av1c
+        .clone()
+        .ok_or("The shrunk clip has no AV1 configuration.")?;
+    let audio: Vec<&TrackTable> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+
+    // Video: decode order is presentation order (no ctts).
+    let v_shift = edit_shift(video, movie_ts);
+    let v_pts = |dts: i64| ticks_to_100ns(dts + v_shift, video.timescale);
+    let frame = video.samples.first().map_or(166_667, |s| {
+        ticks_to_100ns(s.duration as i64, video.timescale)
+    });
+    let mut cutter = VideoCutter::new(start_key, out, frame);
+    let mut keep: Vec<usize> = Vec::new();
+    for (i, s) in video.samples.iter().enumerate() {
+        keep.extend(
+            cutter
+                .push(i as u64, v_pts(s.dts), s.key)
+                .into_iter()
+                .map(|id| id as usize),
+        );
+        if cutter.done() {
+            break;
+        }
+    }
+    keep.extend(cutter.finish().into_iter().map(|id| id as usize));
+    let start = cutter
+        .start()
+        .ok_or("The clip has no keyframe at or after the trim start.")?;
+    let (Some(&first), Some(&last)) = (keep.first(), keep.last()) else {
+        return Err("The clip has no video between the trim points.".into());
+    };
+    let first_dts = video.samples[first].dts;
+    let last_s = video.samples[last];
+    let end = v_pts(last_s.dts) + ticks_to_100ns(last_s.duration as i64, video.timescale);
+
+    let mut w = Mp4Writer::create(part, MdatMode::Temp).map_err(|e| format!("create part: {e}"))?;
+    let vid = w.add_video(VideoTrack {
+        width: info.width,
+        height: info.height,
+        timescale: video.timescale,
+        av1c,
+        colour: video.colour,
+        edits: Vec::new(),
+    });
+    // (out time in 100 ns, track id, source sample, out dts)
+    let mut items: Vec<(i64, u32, mp4::SampleRef, i64)> = keep
+        .iter()
+        .map(|&i| {
+            let s = video.samples[i];
+            let dts = s.dts - first_dts;
+            (ticks_to_100ns(dts, video.timescale), vid, s, dts)
+        })
+        .collect();
+    for t in &audio {
+        let asc = t
+            .asc
+            .clone()
+            .ok_or("audio track without an AudioSpecificConfig")?;
+        let (max_bitrate, avg_bitrate) = esds_bitrates(&t.sample_entry)
+            .filter(|&(_, avg)| avg > 0)
+            .unwrap_or_else(|| {
+                let b = measured_bitrate(t);
+                (b, b)
+            });
+        let id = w.add_audio(AudioTrack {
+            timescale: t.timescale,
+            channels: channels(&t.sample_entry),
+            asc,
+            avg_bitrate,
+            max_bitrate,
+            handler: t.name.clone(),
+            edits: Vec::new(),
+            tkhd: Some((t.tkhd_flags, t.alternate_group)),
+        });
+        let shift = edit_shift(t, movie_ts);
+        for s in &t.samples {
+            let pts = ticks_to_100ns(s.dts + shift, t.timescale);
+            if keep_audio(pts, start, out) {
+                items.push((
+                    pts - start,
+                    id,
+                    *s,
+                    round_to_ticks(pts - start, t.timescale),
+                ));
+            }
+        }
+    }
+    // Interleaved by time; each track's own order is kept (the sort is stable).
+    items.sort_by_key(|i| i.0);
+    let mut buf = Vec::new();
+    for (_, id, s, dts) in items {
+        buf.resize(s.size as usize, 0);
+        file.seek(SeekFrom::Start(s.offset))
+            .and_then(|_| file.read_exact(&mut buf))
+            .map_err(|e| format!("read {}: {e}", file_name(src)))?;
+        w.write(id, dts, s.duration, s.key, &buf)
+            .map_err(|e| format!("write: {e}"))?;
+    }
+    w.set_marker(&derived_marker_json(marker));
+    w.finish().map_err(|e| format!("finish: {e}"))?;
+    Ok((start, end))
 }
 
 /// The next sample of `stream` and its time; `None` at end of stream.

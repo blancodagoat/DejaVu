@@ -1610,3 +1610,184 @@ fn soak() {
     assert!(!real_dejavu_running(), "a DejaVu is still running");
     home.assert_run_value_unchanged();
 }
+
+/// The pids whose parent is `pid`.
+fn children_of(pid: u32) -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            if e.th32ParentProcessID == pid {
+                out.push(e.th32ProcessID);
+            }
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// True while `pid` names a live process.
+fn alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => {
+                let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                let _ = CloseHandle(h);
+                running
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Exit with a shrink running: the worker dies with the app, the clip is untouched, and
+/// the next start shrinks it and moves the original to the test's bin stand-in. Run in
+/// release: `cargo test -p dejavu --release --features test-hooks --test exe --locked
+/// -- --ignored --test-threads=1 exit_kills_the_worker`.
+#[test]
+#[ignore = "desktop"]
+fn exit_kills_the_worker() {
+    use chrono::{Duration as Span, Local};
+    use std::time::SystemTime;
+
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    if !dejavu_win::engine::av1_available() {
+        println!("SKIP: no hardware AV1 encoder for the detail fixture's AV1 source");
+        return;
+    }
+    let mut home = TestHome::new("exit-worker");
+    let stamp = Local::now() - Span::hours(2);
+    let clip = home
+        .clips
+        .join(format!("testgame_{}.mp4", stamp.format("%Y-%m-%d_%H%M%S")));
+    {
+        let _com = dejavu_win::com::ComGuard::mta();
+        dejavu_win::testutil::write_detail_fixture(&clip, 1280, 720, 30, 10, 1)
+            .expect("detail fixture");
+    }
+    let mtime = SystemTime::now() - Duration::from_secs(2 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&clip)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let since = (Local::now() - Span::hours(3)).naive_local();
+    std::fs::write(
+        home.data.join("prefs.json"),
+        format!(
+            r#"{{"schema":1,"shrinkClips":true,"shrinkSince":"{}"}}"#,
+            since.format("%Y-%m-%dT%H:%M:%S")
+        ),
+    )
+    .unwrap();
+    let bin = home.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let bin_text = bin.to_string_lossy().into_owned();
+    let env = [
+        ("DEJAVU_TEST_IDLE", "always"),
+        ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+        ("DEJAVU_TEST_RECYCLE_DIR", bin_text.as_str()),
+    ];
+    let original = std::fs::read(&clip).unwrap();
+
+    // 1. A worker starts; the quit kills it within the watchdog.
+    let Some(pid) = start(&mut home, &env) else {
+        return;
+    };
+    let end = Instant::now() + secs(60);
+    let worker = loop {
+        if let Some(&w) = children_of(pid).first() {
+            break w;
+        }
+        assert!(
+            Instant::now() < end,
+            "no --media-worker within 60 s:\n{}",
+            home.log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    std::thread::sleep(secs(2));
+    let quit = Instant::now();
+    quit_and_wait(&mut home);
+    println!("exit took {:?} with a shrink running", quit.elapsed());
+    let end = Instant::now() + secs(2);
+    while alive(worker) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(worker), "the media worker outlived the app");
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    assert_eq!(std::fs::read(&clip).unwrap(), original, "the clip changed");
+    let log = home.log();
+    assert!(log.contains("emergency save: saved"), "{log}");
+    let name = clip.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        !log.contains(&format!("shrink: kept {name}")),
+        "the exit's kill counted as an attempt:
+{log}"
+    );
+    home.children.clear();
+
+    // 2. The next start shrinks it.
+    let Some(_) = start(&mut home, &env) else {
+        return;
+    };
+    let done = format!("shrink: {name} ");
+    assert!(
+        home.wait_log(&done, secs(300)),
+        "no shrink of {name} within 5 min:\n{}",
+        home.log()
+    );
+    let log = home.log();
+    println!(
+        "{}",
+        log.lines()
+            .filter(|l| l.contains("shrink"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let after = std::fs::metadata(&clip).unwrap();
+    assert!(after.len() < original.len() as u64, "not smaller");
+    let kept = after.modified().unwrap();
+    let delta = kept.duration_since(mtime).unwrap_or_else(|e| e.duration());
+    assert!(
+        delta < Duration::from_secs(2),
+        "the mtime moved by {delta:?}"
+    );
+    let marker = dejavu_core::mp4::read_marker_path(&clip).expect("the marker");
+    assert!(marker.contains(r#""from":"av1""#), "{marker}");
+    let in_bin: Vec<_> = std::fs::read_dir(&bin)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(in_bin.len(), 1, "{in_bin:?}");
+    assert_eq!(
+        std::fs::read(bin.join(&in_bin[0])).unwrap(),
+        original,
+        "the bin holds the original"
+    );
+    assert!(decodes(&clip) > 0);
+    quit_and_wait(&mut home);
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    home.assert_run_value_unchanged();
+}

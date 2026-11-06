@@ -64,6 +64,7 @@ use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
 use crate::hotkeys::{HotkeyThread, Signal};
 use crate::indicator::Indicator;
+use crate::jobs::{self, JobService};
 use crate::library::{self, Library, LibraryPaths, RootWatch};
 use crate::single_instance::Instance;
 use crate::update::Notifier;
@@ -245,6 +246,11 @@ fn teardown(hwnd: HWND) -> Teardown {
     // Fire and forget: the player and the Slint loop are never waited on.
     window::hide_for_exit();
     log::write("exiting");
+    // A media worker dies at once (TerminateJobObject, at most 100 ms); its part file
+    // is swept at the next start. Before the watchdog, so the save keeps its budget.
+    if let Some(j) = jobs::global() {
+        j.shutdown();
+    }
 
     // Shutting down flushes the last segment through Media Foundation and the audio
     // device, and either can wedge on a dead device: the tray icon vanished and the
@@ -646,6 +652,16 @@ impl App {
 
         self.spawn_startup();
 
+        // Before the library, so its first scan's offer finds the service. Its thread
+        // recovers interrupted replaces before it takes any offer.
+        let settings = self.settings.clone();
+        jobs::install(JobService::start(
+            paths::exe_path(),
+            paths::prefs_path(),
+            paths::shrink_state_path(),
+            Arc::new(move || settings.read().save_root.clone()),
+        ));
+
         // After the startup worker: the library's first scan reads the disk too, and
         // recovery comes first.
         let settings = self.settings.clone();
@@ -951,6 +967,12 @@ impl AppLink {
     /// The last foreground app that named a game, `None` before one was seen.
     pub(crate) fn last_game_key(&self) -> Option<String> {
         last_game_key()
+    }
+
+    /// The background shrink service, once `App::start` has started it.
+    #[allow(dead_code)] // The window reads it from Task 15 on.
+    pub(crate) fn jobs(&self) -> Option<&'static JobService> {
+        jobs::global()
     }
 
     /// Runs `cmd` on the shell thread, as the tray menu would (`run_command`).

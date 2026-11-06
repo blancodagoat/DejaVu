@@ -158,7 +158,7 @@ fn rescale(v: u64, from: u32, to: u32) -> u64 {
 }
 
 /// The `channelcount` of an `mp4a` sample entry (box header included).
-fn channels(entry: &[u8]) -> u16 {
+pub(crate) fn channels(entry: &[u8]) -> u16 {
     entry
         .get(24..26)
         .map(|b| u16::from_be_bytes([b[0], b[1]]))
@@ -167,7 +167,7 @@ fn channels(entry: &[u8]) -> u16 {
 }
 
 /// `(max, avg)` bitrate from the `esds` DecoderConfigDescriptor of a sample entry.
-fn esds_bitrates(entry: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn esds_bitrates(entry: &[u8]) -> Option<(u32, u32)> {
     let at = entry.windows(4).position(|w| w == b"esds")? + 4 + 4;
     let b = entry.get(at..)?;
     let mut i = 0usize;
@@ -210,7 +210,7 @@ fn esds_bitrates(entry: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The average bitrate of a track from its samples.
-fn measured_bitrate(t: &TrackTable) -> u32 {
+pub(crate) fn measured_bitrate(t: &TrackTable) -> u32 {
     let bytes: u64 = t.samples.iter().map(|s| s.size as u64).sum();
     let ticks: u64 = t.samples.iter().map(|s| s.duration as u64).sum();
     if ticks == 0 {

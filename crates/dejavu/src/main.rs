@@ -7,6 +7,10 @@ mod hotkey_dialog;
 mod hotkeys;
 mod indicator;
 mod issue;
+// The window reads job states and flips the switch from Task 15 on; until then only
+// the library, the exit and the tests reach every item.
+#[cfg_attr(not(test), allow(dead_code))]
+mod jobs;
 // The window reads snapshots and sends edits from Task 14 on; until then only the
 // save hook, the tray's folder change and the tests reach every item.
 #[cfg_attr(not(test), allow(dead_code))]

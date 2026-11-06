@@ -170,7 +170,7 @@ type Listener = Arc<dyn Fn(LibEvent) + Send + Sync>;
 type SaveRoot = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 type ThumbFn = Box<dyn Fn(&Path, &ThumbPaths) -> Result<(), String> + Send>;
 /// Recycles (`false`) or permanently deletes (`true`) one file, on the file ops STA.
-type FileOpFn = Arc<dyn Fn(&Path, bool) -> Result<(), RecycleError> + Send + Sync>;
+pub(crate) type FileOpFn = Arc<dyn Fn(&Path, bool) -> Result<(), RecycleError> + Send + Sync>;
 /// Writes `src` from `start_key` to `out` into the new file `dst` (`remux::trim`).
 type TrimFn = Arc<dyn Fn(&Path, i64, i64, &Path) -> Result<Trimmed, String> + Send + Sync>;
 
@@ -199,6 +199,8 @@ enum Job {
         src: PathBuf,
         result: Result<Trimmed, String>,
     },
+    /// The jobs service replaced the clip by its verified re-encode.
+    Replaced(PathBuf),
     /// Tests: the worker waits here until the sender is dropped or sends.
     #[cfg(test)]
     Stall(Receiver<()>),
@@ -350,6 +352,12 @@ impl Library {
         });
     }
 
+    /// From the jobs service after a swap: re-reads the clip's media entry and moves its
+    /// poster and strip to the new size's names (the pictures are unchanged).
+    pub fn note_replaced(&self, path: PathBuf) {
+        self.send(Job::Replaced(path));
+    }
+
     /// The display name of a process-name key (`eldenring`): the index's rename or the
     /// name read from the exe, else the fallback. Any thread; a read lock only.
     pub fn game_name_for_key(&self, key: &str) -> String {
@@ -496,6 +504,7 @@ impl Worker {
                         }),
                     }
                 }
+                Job::Replaced(path) => self.apply_replaced(&path),
                 #[cfg(test)]
                 Job::Stall(rx) => {
                     let _ = rx.recv();
@@ -563,6 +572,61 @@ impl Worker {
         if let Some(title) = meta.and_then(|m| m.title) {
             self.index.set_title(new_name, Some(trim_title(&title)));
         }
+        // A trim of a shrunk clip is never shrunk (its file carries a derived marker
+        // too, so a lost shrink.json can't change that).
+        if mp4::read_marker_path(src).is_some()
+            && let Some(jobs) = crate::jobs::global()
+        {
+            jobs.note_derived(new.to_owned());
+        }
+    }
+
+    /// The clip at `path` was replaced: same name and mtime, new size and media.
+    fn apply_replaced(&mut self, path: &Path) {
+        let Some(name) = file_name(path).map(str::to_owned) else {
+            return;
+        };
+        let key = clip_key(&name);
+        let Ok(meta) = fs::metadata(path) else {
+            return;
+        };
+        let size = meta.len();
+        let modified_ms = meta.modified().ok().map_or(0, unix_ms);
+        let (mut media, _) = read_media(path, size, modified_ms);
+        if let Some(old) = self.index.media.get(&key).cloned()
+            && old.thumbs == ThumbState::Ready
+            && media.duration_100ns > 0
+        {
+            let from = ThumbPaths::in_dir(
+                &self.paths.thumbs_dir,
+                &thumb_id(&name, old.size, old.modified_ms),
+            );
+            let to =
+                ThumbPaths::in_dir(&self.paths.thumbs_dir, &thumb_id(&name, size, modified_ms));
+            if fs::rename(&from.poster, &to.poster).is_ok()
+                && fs::rename(&from.strip, &to.strip).is_ok()
+            {
+                media.thumbs = ThumbState::Ready;
+            }
+        }
+        let missing = media.thumbs == ThumbState::Missing;
+        self.index.media.insert(key.clone(), media.clone());
+        for r in self
+            .records
+            .iter_mut()
+            .filter(|r| clip_key(&r.file_name) == key)
+        {
+            r.size = size;
+            r.duration_100ns = (media.duration_100ns > 0).then_some(media.duration_100ns);
+            r.width = media.width;
+            r.height = media.height;
+            r.fps_milli = media.fps_milli;
+        }
+        if missing {
+            self.queue_front(key, path.to_owned());
+        }
+        self.persist("save the library");
+        self.emit_snapshot();
     }
 
     fn delete(&mut self, path: &Path, permanently: bool) {
@@ -581,6 +645,10 @@ impl Worker {
         let key = clip_key(&name);
         // Thumbnails run on this thread, so none is being made for it right now.
         self.queue.retain(|j| j.key != key);
+        // A worker reading the clip would hold it open: killed first.
+        if let Some(jobs) = crate::jobs::global() {
+            jobs.forget(path);
+        }
         match self.run_file_op(path, permanently) {
             Ok(()) => {
                 log::write(&if permanently {
@@ -616,46 +684,14 @@ impl Worker {
     /// Runs the hook's file operation on the file ops STA and waits for its answer,
     /// at most `FILE_OP_DEADLINE`. A dead or stuck worker is replaced on the next call.
     fn run_file_op(&mut self, path: &Path, permanently: bool) -> Result<(), RecycleError> {
-        for _ in 0..2 {
-            if self.file_ops.is_none() {
-                self.file_ops = FileOps::start();
-            }
-            let Some(ops) = &self.file_ops else {
-                return Err(RecycleError::Failed(
-                    "the file operations thread did not start".into(),
-                ));
-            };
-            let (reply, answer) = mpsc::channel();
-            let job = FileJob {
-                path: path.to_owned(),
-                permanently,
-                op: self.hooks.file_op.clone(),
-                reply,
-            };
-            if !ops.post(job) {
-                // The thread is gone and the job with it: start a new one.
-                self.file_ops = None;
-                continue;
-            }
-            return match answer.recv_timeout(FILE_OP_DEADLINE) {
-                Ok(r) => r,
-                Err(RecvTimeoutError::Timeout) => {
-                    // Dropping the sender lets the stuck thread end once it returns.
-                    self.file_ops = None;
-                    Err(RecycleError::Failed(format!(
-                        "the file operation did not finish within {} s",
-                        FILE_OP_DEADLINE.as_secs()
-                    )))
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.file_ops = None;
-                    Err(RecycleError::Failed("the file operation stopped".into()))
-                }
-            };
-        }
-        Err(RecycleError::Failed(
-            "the file operations thread is not running".into(),
-        ))
+        run_on_sta(
+            &mut self.file_ops,
+            "DejaVu file ops",
+            path,
+            permanently,
+            self.hooks.file_op.clone(),
+            FILE_OP_DEADLINE,
+        )
     }
 
     fn apply_saved(&mut self, clips: &[PathBuf], game_key: &str, exe: Option<&Path>) {
@@ -751,6 +787,8 @@ impl Worker {
         // (when, key, path): new clips, and on the first scan the retried failures.
         let mut missing = Vec::new();
         let mut retried = Vec::new();
+        // (path, size, mtime ms) of every clip, for the jobs service.
+        let mut offers = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             if !naming::is_clip(&path) {
@@ -814,6 +852,9 @@ impl Worker {
                 title: None,
                 starred: false,
             });
+            if let Some(r) = records.last() {
+                offers.push((r.path.clone(), size, modified_ms));
+            }
             present.insert(name);
         }
         self.scan_bytes.store(bytes, Ordering::SeqCst);
@@ -841,6 +882,10 @@ impl Worker {
         }
         self.sweep_thumbs();
         self.emit_snapshot();
+        // Only a channel send: the jobs thread decides.
+        if let Some(jobs) = crate::jobs::global() {
+            jobs.offer(offers);
+        }
     }
 
     /// Deletes thumbnails no media entry names, and leftover part files. Only names
@@ -876,6 +921,15 @@ impl Worker {
         let names = self.index.names_by_key();
         *self.names.write().unwrap_or_else(PoisonError::into_inner) = names;
         let snap = self.snapshot();
+        if let Some(jobs) = crate::jobs::global() {
+            // The key part of each game id, for the idle sensors' game check.
+            let games = snap
+                .games
+                .iter()
+                .map(|g| g.key.split('|').next().unwrap_or_default().to_owned())
+                .collect();
+            jobs.set_known_games(games);
+        }
         self.emit(LibEvent::Snapshot(Arc::new(snap)));
     }
 
@@ -1108,7 +1162,7 @@ fn deletable_name<'a>(path: &'a Path, root: &Path) -> Result<&'a str, String> {
 }
 
 /// One recycle or delete for the file ops thread.
-struct FileJob {
+pub(crate) struct FileJob {
     path: PathBuf,
     permanently: bool,
     op: FileOpFn,
@@ -1117,23 +1171,22 @@ struct FileJob {
 
 /// The `DejaVu file ops` thread: an STA with a message loop, as `IFileOperation`
 /// needs. Jobs come on a channel; a posted `WM_APP` wakes the loop.
-struct FileOps {
+pub(crate) struct FileOps {
     tx: Sender<FileJob>,
     thread_id: u32,
 }
 
 impl FileOps {
     /// Starts the thread and waits (briefly) for its message queue to exist.
-    fn start() -> Option<FileOps> {
+    fn start(name: &str) -> Option<FileOps> {
         let (tx, rx) = mpsc::channel::<FileJob>();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let what = name.to_owned();
         let spawned = std::thread::Builder::new()
-            .name("DejaVu file ops".into())
+            .name(name.into())
             .spawn(move || {
                 let _com = ComGuard::sta();
-                dejavu_core::panic::contained("DejaVu file ops", move || {
-                    file_ops_loop(&rx, &ready_tx)
-                });
+                dejavu_core::panic::contained(&what, move || file_ops_loop(&rx, &ready_tx));
             });
         if let Err(e) = spawned {
             log::write(&format!("file ops thread not started ({e})"));
@@ -1153,6 +1206,59 @@ impl FileOps {
         self.tx.send(job).is_ok()
             && unsafe { PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0)) }.is_ok()
     }
+}
+
+/// Runs `op(path, permanently)` on the STA in `ops` (started as `name` when missing)
+/// and waits for its answer, at most `deadline`. A dead or stuck thread is replaced on
+/// the next call.
+pub(crate) fn run_on_sta(
+    ops: &mut Option<FileOps>,
+    name: &str,
+    path: &Path,
+    permanently: bool,
+    op: FileOpFn,
+    deadline: Duration,
+) -> Result<(), RecycleError> {
+    for _ in 0..2 {
+        if ops.is_none() {
+            *ops = FileOps::start(name);
+        }
+        let Some(thread) = ops.as_ref() else {
+            return Err(RecycleError::Failed(
+                "the file operations thread did not start".into(),
+            ));
+        };
+        let (reply, answer) = mpsc::channel();
+        let job = FileJob {
+            path: path.to_owned(),
+            permanently,
+            op: op.clone(),
+            reply,
+        };
+        if !thread.post(job) {
+            // The thread is gone and the job with it: start a new one.
+            *ops = None;
+            continue;
+        }
+        return match answer.recv_timeout(deadline) {
+            Ok(r) => r,
+            Err(RecvTimeoutError::Timeout) => {
+                // Dropping the sender lets the stuck thread end once it returns.
+                *ops = None;
+                Err(RecycleError::Failed(format!(
+                    "the file operation did not finish within {} s",
+                    deadline.as_secs()
+                )))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                *ops = None;
+                Err(RecycleError::Failed("the file operation stopped".into()))
+            }
+        };
+    }
+    Err(RecycleError::Failed(
+        "the file operations thread is not running".into(),
+    ))
 }
 
 fn file_ops_loop(rx: &Receiver<FileJob>, ready: &Sender<u32>) {

@@ -20,6 +20,7 @@ pub mod mp4_write;
 pub mod naming;
 pub mod panic;
 pub mod placement;
+pub mod prefs;
 pub mod procs;
 pub mod remux_plan;
 pub mod selftidy;

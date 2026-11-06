@@ -89,6 +89,12 @@ pub fn thumbs_dir() -> PathBuf {
     }
 }
 
+/// `prefs.json`: the app's own preferences (the shrink switch) beside `config.json`,
+/// which stays byte-identical to 1.4's.
+pub fn prefs_path() -> PathBuf {
+    data_dir().join("prefs.json")
+}
+
 /// `shrink.json`: what the background shrink did with each clip. Local, beside the
 /// buffer (`%LOCALAPPDATA%\DejaVu\shrink.json`), or `DEJAVU_DATA_DIR\shrink.json` when
 /// that is set so tests never touch the real state.
