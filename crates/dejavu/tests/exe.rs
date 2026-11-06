@@ -757,3 +757,366 @@ fn chrome_hit_test() {
     );
     home.assert_run_value_unchanged();
 }
+
+// ---------------------------------------------------------------------------------
+// Plan stage 2 Task 18: the player in the real window
+// ---------------------------------------------------------------------------------
+
+/// A 1280x720, 60 fps, 6 s clip with no audio in the test's save root, named like a
+/// save so the library groups it.
+fn player_fixture(home: &TestHome) -> PathBuf {
+    use dejavu_win::testutil::{FixtureExtras, FixtureSpec, write_fixture_ex};
+    let _com = dejavu_win::com::ComGuard::mta();
+    let path = home.clips.join("testgame_2026-11-06_120000.mp4");
+    let spec = FixtureSpec {
+        width: 1280,
+        height: 720,
+        frames: 360,
+        fps: 60,
+        luma: 120,
+        fragmented: false,
+        audio: false,
+    };
+    let extras = FixtureExtras {
+        gop: Some(60),
+        luma_ramp: true,
+        ..FixtureExtras::default()
+    };
+    write_fixture_ex(&path, &spec, &extras).expect("player fixture");
+    path
+}
+
+/// The video surface: the `DejaVu.Video` child of the app window.
+fn video_child(app: isize) -> Option<HWND> {
+    unsafe { FindWindowExW(Some(HWND(app as *mut _)), None, w!("DejaVu.Video"), None).ok() }
+}
+
+/// The last `test: video rect x,y wxh visible|hidden` line of the log.
+fn last_rect(log: &str) -> Option<((i32, i32, i32, i32), bool)> {
+    let line = log
+        .lines()
+        .rev()
+        .find(|l| l.contains("test: video rect "))?;
+    let rest = line.split("test: video rect ").nth(1)?;
+    let mut parts = rest.split_whitespace();
+    let (x, y) = parts.next()?.split_once(',')?;
+    let (w, h) = parts.next()?.split_once('x')?;
+    let visible = parts.next()? == "visible";
+    Some((
+        (
+            x.parse().ok()?,
+            y.parse().ok()?,
+            w.parse().ok()?,
+            h.parse().ok()?,
+        ),
+        visible,
+    ))
+}
+
+/// Waits for a visible placement whose size differs from `not` (any, when `None`).
+fn wait_visible_rect(
+    home: &TestHome,
+    not: Option<(i32, i32, i32, i32)>,
+    timeout: Duration,
+) -> Option<(i32, i32, i32, i32)> {
+    let end = Instant::now() + timeout;
+    loop {
+        if let Some((r, true)) = last_rect(&home.log())
+            && Some(r) != not
+        {
+            return Some(r);
+        }
+        if Instant::now() > end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The child's rect relative to the parent's client origin.
+fn child_client_rect(app: isize, child: HWND) -> (i32, i32, i32, i32) {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    let mut origin = POINT::default();
+    unsafe {
+        GetWindowRect(child, &mut r).unwrap();
+        let _ = ClientToScreen(HWND(app as *mut _), &mut origin);
+    }
+    (
+        r.left - origin.x,
+        r.top - origin.y,
+        r.right - r.left,
+        r.bottom - r.top,
+    )
+}
+
+fn near(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    (a.0 - b.0).abs() <= 1
+        && (a.1 - b.1).abs() <= 1
+        && (a.2 - b.2).abs() <= 1
+        && (a.3 - b.3).abs() <= 1
+}
+
+/// Delete on the open clip releases the engine's handle first, so the recycle succeeds.
+/// One small fixture lands in the Recycle Bin of the drive holding %TEMP%.
+#[test]
+#[ignore = "desktop"]
+fn delete_the_playing_clip() {
+    let mut home = TestHome::new("player-delete");
+    let clip = player_fixture(&home);
+    let open = clip.to_string_lossy().to_string();
+    let Some(pid) = start(
+        &mut home,
+        &[
+            ("DEJAVU_TEST_OPEN", open.as_str()),
+            ("DEJAVU_TEST_DELETE_AFTER_MS", "2000"),
+        ],
+    ) else {
+        return;
+    };
+    let _ = wait_app_window(pid, secs(5));
+    let name = clip.file_name().unwrap().to_string_lossy().to_string();
+    let end = Instant::now() + secs(10);
+    while (clip.exists()
+        || !home
+            .log()
+            .contains(&format!("deleted to the Recycle Bin: {name}")))
+        && Instant::now() < end
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let log = home.log();
+    assert!(log.contains("test: deleting the open clip"), "{log}");
+    assert!(!clip.exists(), "the clip is still in the root:\n{log}");
+    assert!(
+        log.contains(&format!("deleted to the Recycle Bin: {name}")),
+        "{log}"
+    );
+    assert!(!log.contains("recycle failed"), "{log}");
+    assert!(!log.contains("delete failed"), "{log}");
+    assert!(!log.contains("deleted permanently"), "{log}");
+    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(
+        home.wait_exit(secs(10)).is_some(),
+        "still running after quit"
+    );
+    home.assert_run_value_unchanged();
+}
+
+/// The surface covers the well, follows a resize, hides when the player is left, and
+/// lets clicks through to the Slint window.
+#[test]
+#[ignore = "desktop"]
+fn surface_tracks_layout() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTTRANSPARENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WM_NCHITTEST,
+    };
+    let mut home = TestHome::new("player-layout");
+    let clip = player_fixture(&home);
+    let open = clip.to_string_lossy().to_string();
+    let Some(pid) = start(
+        &mut home,
+        &[
+            ("DEJAVU_TEST_OPEN", open.as_str()),
+            ("DEJAVU_TEST_LEAVE_AFTER_MS", "6000"),
+        ],
+    ) else {
+        return;
+    };
+    let app = wait_app_window(pid, secs(5))
+        .unwrap_or_else(|| panic!("no window:\n{}", home.log()))
+        .hwnd;
+    let first = wait_visible_rect(&home, None, secs(5))
+        .unwrap_or_else(|| panic!("no visible video rect:\n{}", home.log()));
+    let child = video_child(app).expect("the DejaVu.Video child");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(unsafe { IsWindowVisible(child) }.as_bool(), "surface shown");
+    let got = child_client_rect(app, child);
+    assert!(near(got, first), "child {got:?}, well {first:?}");
+    // Clicks on the video reach the Slint window under it.
+    let hit = send_point(child.0 as isize, WM_NCHITTEST, 0, 0).map(|v| v as i32);
+    assert_eq!(hit, Some(HTTRANSPARENT), "HTTRANSPARENT");
+
+    unsafe {
+        SetWindowPos(
+            HWND(app as *mut _),
+            None,
+            0,
+            0,
+            1400,
+            900,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap();
+    }
+    let second = wait_visible_rect(&home, Some(first), secs(3))
+        .unwrap_or_else(|| panic!("the surface did not follow the resize:\n{}", home.log()));
+    std::thread::sleep(Duration::from_millis(300));
+    let got = child_client_rect(app, child);
+    assert!(
+        near(got, second),
+        "after resize: child {got:?}, well {second:?}"
+    );
+    assert!(
+        second.2 > first.2 && second.3 > first.3,
+        "{first:?} -> {second:?}"
+    );
+
+    // The leave hook fires 6 s after the open: the surface hides.
+    let end = Instant::now() + secs(8);
+    while unsafe { IsWindowVisible(child) }.as_bool() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        home.log().contains("test: leaving the player"),
+        "{}",
+        home.log()
+    );
+    assert!(
+        !unsafe { IsWindowVisible(child) }.as_bool(),
+        "hidden after leaving"
+    );
+
+    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(
+        home.wait_exit(secs(10)).is_some(),
+        "still running after quit"
+    );
+    home.assert_run_value_unchanged();
+}
+
+/// Reads the window's screen rect back (`player-live.png`) to show the video sits in
+/// the well with no gap. The window comes on-screen without activation for about a
+/// second, then goes back off-screen.
+#[test]
+#[ignore = "desktop"]
+fn player_live_capture() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    let mut home = TestHome::new("player-capture");
+    let clip = player_fixture(&home);
+    let open = clip.to_string_lossy().to_string();
+    let Some(pid) = start(&mut home, &[("DEJAVU_TEST_OPEN", open.as_str())]) else {
+        return;
+    };
+    let app = wait_app_window(pid, secs(5))
+        .unwrap_or_else(|| panic!("no window:\n{}", home.log()))
+        .hwnd;
+    let well = wait_visible_rect(&home, None, secs(5))
+        .unwrap_or_else(|| panic!("no visible video rect:\n{}", home.log()));
+    let h = HWND(app as *mut _);
+    let mut before = RECT::default();
+    unsafe {
+        GetWindowRect(h, &mut before).unwrap();
+        SetWindowPos(
+            h,
+            None,
+            40,
+            40,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(900));
+    let (client, _) = client_screen_rect(app);
+    let (w, hgt) = (client.right - client.left, client.bottom - client.top);
+    let mut bgra = vec![0u8; (w * hgt * 4) as usize];
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, hgt);
+        let old = SelectObject(mem, bmp.into());
+        let _ = BitBlt(
+            mem,
+            0,
+            0,
+            w,
+            hgt,
+            Some(screen),
+            client.left,
+            client.top,
+            SRCCOPY,
+        );
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -hgt,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        GetDIBits(
+            mem,
+            bmp,
+            0,
+            hgt as u32,
+            Some(bgra.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        let _ = SetWindowPos(
+            h,
+            None,
+            before.left,
+            before.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    for p in bgra.chunks_mut(4) {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    let img = dejavu_win::imaging::Rgba {
+        width: w as u32,
+        height: hgt as u32,
+        pixels: bgra,
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-snapshots");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let _com = dejavu_win::com::ComGuard::mta();
+        let png = dejavu_win::imaging::encode_png(&img).unwrap();
+        std::fs::write(dir.join("player-live.png"), png).unwrap();
+    }
+    // The fixture's frames are mid grey with a luma ramp: inside the well, never the
+    // well color; just outside its left edge, the stage's bg.
+    let at = |x: i32, y: i32| {
+        let i = ((y * w + x) * 4) as usize;
+        [img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]]
+    };
+    let (x, y, ww, wh) = well;
+    let center = at(x + ww / 2, y + wh / 2);
+    assert_ne!(center, [0x0c, 0x0b, 0x0a], "video drawn in the well");
+    assert_ne!(center, [0x12, 0x10, 0x0e], "video drawn in the well");
+    assert_eq!(
+        at(x - 3, y + wh / 2),
+        [0x12, 0x10, 0x0e],
+        "stage bg left of the well"
+    );
+    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(
+        home.wait_exit(secs(10)).is_some(),
+        "still running after quit"
+    );
+    home.assert_run_value_unchanged();
+}

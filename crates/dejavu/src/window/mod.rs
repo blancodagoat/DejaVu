@@ -10,6 +10,7 @@ mod glprobe;
 mod home;
 mod images;
 mod placement;
+mod player;
 mod status;
 #[cfg(test)]
 mod testkit;
@@ -160,6 +161,12 @@ thread_local! {
     static CHROME_HWND: Cell<isize> = const { Cell::new(0) };
     /// The library home, made with the window.
     static HOME: RefCell<Option<home::HomeView>> = const { RefCell::new(None) };
+    /// The player view, made with the window.
+    static PLAYER: RefCell<Option<player::PlayerController>> = const { RefCell::new(None) };
+    /// The library's latest snapshot, for opening a clip by path.
+    static LAST_SNAP: RefCell<Option<Arc<crate::library::Snapshot>>> = const { RefCell::new(None) };
+    /// A clip key asked for before the snapshot that lists it arrived.
+    static PENDING_CLIP: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// True only while the loop runs and the window has not failed. Read live, every time.
@@ -308,7 +315,7 @@ fn open_now(target: OpenTarget) {
     }
 }
 
-fn show(_target: OpenTarget) -> Result<(), String> {
+fn show(target: OpenTarget) -> Result<(), String> {
     let (window, created) = WINDOW.with(|w| -> Result<_, String> {
         let mut w = w.borrow_mut();
         if let Some(existing) = w.as_ref() {
@@ -326,6 +333,7 @@ fn show(_target: OpenTarget) -> Result<(), String> {
             slint::CloseRequestResponse::HideWindow
         });
         wire_title_bar(&made);
+        PLAYER.with(|p| *p.borrow_mut() = Some(player::PlayerController::new(&made)));
         start_home(&made);
         start_status();
         *w = Some(made.clone_strong());
@@ -353,6 +361,10 @@ fn show(_target: OpenTarget) -> Result<(), String> {
     }
     after_shown(window, no_activate, 0);
     status_active(true);
+    with_player(|p| p.shown_changed(true));
+    if let OpenTarget::Clip(path) = target {
+        open_clip(&path);
+    }
     // Clips added or removed in Explorer since the last look; cheap with a warm cache.
     if let Some(lib) = crate::library::global() {
         lib.rescan();
@@ -391,6 +403,8 @@ fn after_shown(window: AppWindow, no_activate: bool, attempt: u32) {
                 }
             }
             guard_end_session(hwnd);
+            // The surface waits for a parent HWND; the layout may be settled already.
+            with_player(player::PlayerController::refresh_layout);
             if !no_activate {
                 bring_forward(hwnd);
             }
@@ -426,6 +440,8 @@ fn wire_title_bar(ui: &AppWindow) {
             status_active(false);
         }
     });
+    // Back, Esc and Alt+Left all end here (app.slint `leave-view`).
+    ui.on_back_clicked(|| with_player(player::PlayerController::leave));
     ui.on_save_clicked(|| {
         if let Some(link) = crate::ui::link() {
             link.request_save();
@@ -446,9 +462,65 @@ fn start_home(ui: &AppWindow) {
     HOME.with(|h| *h.borrow_mut() = Some(view));
     if let Some(lib) = crate::library::global() {
         lib.set_listener(Some(Arc::new(|ev| {
-            let _ = slint::invoke_from_event_loop(move || with_home(|h| h.on_event(ev)));
+            let _ = slint::invoke_from_event_loop(move || library_event(ev));
         })));
     }
+}
+
+/// Main thread: one library event for the home and the player.
+fn library_event(ev: crate::library::LibEvent) {
+    if let crate::library::LibEvent::Snapshot(snap) = &ev {
+        LAST_SNAP.with(|s| *s.borrow_mut() = Some(snap.clone()));
+    }
+    with_player(|p| p.on_lib_event(&ev));
+    let is_snap = matches!(ev, crate::library::LibEvent::Snapshot(_));
+    with_home(|h| h.on_event(ev));
+    if is_snap && let Some(key) = PENDING_CLIP.with(|p| p.borrow_mut().take()) {
+        open_key(&key);
+    }
+}
+
+/// Main thread: opens the clip at `path` in the player, now or once the library lists it.
+pub(crate) fn open_clip(path: &std::path::Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    open_key(&dejavu_core::library_store::clip_key(
+        &name.to_string_lossy(),
+    ));
+}
+
+fn open_key(key: &str) {
+    let snap = LAST_SNAP.with(|s| s.borrow().clone());
+    let listed = snap.as_ref().is_some_and(|s| {
+        s.clips
+            .iter()
+            .any(|c| dejavu_core::library_store::clip_key(&c.file_name) == key)
+    });
+    match snap {
+        Some(snap) if listed => {
+            with_player(|p| p.open(key, &snap));
+            player::test_hooks::opened();
+        }
+        _ => PENDING_CLIP.with(|p| *p.borrow_mut() = Some(key.to_string())),
+    }
+}
+
+/// Main thread. Skipped when the view is busy (a re-entrant call from inside it).
+fn with_player(f: impl FnOnce(&mut player::PlayerController)) {
+    PLAYER.with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut()
+            && let Some(view) = p.as_mut()
+        {
+            f(view);
+        }
+    });
+}
+
+/// From the chrome: the DPI changed. The well's logical rect may not move, so the
+/// surface is placed again at the new scale.
+fn dpi_changed() {
+    let _ = slint::invoke_from_event_loop(|| with_player(player::PlayerController::refresh_layout));
 }
 
 /// The status feed, once: its readings hop to the loop and land in the title bar. With
@@ -479,6 +551,8 @@ fn status_active(on: bool) {
 /// visible (`true`).
 fn shown_changed(on: bool) {
     status_active(on);
+    // Through the loop: the chrome may run inside a Slint call.
+    let _ = slint::invoke_from_event_loop(move || with_player(|p| p.shown_changed(on)));
 }
 
 /// Main thread. Skipped when the view is busy (a re-entrant call from inside it).
@@ -495,6 +569,9 @@ fn with_home(f: impl FnOnce(&mut home::HomeView)) {
 /// The window was hidden by the user: "New" chips are spent.
 fn home_hidden() {
     with_home(home::HomeView::window_hidden);
+    // A hidden window plays nothing: the player lets the clip go and the next open
+    // starts at home.
+    with_player(player::PlayerController::window_hidden);
 }
 
 fn toggle_maximized(hwnd: HWND) {

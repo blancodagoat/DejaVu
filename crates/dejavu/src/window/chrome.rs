@@ -490,6 +490,7 @@ unsafe fn handle(
                     }
                 }
             }
+            super::dpi_changed();
             Some(r)
         }
         _ => None,

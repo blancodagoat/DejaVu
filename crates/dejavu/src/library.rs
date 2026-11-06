@@ -449,6 +449,11 @@ impl Worker {
         self.queue.retain(|j| j.key != key);
         match self.run_file_op(path, permanently) {
             Ok(()) => {
+                log::write(&if permanently {
+                    format!("deleted permanently: {name}")
+                } else {
+                    format!("deleted to the Recycle Bin: {name}")
+                });
                 if let Some(m) = self.index.media.get(&key) {
                     let thumbs = ThumbPaths::in_dir(
                         &self.paths.thumbs_dir,

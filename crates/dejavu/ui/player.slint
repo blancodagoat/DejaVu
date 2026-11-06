@@ -1,0 +1,837 @@
+// The player: the mockup's step 2. The stage holds the video well, the meta row with
+// the clip's actions and the transport; the right-hand list holds the clips of the
+// same game. Rust (window/player.rs) owns every state here and only the main thread
+// writes it.
+//
+// The well is a placeholder in Slint's own drawing: a native child window (the video
+// surface) sits exactly over it, so nothing Slint draws may overlap the well while the
+// surface shows. The inline delete confirmation and the rename editor live in the meta
+// row, outside the well, and Rust hides the surface while either is open.
+
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, Chip, Kbd, IconGlyph, FocusRing, ListView } from "widgets.slint";
+
+export struct ListRow {
+    key: string,
+    title: string,
+    meta: string,
+    poster: image,
+    has-poster: bool,
+    on: bool,
+}
+
+// Fluent glyphs (the same code points exist in Segoe MDL2 Assets).
+global Glyphs {
+    out property <string> play: "\u{E768}";
+    out property <string> pause: "\u{E769}";
+    out property <string> volume: "\u{E767}";
+    out property <string> mute: "\u{E74F}";
+    out property <string> star: "\u{E734}";
+    out property <string> star-on: "\u{E735}";
+}
+
+// A square quiet button holding one glyph: play/pause and mute.
+component GlyphButton {
+    in property <string> glyph;
+    in property <string> label;
+    callback clicked;
+    property <bool> keyboard-focus;
+    width: 30px;
+    height: 30px;
+    accessible-role: button;
+    accessible-label: self.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            border-radius: Theme.r-control;
+            background: touch.has-hover ? Theme.hover : transparent;
+            animate background { duration: Theme.quick; }
+            IconGlyph {
+                glyph: root.glyph;
+                size: 14px;
+                color: touch.has-hover ? Theme.text : Theme.dim;
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: Theme.r-control;
+    }
+}
+
+// Star / Starred: a quiet button whose glyph turns accent when the clip is starred.
+component StarButton {
+    in property <bool> on;
+    callback clicked;
+    property <bool> keyboard-focus;
+    height: 30px;
+    min-width: row.preferred-width;
+    preferred-width: row.preferred-width;
+    accessible-role: button;
+    accessible-label: "Star";
+    accessible-checkable: true;
+    accessible-checked: self.on;
+    accessible-action-default => {
+        root.clicked();
+    }
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            border-radius: Theme.r-control;
+            background: touch.has-hover ? Theme.hover : transparent;
+            animate background { duration: Theme.quick; }
+            row := HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 12px;
+                spacing: 7px;
+                IconGlyph {
+                    glyph: root.on ? Glyphs.star-on : Glyphs.star;
+                    size: 13px;
+                    color: root.on ? Theme.accent : touch.has-hover ? Theme.text : Theme.dim;
+                }
+                Text {
+                    text: root.on ? "Starred" : "Star";
+                    font-family: Theme.font-text;
+                    font-size: Theme.body;
+                    color: root.on || touch.has-hover ? Theme.text : Theme.dim;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: Theme.r-control;
+    }
+}
+
+// The 72px volume slider: a 3px track, the level in dim, a text-colored knob.
+component VolumeSlider {
+    in property <float> value;
+    in property <bool> muted;
+    callback changed-to(float);
+    property <bool> keyboard-focus;
+    property <float> shown: root.muted ? 0 : root.value;
+    width: 72px;
+    height: 30px;
+    accessible-role: slider;
+    accessible-label: "Volume";
+    accessible-value: round(root.shown * 100) + "%";
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: 5;
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.changed-to(max(0, root.value - 0.05));
+                return accept;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.changed-to(min(1, root.value + 0.05));
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            y: (parent.height - 3px) / 2;
+            height: 3px;
+            border-radius: 1.5px;
+            background: Theme.border;
+            Rectangle {
+                x: 0;
+                width: parent.width * root.shown;
+                border-radius: 1.5px;
+                background: Theme.dim;
+            }
+        }
+        Rectangle {
+            x: (root.width - 10px) * root.shown;
+            y: (parent.height - 10px) / 2;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: touch.has-hover || touch.pressed ? Theme.text : Theme.dim;
+            animate background { duration: Theme.quick; }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.changed-to(clamp(self.mouse-x / root.width, 0, 1));
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.changed-to(clamp(self.mouse-x / root.width, 0, 1));
+                }
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: Theme.r-control;
+    }
+}
+
+// Row metrics, mirrored by window/player.rs for scrolling the current row into view.
+export global ListMetrics {
+    out property <length> poster-width: 92px;
+    out property <length> row-height: 8px + 52px + 8px;
+}
+
+export component PlayerView {
+    in property <string> title;
+    in property <string> meta;
+    in property <bool> playing;
+    in property <string> position-text: "0:00";
+    in property <string> duration-text: "0:00";
+    // Seconds, for the keys that seek relative to the playhead.
+    in property <float> position-secs;
+    in property <float> duration-secs;
+    in property <float> volume: 1;
+    in property <bool> muted;
+    in property <bool> starred;
+    in property <[ListRow]> rows;
+    in property <string> list-title;
+    in property <string> list-count;
+    in property <bool> all-games;
+    in property <string> game-chip-name;
+    in property <string> notice;
+    // 0 none, 1 info, 2 problem.
+    in property <int> notice-kind;
+    // 0 none, 1 recycle, 2 permanent.
+    in property <int> confirm-delete;
+    in property <string> error-text;
+    in property <string> save-trim-label: "Save trim";
+    in-out property <length> list-viewport-y;
+    // The rename editor is open (Rust hides the video surface).
+    out property <bool> renaming: root.editing;
+    out property <bool> keys-focused: keys.has-focus;
+    out property <bool> rename-focused: editor.has-focus;
+
+    // The well's rect in window coordinates: the video surface covers exactly this.
+    out property <length> vx: well.absolute-position.x;
+    out property <length> vy: well.absolute-position.y;
+    out property <length> vw: well.width;
+    out property <length> vh: well.height;
+    // Where the list's border and footer sit, for the renders.
+    out property <length> list-x: list.absolute-position.x;
+    out property <length> footer-y: footer.absolute-position.y;
+
+    callback back;
+    callback toggle-play;
+    callback seek-to(float);
+    callback step(int);
+    callback next(int);
+    callback open-row(string);
+    callback show-all(bool);
+    callback star;
+    callback delete;
+    callback confirm(bool);
+    callback reveal;
+    callback copy;
+    callback set-volume(float);
+    callback toggle-mute;
+    callback rename(string);
+    // Any of vx, vy, vw, vh moved.
+    callback video-rect-changed;
+    // List row `i` was created (it scrolled into view): Rust loads its poster.
+    callback row-shown(int);
+
+    property <bool> editing;
+
+    changed vx => {
+        root.video-rect-changed();
+    }
+    changed vy => {
+        root.video-rect-changed();
+    }
+    changed vw => {
+        root.video-rect-changed();
+    }
+    changed vh => {
+        root.video-rect-changed();
+    }
+
+    public function focus-keys() {
+        keys.focus();
+    }
+    public function start-rename() {
+        if (root.confirm-delete == 0) {
+            editor.text = root.title;
+            root.editing = true;
+            editor.focus();
+            editor.select-all();
+        }
+    }
+    function end-rename(save: bool) {
+        if (root.editing) {
+            root.editing = false;
+            keys.focus();
+            if (save) {
+                root.rename(editor.text);
+            }
+        }
+    }
+
+    forward-focus: keys;
+    accessible-role: groupbox;
+    accessible-label: "Player";
+
+    keys := FocusScope {
+        // The player's keys: reached when no control below takes the key first.
+        key-pressed(event) => {
+            if (root.editing) {
+                return reject;
+            }
+            if (event.modifiers.alt && event.text == Key.LeftArrow) {
+                root.back();
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
+                return reject;
+            }
+            if (event.text == Key.Escape || event.text == Key.Backspace) {
+                if (root.confirm-delete != 0) {
+                    root.confirm(false);
+                } else {
+                    root.back();
+                }
+                return accept;
+            }
+            if (event.text == " " || event.text == "k" || event.text == "K") {
+                root.toggle-play();
+                return accept;
+            }
+            if (event.text == Key.LeftArrow) {
+                if (event.modifiers.shift) {
+                    root.step(-1);
+                } else {
+                    root.seek-to(max(0, root.position-secs - 5));
+                }
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                if (event.modifiers.shift) {
+                    root.step(1);
+                } else {
+                    root.seek-to(min(root.duration-secs, root.position-secs + 5));
+                }
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                root.next(-1);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.next(1);
+                return accept;
+            }
+            if (event.text == Key.Home) {
+                root.seek-to(0);
+                return accept;
+            }
+            if (event.text == Key.End) {
+                root.seek-to(root.duration-secs);
+                return accept;
+            }
+            if (event.text == "m" || event.text == "M") {
+                root.toggle-mute();
+                return accept;
+            }
+            if (event.text == Key.F2) {
+                root.start-rename();
+                return accept;
+            }
+            reject
+        }
+
+        HorizontalLayout {
+            spacing: 0;
+            stage := VerticalLayout {
+                horizontal-stretch: 1;
+                padding-top: 18px;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-bottom: 16px;
+                spacing: 0;
+
+                well := Rectangle {
+                    vertical-stretch: 1;
+                    min-height: 120px;
+                    background: Theme.well;
+                    accessible-role: none;
+                    // The surface is HTTRANSPARENT: a click on the video lands here.
+                    TouchArea {
+                        enabled: root.error-text == "";
+                        clicked => {
+                            keys.focus();
+                            root.toggle-play();
+                        }
+                    }
+                    if root.error-text != "": VerticalLayout {
+                        alignment: center;
+                        spacing: Theme.s4;
+                        padding: 24px;
+                        Text {
+                            text: root.error-text;
+                            font-family: Theme.font-text;
+                            font-size: Theme.ui;
+                            color: Theme.text;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Button {
+                                text: "Show in folder";
+                                clicked => {
+                                    root.reveal();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                meta-row := HorizontalLayout {
+                    padding-top: 14px;
+                    padding-bottom: 12px;
+                    padding-left: 2px;
+                    padding-right: 2px;
+                    spacing: 12px;
+                    height: 30px + 14px + 12px;
+
+                    // The title: click or F2 renames it in place.
+                    title-box := Rectangle {
+                        min-width: 40px;
+                        preferred-width: max(title-text.preferred-width, root.editing ? 240px : 0);
+                        max-width: root.editing ? 320px : title-text.preferred-width;
+                        horizontal-stretch: 0;
+                        title-text := Text {
+                            visible: !root.editing;
+                            width: parent.width;
+                            text: root.title;
+                            font-family: Theme.font-display;
+                            font-size: Theme.title;
+                            font-weight: Theme.semibold;
+                            color: Theme.text;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            accessible-role: text;
+                            accessible-label: "Clip title, " + root.title + ". Press F2 to rename.";
+                        }
+                        TouchArea {
+                            enabled: !root.editing && root.confirm-delete == 0;
+                            mouse-cursor: MouseCursor.text;
+                            clicked => {
+                                root.start-rename();
+                            }
+                        }
+                        if root.editing: Rectangle {
+                            x: -6px;
+                            width: parent.width + 12px;
+                            border-radius: Theme.r-control;
+                            border-width: 1px;
+                            border-color: Theme.dim;
+                            background: Theme.field;
+                        }
+                        // Escape reaches this scope from the editor; Enter is `accepted`.
+                        FocusScope {
+                            focus-on-click: false;
+                            focus-on-tab-navigation: false;
+                            key-pressed(event) => {
+                                if (event.text == Key.Escape) {
+                                    root.end-rename(false);
+                                    return accept;
+                                }
+                                reject
+                            }
+                            editor := TextInput {
+                                visible: root.editing;
+                                enabled: root.editing;
+                                width: parent.width;
+                                font-family: Theme.font-display;
+                                font-size: Theme.title;
+                                font-weight: Theme.semibold;
+                                color: Theme.text;
+                                selection-background-color: Theme.accent;
+                                selection-foreground-color: Theme.on-accent;
+                                vertical-alignment: center;
+                                single-line: true;
+                                accessible-label: "Rename clip";
+                                accepted => {
+                                    root.end-rename(true);
+                                }
+                                // Clicking elsewhere cancels, as Escape does.
+                                changed has-focus => {
+                                    if (!self.has-focus) {
+                                        root.end-rename(false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // The meta line, or the delete question while one is open.
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0;
+                        text: root.confirm-delete == 1 ? "Move this clip to the Recycle Bin?"
+                            : root.confirm-delete == 2 ? "This drive has no Recycle Bin. Delete the clip permanently?"
+                            : root.meta;
+                        font-family: Theme.font-text;
+                        font-size: root.confirm-delete != 0 ? Theme.body : Theme.ui;
+                        color: root.confirm-delete != 0 ? Theme.text : Theme.dim;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        accessible-role: text;
+                    }
+
+                    if root.confirm-delete == 0: HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: "Show in folder";
+                            clicked => {
+                                root.reveal();
+                            }
+                        }
+                        Button {
+                            text: "Copy";
+                            clicked => {
+                                root.copy();
+                            }
+                        }
+                        StarButton {
+                            on: root.starred;
+                            clicked => {
+                                root.star();
+                            }
+                        }
+                        Button {
+                            text: "Delete";
+                            clicked => {
+                                root.delete();
+                            }
+                        }
+                        Button {
+                            text: root.save-trim-label;
+                            kind: ButtonKind.primary;
+                            // Task 19 enables it with the trim bar.
+                            enabled: false;
+                        }
+                    }
+                    if root.confirm-delete != 0: HorizontalLayout {
+                        spacing: 8px;
+                        confirm-button := Button {
+                            text: root.confirm-delete == 1 ? "Move to Recycle Bin" : "Delete permanently";
+                            kind: ButtonKind.danger;
+                            init => {
+                                self.focus();
+                            }
+                            clicked => {
+                                root.confirm(true);
+                            }
+                        }
+                        Button {
+                            text: "Cancel";
+                            clicked => {
+                                root.confirm(false);
+                                keys.focus();
+                            }
+                        }
+                    }
+                }
+
+                // Transport: play/pause, the time, the notice, then volume.
+                HorizontalLayout {
+                    height: 30px;
+                    spacing: 10px;
+                    GlyphButton {
+                        glyph: root.playing ? Glyphs.pause : Glyphs.play;
+                        label: root.playing ? "Pause" : "Play";
+                        clicked => {
+                            root.toggle-play();
+                        }
+                    }
+                    Text {
+                        text: root.position-text + " / " + root.duration-text;
+                        font-family: Theme.font-figures;
+                        font-size: Theme.meta;
+                        color: Theme.dim;
+                        vertical-alignment: center;
+                        accessible-role: text;
+                        accessible-label: root.position-text + " of " + root.duration-text;
+                    }
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        padding-left: Theme.s4;
+                        spacing: 8px;
+                        if root.notice-kind == 2: VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: Theme.warning;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.notice;
+                            font-family: Theme.font-text;
+                            font-size: Theme.meta;
+                            color: Theme.text;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            accessible-role: text;
+                        }
+                    }
+                    GlyphButton {
+                        glyph: root.muted ? Glyphs.mute : Glyphs.volume;
+                        label: root.muted ? "Unmute" : "Mute";
+                        clicked => {
+                            root.toggle-mute();
+                        }
+                    }
+                    VolumeSlider {
+                        value: root.volume;
+                        muted: root.muted;
+                        changed-to(v) => {
+                            root.set-volume(v);
+                        }
+                    }
+                }
+            }
+
+            list := Rectangle {
+                width: 300px;
+                // The left border.
+                Rectangle {
+                    x: 0;
+                    width: 1px;
+                    background: Theme.border;
+                }
+                VerticalLayout {
+                    x: 1px;
+                    width: parent.width - 1px;
+                    spacing: 0;
+                    HorizontalLayout {
+                        padding-top: 16px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        padding-bottom: 10px;
+                        spacing: 10px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.list-title;
+                            font-family: Theme.font-display;
+                            font-size: 14px;
+                            font-weight: Theme.semibold;
+                            color: Theme.text;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            accessible-role: text;
+                        }
+                        Text {
+                            text: root.list-count;
+                            font-family: Theme.font-figures;
+                            font-size: Theme.meta;
+                            color: Theme.dim;
+                            vertical-alignment: center;
+                            accessible-role: text;
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-bottom: 8px;
+                        spacing: 6px;
+                        alignment: start;
+                        Chip {
+                            text: "All games";
+                            on: root.all-games;
+                            clicked => {
+                                root.show-all(true);
+                            }
+                        }
+                        Chip {
+                            text: root.game-chip-name;
+                            on: !root.all-games;
+                            clicked => {
+                                root.show-all(false);
+                            }
+                        }
+                    }
+                    rows := ListView {
+                        vertical-stretch: 1;
+                        content-y <=> root.list-viewport-y;
+                        for row[i] in root.rows: Rectangle {
+                            height: ListMetrics.row-height;
+                            width: rows.visible-width;
+                            init => {
+                                root.row-shown(i);
+                            }
+                            Rectangle {
+                                x: 6px;
+                                width: parent.width - 12px;
+                                border-radius: Theme.r-row;
+                                background: row.on ? Theme.field : row-touch.has-hover ? Theme.hover : transparent;
+                                animate background { duration: Theme.quick; }
+                                accessible-role: list-item;
+                                accessible-label: row.title;
+                                accessible-description: row.meta;
+                                accessible-item-selected: row.on;
+                                accessible-action-default => {
+                                    root.open-row(row.key);
+                                }
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
+                                    spacing: 11px;
+                                    Rectangle {
+                                        width: ListMetrics.poster-width;
+                                        border-radius: Theme.r-chip;
+                                        background: Theme.well;
+                                        clip: true;
+                                        if row.has-poster: Image {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            source: row.poster;
+                                            image-fit: cover;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 1px;
+                                        Text {
+                                            text: row.title;
+                                            font-family: Theme.font-text;
+                                            font-size: Theme.body;
+                                            font-weight: Theme.semibold;
+                                            color: Theme.text;
+                                            overflow: elide;
+                                            accessible-role: none;
+                                        }
+                                        Text {
+                                            text: row.meta;
+                                            font-family: Theme.font-text;
+                                            font-size: Theme.small;
+                                            // Dim on hover or field would fall under AA: it turns text.
+                                            color: row.on || row-touch.has-hover ? Theme.text : Theme.dim;
+                                            overflow: elide;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                }
+                                row-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.open-row(row.key);
+                                        keys.focus();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    footer := Rectangle {
+                        height: 1px + 11px + 21px + 11px;
+                        Rectangle {
+                            y: 0;
+                            height: 1px;
+                            background: Theme.border;
+                        }
+                        HorizontalLayout {
+                            y: 1px;
+                            height: parent.height - 1px;
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 11px;
+                            padding-bottom: 11px;
+                            alignment: space-between;
+                            Text {
+                                text: "↑ ↓ next clip";
+                                font-family: Theme.font-text;
+                                font-size: Theme.meta;
+                                color: Theme.dim;
+                                vertical-alignment: center;
+                                accessible-role: text;
+                            }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Kbd {
+                                    text: "I";
+                                }
+                                Kbd {
+                                    text: "O";
+                                }
+                                Text {
+                                    text: " set trim";
+                                    font-family: Theme.font-text;
+                                    font-size: Theme.meta;
+                                    color: Theme.dim;
+                                    vertical-alignment: center;
+                                    accessible-role: text;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

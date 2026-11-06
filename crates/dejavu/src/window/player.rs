@@ -1,0 +1,2163 @@
+//! The player view: the clip in the video well, its actions, the same-game list and the
+//! keys (plan stage 2 Task 18).
+//!
+//! Slint thread only. `PlayerController` owns what `PlayerVm` shows and drives a
+//! [`Backend`]: in the app that is the video surface, the `DejaVu video` thread
+//! (`dejavu_win::player`), the library and the shell; tests swap in a recording fake.
+//!
+//! The video surface is a native child window over the well, so Slint cannot draw on
+//! it. It is shown only while the player is the visible view, the window is shown and
+//! not minimized, and nothing of Slint's needs the well's space: no delete question,
+//! no rename editor, no error.
+//!
+//! Delete releases the file before it asks the library: the engine's byte stream holds
+//! the clip open, and recycling an open file fails with a sharing violation. Confirming
+//! closes the engine, waits (asynchronously, at most 3 s) for its `Closed`, and only
+//! then sends the delete.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use dejavu_core::library as lib;
+use dejavu_core::library::ClipRecord;
+use dejavu_core::library_store::clip_key;
+use dejavu_core::log;
+use dejavu_win::player::{self as engine, Player, PlayerEvent, PlayerOptions};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
+
+use super::images::{Loader, Pixels};
+use super::{AppWindow, ListRow, PlayerVm};
+use crate::library::{LibEvent, Snapshot};
+
+/// How long a delete waits for the engine to let go of the file.
+const CLOSE_WAIT: Duration = Duration::from_secs(3);
+/// How long an info notice stays.
+const NOTICE_FOR: Duration = Duration::from_secs(3);
+/// The arrow keys' seek, in 100 ns.
+const SEC: i64 = 10_000_000;
+/// List posters kept decoded.
+const POSTER_CACHE: usize = 200;
+/// A 92 px poster at 2x.
+const POSTER_MAX: (u32, u32) = (192, 108);
+/// Mirrors player.slint's `ListMetrics.row-height`.
+const ROW_HEIGHT: f32 = 68.0;
+/// Above and below the list's rows: the title bar, list header, chips and footer.
+const AROUND_LIST: f32 = 40.0 + 46.0 + 32.0 + 44.0;
+
+/// What the player asks of the rest of the app. Every call returns at once.
+pub trait Backend {
+    fn open(&mut self, path: &Path);
+    fn play(&mut self);
+    fn pause(&mut self);
+    fn seek(&mut self, t_100ns: i64);
+    fn step(&mut self, frames: i32);
+    fn set_volume(&mut self, v: f64);
+    fn set_muted(&mut self, m: bool);
+    /// Shuts the engine down and closes the file; `PlayerEvent::Closed` follows.
+    fn close(&mut self);
+    /// The video surface at `rect` (window client pixels), shown or hidden.
+    fn place(&mut self, rect: (i32, i32, u32, u32), visible: bool);
+    fn delete(&mut self, path: &Path, permanently: bool);
+    fn set_star(&mut self, file: &str, on: bool);
+    fn set_title(&mut self, file: &str, title: Option<String>);
+    fn reveal(&mut self, path: &Path);
+    fn copy(&mut self, path: &Path) -> Result<(), String>;
+    /// Volume or mute changed: remembered in `window.json`.
+    fn audio_changed(&mut self, volume: f64, muted: bool);
+}
+
+/// Where a delete is. The surface stays hidden in every state but `Idle`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteState {
+    Idle,
+    /// The inline question shows: Recycle Bin (`false`) or permanent (`true`).
+    Asking {
+        permanently: bool,
+    },
+    /// The engine was asked to close; `attempt` names this attempt's timeout.
+    Closing {
+        permanently: bool,
+        attempt: u64,
+    },
+    /// The library was asked; `next` opens after it succeeds.
+    Deleting {
+        permanently: bool,
+        next: Option<String>,
+    },
+}
+
+impl DeleteState {
+    /// player.slint's `confirm-delete`: 0 none, 1 recycle, 2 permanent.
+    fn confirm_kind(&self) -> i32 {
+        match self {
+            DeleteState::Asking { permanently: false } => 1,
+            DeleteState::Asking { permanently: true } => 2,
+            _ => 0,
+        }
+    }
+}
+
+struct Inner {
+    ui: slint::Weak<AppWindow>,
+    backend: Box<dyn Backend>,
+    snap: Option<Arc<Snapshot>>,
+    names: HashMap<String, String>,
+    today: NaiveDate,
+    /// The player is the visible view.
+    open: bool,
+    /// The window is shown and not minimized.
+    shown: bool,
+    key: String,
+    clip: Option<ClipRecord>,
+    all_games: bool,
+    /// List order, by clip key.
+    keys: Vec<String>,
+    model: Rc<VecModel<ListRow>>,
+    posters: HashMap<String, (Image, u64)>,
+    asked: HashSet<String>,
+    tick: u64,
+    rect: (f32, f32, f32, f32),
+    scale: f32,
+    duration: i64,
+    position: i64,
+    playing: bool,
+    volume: f64,
+    muted: bool,
+    error: Option<String>,
+    delete: DeleteState,
+    /// The engine was closed for a delete and must reopen if the clip stays.
+    closed_for_delete: bool,
+    attempt: u64,
+    notice_gen: u64,
+    renaming: bool,
+}
+
+/// The player's Rust side. The window keeps one for its life.
+pub struct PlayerController {
+    inner: Rc<RefCell<Inner>>,
+    loader: Loader,
+}
+
+impl PlayerController {
+    /// The live controller: the real engine, library and shell.
+    pub fn new(window: &AppWindow) -> PlayerController {
+        let saved = super::placement::load();
+        let loader = super::images::Images::start().loader();
+        let backend = LiveBackend::new(window.as_weak(), saved.volume, saved.muted);
+        let c = PlayerController::with_parts(
+            window,
+            Box::new(backend),
+            loader,
+            (saved.volume, saved.muted),
+        );
+        c.inner.borrow_mut().today = chrono::Local::now().date_naive();
+        c
+    }
+
+    /// The controller with its backend and poster loader given (tests use fakes).
+    pub fn with_parts(
+        window: &AppWindow,
+        backend: Box<dyn Backend>,
+        loader: Loader,
+        (volume, muted): (f64, bool),
+    ) -> PlayerController {
+        let model = Rc::new(VecModel::<ListRow>::default());
+        let vm = window.global::<PlayerVm>();
+        vm.set_rows(ModelRc::from(model.clone()));
+        vm.set_volume(volume as f32);
+        vm.set_muted(muted);
+        let inner = Rc::new(RefCell::new(Inner {
+            ui: window.as_weak(),
+            backend,
+            snap: None,
+            names: HashMap::new(),
+            today: chrono::Local::now().date_naive(),
+            open: false,
+            shown: true,
+            key: String::new(),
+            clip: None,
+            all_games: false,
+            keys: Vec::new(),
+            model,
+            posters: HashMap::new(),
+            asked: HashSet::new(),
+            tick: 0,
+            rect: (0.0, 0.0, 0.0, 0.0),
+            scale: 1.0,
+            duration: 0,
+            position: 0,
+            playing: false,
+            volume,
+            muted,
+            error: None,
+            delete: DeleteState::Idle,
+            closed_for_delete: false,
+            attempt: 0,
+            notice_gen: 0,
+            renaming: false,
+        }));
+        let c = PlayerController { inner, loader };
+        c.wire(&vm);
+        c
+    }
+
+    fn handle(&self) -> Handle {
+        Handle {
+            inner: Rc::downgrade(&self.inner),
+            loader: Rc::downgrade(&self.loader),
+        }
+    }
+
+    fn wire(&self, vm: &PlayerVm<'_>) {
+        let h = self.handle();
+        vm.on_toggle_play(move || h.with(|i| i.toggle_play()));
+        let h = self.handle();
+        vm.on_seek_to(move |s| h.with(|i| i.seek_secs(f64::from(s))));
+        let h = self.handle();
+        vm.on_step(move |n| h.with(|i| i.step(n)));
+        let h = self.handle();
+        vm.on_next(move |d| h.run(|c| c.next(d)));
+        let h = self.handle();
+        vm.on_open_row(move |key| {
+            h.run(|c| {
+                let snap = c.inner.borrow().snap.clone();
+                if let Some(snap) = snap {
+                    c.open(&key, &snap);
+                }
+            })
+        });
+        let h = self.handle();
+        vm.on_show_all(move |on| h.run(|c| c.show_all(on)));
+        let h = self.handle();
+        vm.on_star(move || h.with(|i| i.star()));
+        let h = self.handle();
+        vm.on_delete(move || h.with(|i| i.ask_delete()));
+        let h = self.handle();
+        vm.on_confirm(move |yes| h.run(|c| c.confirm(yes)));
+        let h = self.handle();
+        vm.on_reveal(move || h.with(|i| i.reveal()));
+        let h = self.handle();
+        vm.on_copy(move || h.run(|c| c.copy()));
+        let h = self.handle();
+        vm.on_set_volume(move |v| h.with(|i| i.set_volume(f64::from(v))));
+        let h = self.handle();
+        vm.on_toggle_mute(move || h.with(|i| i.toggle_mute()));
+        let h = self.handle();
+        vm.on_rename(move |t| h.with(|i| i.rename(&t)));
+        let h = self.handle();
+        vm.on_renaming_changed(move || {
+            h.with(|i| {
+                i.renaming = i.vm(|vm| vm.get_renaming()).unwrap_or(false);
+                i.place();
+            })
+        });
+        let h = self.handle();
+        vm.on_video_rect_changed(move || {
+            h.run(|c| {
+                let read = c.inner.borrow().read_rect();
+                if let Some((rect, scale)) = read {
+                    c.layout_changed(rect, scale);
+                }
+            })
+        });
+        let h = self.handle();
+        vm.on_row_shown(move |r| h.run(|c| c.row_shown(r.max(0) as usize)));
+    }
+
+    /// Opens clip `key` of `snap` in the player and shows the player view.
+    pub fn open(&mut self, key: &str, snap: &Snapshot) {
+        let opened = self.inner.borrow_mut().open(key, snap);
+        if opened {
+            self.load_visible();
+        }
+    }
+
+    /// Back, Esc, Alt+Left or a rail pick: the surface hides and the decoder is let go.
+    pub fn leave(&mut self) {
+        self.inner.borrow_mut().leave();
+    }
+
+    /// The user closed the window: the clip is let go and home shows next time.
+    pub fn window_hidden(&mut self) {
+        if !self.inner.borrow().open {
+            return;
+        }
+        self.leave();
+        let ui = self.inner.borrow().ui.upgrade();
+        if let Some(ui) = ui {
+            ui.invoke_go_home();
+        }
+    }
+
+    /// One engine event, on the Slint thread.
+    pub fn on_event(&mut self, e: PlayerEvent) {
+        self.inner.borrow_mut().on_event(e);
+    }
+
+    /// One library event, on the Slint thread.
+    pub fn on_lib_event(&mut self, ev: &LibEvent) {
+        let after = match ev {
+            LibEvent::Snapshot(snap) => self.inner.borrow_mut().snapshot(snap.clone()),
+            LibEvent::Failed { action, message } => {
+                self.inner.borrow_mut().failed(action, message);
+                After::Nothing
+            }
+            _ => After::Nothing,
+        };
+        match after {
+            After::Nothing => self.load_visible(),
+            After::Open(key) => {
+                let snap = self.inner.borrow().snap.clone();
+                if let Some(snap) = snap {
+                    self.open(&key, &snap);
+                }
+            }
+            After::Home => {
+                self.leave();
+                let ui = self.inner.borrow().ui.upgrade();
+                if let Some(ui) = ui {
+                    ui.invoke_go_home();
+                }
+            }
+        }
+    }
+
+    /// The well moved or the scale changed: the surface follows, in physical pixels.
+    pub fn layout_changed(&mut self, rect_logical: (f32, f32, f32, f32), scale: f32) {
+        self.inner.borrow_mut().layout_changed(rect_logical, scale);
+    }
+
+    /// The window was shown (`true`) or minimized or hidden (`false`).
+    pub fn shown_changed(&mut self, on: bool) {
+        let mut i = self.inner.borrow_mut();
+        i.shown = on;
+        i.place();
+    }
+
+    /// The scale may have changed under an unchanged logical rect (a DPI change).
+    pub fn refresh_layout(&mut self) {
+        let mut i = self.inner.borrow_mut();
+        if let Some((rect, scale)) = i.read_rect() {
+            i.layout_changed(rect, scale);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_open(&self) -> bool {
+        self.inner.borrow().open
+    }
+
+    #[cfg(test)]
+    fn delete_state(&self) -> DeleteState {
+        self.inner.borrow().delete.clone()
+    }
+
+    fn next(&mut self, d: i32) {
+        let target = {
+            let i = self.inner.borrow();
+            if i.delete != DeleteState::Idle {
+                return;
+            }
+            let Some(at) = i.keys.iter().position(|k| *k == i.key) else {
+                return;
+            };
+            let to = at as i64 + i64::from(d);
+            if to < 0 || to as usize >= i.keys.len() {
+                return;
+            }
+            i.keys[to as usize].clone()
+        };
+        let snap = self.inner.borrow().snap.clone();
+        if let Some(snap) = snap {
+            self.open(&target, &snap);
+        }
+    }
+
+    fn show_all(&mut self, on: bool) {
+        {
+            let mut i = self.inner.borrow_mut();
+            if i.all_games == on {
+                return;
+            }
+            i.all_games = on;
+            i.rebuild_rows();
+            i.scroll_to_current();
+        }
+        self.load_visible();
+    }
+
+    fn confirm(&mut self, yes: bool) {
+        let attempt = self.inner.borrow_mut().confirm(yes);
+        if let Some(attempt) = attempt {
+            self.arm_close_timeout(attempt);
+        }
+    }
+
+    fn arm_close_timeout(&self, attempt: u64) {
+        let weak = Rc::downgrade(&self.inner);
+        slint::Timer::single_shot(CLOSE_WAIT, move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.borrow_mut().close_timed_out(attempt);
+            }
+        });
+    }
+
+    fn copy(&mut self) {
+        let attempt = self.inner.borrow_mut().copy();
+        if let Some(attempt) = attempt {
+            let weak = Rc::downgrade(&self.inner);
+            slint::Timer::single_shot(NOTICE_FOR, move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.borrow_mut().clear_notice(attempt);
+                }
+            });
+        }
+    }
+
+    fn row_shown(&mut self, r: usize) {
+        let load = self.inner.borrow_mut().poster_load(r);
+        self.start(load.into_iter().collect());
+    }
+
+    /// Posters for the rows near the top of the list's current scroll.
+    fn load_visible(&mut self) {
+        let loads = {
+            let mut i = self.inner.borrow_mut();
+            let y = i.vm(|vm| -vm.get_list_viewport_y()).unwrap_or(0.0).max(0.0);
+            let first = (y / ROW_HEIGHT) as usize;
+            let rows = (i.list_height() / ROW_HEIGHT).ceil() as usize + 1;
+            (first..first + rows)
+                .filter_map(|r| i.poster_load(r))
+                .collect::<Vec<_>>()
+        };
+        self.start(loads);
+    }
+
+    /// Starts poster loads outside the borrow: a loader may answer at once.
+    fn start(&self, loads: Vec<(String, PathBuf)>) {
+        for (key, path) in loads {
+            let weak = Rc::downgrade(&self.inner);
+            (self.loader)(
+                path,
+                POSTER_MAX,
+                Box::new(move |px| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.borrow_mut().poster_ready(&key, px);
+                    }
+                }),
+            );
+        }
+    }
+}
+
+/// What a library event leaves to do once the borrow is released.
+enum After {
+    Nothing,
+    Open(String),
+    Home,
+}
+
+/// Weak handles for the markup's callbacks, which the window owns.
+#[derive(Clone)]
+struct Handle {
+    inner: Weak<RefCell<Inner>>,
+    loader: Weak<super::images::LoadFn>,
+}
+
+impl Handle {
+    /// Runs `f` on the state; skipped when it is busy (a re-entrant call).
+    fn with(&self, f: impl FnOnce(&mut Inner)) {
+        if let Some(inner) = self.inner.upgrade()
+            && let Ok(mut i) = inner.try_borrow_mut()
+        {
+            f(&mut i);
+        }
+    }
+
+    fn run(&self, f: impl FnOnce(&mut PlayerController)) {
+        let (Some(inner), Some(loader)) = (self.inner.upgrade(), self.loader.upgrade()) else {
+            return;
+        };
+        if inner.try_borrow_mut().is_err() {
+            return;
+        }
+        let mut c = PlayerController { inner, loader };
+        f(&mut c);
+    }
+}
+
+fn ss(s: impl AsRef<str>) -> SharedString {
+    SharedString::from(s.as_ref())
+}
+
+fn secs(t_100ns: i64) -> f32 {
+    (t_100ns as f64 / SEC as f64) as f32
+}
+
+impl Inner {
+    fn vm<R>(&self, f: impl FnOnce(&PlayerVm<'_>) -> R) -> Option<R> {
+        let ui = self.ui.upgrade()?;
+        let vm = ui.global::<PlayerVm>();
+        Some(f(&vm))
+    }
+
+    fn name(&self, key: &str) -> String {
+        self.names
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| lib::display_game_fallback(key))
+    }
+
+    fn set_snap(&mut self, snap: Arc<Snapshot>) {
+        self.names = snap
+            .games
+            .iter()
+            .map(|g| (g.key.clone(), g.name.clone()))
+            .collect();
+        let present: HashSet<String> = snap.clips.iter().map(|c| clip_key(&c.file_name)).collect();
+        self.posters.retain(|k, _| present.contains(k));
+        self.asked.retain(|k| present.contains(k));
+        self.snap = Some(snap);
+    }
+
+    fn find(&self, key: &str) -> Option<ClipRecord> {
+        self.snap
+            .as_ref()?
+            .clips
+            .iter()
+            .find(|c| clip_key(&c.file_name) == key)
+            .cloned()
+    }
+
+    /// True when the clip was found and opened.
+    fn open(&mut self, key: &str, snap: &Snapshot) -> bool {
+        let snap = match &self.snap {
+            Some(s) if std::ptr::eq(s.as_ref(), snap) => s.clone(),
+            _ => Arc::new(snap.clone()),
+        };
+        self.set_snap(snap);
+        let key = key.to_lowercase();
+        let Some(clip) = self.find(&key) else {
+            log::write("player: the clip is no longer in the library");
+            return false;
+        };
+        let same = self.open && self.key == key && self.clip.is_some();
+        self.key = key;
+        self.delete = DeleteState::Idle;
+        self.closed_for_delete = false;
+        self.error = None;
+        self.duration = clip.duration_100ns.unwrap_or(0);
+        self.position = 0;
+        self.playing = true;
+        self.open = true;
+        let path = clip.path.clone();
+        self.clip = Some(clip);
+        self.show_clip();
+        self.rebuild_rows();
+        self.scroll_to_current();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_view(1);
+            ui.set_crumb(ss(self.game_name()));
+            ui.invoke_focus_player();
+        }
+        if !same {
+            self.backend.open(&path);
+            self.backend.play();
+        }
+        self.place();
+        true
+    }
+
+    fn game_name(&self) -> String {
+        self.clip
+            .as_ref()
+            .map(|c| self.name(&c.game))
+            .unwrap_or_default()
+    }
+
+    /// Title, meta, star, times and the error from the current state.
+    fn show_clip(&self) {
+        let Some(clip) = &self.clip else { return };
+        let game = self.name(&clip.game);
+        let title = lib::display_title(clip);
+        let meta = lib::player_meta(clip, &game, self.today);
+        let (dur, pos, playing, err) = (
+            self.duration,
+            self.position,
+            self.playing,
+            self.error.clone(),
+        );
+        let delete = self.delete.confirm_kind();
+        let starred = clip.starred;
+        self.vm(|vm| {
+            vm.set_title(ss(&title));
+            vm.set_meta(ss(&meta));
+            vm.set_starred(starred);
+            vm.set_game_chip_name(ss(&game));
+            vm.set_duration_text(ss(lib::fmt_duration(dur)));
+            vm.set_duration_secs(secs(dur));
+            vm.set_position_text(ss(lib::fmt_duration(pos)));
+            vm.set_position_secs(secs(pos));
+            vm.set_playing(playing);
+            vm.set_error_text(ss(err.unwrap_or_default()));
+            vm.set_confirm_delete(delete);
+        });
+    }
+
+    fn show_times(&self) {
+        let (dur, pos, playing) = (self.duration, self.position, self.playing);
+        self.vm(|vm| {
+            vm.set_duration_text(ss(lib::fmt_duration(dur)));
+            vm.set_duration_secs(secs(dur));
+            vm.set_position_text(ss(lib::fmt_duration(pos)));
+            vm.set_position_secs(secs(pos));
+            vm.set_playing(playing);
+        });
+    }
+
+    /// The list: the current clip's game, or every clip; newest first.
+    fn rebuild_rows(&mut self) {
+        let Some(snap) = self.snap.clone() else {
+            return;
+        };
+        let game = self
+            .clip
+            .as_ref()
+            .map(|c| c.game.clone())
+            .unwrap_or_default();
+        let clips: Vec<&ClipRecord> = snap
+            .clips
+            .iter()
+            .filter(|c| self.all_games || c.game == game)
+            .collect();
+        self.keys = clips.iter().map(|c| clip_key(&c.file_name)).collect();
+        let rows: Vec<ListRow> = clips.iter().map(|c| self.row(c)).collect();
+        self.model.set_vec(rows);
+        let n = self.keys.len();
+        let title = if self.all_games {
+            "All games".to_string()
+        } else {
+            self.name(&game)
+        };
+        let all = self.all_games;
+        self.vm(|vm| {
+            vm.set_list_title(ss(&title));
+            vm.set_list_count(ss(format!("{n} {}", if n == 1 { "clip" } else { "clips" })));
+            vm.set_all_games(all);
+        });
+    }
+
+    fn row(&self, c: &ClipRecord) -> ListRow {
+        let key = clip_key(&c.file_name);
+        let day = lib::day_label(c.when.date(), self.today);
+        let meta = match c.duration_100ns {
+            Some(d) => format!("{day} · {}", lib::fmt_duration(d)),
+            None => day,
+        };
+        let (poster, has_poster) = match self.posters.get(&key) {
+            Some((img, _)) => (img.clone(), true),
+            None => (Image::default(), false),
+        };
+        ListRow {
+            on: key == self.key,
+            key: ss(&key),
+            title: ss(lib::display_title(c)),
+            meta: ss(meta),
+            poster,
+            has_poster,
+        }
+    }
+
+    fn refresh_row(&self, key: &str) {
+        let Some(r) = self.keys.iter().position(|k| k == key) else {
+            return;
+        };
+        let Some(snap) = &self.snap else { return };
+        let Some(c) = snap.clips.iter().find(|c| clip_key(&c.file_name) == key) else {
+            return;
+        };
+        if r < self.model.row_count() {
+            self.model.set_row_data(r, self.row(c));
+        }
+    }
+
+    fn list_height(&self) -> f32 {
+        self.ui
+            .upgrade()
+            .map(|ui| {
+                let w = ui.window();
+                w.size().to_logical(w.scale_factor()).height - AROUND_LIST
+            })
+            .unwrap_or(680.0 - AROUND_LIST)
+            .max(ROW_HEIGHT)
+    }
+
+    fn scroll_to_current(&self) {
+        let Some(r) = self.keys.iter().position(|k| *k == self.key) else {
+            return;
+        };
+        let top = r as f32 * ROW_HEIGHT;
+        let h = self.list_height();
+        let Some(y) = self.vm(|vm| -vm.get_list_viewport_y()) else {
+            return;
+        };
+        let new_y = if top < y {
+            top
+        } else if top + ROW_HEIGHT > y + h {
+            top + ROW_HEIGHT - h
+        } else {
+            return;
+        };
+        self.vm(|vm| vm.set_list_viewport_y(-new_y.max(0.0)));
+    }
+
+    fn poster_load(&mut self, r: usize) -> Option<(String, PathBuf)> {
+        let key = self.keys.get(r)?.clone();
+        if self.posters.contains_key(&key) || self.asked.contains(&key) {
+            return None;
+        }
+        let t = self.snap.as_ref()?.thumbs.get(&key)?;
+        let path = t.poster.clone();
+        self.asked.insert(key.clone());
+        Some((key, path))
+    }
+
+    fn poster_ready(&mut self, key: &str, px: Option<Pixels>) {
+        // Still asked on failure: no retry for this snapshot.
+        let Some(px) = px else { return };
+        if !self.asked.remove(key) {
+            return;
+        }
+        self.tick += 1;
+        self.posters
+            .insert(key.to_string(), (Image::from_rgba8(px), self.tick));
+        if self.posters.len() > POSTER_CACHE {
+            let oldest = self
+                .posters
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone());
+            if let Some(old) = oldest {
+                self.posters.remove(&old);
+                self.refresh_row(&old);
+            }
+        }
+        self.refresh_row(key);
+    }
+
+    fn leave(&mut self) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        self.renaming = false;
+        if self.delete != DeleteState::Idle {
+            self.delete = DeleteState::Idle;
+            self.vm(|vm| vm.set_confirm_delete(0));
+        }
+        self.closed_for_delete = false;
+        self.playing = false;
+        self.place();
+        self.backend.close();
+        self.notice_gen += 1;
+        self.vm(|vm| {
+            vm.set_notice(SharedString::new());
+            vm.set_notice_kind(0);
+            vm.set_playing(false);
+        });
+    }
+
+    /// The surface's physical rect and whether it should show.
+    fn place(&mut self) {
+        let (x, y, w, h) = self.rect;
+        let s = self.scale.max(0.1);
+        let px = (
+            (x * s).round() as i32,
+            (y * s).round() as i32,
+            (w * s).round().max(0.0) as u32,
+            (h * s).round().max(0.0) as u32,
+        );
+        let visible = self.open
+            && self.shown
+            && self.delete == DeleteState::Idle
+            && !self.renaming
+            && self.error.is_none()
+            && px.2 >= 2
+            && px.3 >= 2;
+        self.backend.place(px, visible);
+    }
+
+    fn read_rect(&self) -> Option<((f32, f32, f32, f32), f32)> {
+        let ui = self.ui.upgrade()?;
+        let vm = ui.global::<PlayerVm>();
+        Some((
+            (vm.get_vx(), vm.get_vy(), vm.get_vw(), vm.get_vh()),
+            ui.window().scale_factor(),
+        ))
+    }
+
+    fn layout_changed(&mut self, rect: (f32, f32, f32, f32), scale: f32) {
+        self.rect = rect;
+        self.scale = scale;
+        self.place();
+    }
+
+    fn toggle_play(&mut self) {
+        if !self.open || self.error.is_some() {
+            return;
+        }
+        if self.playing {
+            self.playing = false;
+            self.backend.pause();
+        } else {
+            // From the end, play starts over.
+            if self.duration > 0 && self.position >= self.duration {
+                self.position = 0;
+                self.backend.seek(0);
+            }
+            self.playing = true;
+            self.backend.play();
+        }
+        self.show_times();
+    }
+
+    fn seek_secs(&mut self, s: f64) {
+        if !self.open {
+            return;
+        }
+        let mut t = (s * SEC as f64).round() as i64;
+        if self.duration > 0 {
+            t = t.clamp(0, self.duration);
+        }
+        self.position = t.max(0);
+        self.backend.seek(self.position);
+        self.show_times();
+    }
+
+    fn step(&mut self, n: i32) {
+        if !self.open {
+            return;
+        }
+        self.playing = false;
+        self.backend.step(n);
+        self.show_times();
+    }
+
+    fn star(&mut self) {
+        let Some(clip) = self.clip.as_mut() else {
+            return;
+        };
+        clip.starred = !clip.starred;
+        let (file, on) = (clip.file_name.clone(), clip.starred);
+        self.backend.set_star(&file, on);
+        self.vm(|vm| vm.set_starred(on));
+    }
+
+    fn rename(&mut self, text: &str) {
+        let Some(clip) = self.clip.as_mut() else {
+            return;
+        };
+        let t = text.trim();
+        let title = (!t.is_empty()).then(|| t.to_string());
+        clip.title = title.clone();
+        let file = clip.file_name.clone();
+        self.backend.set_title(&file, title);
+        let shown = self
+            .clip
+            .as_ref()
+            .map(lib::display_title)
+            .unwrap_or_default();
+        self.vm(|vm| vm.set_title(ss(&shown)));
+        let key = self.key.clone();
+        if let Some(snap) = self.snap.as_mut() {
+            let mut s = (**snap).clone();
+            if let Some(c) = s.clips.iter_mut().find(|c| clip_key(&c.file_name) == key) {
+                c.title = self.clip.as_ref().and_then(|c| c.title.clone());
+            }
+            *snap = Arc::new(s);
+        }
+        self.refresh_row(&key);
+    }
+
+    fn reveal(&mut self) {
+        if let Some(path) = self.clip.as_ref().map(|c| c.path.clone()) {
+            self.backend.reveal(&path);
+        }
+    }
+
+    fn set_volume(&mut self, v: f64) {
+        let v = v.clamp(0.0, 1.0);
+        self.volume = v;
+        self.backend.set_volume(v);
+        if self.muted && v > 0.0 {
+            self.muted = false;
+            self.backend.set_muted(false);
+        }
+        self.backend.audio_changed(self.volume, self.muted);
+        let m = self.muted;
+        self.vm(|vm| {
+            vm.set_volume(v as f32);
+            vm.set_muted(m);
+        });
+    }
+
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.backend.set_muted(self.muted);
+        self.backend.audio_changed(self.volume, self.muted);
+        let m = self.muted;
+        self.vm(|vm| vm.set_muted(m));
+    }
+
+    fn notice(&mut self, text: &str, kind: i32) -> u64 {
+        self.notice_gen += 1;
+        self.vm(|vm| {
+            vm.set_notice(ss(text));
+            vm.set_notice_kind(kind);
+        });
+        self.notice_gen
+    }
+
+    fn clear_notice(&mut self, attempt: u64) {
+        if self.notice_gen == attempt {
+            self.vm(|vm| {
+                vm.set_notice(SharedString::new());
+                vm.set_notice_kind(0);
+            });
+        }
+    }
+
+    /// The info notice's generation, for its 3 s timer.
+    fn copy(&mut self) -> Option<u64> {
+        let path = self.clip.as_ref()?.path.clone();
+        match self.backend.copy(&path) {
+            Ok(()) => Some(self.notice("Copied to the clipboard", 1)),
+            Err(e) => {
+                log::write(&format!("copy failed: {e}"));
+                self.notice(&format!("Couldn't copy the clip: {e}"), 2);
+                None
+            }
+        }
+    }
+
+    fn ask_delete(&mut self) {
+        if !self.open || self.clip.is_none() || self.delete != DeleteState::Idle {
+            return;
+        }
+        if self.playing {
+            self.playing = false;
+            self.backend.pause();
+        }
+        self.delete = DeleteState::Asking { permanently: false };
+        self.show_delete();
+    }
+
+    fn show_delete(&mut self) {
+        let k = self.delete.confirm_kind();
+        let playing = self.playing;
+        self.vm(|vm| {
+            vm.set_confirm_delete(k);
+            vm.set_playing(playing);
+        });
+        self.place();
+    }
+
+    /// `Some(attempt)` when the engine was asked to close and the timeout must be armed.
+    fn confirm(&mut self, yes: bool) -> Option<u64> {
+        let DeleteState::Asking { permanently } = self.delete else {
+            return None;
+        };
+        if !yes {
+            self.delete = DeleteState::Idle;
+            self.reopen_if_closed();
+            self.show_delete();
+            return None;
+        }
+        if self.closed_for_delete {
+            // The second question: the file is already let go.
+            self.send_delete(permanently);
+            return None;
+        }
+        self.attempt += 1;
+        let attempt = self.attempt;
+        self.delete = DeleteState::Closing {
+            permanently,
+            attempt,
+        };
+        self.show_delete();
+        self.backend.close();
+        Some(attempt)
+    }
+
+    fn send_delete(&mut self, permanently: bool) {
+        let at = self.keys.iter().position(|k| *k == self.key);
+        let next = at.and_then(|i| {
+            self.keys
+                .get(i + 1)
+                .or_else(|| i.checked_sub(1).and_then(|p| self.keys.get(p)))
+                .cloned()
+        });
+        self.delete = DeleteState::Deleting { permanently, next };
+        self.show_delete();
+        if let Some(path) = self.clip.as_ref().map(|c| c.path.clone()) {
+            self.backend.delete(&path, permanently);
+        }
+    }
+
+    fn close_timed_out(&mut self, attempt: u64) {
+        if self.delete
+            != (DeleteState::Closing {
+                permanently: false,
+                attempt,
+            })
+            && self.delete
+                != (DeleteState::Closing {
+                    permanently: true,
+                    attempt,
+                })
+        {
+            return;
+        }
+        log::write("delete abandoned: the player did not release the clip within 3 s");
+        self.delete = DeleteState::Idle;
+        self.closed_for_delete = true;
+        self.reopen_if_closed();
+        self.show_delete();
+        self.notice("Couldn't delete the clip: it is still in use.", 2);
+    }
+
+    fn reopen_if_closed(&mut self) {
+        if self.closed_for_delete {
+            self.closed_for_delete = false;
+            if let Some(path) = self.clip.as_ref().map(|c| c.path.clone()) {
+                self.position = 0;
+                self.playing = false;
+                self.backend.open(&path);
+                self.show_times();
+            }
+        }
+    }
+
+    fn on_event(&mut self, e: PlayerEvent) {
+        match e {
+            PlayerEvent::Closed => {
+                if let DeleteState::Closing { permanently, .. } = self.delete {
+                    self.closed_for_delete = true;
+                    self.send_delete(permanently);
+                }
+            }
+            _ if !self.open => {}
+            PlayerEvent::Loaded { duration_100ns, .. } => {
+                self.duration = duration_100ns;
+                self.show_times();
+            }
+            PlayerEvent::Time {
+                position_100ns,
+                playing,
+            } => {
+                self.position = position_100ns;
+                self.playing = playing;
+                self.show_times();
+            }
+            PlayerEvent::Seeked { position_100ns } => {
+                self.position = position_100ns;
+                self.show_times();
+            }
+            PlayerEvent::Ended => {
+                self.playing = false;
+                if self.duration > 0 {
+                    self.position = self.duration;
+                }
+                self.show_times();
+            }
+            PlayerEvent::Error(msg) => {
+                log::write(&format!("player error: {msg}"));
+                self.error = Some(msg.clone());
+                self.playing = false;
+                self.vm(|vm| {
+                    vm.set_error_text(ss(&msg));
+                    vm.set_playing(false);
+                });
+                self.place();
+            }
+        }
+    }
+
+    fn snapshot(&mut self, snap: Arc<Snapshot>) -> After {
+        self.set_snap(snap.clone());
+        if !self.open {
+            return After::Nothing;
+        }
+        let present = self.find(&self.key);
+        if let DeleteState::Deleting { next, .. } = &self.delete {
+            if present.is_none() {
+                let next = next.clone().filter(|k| self.find(k).is_some());
+                self.delete = DeleteState::Idle;
+                self.closed_for_delete = false;
+                self.vm(|vm| vm.set_confirm_delete(0));
+                return match next {
+                    Some(k) => After::Open(k),
+                    None => After::Home,
+                };
+            }
+            return After::Nothing;
+        }
+        match present {
+            Some(c) => {
+                // Stars and titles the library now holds; the engine keeps playing.
+                self.clip = Some(c);
+                self.show_clip();
+                self.rebuild_rows();
+                After::Nothing
+            }
+            // Gone behind our back (Explorer): the list goes on without it.
+            None => {
+                self.rebuild_rows();
+                After::Nothing
+            }
+        }
+    }
+
+    fn failed(&mut self, action: &str, message: &str) {
+        let DeleteState::Deleting { permanently, .. } = self.delete else {
+            return;
+        };
+        match action {
+            "recycle" if !permanently => {
+                self.delete = DeleteState::Asking { permanently: true };
+                self.show_delete();
+            }
+            "recycle" | "delete" => {
+                self.delete = DeleteState::Idle;
+                self.reopen_if_closed();
+                self.show_delete();
+                self.notice(&format!("Couldn't delete the clip: {message}"), 2);
+            }
+            _ => {}
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------
+// The live backend: the video surface and thread, the library, the shell
+// -------------------------------------------------------------------------------------
+
+/// A command for a player that is still starting.
+enum Pending {
+    Open(PathBuf),
+    Play,
+    Pause,
+    Seek(i64),
+    Step(i32),
+    Volume(f64),
+    Muted(bool),
+    Close,
+}
+
+enum Slot {
+    None,
+    Starting(Vec<Pending>),
+    Ready(Player),
+    Failed,
+}
+
+thread_local! {
+    // Main thread only. Never dropped: the process ends without running it down, so
+    // the video thread's 2 s join never sits in the exit.
+    static SLOT: RefCell<Slot> = const { RefCell::new(Slot::None) };
+    /// The video surface, 0 before the first open.
+    static SURFACE: Cell<isize> = const { Cell::new(0) };
+}
+
+fn apply(p: &Player, c: Pending) {
+    match c {
+        Pending::Open(path) => p.open(&path),
+        Pending::Play => p.play(),
+        Pending::Pause => p.pause(),
+        Pending::Seek(t) => p.seek(t),
+        Pending::Step(n) => p.step(n),
+        Pending::Volume(v) => p.set_volume(v),
+        Pending::Muted(m) => p.set_muted(m),
+        Pending::Close => p.close(),
+    }
+}
+
+struct LiveBackend {
+    ui: slint::Weak<AppWindow>,
+    volume: f64,
+    muted: bool,
+    /// The swapchain size last asked for.
+    size: (u32, u32),
+    visible: bool,
+    last_rect: (i32, i32, u32, u32),
+}
+
+impl LiveBackend {
+    fn new(ui: slint::Weak<AppWindow>, volume: f64, muted: bool) -> LiveBackend {
+        LiveBackend {
+            ui,
+            volume,
+            muted,
+            size: (0, 0),
+            visible: false,
+            last_rect: (0, 0, 0, 0),
+        }
+    }
+
+    /// The surface, created on first use as a child of the window.
+    fn surface(&mut self) -> Option<isize> {
+        let have = SURFACE.with(Cell::get);
+        if have != 0 {
+            return Some(have);
+        }
+        let parent = self.ui.upgrade().as_ref().and_then(super::hwnd_of)?;
+        match engine::create_surface(parent.0 as isize, self.last_rect) {
+            Ok(s) => {
+                SURFACE.with(|c| c.set(s));
+                Some(s)
+            }
+            Err(e) => {
+                log::write(&format!("video surface failed: {e}"));
+                None
+            }
+        }
+    }
+
+    fn send(&mut self, c: Pending) {
+        SLOT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            match &mut *slot {
+                Slot::Ready(p) => apply(p, c),
+                Slot::Starting(q) => q.push(c),
+                Slot::Failed => {}
+                Slot::None => {
+                    *slot = Slot::Starting(vec![c]);
+                    drop(slot);
+                    self.start();
+                }
+            }
+        });
+    }
+
+    /// Starts the video thread off the main thread: `Player::spawn` waits for the
+    /// device and the engine, and the loop must not.
+    fn start(&mut self) {
+        let Some(surface) = self.surface() else {
+            // No HWND yet: the queue waits for the next `place`.
+            let q = SLOT.with(|s| {
+                let mut s = s.borrow_mut();
+                match std::mem::replace(&mut *s, Slot::None) {
+                    Slot::Starting(q) => q,
+                    other => {
+                        *s = other;
+                        Vec::new()
+                    }
+                }
+            });
+            PENDING_START.with(|p| p.borrow_mut().extend(q));
+            return;
+        };
+        let size = (self.last_rect.2.max(2), self.last_rect.3.max(2));
+        self.size = size;
+        let opts = PlayerOptions {
+            muted: self.muted,
+            volume: self.volume,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("DejaVu video start".into())
+            .spawn(move || {
+                let events: Box<dyn Fn(PlayerEvent) + Send> = Box::new(|e| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        super::with_player(|p| p.on_event(e));
+                    });
+                });
+                let made = Player::spawn(surface, size, opts, events);
+                let _ = slint::invoke_from_event_loop(move || player_started(made));
+            });
+        if let Err(e) = spawned {
+            log::write(&format!("video thread not started: {e}"));
+            SLOT.with(|s| *s.borrow_mut() = Slot::Failed);
+        }
+    }
+}
+
+thread_local! {
+    /// Commands from before the window had an HWND.
+    static PENDING_START: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
+}
+
+/// On the loop: the video thread is up (or failed). Queued commands go in order.
+fn player_started(made: Result<Player, String>) {
+    match made {
+        Ok(p) => SLOT.with(|s| {
+            let mut s = s.borrow_mut();
+            let queued = match std::mem::replace(&mut *s, Slot::None) {
+                Slot::Starting(q) => q,
+                _ => Vec::new(),
+            };
+            for c in queued {
+                apply(&p, c);
+            }
+            *s = Slot::Ready(p);
+        }),
+        Err(e) => {
+            log::write(&format!("player failed: {e}"));
+            SLOT.with(|s| *s.borrow_mut() = Slot::Failed);
+            super::with_player(|c| {
+                c.on_event(PlayerEvent::Error(format!(
+                    "This clip can't be played: {e}."
+                )))
+            });
+        }
+    }
+}
+
+fn with_ready(f: impl FnOnce(&Player)) {
+    SLOT.with(|s| {
+        if let Slot::Ready(p) = &*s.borrow() {
+            f(p);
+        }
+    });
+}
+
+impl Backend for LiveBackend {
+    fn open(&mut self, path: &Path) {
+        self.send(Pending::Open(path.to_path_buf()));
+    }
+    fn play(&mut self) {
+        self.send(Pending::Play);
+    }
+    fn pause(&mut self) {
+        self.send(Pending::Pause);
+    }
+    fn seek(&mut self, t_100ns: i64) {
+        self.send(Pending::Seek(t_100ns));
+    }
+    fn step(&mut self, frames: i32) {
+        self.send(Pending::Step(frames));
+    }
+    fn set_volume(&mut self, v: f64) {
+        self.volume = v;
+        self.send(Pending::Volume(v));
+    }
+    fn set_muted(&mut self, m: bool) {
+        self.muted = m;
+        self.send(Pending::Muted(m));
+    }
+    fn close(&mut self) {
+        let mut sent = false;
+        SLOT.with(|s| match &mut *s.borrow_mut() {
+            Slot::Ready(p) => {
+                p.close();
+                sent = true;
+            }
+            Slot::Starting(q) => {
+                q.push(Pending::Close);
+                sent = true;
+            }
+            _ => {}
+        });
+        if !sent {
+            // Nothing was ever open: the file is free already.
+            PENDING_START.with(|p| p.borrow_mut().clear());
+            let _ = slint::invoke_from_event_loop(|| {
+                super::with_player(|c| c.on_event(PlayerEvent::Closed));
+            });
+        }
+    }
+    fn place(&mut self, rect: (i32, i32, u32, u32), visible: bool) {
+        self.last_rect = rect;
+        test_hooks::rect_placed(rect, visible);
+        let queued: Vec<Pending> = PENDING_START.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        if !queued.is_empty() {
+            for c in queued {
+                self.send(c);
+            }
+        }
+        // Created on the first open; until then a hidden placement has nothing to move.
+        let have = SURFACE.with(Cell::get);
+        let surface = if have != 0 {
+            have
+        } else if visible {
+            match self.surface() {
+                Some(s) => s,
+                None => return,
+            }
+        } else {
+            return;
+        };
+        engine::place_surface(surface, rect, visible);
+        if visible != self.visible {
+            self.visible = visible;
+            with_ready(|p| p.set_presenting(visible));
+        }
+        let size = (rect.2.max(2), rect.3.max(2));
+        if visible && size != self.size {
+            self.size = size;
+            with_ready(|p| p.resize(size.0, size.1));
+        }
+    }
+    fn delete(&mut self, path: &Path, permanently: bool) {
+        if let Some(l) = crate::library::global() {
+            l.delete(path.to_path_buf(), permanently);
+        }
+    }
+    fn set_star(&mut self, file: &str, on: bool) {
+        if let Some(l) = crate::library::global() {
+            l.set_star(file.to_string(), on);
+        }
+    }
+    fn set_title(&mut self, file: &str, title: Option<String>) {
+        if let Some(l) = crate::library::global() {
+            l.set_title(file.to_string(), title);
+        }
+    }
+    fn reveal(&mut self, path: &Path) {
+        dejavu_win::shellops::reveal(path);
+    }
+    fn copy(&mut self, path: &Path) -> Result<(), String> {
+        let owner = self
+            .ui
+            .upgrade()
+            .as_ref()
+            .and_then(super::hwnd_of)
+            .map_or(0, |h| h.0 as isize);
+        dejavu_win::shellops::copy_files_to_clipboard(&[path.to_path_buf()], owner)
+    }
+    fn audio_changed(&mut self, volume: f64, muted: bool) {
+        super::placement::set_audio(volume, muted);
+    }
+}
+
+/// Debug-only hooks for the exe tests (`tests/exe.rs`). A release build has none.
+pub mod test_hooks {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    use dejavu_core::log;
+
+    /// A placement: the rect in client pixels and whether it shows.
+    type Placed = ((i32, i32, u32, u32), bool);
+
+    thread_local! {
+        static LAST: Cell<Option<Placed>> = const { Cell::new(None) };
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn env_ms(name: &str) -> Option<u64> {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        std::env::var(name).ok()?.parse().ok()
+    }
+
+    fn testing() -> bool {
+        cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_OPEN").is_some()
+    }
+
+    /// `test: video rect x,y wxh visible` on every change, so a test can compare the
+    /// child window with the well.
+    pub fn rect_placed(rect: (i32, i32, u32, u32), visible: bool) {
+        if !testing() || LAST.with(|l| l.replace(Some((rect, visible)))) == Some((rect, visible)) {
+            return;
+        }
+        let (x, y, w, h) = rect;
+        log::write(&format!(
+            "test: video rect {x},{y} {w}x{h} {}",
+            if visible { "visible" } else { "hidden" }
+        ));
+    }
+
+    /// After the first open from `DEJAVU_TEST_OPEN`: `DEJAVU_TEST_DELETE_AFTER_MS` runs
+    /// Delete and its confirmation; `DEJAVU_TEST_LEAVE_AFTER_MS` leaves the player.
+    pub fn opened() {
+        if ARMED.with(|a| a.replace(true)) {
+            return;
+        }
+        if let Some(ms) = env_ms("DEJAVU_TEST_DELETE_AFTER_MS") {
+            slint::Timer::single_shot(Duration::from_millis(ms), || {
+                log::write("test: deleting the open clip");
+                if let Some(ui) = super::super::current_window() {
+                    let vm = slint::ComponentHandle::global::<super::PlayerVm>(&ui);
+                    vm.invoke_delete();
+                    vm.invoke_confirm(true);
+                }
+            });
+        }
+        if let Some(ms) = env_ms("DEJAVU_TEST_LEAVE_AFTER_MS") {
+            slint::Timer::single_shot(Duration::from_millis(ms), || {
+                log::write("test: leaving the player");
+                if let Some(ui) = super::super::current_window() {
+                    ui.invoke_leave_view();
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testkit::{advance, init, key, px, render, save_png};
+    use super::*;
+    use crate::library::{DiskUse, GameRow};
+    use chrono::NaiveDateTime;
+    use dejavu_win::thumbs::ThumbPaths;
+    use slint::platform::Key;
+
+    const MIB: u64 = 1024 * 1024;
+    const BG: [u8; 3] = [0x12, 0x10, 0x0e];
+    const BORDER: [u8; 3] = [0x2a, 0x25, 0x1f];
+    const WELL: [u8; 3] = [0x0c, 0x0b, 0x0a];
+    const FIELD: [u8; 3] = [0x1c, 0x19, 0x16];
+    const TEXT: [u8; 3] = [0xf2, 0xec, 0xe2];
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Call {
+        Open(PathBuf),
+        Play,
+        Pause,
+        Seek(i64),
+        Step(i32),
+        Volume,
+        Muted(bool),
+        Close,
+        Place(bool),
+        Delete(PathBuf, bool),
+        Star(String, bool),
+        Title(String, Option<String>),
+        Reveal,
+        Copy,
+        Audio,
+    }
+
+    type Calls = Rc<RefCell<Vec<Call>>>;
+
+    struct Fake(Calls);
+
+    impl Backend for Fake {
+        fn open(&mut self, path: &Path) {
+            self.0.borrow_mut().push(Call::Open(path.to_path_buf()));
+        }
+        fn play(&mut self) {
+            self.0.borrow_mut().push(Call::Play);
+        }
+        fn pause(&mut self) {
+            self.0.borrow_mut().push(Call::Pause);
+        }
+        fn seek(&mut self, t: i64) {
+            self.0.borrow_mut().push(Call::Seek(t));
+        }
+        fn step(&mut self, n: i32) {
+            self.0.borrow_mut().push(Call::Step(n));
+        }
+        fn set_volume(&mut self, _: f64) {
+            self.0.borrow_mut().push(Call::Volume);
+        }
+        fn set_muted(&mut self, m: bool) {
+            self.0.borrow_mut().push(Call::Muted(m));
+        }
+        fn close(&mut self) {
+            self.0.borrow_mut().push(Call::Close);
+        }
+        fn place(&mut self, _: (i32, i32, u32, u32), visible: bool) {
+            let mut c = self.0.borrow_mut();
+            // Only changes: the log stays readable.
+            let last = c.iter().rev().find_map(|c| match c {
+                Call::Place(v) => Some(*v),
+                _ => None,
+            });
+            if last != Some(visible) {
+                c.push(Call::Place(visible));
+            }
+        }
+        fn delete(&mut self, path: &Path, permanently: bool) {
+            self.0
+                .borrow_mut()
+                .push(Call::Delete(path.to_path_buf(), permanently));
+        }
+        fn set_star(&mut self, file: &str, on: bool) {
+            self.0.borrow_mut().push(Call::Star(file.into(), on));
+        }
+        fn set_title(&mut self, file: &str, title: Option<String>) {
+            self.0.borrow_mut().push(Call::Title(file.into(), title));
+        }
+        fn reveal(&mut self, _: &Path) {
+            self.0.borrow_mut().push(Call::Reveal);
+        }
+        fn copy(&mut self, _: &Path) -> Result<(), String> {
+            self.0.borrow_mut().push(Call::Copy);
+            Ok(())
+        }
+        fn audio_changed(&mut self, _: f64, _: bool) {
+            self.0.borrow_mut().push(Call::Audio);
+        }
+    }
+
+    fn at(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()
+    }
+
+    fn secs_of(m: i64, s: i64) -> i64 {
+        (m * 60 + s) * SEC
+    }
+
+    // TEST DATA ONLY, never shipped: the owner's mockup list (layout-v2.html, step 2).
+    fn mockup_snapshot() -> Snapshot {
+        let row = |file: &str, title: Option<&str>, when: &str, len: i64| ClipRecord {
+            file_name: file.into(),
+            path: PathBuf::from(format!(r"C:\V\DejaVu\{file}")),
+            size: 96 * MIB,
+            modified: at(when),
+            when: at(when),
+            game: if file.starts_with("eldenring") {
+                "eldenring".into()
+            } else {
+                "valorant".into()
+            },
+            duration_100ns: Some(len),
+            width: 2560,
+            height: 1440,
+            fps_milli: 120_000,
+            title: title.map(str::to_string),
+            starred: false,
+        };
+        let clips = vec![
+            row(
+                "eldenring_2026-11-05_224500.mp4",
+                Some("Malenia, first kill"),
+                "2026-11-05 22:45:00",
+                secs_of(2, 47),
+            ),
+            row(
+                "valorant_2026-11-05_211903.mp4",
+                None,
+                "2026-11-05 21:19:03",
+                secs_of(1, 12),
+            ),
+            row(
+                "eldenring_2026-11-04_232011.mp4",
+                None,
+                "2026-11-04 23:20:11",
+                secs_of(6, 30),
+            ),
+            row(
+                "eldenring_2026-11-02_201500.mp4",
+                Some("Mohg, no summons"),
+                "2026-11-02 20:15:00",
+                secs_of(3, 15),
+            ),
+            row(
+                "eldenring_2026-11-01_210400.mp4",
+                None,
+                "2026-11-01 21:04:00",
+                secs_of(1, 20),
+            ),
+            row(
+                "eldenring_2026-10-30_190000.mp4",
+                Some("Invasion gone wrong"),
+                "2026-10-30 19:00:00",
+                secs_of(0, 52),
+            ),
+        ];
+        let thumbs = clips
+            .iter()
+            .map(|c| {
+                let k = clip_key(&c.file_name);
+                (k.clone(), ThumbPaths::in_dir(Path::new(r"C:\thumbs"), &k))
+            })
+            .collect();
+        Snapshot {
+            root: PathBuf::from(r"C:\V\DejaVu"),
+            disk: DiskUse {
+                clip_bytes: 0,
+                free_bytes: None,
+                total_bytes: None,
+            },
+            games: vec![
+                GameRow {
+                    key: "eldenring".into(),
+                    name: "Elden Ring".into(),
+                    count: 5,
+                    icon: None,
+                },
+                GameRow {
+                    key: "valorant".into(),
+                    name: "Valorant".into(),
+                    count: 1,
+                    icon: None,
+                },
+            ],
+            clips,
+            error: None,
+            thumbs,
+        }
+    }
+
+    /// Posters answer at once with flat fills of the mockup's tones.
+    fn fake_loader() -> Loader {
+        Rc::new(|_path, _max, done| {
+            let mut buf = Pixels::new(48, 27);
+            for p in buf.make_mut_slice() {
+                *p = slint::Rgba8Pixel {
+                    r: 0x6c,
+                    g: 0x5f,
+                    b: 0x3c,
+                    a: 255,
+                };
+            }
+            done(Some(buf));
+        })
+    }
+
+    struct Rig {
+        ui: AppWindow,
+        c: PlayerController,
+        calls: Calls,
+        snap: Snapshot,
+    }
+
+    fn rig() -> Rig {
+        init();
+        let ui = AppWindow::new().unwrap();
+        ui.set_status_state(super::super::StatusState::Buffering);
+        ui.set_status_text("Buffering".into());
+        ui.set_status_detail("14:32 of 15:00".into());
+        ui.set_save_label("Save last 15 min".into());
+        ui.set_keys(ModelRc::new(VecModel::from(vec![ss("Alt"), ss("F10")])));
+        ui.show().unwrap();
+        let calls: Calls = Rc::default();
+        let mut c = PlayerController::with_parts(
+            &ui,
+            Box::new(Fake(calls.clone())),
+            fake_loader(),
+            (0.8, true),
+        );
+        c.inner.borrow_mut().today = at("2026-11-05 23:00:00").date();
+        // As window/mod.rs wires it: every way out of the player ends in `leave`.
+        let h = c.handle();
+        ui.on_back_clicked(move || h.run(PlayerController::leave));
+        let snap = mockup_snapshot();
+        let _ = render(ui.window(), 1120, 680, 1.0);
+        c.open("eldenring_2026-11-05_224500.mp4", &snap);
+        c.on_event(PlayerEvent::Loaded {
+            duration_100ns: secs_of(2, 47),
+            width: 2560,
+            height: 1440,
+        });
+        c.on_event(PlayerEvent::Time {
+            position_100ns: secs_of(1, 8),
+            playing: true,
+        });
+        Rig { ui, c, calls, snap }
+    }
+
+    fn shot(r: &Rig) -> dejavu_win::imaging::Rgba {
+        let _ = render(r.ui.window(), 1120, 680, 1.0);
+        advance(200);
+        render(r.ui.window(), 1120, 680, 1.0)
+    }
+
+    fn count(
+        img: &dejavu_win::imaging::Rgba,
+        rgb: [u8; 3],
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> usize {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if px(img, x, y) == rgb {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    fn bright(img: &dejavu_win::imaging::Rgba, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if px(img, x, y)[0] > 150 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn player_renders_like_the_mockup() {
+        let r = rig();
+        let img = shot(&r);
+        save_png("player", &img);
+        assert_eq!(r.ui.get_view(), 1);
+        // The list's left border sits at x = 1120 - 300, from below the title bar down.
+        let lx = r.ui.get_player_list_x() as u32;
+        assert_eq!(lx, 820, "list x");
+        for y in (60..660).step_by(20) {
+            assert_eq!(px(&img, 820, y), BORDER, "list border at y {y}");
+        }
+        // The stage: padding 18/20, then the well.
+        assert_eq!(px(&img, 10, 100), BG, "stage padding");
+        assert_eq!(px(&img, 400, 200), WELL, "video well");
+        let vm = r.ui.global::<PlayerVm>();
+        assert_eq!(
+            (vm.get_vx(), vm.get_vy()),
+            (20.0, 40.0 + 18.0),
+            "well origin"
+        );
+        assert_eq!(vm.get_vw(), 1120.0 - 300.0 - 40.0, "well width");
+        // Meta row: the title's text pixels just below the well.
+        let below = (vm.get_vy() + vm.get_vh()) as u32;
+        assert!(
+            bright(&img, 22, below + 14, 200, below + 44) > 60,
+            "title pixels under the well"
+        );
+        // The current row has the field background; the footer has its keycaps.
+        assert!(
+            count(&img, FIELD, 830, 110, 1110, 180) > 2000,
+            "current row"
+        );
+        let fy = r.ui.get_player_footer_y() as u32;
+        assert_eq!(px(&img, 900, fy), BORDER, "footer rule");
+        // The I and O keycaps sit at the right, as in the mockup (about x 1015..1060).
+        assert!(
+            count(&img, BORDER, 990, fy + 8, 1080, fy + 40) > 20,
+            "footer keycaps"
+        );
+        assert!(
+            bright(&img, 990, fy + 8, 1080, fy + 40) > 4,
+            "keycap letters"
+        );
+        // The title bar names where Back goes and drops game and codec.
+        assert_eq!(r.ui.get_crumb(), "Elden Ring");
+        assert_eq!(vm.get_list_title(), "Elden Ring");
+        assert_eq!(vm.get_list_count(), "5 clips");
+        assert_eq!(
+            vm.get_meta(),
+            "Elden Ring · today 22:45 · 2560×1440 · 120 fps"
+        );
+        assert_eq!(vm.get_position_text(), "1:08");
+        assert_eq!(vm.get_duration_text(), "2:47");
+        let rows = vm.get_rows();
+        assert_eq!(rows.row_data(0).unwrap().meta, "Today · 2:47");
+        assert_eq!(rows.row_data(1).unwrap().meta, "Yesterday · 6:30");
+        assert!(rows.row_data(0).unwrap().on);
+        assert!(rows.row_data(0).unwrap().has_poster, "posters loaded");
+        // Text color reaches the well's play glyph row? The transport time is dim text.
+        assert!(count(&img, TEXT, 22, below + 14, 300, below + 44) > 10);
+    }
+
+    #[test]
+    fn keys_route() {
+        let r = rig();
+        let _ = shot(&r);
+        let w = r.ui.window();
+        assert!(r.ui.get_player_keys_focused(), "the player takes the keys");
+        r.calls.borrow_mut().clear();
+        key(w, ' ');
+        assert_eq!(r.calls.borrow().as_slice(), [Call::Pause], "Space pauses");
+        key(w, 'k');
+        assert_eq!(r.calls.borrow().last(), Some(&Call::Play), "K plays");
+        key(w, Key::DownArrow);
+        assert!(
+            r.calls.borrow().contains(&Call::Open(PathBuf::from(
+                r"C:\V\DejaVu\eldenring_2026-11-04_232011.mp4"
+            ))),
+            "Down opens the next clip: {:?}",
+            r.calls.borrow()
+        );
+        key(w, Key::UpArrow);
+        assert_eq!(
+            r.calls
+                .borrow()
+                .iter()
+                .rev()
+                .find(|c| matches!(c, Call::Open(_))),
+            Some(&Call::Open(PathBuf::from(
+                r"C:\V\DejaVu\eldenring_2026-11-05_224500.mp4"
+            )))
+        );
+        r.calls.borrow_mut().clear();
+        key(w, Key::Home);
+        assert_eq!(r.calls.borrow().as_slice(), [Call::Seek(0)]);
+        key(w, 'm');
+        assert_eq!(
+            r.calls.borrow().get(1),
+            Some(&Call::Muted(false)),
+            "M unmutes"
+        );
+
+        // F2 renames; Space types into the editor and plays nothing.
+        key(w, Key::F2);
+        assert!(r.ui.global::<PlayerVm>().get_renaming(), "F2 opens rename");
+        assert!(r.ui.get_player_rename_focused());
+        r.calls.borrow_mut().clear();
+        for ch in "Big win".chars() {
+            key(w, ch);
+        }
+        assert!(
+            !r.calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::Play | Call::Pause)),
+            "Space typed, not toggled: {:?}",
+            r.calls.borrow()
+        );
+        key(w, Key::Return);
+        assert!(!r.ui.global::<PlayerVm>().get_renaming());
+        assert!(r.calls.borrow().contains(&Call::Title(
+            "eldenring_2026-11-05_224500.mp4".into(),
+            Some("Big win".into())
+        )));
+        assert_eq!(r.ui.global::<PlayerVm>().get_title(), "Big win");
+        // Esc in the editor cancels; empty resets to the file name.
+        key(w, Key::F2);
+        key(w, 'x');
+        key(w, Key::Escape);
+        assert!(!r.ui.global::<PlayerVm>().get_renaming());
+        assert_eq!(
+            r.ui.global::<PlayerVm>().get_title(),
+            "Big win",
+            "Esc cancels"
+        );
+        assert_eq!(r.ui.get_view(), 1, "Esc in the editor stays in the player");
+
+        // Esc goes back: the surface hides and the engine lets go.
+        r.calls.borrow_mut().clear();
+        key(w, Key::Escape);
+        assert_eq!(r.ui.get_view(), 0, "Esc goes home");
+        let calls = r.calls.borrow();
+        assert!(calls.contains(&Call::Place(false)), "{calls:?}");
+        assert!(calls.contains(&Call::Close), "{calls:?}");
+    }
+
+    #[test]
+    fn rename_to_empty_resets() {
+        let mut r = rig();
+        r.c.inner.borrow_mut().rename("   ");
+        assert_eq!(
+            r.calls.borrow().last(),
+            Some(&Call::Title("eldenring_2026-11-05_224500.mp4".into(), None))
+        );
+        assert_eq!(
+            r.ui.global::<PlayerVm>().get_title(),
+            "eldenring_2026-11-05_224500"
+        );
+        let _ = &mut r;
+    }
+
+    fn snap_without(snap: &Snapshot, file: &str) -> Arc<Snapshot> {
+        let mut s = snap.clone();
+        s.clips.retain(|c| c.file_name != file);
+        Arc::new(s)
+    }
+
+    #[test]
+    fn delete_confirms_inline_then_recycle_fallback() {
+        let mut r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        let path = PathBuf::from(r"C:\V\DejaVu\eldenring_2026-11-05_224500.mp4");
+        r.calls.borrow_mut().clear();
+
+        vm.invoke_delete();
+        assert_eq!(vm.get_confirm_delete(), 1, "the inline question");
+        assert!(
+            r.calls.borrow().contains(&Call::Place(false)),
+            "surface hidden"
+        );
+        vm.invoke_confirm(true);
+        assert!(r.calls.borrow().contains(&Call::Close), "close requested");
+        assert!(
+            !r.calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::Delete(..))),
+            "no delete before Closed"
+        );
+        r.c.on_event(PlayerEvent::Closed);
+        assert_eq!(
+            r.calls.borrow().last(),
+            Some(&Call::Delete(path.clone(), false))
+        );
+        // No Recycle Bin: the second question, then a permanent delete.
+        r.c.on_lib_event(&LibEvent::Failed {
+            action: "recycle",
+            message: "no bin on E:\\".into(),
+        });
+        assert_eq!(vm.get_confirm_delete(), 2);
+        vm.invoke_confirm(true);
+        assert_eq!(
+            r.calls.borrow().last(),
+            Some(&Call::Delete(path.clone(), true))
+        );
+        // Success: the next clip in the list opens.
+        r.calls.borrow_mut().clear();
+        let gone = snap_without(&r.snap, "eldenring_2026-11-05_224500.mp4");
+        r.c.on_lib_event(&LibEvent::Snapshot(gone));
+        assert_eq!(r.c.delete_state(), DeleteState::Idle);
+        assert!(
+            r.calls.borrow().contains(&Call::Open(PathBuf::from(
+                r"C:\V\DejaVu\eldenring_2026-11-04_232011.mp4"
+            ))),
+            "{:?}",
+            r.calls.borrow()
+        );
+        assert_eq!(vm.get_title(), "eldenring_2026-11-04_232011");
+        assert_eq!(r.ui.get_view(), 1);
+    }
+
+    #[test]
+    fn a_failed_delete_shows_the_notice_and_never_asks_again() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        let mut c = r.c;
+        vm.invoke_delete();
+        vm.invoke_confirm(true);
+        c.on_event(PlayerEvent::Closed);
+        r.calls.borrow_mut().clear();
+        c.on_lib_event(&LibEvent::Failed {
+            action: "delete",
+            message: "access denied".into(),
+        });
+        assert_eq!(vm.get_confirm_delete(), 0, "never the permanent question");
+        assert_eq!(c.delete_state(), DeleteState::Idle);
+        assert_eq!(vm.get_notice(), "Couldn't delete the clip: access denied");
+        assert_eq!(vm.get_notice_kind(), 2);
+        assert!(
+            r.calls.borrow().iter().any(|x| matches!(x, Call::Open(_))),
+            "the clip opens again"
+        );
+        assert!(
+            r.calls.borrow().contains(&Call::Place(true)),
+            "surface back"
+        );
+    }
+
+    #[test]
+    fn delete_gives_up_when_the_engine_never_closes() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        vm.invoke_delete();
+        vm.invoke_confirm(true);
+        advance(3100);
+        assert_eq!(r.c.delete_state(), DeleteState::Idle);
+        assert_eq!(
+            vm.get_notice(),
+            "Couldn't delete the clip: it is still in use."
+        );
+        assert!(
+            !r.calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::Delete(..)))
+        );
+        // A late Closed deletes nothing.
+        let mut c = r.c;
+        c.on_event(PlayerEvent::Closed);
+        assert!(
+            !r.calls
+                .borrow()
+                .iter()
+                .any(|c| matches!(c, Call::Delete(..)))
+        );
+    }
+
+    #[test]
+    fn cancel_puts_the_surface_back() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        vm.invoke_delete();
+        r.calls.borrow_mut().clear();
+        vm.invoke_confirm(false);
+        assert_eq!(vm.get_confirm_delete(), 0);
+        assert_eq!(r.calls.borrow().as_slice(), [Call::Place(true)]);
+    }
+
+    #[test]
+    fn deleting_the_last_clip_goes_home() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        let mut c = r.c;
+        c.open("valorant_2026-11-05_211903.mp4", &r.snap);
+        vm.invoke_delete();
+        vm.invoke_confirm(true);
+        c.on_event(PlayerEvent::Closed);
+        c.on_lib_event(&LibEvent::Snapshot(snap_without(
+            &r.snap,
+            "valorant_2026-11-05_211903.mp4",
+        )));
+        assert_eq!(r.ui.get_view(), 0);
+        assert!(!c.is_open());
+    }
+
+    #[test]
+    fn copy_star_and_chips() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        vm.invoke_copy();
+        assert_eq!(vm.get_notice(), "Copied to the clipboard");
+        advance(3100);
+        assert_eq!(vm.get_notice(), "", "the notice leaves after 3 s");
+        vm.invoke_star();
+        assert!(vm.get_starred());
+        assert_eq!(
+            r.calls.borrow().last(),
+            Some(&Call::Star("eldenring_2026-11-05_224500.mp4".into(), true))
+        );
+        vm.invoke_show_all(true);
+        assert_eq!(vm.get_list_title(), "All games");
+        assert_eq!(vm.get_list_count(), "6 clips");
+        vm.invoke_show_all(false);
+        assert_eq!(vm.get_list_count(), "5 clips");
+    }
+
+    #[test]
+    fn an_error_hides_the_surface() {
+        let r = rig();
+        let mut c = r.c;
+        r.calls.borrow_mut().clear();
+        c.on_event(PlayerEvent::Error("Windows can't decode AV1 here.".into()));
+        assert_eq!(
+            r.ui.global::<PlayerVm>().get_error_text(),
+            "Windows can't decode AV1 here."
+        );
+        assert_eq!(r.calls.borrow().as_slice(), [Call::Place(false)]);
+        let img = render(r.ui.window(), 1120, 680, 1.0);
+        save_png("player-error", &img);
+    }
+
+    #[test]
+    fn closing_the_window_lets_the_clip_go() {
+        let r = rig();
+        let mut c = r.c;
+        r.calls.borrow_mut().clear();
+        c.window_hidden();
+        assert_eq!(r.ui.get_view(), 0);
+        assert!(r.calls.borrow().contains(&Call::Close));
+        assert!(r.calls.borrow().contains(&Call::Place(false)));
+    }
+
+    #[test]
+    fn surface_follows_the_scale() {
+        let r = rig();
+        let mut c = r.c;
+        c.layout_changed((20.0, 58.0, 780.0, 400.0), 1.5);
+        let i = c.inner.borrow();
+        assert_eq!(i.rect, (20.0, 58.0, 780.0, 400.0));
+        assert_eq!(i.scale, 1.5);
+        drop(i);
+        // A tiny well hides the surface.
+        r.calls.borrow_mut().clear();
+        c.layout_changed((20.0, 58.0, 1.0, 400.0), 1.0);
+        assert_eq!(r.calls.borrow().as_slice(), [Call::Place(false)]);
+    }
+}

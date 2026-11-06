@@ -6,8 +6,9 @@ import { Theme } from "theme.slint";
 import { TitleBar, StatusState } from "titlebar.slint";
 import { Rail, GameItem } from "rail.slint";
 import { Home, HomeRow, ClipCard } from "home.slint";
+import { PlayerView, ListRow, ListMetrics } from "player.slint";
 
-export { Theme, StatusState, GameItem, HomeRow, ClipCard }
+export { Theme, StatusState, GameItem, HomeRow, ClipCard, ListRow, ListMetrics }
 
 // What the rail and the home grid show, and what they ask for. Only window/home.rs
 // writes it, on the Slint thread.
@@ -51,6 +52,55 @@ export global LibraryVm {
     callback width-changed(length);
 }
 
+// What the player shows and what it asks for. Only window/player.rs writes it, on the
+// Slint thread. The names follow PlayerView's.
+export global PlayerVm {
+    in-out property <string> title;
+    in-out property <string> meta;
+    in-out property <bool> playing;
+    in-out property <string> position-text: "0:00";
+    in-out property <string> duration-text: "0:00";
+    in-out property <float> position-secs;
+    in-out property <float> duration-secs;
+    in-out property <float> volume: 1;
+    in-out property <bool> muted;
+    in-out property <bool> starred;
+    in-out property <[ListRow]> rows;
+    in-out property <string> list-title;
+    in-out property <string> list-count;
+    in-out property <bool> all-games;
+    in-out property <string> game-chip-name;
+    in-out property <string> notice;
+    in-out property <int> notice-kind;
+    in-out property <int> confirm-delete;
+    in-out property <string> error-text;
+    in-out property <length> list-viewport-y;
+    // Read back by Rust.
+    in-out property <bool> renaming;
+    in-out property <length> vx;
+    in-out property <length> vy;
+    in-out property <length> vw;
+    in-out property <length> vh;
+    callback back;
+    callback toggle-play;
+    callback seek-to(float);
+    callback step(int);
+    callback next(int);
+    callback open-row(string);
+    callback show-all(bool);
+    callback star;
+    callback delete;
+    callback confirm(bool);
+    callback reveal;
+    callback copy;
+    callback set-volume(float);
+    callback toggle-mute;
+    callback rename(string);
+    callback video-rect-changed;
+    callback renaming-changed;
+    callback row-shown(int);
+}
+
 // The title bar's hit-test geometry in logical px, window coordinates. Every rect
 // spans the bar's full height; a width of 0 means the control is absent.
 export struct CaptionGeom {
@@ -86,12 +136,19 @@ export component AppWindow inherits Window {
     in property <[string]> keys;
     in property <bool> show-back: root.view != 0;
     in property <string> crumb;
+    // The back pill names where Back goes: the home filter's title.
+    in property <string> back-label: LibraryVm.title;
     // 0 home, 1 player, 2 settings. Home is only hidden, never destroyed, so its scroll
     // position survives a trip to the player and back.
     in-out property <int> view;
     out property <bool> search-focused: home.search-focused;
     out property <bool> grid-focused: home.grid-focused;
     out property <length> home-viewport-y: home.viewport-y;
+    out property <bool> player-keys-focused: player.keys-focused;
+    out property <bool> player-rename-focused: player.rename-focused;
+    // The list's border and footer, for the player renders.
+    out property <length> player-list-x: player.list-x;
+    out property <length> player-footer-y: player.footer-y;
     // Where the title bar's rec dot sits, for the status renders.
     out property <length> rec-dot-x: bar.rec-dot-x;
 
@@ -124,7 +181,9 @@ export component AppWindow inherits Window {
     forward-focus: home;
     // A hidden home cannot hold focus: the window-wide keys take it, so Esc still works.
     changed view => {
-        if (root.view != 0) {
+        if (root.view == 1) {
+            player.focus-keys();
+        } else if (root.view != 0) {
             keys.focus();
         }
     }
@@ -132,6 +191,20 @@ export component AppWindow inherits Window {
     public function go-home() {
         root.view = 0;
         home.focus-grid();
+    }
+
+    // Every way out of a view (Back, Esc, Alt+Left): home shows, Rust is told.
+    public function leave-view() {
+        root.go-home();
+        root.back-clicked();
+    }
+
+    public function focus-player() {
+        player.focus-keys();
+    }
+
+    public function start-rename() {
+        player.start-rename();
     }
 
     // Window-wide keys: Ctrl+F finds, Esc goes back to the grid. Never a tab stop; keys
@@ -147,7 +220,7 @@ export component AppWindow inherits Window {
                 }
             }
             if (event.text == Key.Escape && root.view != 0) {
-                root.go-home();
+                root.leave-view();
                 return accept;
             }
             reject
@@ -160,12 +233,14 @@ export component AppWindow inherits Window {
             status-text: root.status-text;
             status-detail: root.status-detail;
             status-state: root.status-state;
-            game-text: root.game-text;
-            codec-text: root.codec-text;
+            // The player's bar drops game and codec, as in the owner's mockup.
+            game-text: root.view == 1 ? "" : root.game-text;
+            codec-text: root.view == 1 ? "" : root.codec-text;
             save-label: root.save-label;
             keys: root.keys;
             show-back: root.show-back;
             crumb: root.crumb;
+            back-label: root.back-label;
             minimize => {
                 root.minimize-clicked();
             }
@@ -179,71 +254,163 @@ export component AppWindow inherits Window {
                 root.save-clicked();
             }
             back-clicked => {
-                root.go-home();
-                root.back-clicked();
+                root.leave-view();
             }
         }
-        HorizontalLayout {
+        // The views share the body. Hidden elements keep their place in a layout, so
+        // each view fills the body on its own instead of sitting side by side.
+        body := Rectangle {
             vertical-stretch: 1;
-            spacing: 0;
-            Rail {
+            Rectangle {
                 visible: root.view == 0;
-                filter-kind: LibraryVm.filter-kind;
-                filter-game: LibraryVm.filter-game;
-                clips-count: LibraryVm.clips-count;
-                starred-count: LibraryVm.starred-count;
-                games: LibraryVm.games;
-                disk-line: LibraryVm.disk-line;
-                disk-fraction: LibraryVm.disk-fraction;
-                disk-low: LibraryVm.disk-low;
-                pick(kind, game) => {
-                    LibraryVm.pick(kind, game);
+                width: body.width;
+                height: body.height;
+                HorizontalLayout {
+                    spacing: 0;
+                    Rail {
+                        visible: root.view == 0;
+                        filter-kind: LibraryVm.filter-kind;
+                        filter-game: LibraryVm.filter-game;
+                        clips-count: LibraryVm.clips-count;
+                        starred-count: LibraryVm.starred-count;
+                        games: LibraryVm.games;
+                        disk-line: LibraryVm.disk-line;
+                        disk-fraction: LibraryVm.disk-fraction;
+                        disk-low: LibraryVm.disk-low;
+                        pick(kind, game) => {
+                            LibraryVm.pick(kind, game);
+                        }
+                    }
+                    home := Home {
+                        visible: root.view == 0;
+                        horizontal-stretch: 1;
+                        title: LibraryVm.title;
+                        summary: LibraryVm.summary;
+                        rows: LibraryVm.rows;
+                        columns: LibraryVm.columns;
+                        selected-key: LibraryVm.selected-key;
+                        query <=> LibraryVm.query;
+                        state: LibraryVm.state;
+                        empty-title: LibraryVm.empty-title;
+                        empty-body: LibraryVm.empty-body;
+                        error-text: LibraryVm.error-text;
+                        empty-action: LibraryVm.empty-action;
+                        viewport-y <=> LibraryVm.viewport-y;
+                        changed list-height => {
+                            LibraryVm.list-height = self.list-height;
+                        }
+                        changed card-width => {
+                            LibraryVm.card-width = self.card-width;
+                        }
+                        open(key) => {
+                            LibraryVm.open(key);
+                        }
+                        select(key) => {
+                            LibraryVm.select(key);
+                        }
+                        query-edited(q) => {
+                            LibraryVm.query-edited(q);
+                        }
+                        row-shown(i) => {
+                            LibraryVm.row-shown(i);
+                        }
+                        retry => {
+                            LibraryVm.retry();
+                        }
+                        change-folder => {
+                            LibraryVm.change-folder();
+                        }
+                        navigate(d) => {
+                            LibraryVm.navigate(d);
+                        }
+                        hovered(key, on) => {
+                            LibraryVm.hovered(key, on);
+                        }
+                    }
                 }
             }
-            home := Home {
-                visible: root.view == 0;
-                horizontal-stretch: 1;
-                title: LibraryVm.title;
-                summary: LibraryVm.summary;
-                rows: LibraryVm.rows;
-                columns: LibraryVm.columns;
-                selected-key: LibraryVm.selected-key;
-                query <=> LibraryVm.query;
-                state: LibraryVm.state;
-                empty-title: LibraryVm.empty-title;
-                empty-body: LibraryVm.empty-body;
-                error-text: LibraryVm.error-text;
-                empty-action: LibraryVm.empty-action;
-                viewport-y <=> LibraryVm.viewport-y;
-                changed list-height => {
-                    LibraryVm.list-height = self.list-height;
+            player := PlayerView {
+                visible: root.view == 1;
+                width: body.width;
+                height: body.height;
+                title: PlayerVm.title;
+                meta: PlayerVm.meta;
+                playing: PlayerVm.playing;
+                position-text: PlayerVm.position-text;
+                duration-text: PlayerVm.duration-text;
+                position-secs: PlayerVm.position-secs;
+                duration-secs: PlayerVm.duration-secs;
+                volume: PlayerVm.volume;
+                muted: PlayerVm.muted;
+                starred: PlayerVm.starred;
+                rows: PlayerVm.rows;
+                list-title: PlayerVm.list-title;
+                list-count: PlayerVm.list-count;
+                all-games: PlayerVm.all-games;
+                game-chip-name: PlayerVm.game-chip-name;
+                notice: PlayerVm.notice;
+                notice-kind: PlayerVm.notice-kind;
+                confirm-delete: PlayerVm.confirm-delete;
+                error-text: PlayerVm.error-text;
+                list-viewport-y <=> PlayerVm.list-viewport-y;
+                changed renaming => {
+                    PlayerVm.renaming = self.renaming;
+                    PlayerVm.renaming-changed();
                 }
-                changed card-width => {
-                    LibraryVm.card-width = self.card-width;
+                video-rect-changed => {
+                    PlayerVm.vx = self.vx;
+                    PlayerVm.vy = self.vy;
+                    PlayerVm.vw = self.vw;
+                    PlayerVm.vh = self.vh;
+                    PlayerVm.video-rect-changed();
                 }
-                open(key) => {
-                    LibraryVm.open(key);
+                back => {
+                    root.leave-view();
                 }
-                select(key) => {
-                    LibraryVm.select(key);
+                toggle-play => {
+                    PlayerVm.toggle-play();
                 }
-                query-edited(q) => {
-                    LibraryVm.query-edited(q);
+                seek-to(t) => {
+                    PlayerVm.seek-to(t);
+                }
+                step(n) => {
+                    PlayerVm.step(n);
+                }
+                next(d) => {
+                    PlayerVm.next(d);
+                }
+                open-row(key) => {
+                    PlayerVm.open-row(key);
+                }
+                show-all(on) => {
+                    PlayerVm.show-all(on);
+                }
+                star => {
+                    PlayerVm.star();
+                }
+                delete => {
+                    PlayerVm.delete();
+                }
+                confirm(yes) => {
+                    PlayerVm.confirm(yes);
+                }
+                reveal => {
+                    PlayerVm.reveal();
+                }
+                copy => {
+                    PlayerVm.copy();
+                }
+                set-volume(v) => {
+                    PlayerVm.set-volume(v);
+                }
+                toggle-mute => {
+                    PlayerVm.toggle-mute();
+                }
+                rename(t) => {
+                    PlayerVm.rename(t);
                 }
                 row-shown(i) => {
-                    LibraryVm.row-shown(i);
-                }
-                retry => {
-                    LibraryVm.retry();
-                }
-                change-folder => {
-                    LibraryVm.change-folder();
-                }
-                navigate(d) => {
-                    LibraryVm.navigate(d);
-                }
-                hovered(key, on) => {
-                    LibraryVm.hovered(key, on);
+                    PlayerVm.row-shown(i);
                 }
             }
         }

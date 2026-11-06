@@ -41,7 +41,7 @@ pub fn freeze() {
 
 struct State {
     /// What the file held at the first open, then what was last written. Volume and
-    /// mute ride along unchanged (the player sets them, Task 17).
+    /// mute come from the player (`set_audio`).
     current: Placement,
     last_write: Option<Instant>,
     pending: bool,
@@ -49,6 +49,8 @@ struct State {
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// A volume or mute write is scheduled.
+    static AUDIO_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Reads `window.json` once; a missing or bad file is the default placement.
@@ -248,6 +250,32 @@ pub fn changed(hwnd: HWND) {
         });
         write_now(HWND(raw as *mut _));
     });
+}
+
+/// The player's volume or mute changed: kept in `window.json`, written at most once
+/// per 500 ms while a slider drags. The placement rides along unchanged.
+pub fn set_audio(volume: f64, muted: bool) {
+    let schedule = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let state = s.as_mut()?;
+        state.current.volume = volume.clamp(0.0, 1.0);
+        state.current.muted = muted;
+        Some(!AUDIO_PENDING.with(|p| p.replace(true)))
+    });
+    if schedule == Some(true) {
+        slint::Timer::single_shot(DEBOUNCE, || {
+            AUDIO_PENDING.with(|p| p.set(false));
+            if FROZEN.load(Ordering::SeqCst) {
+                return;
+            }
+            let current = STATE.with(|s| s.borrow().as_ref().map(|st| st.current.clone()));
+            if let Some(p) = current
+                && let Err(e) = write_file(&paths::window_state_path(), &placement::to_json(&p))
+            {
+                log::write(&format!("window.json not written: {e}"));
+            }
+        });
+    }
 }
 
 /// The window is being hidden: write now.

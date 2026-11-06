@@ -5,7 +5,9 @@
 
 import { Theme } from "theme.slint";
 
-export enum ButtonKind { primary, secondary, quiet }
+// `danger` confirms a destructive action: the primary's weight with a warning border
+// instead of the accent fill, so the one accent moment stays on the screen's real goal.
+export enum ButtonKind { primary, secondary, quiet, danger }
 
 // The keyboard focus ring: 2px accent, 2px clear of its control.
 export component FocusRing inherits Rectangle {
@@ -86,6 +88,7 @@ export component Button {
     out property <bool> ring-shown: ring.visible;
     callback clicked;
     property <bool> keyboard-focus;
+    forward-focus: fs;
     height: 30px;
     min-width: label.preferred-width + 28px;
     preferred-width: label.preferred-width + 28px;
@@ -114,10 +117,10 @@ export component Button {
         }
         face := Rectangle {
             border-radius: Theme.r-control;
-            border-width: root.kind == ButtonKind.secondary ? 1px : 0;
-            border-color: Theme.border;
+            border-width: root.kind == ButtonKind.secondary || root.kind == ButtonKind.danger ? 1px : 0;
+            border-color: root.kind == ButtonKind.danger ? Theme.warning : Theme.border;
             background: root.kind == ButtonKind.primary ? Theme.accent
-                : root.kind == ButtonKind.secondary ? (touch.has-hover && root.enabled ? Theme.hover : Theme.field)
+                : root.kind == ButtonKind.secondary || root.kind == ButtonKind.danger ? (touch.has-hover && root.enabled ? Theme.hover : Theme.field)
                 : (touch.has-hover && root.enabled ? Theme.hover : transparent);
             // The primary keeps its accent; hover and press read as a slight lift.
             opacity: !root.enabled ? 0.45 : root.kind == ButtonKind.primary && touch.pressed ? 0.84
@@ -127,7 +130,7 @@ export component Button {
                 text: root.text;
                 font-family: Theme.font-text;
                 font-size: Theme.body;
-                font-weight: root.kind == ButtonKind.primary ? Theme.semibold : Theme.regular;
+                font-weight: root.kind == ButtonKind.primary || root.kind == ButtonKind.danger ? Theme.semibold : Theme.regular;
                 color: root.kind == ButtonKind.primary ? Theme.on-accent
                     : root.kind == ButtonKind.quiet && !touch.has-hover ? Theme.dim : Theme.text;
                 horizontal-alignment: center;

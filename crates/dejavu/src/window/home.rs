@@ -163,9 +163,7 @@ impl HomeView {
         let loader = super::images::Images::start().loader();
         let weak = window.as_weak();
         let actions = Actions {
-            // The player view comes with plan Task 18; until then a card opens nothing
-            // beyond its selection.
-            open: Box::new(|_| {}),
+            open: Box::new(|path| super::open_clip(&path)),
             retry: Box::new(|| {
                 if let Some(lib) = crate::library::global() {
                     lib.rescan();
