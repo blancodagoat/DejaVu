@@ -11,6 +11,7 @@ mod home;
 mod images;
 mod placement;
 mod player;
+mod settings;
 mod status;
 #[cfg(test)]
 mod testkit;
@@ -164,6 +165,8 @@ thread_local! {
     static HOME: RefCell<Option<home::HomeView>> = const { RefCell::new(None) };
     /// The player view, made with the window.
     static PLAYER: RefCell<Option<player::PlayerController>> = const { RefCell::new(None) };
+    /// The settings page, made with the window.
+    static SETTINGS: RefCell<Option<settings::SettingsView>> = const { RefCell::new(None) };
     /// The library's latest snapshot, for opening a clip by path.
     static LAST_SNAP: RefCell<Option<Arc<crate::library::Snapshot>>> = const { RefCell::new(None) };
     /// A clip key asked for before the snapshot that lists it arrived.
@@ -336,6 +339,7 @@ fn show(target: OpenTarget) -> Result<(), String> {
         wire_title_bar(&made);
         PLAYER.with(|p| *p.borrow_mut() = Some(player::PlayerController::new(&made)));
         start_home(&made);
+        start_settings(&made);
         start_status();
         *w = Some(made.clone_strong());
         Ok((made, true))
@@ -363,8 +367,10 @@ fn show(target: OpenTarget) -> Result<(), String> {
     after_shown(window, no_activate, 0);
     status_active(true);
     with_player(|p| p.shown_changed(true));
-    if let OpenTarget::Clip(path) = target {
-        open_clip(&path);
+    match target {
+        OpenTarget::Clip(path) => open_clip(&path),
+        OpenTarget::Settings => show_settings(),
+        OpenTarget::Home => {}
     }
     // Clips added or removed in Explorer since the last look; cheap with a warm cache.
     if let Some(lib) = crate::library::global() {
@@ -468,10 +474,46 @@ fn start_home(ui: &AppWindow) {
     }
 }
 
-/// Main thread: one library event for the home and the player.
+/// The settings page, and the shell's settings hook that keeps it current. The hook
+/// runs on the shell thread and only hops to the loop.
+fn start_settings(ui: &AppWindow) {
+    let view = settings::SettingsView::new(ui);
+    SETTINGS.with(|s| *s.borrow_mut() = Some(view));
+    crate::ui::settings_changed_hook(Arc::new(|| {
+        let _ = slint::invoke_from_event_loop(|| {
+            if current_window().is_some_and(|w| w.get_view() == 2) {
+                with_settings(settings::SettingsView::refresh);
+            }
+        });
+    }));
+}
+
+/// Main thread. Skipped when the view is busy (a re-entrant call from inside it).
+fn with_settings(f: impl FnOnce(&settings::SettingsView)) {
+    SETTINGS.with(|s| {
+        if let Ok(s) = s.try_borrow()
+            && let Some(view) = s.as_ref()
+        {
+            f(view);
+        }
+    });
+}
+
+/// Main thread: the settings page replaces the main area; the rail stays. A clip that
+/// was playing is let go first.
+pub(crate) fn show_settings() {
+    with_player(player::PlayerController::leave);
+    with_settings(settings::SettingsView::opened);
+    if let Some(ui) = current_window() {
+        ui.set_view(2);
+    }
+}
+
+/// Main thread: one library event for the home, the player and the settings page.
 fn library_event(ev: crate::library::LibEvent) {
     if let crate::library::LibEvent::Snapshot(snap) = &ev {
         LAST_SNAP.with(|s| *s.borrow_mut() = Some(snap.clone()));
+        with_settings(|s| s.set_games(&snap.games));
     }
     with_player(|p| p.on_lib_event(&ev));
     let is_snap = matches!(ev, crate::library::LibEvent::Snapshot(_));
@@ -573,6 +615,11 @@ fn home_hidden() {
     // A hidden window plays nothing: the player lets the clip go and the next open
     // starts at home.
     with_player(player::PlayerController::window_hidden);
+    if let Some(ui) = current_window()
+        && ui.get_view() == 2
+    {
+        ui.invoke_go_home();
+    }
 }
 
 fn toggle_maximized(hwnd: HWND) {

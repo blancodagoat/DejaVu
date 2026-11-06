@@ -150,6 +150,14 @@ impl Index {
             .unwrap_or_else(|| display_game_fallback(key_part(id)))
     }
 
+    /// The name `id` has without the user's rename: detected, else the fallback.
+    pub fn detected_name(&self, id: &str) -> String {
+        self.games
+            .get(id)
+            .and_then(|g| g.detected.clone())
+            .unwrap_or_else(|| display_game_fallback(key_part(id)))
+    }
+
     /// Each process-name key's display name, for the title bar's detected game. Several
     /// ids can share a key (one per exe): one with a rename or a detected name wins over
     /// a fallback, and among equals the first id in order.
@@ -749,6 +757,15 @@ mod tests {
         i.note_detected("eldenring", Some("ELDEN RING".into()), None, None);
         i.rename_game("eldenring", Some("Elden Ring".into()));
         assert_eq!(i.game_name("eldenring"), "Elden Ring");
+        assert_eq!(
+            i.detected_name("eldenring"),
+            "ELDEN RING",
+            "the rename aside"
+        );
+        assert_eq!(
+            i.detected_name(&game_id("fsd", Some(r"C:\G\FSD.exe"))),
+            "Fsd"
+        );
         i.rename_game("eldenring", None);
         assert_eq!(i.game_name("eldenring"), "ELDEN RING");
         assert_eq!(i.game_name("zzz"), "Zzz");

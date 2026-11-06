@@ -82,6 +82,37 @@ impl LibraryPaths {
     }
 }
 
+/// Calls `rescan` when the save root it is shown differs from the last one it saw.
+pub struct RootWatch {
+    last: Mutex<PathBuf>,
+    rescan: Box<dyn Fn() + Send + Sync>,
+}
+
+impl RootWatch {
+    pub fn new(root: PathBuf, rescan: Box<dyn Fn() + Send + Sync>) -> RootWatch {
+        RootWatch {
+            last: Mutex::new(root),
+            rescan,
+        }
+    }
+
+    /// One look at the current root. The lock is released before `rescan` runs.
+    pub fn check(&self, root: &Path) {
+        let moved = {
+            let mut last = lock(&self.last);
+            if *last == root {
+                false
+            } else {
+                *last = root.to_path_buf();
+                true
+            }
+        };
+        if moved {
+            (self.rescan)();
+        }
+    }
+}
+
 /// One game in the rail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameRow {
@@ -90,6 +121,8 @@ pub struct GameRow {
     pub name: String,
     pub count: usize,
     pub icon: Option<PathBuf>,
+    /// The detected name, while the user's rename is shown instead.
+    pub renamed_from: Option<String>,
 }
 
 /// The rail's disk line.
@@ -865,6 +898,12 @@ impl Worker {
             .into_iter()
             .map(|(key, count)| GameRow {
                 name: self.index.game_name(&key),
+                renamed_from: self
+                    .index
+                    .games
+                    .get(&key)
+                    .is_some_and(|g| g.rename.is_some())
+                    .then(|| self.index.detected_name(&key)),
                 icon: self
                     .index
                     .games

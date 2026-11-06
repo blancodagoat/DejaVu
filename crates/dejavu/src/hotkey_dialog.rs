@@ -20,8 +20,8 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     DeleteObject, DrawTextW, EndPaint, EnumFontFamiliesExW, FF_DONTCARE, FW_NORMAL, FillRect,
     FrameRect, GetDC, GetMonitorInfoW, HBRUSH, HDC, HGDIOBJ, InvalidateRect, LOGFONTW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -33,10 +33,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW, DestroyIcon, DestroyWindow, GetClientRect,
-    GetCursorPos, HICON, ICON_BIG, ICON_SMALL, IDC_HAND, IsWindow, LoadCursorW, RegisterClassExW,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    GetCursorPos, GetWindowRect, HICON, ICON_BIG, ICON_SMALL, IDC_HAND, IsWindow, LoadCursorW,
+    RegisterClassExW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SETICON, WM_SYSCHAR, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
     WS_EX_DLGMODALFRAME, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
@@ -114,7 +114,9 @@ thread_local! {
 }
 
 /// `ShowHotkeyDialog`: a singleton; a second open activates the one already showing.
-pub fn show(app: &App) {
+/// With an `owner` window the dialog is owned by it and centered on it; without one it
+/// is owned by the hidden shell window and centered on the screen under the cursor.
+pub fn show_owned(app: &App, owner: Option<isize>) {
     let existing = DIALOG.with(|d| d.borrow().as_ref().map(|d| d.hwnd));
     if let Some(hwnd) = existing {
         let hwnd = HWND(hwnd as *mut _);
@@ -126,20 +128,43 @@ pub fn show(app: &App) {
         }
         DIALOG.with(|d| d.borrow_mut().take());
     }
-    if let Err(e) = create(Rc::new(app.clone())) {
+    let owner = owner
+        .map(|h| HWND(h as *mut _))
+        .filter(|&h| unsafe { IsWindow(Some(h)) }.as_bool());
+    if let Err(e) = create(Rc::new(app.clone()), owner) {
         log::write(&format!("hotkey dialog failed: {e}"));
     }
 }
 
-fn create(host: Rc<dyn Host>) -> windows::core::Result<()> {
+/// The top-left that centers a `w`x`h` window on `over`, kept inside `work` (a dialog
+/// over a window half off the screen still opens fully on it).
+fn center_in(over: RECT, work: RECT, w: i32, h: i32) -> (i32, i32) {
+    let x = over.left + (over.right - over.left - w) / 2;
+    let y = over.top + (over.bottom - over.top - h) / 2;
+    let x = x.min(work.right - w).max(work.left);
+    let y = y.min(work.bottom - h).max(work.top);
+    (x, y)
+}
+
+fn create(host: Rc<dyn Host>, owner: Option<HWND>) -> windows::core::Result<()> {
     unsafe {
         let instance = HINSTANCE(GetModuleHandleW(None)?.0);
         register_classes(instance);
 
-        // CenterScreen: the work area of the display under the cursor, at its DPI.
-        let mut cursor = POINT::default();
-        let _ = GetCursorPos(&mut cursor);
-        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        // Over the owner window, else CenterScreen: the work area of the display under
+        // the cursor. Either way at that display's DPI.
+        let owner_rect = owner.and_then(|o| {
+            let mut r = RECT::default();
+            GetWindowRect(o, &mut r).is_ok().then_some(r)
+        });
+        let monitor = match (owner, owner_rect) {
+            (Some(o), Some(_)) => MonitorFromWindow(o, MONITOR_DEFAULTTONEAREST),
+            _ => {
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+            }
+        };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -151,10 +176,10 @@ fn create(host: Rc<dyn Host>) -> windows::core::Result<()> {
         }
         let (w, h) = window_size(dpi);
         let work = info.rcWork;
-        let x = work.left + (work.right - work.left - w) / 2;
-        let y = work.top + (work.bottom - work.top - h) / 2;
+        let (x, y) = center_in(owner_rect.unwrap_or(work), work, w, h);
 
-        // Owned by the hidden shell window: no taskbar button (ShowInTaskbar = false).
+        // Owned by the window it opened from, else the hidden shell window: no taskbar
+        // button either way (ShowInTaskbar = false).
         let hwnd = CreateWindowExW(
             DIALOG_EX_STYLE,
             w!("DejaVu.HotkeyDialog"),
@@ -164,7 +189,7 @@ fn create(host: Rc<dyn Host>) -> windows::core::Result<()> {
             y,
             w,
             h,
-            ui::shell_hwnd(),
+            owner.or_else(ui::shell_hwnd),
             None,
             Some(instance),
             None,
@@ -737,6 +762,35 @@ mod tests {
     }
 
     #[test]
+    fn centers_on_the_owner_and_stays_on_the_work_area() {
+        let r = |l, t, r, b| RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        let work = r(0, 0, 1920, 1040);
+        // A 1120x680 window at (400, 200): the 320x150 dialog sits in its middle.
+        assert_eq!(
+            center_in(r(400, 200, 1520, 880), work, 320, 150),
+            (800, 465)
+        );
+        // No owner: the work area itself.
+        assert_eq!(center_in(work, work, 320, 150), (800, 445));
+        // An owner hanging off the left and bottom edges: pulled back inside.
+        assert_eq!(
+            center_in(r(-1000, 900, 120, 1580), work, 320, 150),
+            (0, 890)
+        );
+        // A second monitor to the left (negative coordinates) keeps its own bounds.
+        let left = r(-1920, 0, 0, 1040);
+        assert_eq!(
+            center_in(r(-1500, 100, -380, 780), left, 320, 150),
+            (-1100, 365)
+        );
+    }
+
+    #[test]
     fn layout_scales_with_dpi() {
         assert_eq!(scale_rect(FIELD_RECT, 96), (16, 16, 288, 32));
         assert_eq!(scale_rect(FIELD_RECT, 144), (24, 24, 432, 48));
@@ -778,7 +832,7 @@ mod tests {
     #[ignore = "desktop"]
     fn the_field_arms_cancels_and_commits_like_hotkey_box() {
         let host = Rc::new(FakeHost::default());
-        create(host.clone()).unwrap();
+        create(host.clone(), None).unwrap();
         let (dialog, field) = with(|d| (HWND(d.hwnd as *mut _), HWND(d.field as *mut _))).unwrap();
         let calls = || std::mem::take(&mut *host.calls.borrow_mut());
         let alive = || unsafe { IsWindow(Some(dialog)) }.as_bool();

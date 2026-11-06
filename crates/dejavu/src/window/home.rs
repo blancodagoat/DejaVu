@@ -178,8 +178,7 @@ impl HomeView {
                     );
                 }
             }),
-            // The Settings page comes with plan Task 20.
-            settings: Box::new(|| {}),
+            settings: Box::new(super::show_settings),
         };
         let view = HomeView::with_parts(window, loader, actions);
         // Only when the first snapshot is slow.
@@ -313,6 +312,11 @@ impl HomeView {
             i.apply(Arc::new(snap.clone()), index_names, now)
         };
         self.start(loads);
+    }
+
+    /// A game icon the rail already decoded, for the settings page.
+    pub fn icon(&self, path: &std::path::Path) -> Option<Image> {
+        self.inner.borrow().icons.get(path).cloned().flatten()
     }
 
     pub fn set_filter(&mut self, f: Filter) {
@@ -1293,6 +1297,7 @@ mod tests {
                 key,
                 count,
                 icon: None,
+                renamed_from: None,
             })
             .collect();
         let thumbs = clips

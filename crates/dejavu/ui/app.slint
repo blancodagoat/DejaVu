@@ -7,8 +7,38 @@ import { TitleBar, StatusState } from "titlebar.slint";
 import { Rail, GameItem } from "rail.slint";
 import { Home, HomeRow, ClipCard } from "home.slint";
 import { PlayerView, ListRow, ListMetrics } from "player.slint";
+import { SettingsPage, CaptureOption, RecordingSettings, AudioSettings, SavingSettings, StartupSettings, GameSetting } from "settings.slint";
 
-export { Theme, StatusState, GameItem, HomeRow, ClipCard, ListRow, ListMetrics }
+export { Theme, StatusState, GameItem, HomeRow, ClipCard, ListRow, ListMetrics, CaptureOption, RecordingSettings, AudioSettings, SavingSettings, StartupSettings, GameSetting }
+
+// What the settings page shows and what it asks for. Only window/settings.rs writes it,
+// on the Slint thread. The names follow SettingsPage's.
+export global SettingsVm {
+    in-out property <RecordingSettings> recording;
+    in-out property <AudioSettings> audio;
+    in-out property <SavingSettings> saving;
+    in-out property <StartupSettings> startup;
+    in-out property <bool> admin-visible: true;
+    in-out property <[GameSetting]> games;
+    in-out property <string> version;
+    in-out property <length> viewport-y;
+    callback pick-capture(int);
+    callback pick-buffer(int);
+    callback pick-quality(int);
+    callback pick-fps(int);
+    callback pick-backend(int);
+    callback toggle(int);
+    callback pick-indicator(int);
+    callback check-updates;
+    callback toggle-startup;
+    callback change-hotkey;
+    callback restart-admin;
+    callback open-folder;
+    callback change-folder;
+    callback rename-game(string, string);
+    callback reset-game(string);
+    callback report-problem;
+}
 
 // What the rail and the home grid show, and what they ask for. Only window/home.rs
 // writes it, on the Slint thread.
@@ -175,6 +205,12 @@ export component AppWindow inherits Window {
     out property <length> player-trim-left-x: player.trim-left-x;
     out property <length> player-trim-right-x: player.trim-right-x;
     out property <length> player-trim-head-x: player.trim-head-x;
+    // The settings page, for its tests.
+    out property <int> settings-focus-id: settings.focus-id;
+    out property <string> settings-game-focus: settings.game-focus;
+    out property <bool> settings-start-focused: settings.start-focused;
+    out property <length> settings-content-height: settings.content-height;
+    out property <length> settings-visible-height: settings.visible-height;
     // Where the title bar's rec dot sits, for the status renders.
     out property <length> rec-dot-x: bar.rec-dot-x;
 
@@ -209,6 +245,8 @@ export component AppWindow inherits Window {
     changed view => {
         if (root.view == 1) {
             player.focus-keys();
+        } else if (root.view == 2) {
+            settings.focus-start();
         } else if (root.view != 0) {
             keys.focus();
         }
@@ -288,14 +326,14 @@ export component AppWindow inherits Window {
         body := Rectangle {
             vertical-stretch: 1;
             Rectangle {
-                visible: root.view == 0;
+                visible: root.view == 0 || root.view == 2;
                 width: body.width;
                 height: body.height;
                 HorizontalLayout {
                     spacing: 0;
                     Rail {
-                        visible: root.view == 0;
-                        filter-kind: LibraryVm.filter-kind;
+                        // On the settings page the rail marks Settings.
+                        filter-kind: root.view == 2 ? 3 : LibraryVm.filter-kind;
                         filter-game: LibraryVm.filter-game;
                         clips-count: LibraryVm.clips-count;
                         starred-count: LibraryVm.starred-count;
@@ -304,12 +342,21 @@ export component AppWindow inherits Window {
                         disk-fraction: LibraryVm.disk-fraction;
                         disk-low: LibraryVm.disk-low;
                         pick(kind, game) => {
+                            // A filter picked on the settings page shows the grid again.
+                            if (root.view == 2 && kind != 3) {
+                                root.go-home();
+                            }
                             LibraryVm.pick(kind, game);
                         }
                     }
+                    // Hidden elements keep their place in a layout: the page and the
+                    // grid share one slot, each filling it on its own.
+                    main := Rectangle {
+                        horizontal-stretch: 1;
                     home := Home {
                         visible: root.view == 0;
-                        horizontal-stretch: 1;
+                        width: main.width;
+                        height: main.height;
                         title: LibraryVm.title;
                         summary: LibraryVm.summary;
                         rows: LibraryVm.rows;
@@ -352,6 +399,37 @@ export component AppWindow inherits Window {
                         hovered(key, on) => {
                             LibraryVm.hovered(key, on);
                         }
+                    }
+                    settings := SettingsPage {
+                        visible: root.view == 2;
+                        width: main.width;
+                        height: main.height;
+                        recording: SettingsVm.recording;
+                        audio: SettingsVm.audio;
+                        saving: SettingsVm.saving;
+                        startup: SettingsVm.startup;
+                        admin-visible: SettingsVm.admin-visible;
+                        games: SettingsVm.games;
+                        version: SettingsVm.version;
+                        viewport-y <=> SettingsVm.viewport-y;
+                        pick-capture(i) => { SettingsVm.pick-capture(i); }
+                        pick-buffer(i) => { SettingsVm.pick-buffer(i); }
+                        pick-quality(i) => { SettingsVm.pick-quality(i); }
+                        pick-fps(i) => { SettingsVm.pick-fps(i); }
+                        pick-backend(i) => { SettingsVm.pick-backend(i); }
+                        toggle(i) => { SettingsVm.toggle(i); }
+                        pick-indicator(i) => { SettingsVm.pick-indicator(i); }
+                        check-updates => { SettingsVm.check-updates(); }
+                        toggle-startup => { SettingsVm.toggle-startup(); }
+                        change-hotkey => { SettingsVm.change-hotkey(); }
+                        restart-admin => { SettingsVm.restart-admin(); }
+                        open-folder => { SettingsVm.open-folder(); }
+                        change-folder => { SettingsVm.change-folder(); }
+                        rename-game(key, name) => { SettingsVm.rename-game(key, name); }
+                        reset-game(key) => { SettingsVm.reset-game(key); }
+                        report-problem => { SettingsVm.report-problem(); }
+                        back => { root.leave-view(); }
+                    }
                     }
                 }
             }

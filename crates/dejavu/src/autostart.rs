@@ -57,6 +57,11 @@ impl Shown {
     pub fn enabled(&self) -> bool {
         self.0.enabled
     }
+
+    /// The `seq` of the reading shown, 0 before any.
+    pub fn seq(&self) -> u64 {
+        self.0.seq
+    }
 }
 
 /// Whether DejaVu starts with Windows: a non-empty Run value, else the task exists.

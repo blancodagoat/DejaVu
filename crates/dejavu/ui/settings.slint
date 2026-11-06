@@ -1,0 +1,739 @@
+// The Settings page: every setting the 1.4 tray menu held, one row each. It replaces
+// the main area; the rail stays, with Settings current. Rust (window/settings.rs) owns
+// every value: the controls here are `controlled`, so a pick only reports itself and
+// Rust sets the new value at once, then runs the tray's own command on the shell thread.
+//
+// Sections, in order: Recording, Audio, Saving, Startup and updates, Administrator
+// (hidden when elevated), Games, About.
+//
+// Reserved, no UI in Stage 2: the Stage 3 "Re-encoding" switch goes at the end of
+// Saving; the Stage 4 per-game profiles go in each Games row, after the name.
+
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, Switch, Segmented, Kbd, Divider, FocusRing, ScrollArea } from "widgets.slint";
+import { AboutSlint, Palette } from "std-widgets.slint";
+
+// One line of the capture list: a pick, or the "Windows" heading above the windows.
+export struct CaptureOption {
+    label: string,
+    header: bool,
+    checked: bool,
+}
+
+export struct RecordingSettings {
+    capture: [CaptureOption],
+    // The window list is still being read.
+    windows-loading: bool,
+    buffer: int,
+    quality: [string],
+    quality-selected: int,
+    // Low, Medium, High; a fourth "Custom (n)" is shown, never picked.
+    quality-pickable: int,
+    fps: [string],
+    fps-selected: int,
+    backend: int,
+}
+
+export struct AudioSettings {
+    system-audio: bool,
+    microphone: bool,
+    keep-discord-out: bool,
+    app-audio-only: bool,
+}
+
+export struct SavingSettings {
+    keys: [string],
+    save-sound: bool,
+    indicator: int,
+    // The path ellipsized in the middle, and in full for screen readers.
+    folder: string,
+    folder-full: string,
+}
+
+export struct StartupSettings {
+    // False until the first Start with Windows reading arrives.
+    known: bool,
+    on: bool,
+    notify: bool,
+    checking: bool,
+}
+
+export struct GameSetting {
+    key: string,
+    name: string,
+    // The detected name, shown while a rename is.
+    detected: string,
+    renamed: bool,
+    icon: image,
+    has-icon: bool,
+}
+
+// A section heading: 15px semibold, 26px above (none above the first), 6px below.
+component SectionTitle inherits Rectangle {
+    in property <string> text;
+    in property <bool> first;
+    height: (self.first ? 0 : 26px) + 20px + 6px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: self.text;
+    Text {
+        x: 0;
+        y: root.first ? 0 : 26px;
+        width: parent.width;
+        height: 20px;
+        horizontal-alignment: left;
+        text: root.text;
+        font-family: Theme.font-display;
+        font-size: Theme.title;
+        font-weight: Theme.semibold;
+        color: Theme.text;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// One setting: label in `text`, description in `dim` under it, the control at the
+// right. Rows after the first in a section draw the 1px rule above them.
+component Row inherits Rectangle {
+    in property <string> label;
+    in property <string> description;
+    // What a screen reader says for the description, when it differs from the text.
+    in property <string> description-label: self.description;
+    in property <bool> rule: true;
+    // A tall control (the capture list) sits at the top instead of centered.
+    in property <bool> top-aligned;
+    VerticalLayout {
+        spacing: 0;
+        if root.rule: Divider { }
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 24px;
+            VerticalLayout {
+                alignment: root.top-aligned ? start : center;
+                spacing: 3px;
+                horizontal-stretch: 1;
+                min-width: 220px;
+                Text {
+                    text: root.label;
+                    font-family: Theme.font-text;
+                    font-size: Theme.ui;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                if root.description != "": Text {
+                    text: root.description;
+                    accessible-label: root.description-label;
+                    font-family: Theme.font-text;
+                    font-size: Theme.meta;
+                    color: Theme.dim;
+                    wrap: word-wrap;
+                }
+            }
+            VerticalLayout {
+                alignment: root.top-aligned ? start : center;
+                horizontal-stretch: 0;
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    @children
+                }
+            }
+        }
+    }
+}
+
+// The capture picks as a radio list: one tab stop; Up and Down move the cursor,
+// Space or Enter picks (each pick restarts recording, so arrows never pick by
+// themselves). A click picks.
+component CaptureList {
+    in property <[CaptureOption]> options;
+    in property <bool> loading;
+    out property <bool> has-focus: fs.has-focus;
+    callback picked(int);
+    property <bool> keyboard-focus;
+    property <int> cursor: -1;
+    width: 320px;
+    accessible-role: list;
+    accessible-label: "Capture";
+    forward-focus: fs;
+
+    function step(d: int) {
+        let n = root.options.length;
+        let i = root.cursor < 0 ? 0 : root.cursor + d;
+        // Skip the heading line.
+        let j = i >= 0 && i < n && root.options[i].header ? i + d : i;
+        if (j >= 0 && j < n) {
+            root.cursor = j;
+        }
+    }
+
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+            if (root.cursor < 0 || root.cursor >= root.options.length) {
+                root.cursor = 0;
+            }
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) {
+                root.step(-1);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.step(1);
+                return accept;
+            }
+            if (event.text == Key.Return || event.text == Key.Space) {
+                if (root.cursor >= 0 && root.cursor < root.options.length && !root.options[root.cursor].header) {
+                    root.picked(root.cursor);
+                }
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            spacing: 0;
+            for option[i] in root.options: Rectangle {
+                // The keyboard cursor shows only while the list has keyboard focus.
+                property <bool> lit: !option.header && (touch.has-hover || (root.keyboard-focus && fs.has-focus && i == root.cursor));
+                height: option.header ? 30px : 28px;
+                border-radius: Theme.r-control;
+                background: self.lit ? Theme.hover : transparent;
+                animate background { duration: Theme.quick; }
+                accessible-role: AccessibleRole.list-item;
+                accessible-label: option.label;
+                accessible-checkable: !option.header;
+                accessible-checked: option.checked;
+                accessible-action-default => {
+                    if (!option.header) {
+                        root.picked(i);
+                    }
+                }
+                if option.header: Text {
+                    x: 8px;
+                    y: 10px;
+                    height: 20px;
+                    text: option.label;
+                    font-family: Theme.font-text;
+                    font-size: Theme.small;
+                    font-weight: Theme.semibold;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                if !option.header: Rectangle {
+                    // The radio: a 14px ring, a 6px dot when checked. Text color, not
+                    // the accent: on this page the accent belongs to switches.
+                    x: 8px;
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: option.checked || parent.lit ? Theme.text : Theme.dim;
+                    Rectangle {
+                        visible: option.checked;
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Theme.text;
+                    }
+                }
+                if !option.header: Text {
+                    x: 32px;
+                    width: parent.width - 40px;
+                    text: option.label;
+                    font-family: Theme.font-text;
+                    font-size: Theme.body;
+                    // Dim turns text on hover: dim on hover is 4.28:1, below AA.
+                    color: option.checked || parent.lit ? Theme.text : Theme.dim;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                touch := TouchArea {
+                    enabled: !option.header;
+                    mouse-cursor: option.header ? default : pointer;
+                    clicked => {
+                        root.cursor = i;
+                        root.picked(i);
+                    }
+                }
+            }
+            if root.loading: Text {
+                height: 28px;
+                x: 8px;
+                text: "Looking for windows\u{2026}";
+                font-family: Theme.font-text;
+                font-size: Theme.meta;
+                color: Theme.dim;
+                vertical-alignment: center;
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: Theme.r-control;
+    }
+}
+
+// A game's name, edited in place. Enter saves; Escape puts the saved name back (and
+// passes up when there is nothing to undo, so Esc still leaves the page).
+component NameField {
+    in property <string> name;
+    in property <string> key;
+    out property <bool> has-focus: input.has-focus;
+    callback accepted(string);
+    callback focus-changed(bool);
+    height: 30px;
+    width: 240px;
+    accessible-role: text-input;
+    accessible-label: "Name for " + root.name;
+    accessible-value: input.text;
+    forward-focus: input;
+    changed name => {
+        input.text = root.name;
+    }
+    changed has-focus => {
+        root.focus-changed(self.has-focus);
+    }
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape && input.text != root.name) {
+                input.text = root.name;
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            border-radius: Theme.r-control;
+            border-width: 1px;
+            border-color: input.has-focus ? Theme.dim : Theme.border;
+            background: Theme.field;
+            animate border-color { duration: Theme.quick; }
+            input := TextInput {
+                x: 10px;
+                width: parent.width - 20px;
+                text: root.name;
+                font-family: Theme.font-text;
+                font-size: Theme.body;
+                color: Theme.text;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                vertical-alignment: center;
+                single-line: true;
+                accepted => {
+                    root.accepted(self.text);
+                }
+            }
+            TouchArea {
+                mouse-cursor: MouseCursor.text;
+                clicked => {
+                    input.focus();
+                }
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: input.has-focus;
+        radius: Theme.r-control;
+    }
+}
+
+export component SettingsPage {
+    in property <RecordingSettings> recording;
+    in property <AudioSettings> audio;
+    in property <SavingSettings> saving;
+    in property <StartupSettings> startup;
+    in property <bool> admin-visible: true;
+    in property <[GameSetting]> games;
+    in property <string> version;
+    in-out property <length> viewport-y <=> scroll.content-y;
+    out property <length> content-height: scroll.content-height;
+    out property <length> visible-height: scroll.visible-height;
+
+    callback pick-capture(int);
+    callback pick-buffer(int);
+    callback pick-quality(int);
+    callback pick-fps(int);
+    callback pick-backend(int);
+    // A `Toggle` index: 0 system audio, 1 microphone, 2 Keep Discord out, 3 captured
+    // app audio only, 4 save sound, 5 notify about new versions.
+    callback toggle(int);
+    callback pick-indicator(int);
+    callback check-updates;
+    callback toggle-startup;
+    callback change-hotkey;
+    callback restart-admin;
+    callback open-folder;
+    callback change-folder;
+    callback rename-game(string, string);
+    callback reset-game(string);
+    callback report-problem;
+    callback back;
+
+    // Which control has focus, in tab order (0 none), for the keyboard test. Games
+    // report through `game-focus`.
+    out property <int> focus-id: capture.has-focus ? 1 : buffer.has-focus ? 2 : quality.has-focus ? 3
+        : fps.has-focus ? 4 : backend.has-focus ? 5 : system-audio.has-focus ? 6
+        : microphone.has-focus ? 7 : discord.has-focus ? 8 : app-only.has-focus ? 9
+        : hotkey.has-focus ? 10 : save-sound.has-focus ? 11 : indicator.has-focus ? 12
+        : open-folder.has-focus ? 13 : change-folder.has-focus ? 14
+        : startup-switch.has-focus ? 15 : notify.has-focus ? 16 : updates.has-focus ? 17
+        : admin.has-focus ? 18 : report.has-focus ? 20 : 0;
+    out property <string> game-focus;
+    out property <bool> start-focused: entry.has-focus;
+
+    // Opening the page puts focus just before its first control: Tab goes there, and
+    // Esc (never taken here) still reaches the window's keys.
+    public function focus-start() {
+        entry.focus();
+    }
+
+    accessible-role: groupbox;
+    accessible-label: "Settings";
+    // AboutSlint is the one std-widgets element (the license mark); its small text
+    // follows the style palette, which must be dark here to stay readable.
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    entry := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        width: 0;
+        height: 0;
+    }
+
+    VerticalLayout {
+        padding-top: 22px;
+        padding-left: 26px;
+        padding-right: 0;
+        padding-bottom: 0;
+        spacing: 20px;
+
+        Rectangle {
+            height: 32px;
+            Text {
+                x: 0;
+                y: -2px;
+                height: parent.height;
+                text: "Settings";
+                font-family: Theme.font-display;
+                font-size: Theme.heading;
+                font-weight: Theme.semibold;
+                color: Theme.text;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+
+        scroll := ScrollArea {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                // The bar sits in the right padding; the column stays a readable width.
+                padding-right: 26px;
+                alignment: start;
+                VerticalLayout {
+                    width: min(720px, root.width - 52px);
+                    padding-bottom: 32px;
+                    spacing: 0;
+
+                    SectionTitle { text: "Recording"; first: true; }
+                    Row {
+                        label: "Capture";
+                        description: "A window pick lasts until DejaVu restarts.";
+                        rule: false;
+                        top-aligned: true;
+                        capture := CaptureList {
+                            options: root.recording.capture;
+                            loading: root.recording.windows-loading;
+                            picked(i) => { root.pick-capture(i); }
+                        }
+                    }
+                    Row {
+                        label: "Buffer length";
+                        description: "How far back a save reaches.";
+                        buffer := Segmented {
+                            label: "Buffer length";
+                            controlled: true;
+                            options: ["5 min", "10 min", "15 min", "20 min", "25 min"];
+                            selected: root.recording.buffer;
+                            picked(i) => { root.pick-buffer(i); }
+                        }
+                    }
+                    Row {
+                        label: "Quality";
+                        quality := Segmented {
+                            label: "Quality";
+                            controlled: true;
+                            options: root.recording.quality;
+                            selected: root.recording.quality-selected;
+                            pickable: root.recording.quality-pickable;
+                            picked(i) => { root.pick-quality(i); }
+                        }
+                    }
+                    Row {
+                        label: "Frame rate";
+                        fps := Segmented {
+                            label: "Frame rate";
+                            controlled: true;
+                            options: root.recording.fps;
+                            selected: root.recording.fps-selected;
+                            picked(i) => { root.pick-fps(i); }
+                        }
+                    }
+                    Row {
+                        label: "Capture method";
+                        description: "Desktop Duplication has no yellow border on Windows 10 but records whole displays only.";
+                        backend := Segmented {
+                            label: "Capture method";
+                            controlled: true;
+                            options: ["Windows Graphics Capture", "Desktop Duplication (no border)"];
+                            selected: root.recording.backend;
+                            picked(i) => { root.pick-backend(i); }
+                        }
+                    }
+
+                    SectionTitle { text: "Audio"; }
+                    Row {
+                        label: "System audio";
+                        rule: false;
+                        system-audio := Switch {
+                            label: "System audio";
+                            controlled: true;
+                            on: root.audio.system-audio;
+                            toggled => { root.toggle(0); }
+                        }
+                    }
+                    Row {
+                        label: "Microphone";
+                        microphone := Switch {
+                            label: "Microphone";
+                            controlled: true;
+                            on: root.audio.microphone;
+                            toggled => { root.toggle(1); }
+                        }
+                    }
+                    Row {
+                        label: "Keep Discord out of clips";
+                        discord := Switch {
+                            label: "Keep Discord out of clips";
+                            controlled: true;
+                            on: root.audio.keep-discord-out;
+                            toggled => { root.toggle(2); }
+                        }
+                    }
+                    Row {
+                        label: "Captured app audio only";
+                        description: "With a window picked, record only that app's sound.";
+                        app-only := Switch {
+                            label: "Captured app audio only";
+                            controlled: true;
+                            on: root.audio.app-audio-only;
+                            toggled => { root.toggle(3); }
+                        }
+                    }
+
+                    SectionTitle { text: "Saving"; }
+                    Row {
+                        label: "Save hotkey";
+                        rule: false;
+                        for k in root.saving.keys: Kbd { text: k; }
+                        hotkey := Button {
+                            text: "Change\u{2026}";
+                            clicked => { root.change-hotkey(); }
+                        }
+                    }
+                    Row {
+                        label: "Save sound";
+                        save-sound := Switch {
+                            label: "Save sound";
+                            controlled: true;
+                            on: root.saving.save-sound;
+                            toggled => { root.toggle(4); }
+                        }
+                    }
+                    Row {
+                        label: "Corner indicator";
+                        description: "Shows on screen that DejaVu is recording; it never appears in clips.";
+                        indicator := Segmented {
+                            label: "Corner indicator";
+                            controlled: true;
+                            options: ["Off", "Red dot", "App icon"];
+                            selected: root.saving.indicator;
+                            picked(i) => { root.pick-indicator(i); }
+                        }
+                    }
+                    Row {
+                        label: "Replays folder";
+                        description: root.saving.folder;
+                        description-label: root.saving.folder-full;
+                        open-folder := Button {
+                            text: "Open";
+                            clicked => { root.open-folder(); }
+                        }
+                        change-folder := Button {
+                            text: "Change\u{2026}";
+                            clicked => { root.change-folder(); }
+                        }
+                    }
+
+                    SectionTitle { text: "Startup and updates"; }
+                    Row {
+                        label: "Start with Windows";
+                        rule: false;
+                        if !root.startup.known: Text {
+                            text: "Checking\u{2026}";
+                            font-family: Theme.font-text;
+                            font-size: Theme.meta;
+                            color: Theme.dim;
+                            vertical-alignment: center;
+                        }
+                        startup-switch := Switch {
+                            visible: root.startup.known;
+                            label: "Start with Windows";
+                            controlled: true;
+                            on: root.startup.on;
+                            toggled => { root.toggle-startup(); }
+                        }
+                    }
+                    Row {
+                        label: "Notify about new versions";
+                        description: "Checks GitHub a few times a day, which means GitHub sees your IP. Off (the default), the app never phones home.";
+                        notify := Switch {
+                            label: "Notify about new versions";
+                            controlled: true;
+                            on: root.startup.notify;
+                            toggled => { root.toggle(5); }
+                        }
+                    }
+                    Row {
+                        label: "Check for updates";
+                        description: "Asks GitHub once, now.";
+                        updates := Button {
+                            text: root.startup.checking ? "Checking\u{2026}" : "Check for updates";
+                            enabled: !root.startup.checking;
+                            clicked => { root.check-updates(); }
+                        }
+                    }
+
+                    if root.admin-visible: SectionTitle { text: "Administrator"; }
+                    Row {
+                        visible: root.admin-visible;
+                        height: root.admin-visible ? self.preferred-height : 0;
+                        label: "Restart as administrator";
+                        description: "Needed for the save hotkey to work while an admin app or game has focus.";
+                        rule: false;
+                        admin := Button {
+                            text: "Restart as administrator";
+                            enabled: root.admin-visible;
+                            clicked => { root.restart-admin(); }
+                        }
+                    }
+
+                    SectionTitle { text: "Games"; }
+                    if root.games.length == 0: Text {
+                        height: 40px;
+                        text: "Games appear here after your first save.";
+                        font-family: Theme.font-text;
+                        font-size: Theme.ui;
+                        color: Theme.dim;
+                        vertical-alignment: center;
+                    }
+                    for game[i] in root.games: VerticalLayout {
+                        spacing: 0;
+                        if i > 0: Divider { }
+                        HorizontalLayout {
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            spacing: 12px;
+                            alignment: start;
+                            Rectangle {
+                                width: 16px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 16px;
+                                        height: 16px;
+                                        border-radius: Theme.r-chip;
+                                        background: game.has-icon ? transparent : Theme.field;
+                                        if game.has-icon: Image {
+                                            width: 16px;
+                                            height: 16px;
+                                            source: game.icon;
+                                            image-fit: contain;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                }
+                            }
+                            name := NameField {
+                                name: game.name;
+                                key: game.key;
+                                accepted(text) => { root.rename-game(game.key, text); }
+                                focus-changed(on) => {
+                                    if (on) {
+                                        root.game-focus = "name " + game.key;
+                                    } else if (root.game-focus == "name " + game.key) {
+                                        root.game-focus = "";
+                                    }
+                                }
+                            }
+                            if game.renamed: VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: "Detected as " + game.detected;
+                                    font-family: Theme.font-text;
+                                    font-size: Theme.meta;
+                                    color: Theme.dim;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    max-width: 220px;
+                                }
+                            }
+                            if game.renamed: reset := Button {
+                                kind: ButtonKind.quiet;
+                                text: "Use detected name";
+                                clicked => { root.reset-game(game.key); }
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        root.game-focus = "reset " + game.key;
+                                    } else if (root.game-focus == "reset " + game.key) {
+                                        root.game-focus = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SectionTitle { text: "About"; }
+                    Row {
+                        label: "DejaVu " + root.version;
+                        rule: false;
+                        report := Button {
+                            text: "Report a problem";
+                            clicked => { root.report-problem(); }
+                        }
+                    }
+                    Row {
+                        label: "Built with Slint";
+                        description: "The window is made with the Slint toolkit, under its royalty-free desktop license.";
+                        AboutSlint {
+                            preferred-width: 160px;
+                            max-width: 160px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

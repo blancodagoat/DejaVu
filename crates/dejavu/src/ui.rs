@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -64,7 +64,7 @@ use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
 use crate::hotkeys::{HotkeyThread, Signal};
 use crate::indicator::Indicator;
-use crate::library::{self, Library, LibraryPaths};
+use crate::library::{self, Library, LibraryPaths, RootWatch};
 use crate::single_instance::Instance;
 use crate::update::Notifier;
 use crate::window::{self, OpenTarget};
@@ -104,6 +104,9 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static INSTANCE: OnceLock<Instance> = OnceLock::new();
 /// A manual "Check for updates" is running; its menu item is disabled meanwhile.
 static CHECKING: AtomicBool = AtomicBool::new(false);
+/// The newest Start with Windows reading, for the window: its `seq` shifted left by two,
+/// over 1 for off or 2 for on; 0 before the first reading.
+static STARTUP_STATE: AtomicU64 = AtomicU64::new(0);
 /// Why the message loop is ending; the first request wins. `None` when it ended with
 /// nobody asking (a failed `GetMessage`), which saves nothing.
 static EXIT_REASON: Mutex<Option<ExitReason>> = Mutex::new(None);
@@ -541,12 +544,6 @@ impl App {
         AppKeys(&self.hotkeys)
     }
 
-    /// Every settings change goes through here, so a re-read of an untrusted config
-    /// also moves the registration to the file's hotkey.
-    fn edit<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
-        edit(&self.settings, &self.keys(), f)
-    }
-
     /// The rebind dialog's apply step (`ShowHotkeyDialog`'s first callback).
     pub(crate) fn rebind(&self, candidate: HotkeyBinding) -> bool {
         rebind(&self.settings, &self.keys(), candidate)
@@ -576,34 +573,12 @@ impl App {
         }
     }
 
-    /// `SetCaptureTarget`: save, then leave a pinned window or restart. Picking the
-    /// current target again still restarts, as in 1.4. The indicator moves to the
-    /// display being captured (`auto` keeps it on the primary).
-    fn set_capture_target(&self, target: &str) {
-        self.edit(|c| c.capture_target = target.to_string());
-        self.settings.persist();
-        with_indicator(|i| i.set_target_device(indicator_target(target)));
-        if self.buffer.window_target() != 0 {
-            self.buffer.set_window_target(0);
-        } else {
-            self.buffer.restart();
-        }
-    }
-
     /// `ChangeSaveFolder`: the picker opens on the current root if it exists; OK with a
-    /// non-blank path saves it.
+    /// non-blank path saves it. The library follows through the settings hook.
     fn change_save_folder(&self, owner: HWND) {
         let root = self.cfg().save_root.clone();
-        let Some(picked) = pick_folder(owner, &root) else {
-            return;
-        };
-        if picked.as_os_str().to_string_lossy().trim().is_empty() {
-            return;
-        }
-        self.edit(|c| c.save_root = picked);
-        self.settings.persist();
-        if let Some(lib) = library::global() {
-            lib.rescan();
+        if let Some(picked) = pick_folder(owner, &root) {
+            apply_save_folder(&self.settings, &self.keys(), picked);
         }
     }
 
@@ -675,6 +650,21 @@ impl App {
             LibraryPaths::live(),
             Arc::new(move || settings.read().save_root.clone()),
         ));
+        // Change replays folder, from the tray or the window: the library lists the
+        // new folder.
+        let settings = self.settings.clone();
+        let watch = RootWatch::new(
+            settings.read().save_root.clone(),
+            Box::new(|| {
+                if let Some(lib) = library::global() {
+                    lib.rescan();
+                }
+            }),
+        );
+        settings_changed_hook(Arc::new(move || {
+            let root = settings.read().save_root.clone();
+            watch.check(&root);
+        }));
 
         // Off by default and read live, so "the app never phones home" stays literally
         // true until the user flips the tray toggle.
@@ -891,10 +881,6 @@ impl AppLink {
     }
 
     /// The frame-rate choices the tray offers, from the fastest display at startup.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the settings page (Task 20) offers them")
-    )]
     pub(crate) fn fps_choices(&self) -> Vec<u32> {
         self.fps_choices.as_ref().clone()
     }
@@ -916,12 +902,34 @@ impl AppLink {
     }
 
     /// Whether DejaVu runs elevated (read once per process).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the settings page (Task 20) shows it")
-    )]
     pub(crate) fn elevated(&self) -> bool {
         elevation::is_elevated()
+    }
+
+    /// The window the buffer records, 0 while it records a display.
+    pub(crate) fn window_target(&self) -> isize {
+        self.buffer.window_target()
+    }
+
+    /// True while a manual update check runs.
+    pub(crate) fn checking_updates(&self) -> bool {
+        CHECKING.load(Ordering::SeqCst)
+    }
+
+    /// The newest Start with Windows reading, `None` before the first one arrived.
+    /// Readings come in `seq` order, so one taken before a toggle is older than the
+    /// toggle's own.
+    pub(crate) fn starts_with_windows(&self) -> Option<autostart::Reading> {
+        let v = STARTUP_STATE.load(Ordering::SeqCst);
+        (v != 0).then_some(autostart::Reading {
+            seq: v >> 2,
+            enabled: v & 3 == 2,
+        })
+    }
+
+    /// Reads Start with Windows again on a worker; the settings hooks run once it is in.
+    pub(crate) fn refresh_startup(&self) {
+        post(refresh_startup_check);
     }
 
     /// The last foreground app that named a game, `None` before one was seen.
@@ -1341,6 +1349,8 @@ fn check_for_updates() {
     impl Drop for Done {
         fn drop(&mut self) {
             CHECKING.store(false, Ordering::SeqCst);
+            // The window's button stops reading "Checking…".
+            post(|| SETTINGS_HOOKS.fire());
         }
     }
     let done = Done;
@@ -1455,12 +1465,12 @@ const ID_CAPTURE: u32 = 1000;
 /// Room for every display plus the windows.
 const CAPTURE_IDS: u32 = 4096;
 /// 1.4 listed the first 12 windows.
-const CAPTURE_WINDOWS: usize = 12;
+pub(crate) const CAPTURE_WINDOWS: usize = 12;
 
 /// The "Quality" choices, in menu order (`Enum.GetValues<Quality>()`).
-const QUALITIES: [Quality; 3] = [Quality::Low, Quality::Medium, Quality::High];
+pub(crate) const QUALITIES: [Quality; 3] = [Quality::Low, Quality::Medium, Quality::High];
 
-fn quality_label(q: Quality) -> String {
+pub(crate) fn quality_label(q: Quality) -> String {
     match q {
         Quality::Low => "Low".into(),
         Quality::Medium => "Medium".into(),
@@ -1481,7 +1491,7 @@ pub(crate) enum Toggle {
 }
 
 impl Toggle {
-    const ALL: [Toggle; 6] = [
+    pub(crate) const ALL: [Toggle; 6] = [
         Toggle::SystemAudio,
         Toggle::Microphone,
         Toggle::KeepDiscordOut,
@@ -1501,7 +1511,7 @@ impl Toggle {
         }
     }
 
-    fn get(self, c: &Config) -> bool {
+    pub(crate) fn get(self, c: &Config) -> bool {
         match self {
             Toggle::SystemAudio => c.system_audio,
             Toggle::Microphone => c.microphone,
@@ -1565,6 +1575,11 @@ pub(crate) enum Command {
     CaptureAuto,
     /// An index into the capture submenu's current entries.
     Capture(usize),
+    /// Pins one display by its GDI device name; saved like the tray's display pick.
+    /// Not a menu item (id 0): the tray's `Capture(i)` resolves to it.
+    CaptureDisplay(String),
+    /// Records one window until restart; never saved. Not a menu item (id 0).
+    CaptureWindow(isize),
 }
 
 fn position<T: PartialEq>(items: &[T], x: &T) -> Option<u32> {
@@ -1597,6 +1612,7 @@ impl Command {
                 ID_CAPTURE,
                 u32::try_from(*i).ok().filter(|&i| i < CAPTURE_IDS),
             ),
+            Command::CaptureDisplay(_) | Command::CaptureWindow(_) => 0,
         }
     }
 
@@ -1746,8 +1762,9 @@ fn setting_checked(cmd: &Command, c: &Config) -> Option<bool> {
     })
 }
 
-/// Applies a setting pick to the config; true when the buffer must restart for it.
-fn apply(cmd: &Command, c: &mut Config) -> bool {
+/// Applies a setting pick to the config; true when the buffer must restart for it. The
+/// window previews a pick with it before the shell has run the command.
+pub(crate) fn apply(cmd: &Command, c: &mut Config) -> bool {
     match cmd {
         Command::Toggle(t) => {
             let v = !t.get(c);
@@ -1893,6 +1910,97 @@ fn setting_change(settings: &Settings, keys: &dyn Registrar, cmd: &Command) -> b
     let restart = edit(settings, keys, |c| apply(cmd, c));
     settings.persist();
     restart
+}
+
+/// A folder the picker returned: a non-blank path is saved. True when it was.
+fn apply_save_folder(settings: &Settings, keys: &dyn Registrar, picked: PathBuf) -> bool {
+    if picked.as_os_str().to_string_lossy().trim().is_empty() {
+        return false;
+    }
+    edit(settings, keys, |c| c.save_root = picked);
+    settings.persist();
+    true
+}
+
+/// What a capture pick drives: the buffer, or a fake in tests.
+trait CaptureRecorder {
+    fn window_target(&self) -> isize;
+    fn set_window_target(&self, window: isize);
+    fn restart(&self);
+}
+
+impl CaptureRecorder for ReplayBuffer {
+    fn window_target(&self) -> isize {
+        ReplayBuffer::window_target(self)
+    }
+
+    fn set_window_target(&self, window: isize) {
+        ReplayBuffer::set_window_target(self, window);
+    }
+
+    fn restart(&self) {
+        ReplayBuffer::restart(self);
+    }
+}
+
+/// A capture pick (`SetCaptureTarget` for `auto` and displays): save, then leave a
+/// pinned window or restart. Picking the current target again still restarts, as in
+/// 1.4. A window pick is not saved: a handle means nothing after a restart. Other
+/// commands are ignored.
+fn capture_change(
+    settings: &Settings,
+    keys: &dyn Registrar,
+    rec: &dyn CaptureRecorder,
+    cmd: &Command,
+) {
+    let target = match cmd {
+        Command::CaptureAuto => "auto".to_string(),
+        Command::CaptureDisplay(device) => device.clone(),
+        Command::CaptureWindow(h) => {
+            rec.set_window_target(*h);
+            return;
+        }
+        _ => return,
+    };
+    edit(settings, keys, |c| c.capture_target = target);
+    settings.persist();
+    if rec.window_target() != 0 {
+        rec.set_window_target(0);
+    } else {
+        rec.restart();
+    }
+}
+
+type Hook = Arc<dyn Fn() + Send + Sync>;
+
+/// Callbacks run on the shell thread after every settings change.
+struct Hooks(Mutex<Vec<Hook>>);
+
+impl Hooks {
+    const fn new() -> Hooks {
+        Hooks(Mutex::new(Vec::new()))
+    }
+
+    fn add(&self, f: Hook) {
+        lock(&self.0).push(f);
+    }
+
+    /// Runs every hook outside the lock, so a hook may register another.
+    fn fire(&self) {
+        let hooks = lock(&self.0).clone();
+        for h in hooks {
+            h();
+        }
+    }
+}
+
+static SETTINGS_HOOKS: Hooks = Hooks::new();
+
+/// `f` runs on the shell thread after every `run_command`, after a Start with Windows
+/// reading arrives and after an update check ends. The window re-reads
+/// `AppLink::config()` from it; the library rescans when the save root moved.
+pub(crate) fn settings_changed_hook(f: Arc<dyn Fn() + Send + Sync>) {
+    SETTINGS_HOOKS.add(f);
 }
 
 /// The live config and where it is saved. Cheap to clone; clones share it.
@@ -2144,12 +2252,14 @@ fn toggle_startup() {
 /// in the menu that is open now, if any (a closed menu's handle is destroyed and may be
 /// reused, so only the open one is touched).
 fn set_startup_check(r: autostart::Reading) {
-    let enabled = STARTUP_CHECKED.with(|s| {
+    let (enabled, seq) = STARTUP_CHECKED.with(|s| {
         let mut shown = s.get();
         shown.apply(r);
         s.set(shown);
-        shown.enabled()
+        (shown.enabled(), shown.seq())
     });
+    STARTUP_STATE.store((seq << 2) | if enabled { 2 } else { 1 }, Ordering::SeqCst);
+    SETTINGS_HOOKS.fire();
     let Some(root) = OPEN_MENU.with(|m| m.borrow().as_ref().map(|o| o.root)) else {
         return;
     };
@@ -2218,14 +2328,32 @@ fn show_menu(hwnd: HWND) {
 
 /// One tray command, from the tray menu or the window (through `AppLink::run`). Shell
 /// thread only. `owner` is the window a dialog opens over; `None` is the shell's own.
+/// The settings hooks run afterwards.
 pub(crate) fn run_command(cmd: Command, owner: Option<isize>) {
+    dispatch(cmd, owner);
+    SETTINGS_HOOKS.fire();
+}
+
+fn dispatch(cmd: Command, owner: Option<isize>) {
     let Some(app) = app() else { return };
+    let shell = shell_hwnd();
     let hwnd = match owner {
         Some(h) if h != 0 => HWND(h as *mut _),
-        _ => match shell_hwnd() {
+        _ => match shell {
             Some(h) => h,
             None => return,
         },
+    };
+    // A dialog owned by the hidden shell window centers on the screen instead.
+    let dialog_owner = owner.filter(|&h| h != 0 && shell.is_none_or(|s| s.0 as isize != h));
+    // The tray's capture submenu resolves to the same commands the window sends.
+    let cmd = match cmd {
+        Command::Capture(i) => match CAPTURE_PICKED.with(|c| c.borrow().get(i).cloned()) {
+            Some(CaptureEntry::Display(device, _)) => Command::CaptureDisplay(device),
+            Some(CaptureEntry::Window(h, _)) => Command::CaptureWindow(h),
+            _ => return,
+        },
+        cmd => cmd,
     };
     match cmd {
         Command::OpenWindow => open_window(hwnd),
@@ -2237,7 +2365,7 @@ pub(crate) fn run_command(cmd: Command, owner: Option<isize>) {
         }
         Command::OpenFolder => open_save_folder(hwnd),
         Command::ChangeFolder => app.change_save_folder(hwnd),
-        Command::ChangeHotkey => hotkey_dialog::show(&app),
+        Command::ChangeHotkey => hotkey_dialog::show_owned(&app, dialog_owner),
         Command::StartWithWindows => toggle_startup(),
         Command::CheckUpdates => check_for_updates(),
         Command::RestartAsAdmin => {
@@ -2246,18 +2374,20 @@ pub(crate) fn run_command(cmd: Command, owner: Option<isize>) {
                 exit(ExitReason::RestartAsAdmin);
             }
         }
-        Command::CaptureAuto => app.set_capture_target("auto"),
-        Command::Capture(i) => match CAPTURE_PICKED.with(|c| c.borrow().get(i).cloned()) {
-            Some(CaptureEntry::Display(device, _)) => app.set_capture_target(&device),
-            // Not saved: a handle means nothing after a restart. The dot belongs on the
-            // display being recorded: a game on the second monitor left it on the
-            // primary, read as "no dot".
-            Some(CaptureEntry::Window(h, _)) => {
-                app.buffer.set_window_target(h);
-                with_indicator(|i| i.set_target_device(native::window_display_device(h)));
-            }
-            _ => {}
-        },
+        Command::CaptureAuto | Command::CaptureDisplay(_) => {
+            capture_change(&app.settings, &app.keys(), &app.buffer, &cmd);
+            // The indicator moves to the display being captured (`auto` keeps it on
+            // the primary).
+            let target = indicator_target(&app.cfg().capture_target);
+            with_indicator(|i| i.set_target_device(target));
+        }
+        Command::CaptureWindow(h) => {
+            capture_change(&app.settings, &app.keys(), &app.buffer, &cmd);
+            // The dot belongs on the display being recorded: a game on the second
+            // monitor left it on the primary, read as "no dot".
+            with_indicator(|i| i.set_target_device(native::window_display_device(h)));
+        }
+        Command::Capture(_) => {}
         setting => {
             app.apply_setting(&setting);
             if matches!(setting, Command::Indicator(_)) {
@@ -2857,6 +2987,113 @@ mod tests {
         assert_eq!(on_disk.quality, Quality::Low);
         // No hotkey traffic for a settings pick on a trusted config.
         assert!(lock(&keys.calls).is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The library glue behind the settings hook rescans once for a folder change
+    /// and never for any other setting.
+    #[test]
+    fn root_change_rescans() {
+        let path = temp_config("root-change");
+        let store = Settings::new(cfg(), path.clone(), true);
+        let keys = FakeKeys::default();
+        let rescans = Arc::new(AtomicU32::new(0));
+        let hooks = Hooks::new();
+        let watch = {
+            let r = rescans.clone();
+            RootWatch::new(
+                store.read().save_root.clone(),
+                Box::new(move || {
+                    r.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+        };
+        let s = store.clone();
+        hooks.add(Arc::new(move || watch.check(&s.read().save_root.clone())));
+
+        // ChangeFolder's apply step, then the hook as `run_command` fires it.
+        assert!(apply_save_folder(&store, &keys, PathBuf::from(r"E:\Clips")));
+        hooks.fire();
+        assert_eq!(rescans.load(Ordering::SeqCst), 1);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(r"E:\\Clips"), "{saved}");
+        // Same folder again (a picker OK on the current root): no rescan.
+        assert!(apply_save_folder(&store, &keys, PathBuf::from(r"E:\Clips")));
+        hooks.fire();
+        // A blank pick saves nothing.
+        assert!(!apply_save_folder(&store, &keys, PathBuf::from("  ")));
+        hooks.fire();
+        // A toggle: no rescan.
+        setting_change(&store, &keys, &Command::Toggle(Toggle::SaveSound));
+        hooks.fire();
+        assert_eq!(rescans.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[derive(Default)]
+    struct FakeRecorder {
+        window: AtomicIsize,
+        calls: StdMutex<Vec<String>>,
+    }
+
+    impl CaptureRecorder for FakeRecorder {
+        fn window_target(&self) -> isize {
+            self.window.load(Ordering::SeqCst)
+        }
+        fn set_window_target(&self, window: isize) {
+            lock(&self.calls).push(format!("window {window}"));
+            self.window.store(window, Ordering::SeqCst);
+        }
+        fn restart(&self) {
+            lock(&self.calls).push("restart".into());
+        }
+    }
+
+    #[test]
+    fn capture_display_and_window_commands() {
+        let path = temp_config("capture");
+        let store = Settings::new(cfg(), path.clone(), true);
+        let keys = FakeKeys::default();
+        let rec = FakeRecorder::default();
+        let on_disk = || {
+            let saved = std::fs::read_to_string(&path).unwrap();
+            config::parse(&saved, &|s| s.to_string(), Path::new(r"C:\V")).0
+        };
+
+        // A display is saved, and a running display capture restarts on it.
+        capture_change(
+            &store,
+            &keys,
+            &rec,
+            &Command::CaptureDisplay(r"\\.\DISPLAY2".into()),
+        );
+        assert_eq!(store.read().capture_target, r"\\.\DISPLAY2");
+        assert_eq!(on_disk().capture_target, r"\\.\DISPLAY2");
+        assert_eq!(*lock(&rec.calls), ["restart"]);
+
+        // A window is not saved; the buffer gets it as its window target.
+        let before = std::fs::read(&path).unwrap();
+        capture_change(&store, &keys, &rec, &Command::CaptureWindow(0x1234));
+        assert_eq!(rec.window_target(), 0x1234);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a window pick is not persisted"
+        );
+        assert_eq!(store.read().capture_target, r"\\.\DISPLAY2");
+
+        // Back to auto: saved, and the pinned window is let go instead of a restart.
+        lock(&rec.calls).clear();
+        capture_change(&store, &keys, &rec, &Command::CaptureAuto);
+        assert_eq!(on_disk().capture_target, "auto");
+        assert_eq!(*lock(&rec.calls), ["window 0"]);
+
+        // Neither is a menu item; anything else is ignored.
+        assert_eq!(Command::CaptureDisplay("x".into()).id(&FPS), 0);
+        assert_eq!(Command::CaptureWindow(5).id(&FPS), 0);
+        lock(&rec.calls).clear();
+        capture_change(&store, &keys, &rec, &Command::Save);
+        assert!(lock(&rec.calls).is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
