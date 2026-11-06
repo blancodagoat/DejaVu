@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use dejavu_core::mp4::{FragmentKeys, fragment_keys_path};
 use dejavu_core::remux_plan::{
     ConcatPlan, Retimer, RunSplit, StreamInfo, mux_take_video, plan_concat, runs_text,
     split_reason, split_runs,
@@ -48,11 +49,20 @@ fn native_types(reader: &IMFSourceReader) -> impl Iterator<Item = (u32, IMFMedia
 /// rule). Saves and recovery use [`concat_runs`], which keeps them.
 pub fn concat(inputs: &[PathBuf], output: &Path) -> std::result::Result<(), String> {
     ensure_started().map_err(hr_text)?;
-    let readers: Vec<IMFSourceReader> = open_all(inputs).into_iter().map(|(_, r)| r).collect();
-    if readers.is_empty() {
+    let opened = open_all(inputs);
+    if opened.is_empty() {
         return Err(NONE_READABLE.to_string());
     }
-    write_clip(&readers, output)
+    let readers: Vec<IMFSourceReader> = opened.iter().map(|(_, r)| r.clone()).collect();
+    let keys: Vec<Option<FragmentKeys>> = opened.iter().map(|(p, _)| true_keys(p)).collect();
+    write_clip(&readers, &keys, output)
+}
+
+/// The real sync samples of a fragmented input (every engine segment), so a save
+/// never copies Media Foundation's false clean point; `None` for a file that is not
+/// fragmented or does not parse, which keeps Media Foundation's flags.
+fn true_keys(path: &Path) -> Option<FragmentKeys> {
+    fragment_keys_path(path).ok()
 }
 
 const NONE_READABLE: &str = "None of the buffered segments are readable.";
@@ -70,14 +80,18 @@ fn open_all(inputs: &[PathBuf]) -> Vec<(&PathBuf, IMFSourceReader)> {
 
 /// Writes one clip from `readers` through a part file, renamed into place only when
 /// whole. On failure neither the part file nor the clip is left behind.
-fn write_clip(readers: &[IMFSourceReader], output: &Path) -> std::result::Result<(), String> {
+fn write_clip(
+    readers: &[IMFSourceReader],
+    keys: &[Option<FragmentKeys>],
+    output: &Path,
+) -> std::result::Result<(), String> {
     // Write aside, move once: the save root can be a OneDrive-synced folder, and the
     // sync engine grabs a growing MP4 that has no moov box yet — uploading garbage
     // and sometimes holding the handle mid-write.
     let mut temp = OsString::from(output.as_os_str());
     temp.push(dejavu_core::naming::PART_SUFFIX);
     let temp = PathBuf::from(temp);
-    let result = write_all(readers, &temp)
+    let result = write_all(readers, keys, &temp)
         .and_then(|()| std::fs::rename(&temp, output).map_err(|e| e.to_string()));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -177,7 +191,11 @@ pub fn concat_runs(
     for (run, path) in runs.into_iter().zip(paths) {
         let readers: Vec<IMFSourceReader> =
             opened[run.clone()].iter().map(|(_, r)| r.clone()).collect();
-        let error = write_clip(&readers, &path).err();
+        let keys: Vec<Option<FragmentKeys>> = opened[run.clone()]
+            .iter()
+            .map(|(p, _)| true_keys(p))
+            .collect();
+        let error = write_clip(&readers, &keys, &path).err();
         if let Some(e) = &error {
             dejavu_core::log::write(&format!("save: could not write {}: {e}", path.display()));
         }
@@ -213,7 +231,11 @@ fn scan(reader: &IMFSourceReader) -> Result<StreamInfo> {
 
 /// The writer is dropped before this returns, so the part file is closed for the
 /// rename or the delete.
-fn write_all(readers: &[IMFSourceReader], output: &Path) -> std::result::Result<(), String> {
+fn write_all(
+    readers: &[IMFSourceReader],
+    keys: &[Option<FragmentKeys>],
+    output: &Path,
+) -> std::result::Result<(), String> {
     // Pre-scan every input before declaring the writer's streams. Declaring from the
     // first input broke two real-world ways: audio appearing in a later segment
     // (autostart before the endpoint wakes → AddStream after BeginWriting throws and
@@ -245,11 +267,12 @@ fn write_all(readers: &[IMFSourceReader], output: &Path) -> std::result::Result<
     if video_out.is_none() && audio_out.is_none() {
         return Err("None of the buffered segments hold usable streams.".to_string());
     }
-    copy_all(readers, &plan, &writer, video_out, audio_out).map_err(hr_text)
+    copy_all(readers, keys, &plan, &writer, video_out, audio_out).map_err(hr_text)
 }
 
 fn copy_all(
     readers: &[IMFSourceReader],
+    keys: &[Option<FragmentKeys>],
     plan: &ConcatPlan,
     writer: &IMFSinkWriter,
     video_out: Option<u32>,
@@ -257,7 +280,8 @@ fn copy_all(
 ) -> Result<()> {
     unsafe { writer.BeginWriting()? };
     let mut retimer = Retimer::default();
-    for (reader, _) in readers.iter().zip(&plan.include).filter(|(_, inc)| **inc) {
+    let inputs = readers.iter().zip(keys).zip(&plan.include);
+    for ((reader, keys), _) in inputs.filter(|(_, inc)| **inc) {
         unsafe { reader.SetStreamSelection(ALL_STREAMS, true)? };
 
         let mut stream_map = HashMap::new();
@@ -280,6 +304,12 @@ fn copy_all(
 
         copy_file(reader, &stream_map, |out, sample| unsafe {
             let time = sample.GetSampleTime()?;
+            if Some(out) == video_out
+                && let Some(k) = keys
+            {
+                let said = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+                sample.SetUINT32(&MFSampleExtension_CleanPoint, k.is_key(time, said) as u32)?;
+            }
             // Duration is optional on compressed samples; absent counts as zero.
             let duration = sample.GetSampleDuration().unwrap_or(0);
             sample.SetSampleTime(retimer.sample(time, duration))?;

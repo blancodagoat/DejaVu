@@ -573,6 +573,301 @@ fn keyframes(t: &Track, movie_scale: u32) -> Vec<i64> {
     out
 }
 
+/// The video sync samples of a fragmented MP4 (an engine segment), read from its
+/// `moof` boxes: the truth Media Foundation's fragmented source gets wrong. It flags
+/// the first sample of the second fragment as a clean point whatever its `trun` flags
+/// say, and a save copied that onto the clip's `stss` as a false key.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FragmentKeys {
+    /// Presentation times of the sync samples, ascending.
+    pub keys_100ns: Vec<i64>,
+    /// End of the last sample read (pts + duration, the latest). Samples past it (a
+    /// fragment cut off by a crash) are not covered.
+    pub end_100ns: i64,
+    pub samples: u32,
+}
+
+/// How far a sample time read through Media Foundation may sit from the time computed
+/// here and still be the same sample: well under a frame at any rate DejaVu records.
+pub const KEY_MATCH_100NS: i64 = 10_000;
+
+impl FragmentKeys {
+    /// Whether the sample at `pts_100ns`, which Media Foundation reported as a clean
+    /// point or not (`reported`), is a key. The fragments decide where they reach;
+    /// past their end (a cut-off fragment) the report stands.
+    pub fn is_key(&self, pts_100ns: i64, reported: bool) -> bool {
+        if pts_100ns >= self.end_100ns {
+            return reported;
+        }
+        let i = self
+            .keys_100ns
+            .partition_point(|&k| k < pts_100ns - KEY_MATCH_100NS);
+        self.keys_100ns
+            .get(i)
+            .is_some_and(|&k| (k - pts_100ns).abs() <= KEY_MATCH_100NS)
+    }
+}
+
+/// Largest `moof` read into memory; MF writes about one per third of a second.
+const MAX_MOOF: u64 = 64 << 20;
+/// `sample_is_non_sync_sample` in the sample flags.
+const NON_SYNC: u32 = 0x1_0000;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Trex {
+    duration: u32,
+    flags: u32,
+}
+
+/// Reads `p` with `fragment_keys`.
+pub fn fragment_keys_path(p: &Path) -> Res<FragmentKeys> {
+    let mut f = std::fs::File::open(p).map_err(|e| Mp4Error::Io(e.to_string()))?;
+    fragment_keys(&mut f)
+}
+
+/// The video track's sync samples from every `moof` up to the first damaged box. `Err`
+/// when the file is not a fragmented MP4 with a video track.
+pub fn fragment_keys<R: Read + Seek>(r: &mut R) -> Res<FragmentKeys> {
+    let len = r.seek(SeekFrom::End(0)).map_err(io_err)?;
+    let mut pos = match header(r, 0, len) {
+        Ok(Some(h)) if &h.kind == b"ftyp" => h.end,
+        Err(Mp4Error::Io(e)) => return Err(Mp4Error::Io(e)),
+        _ => return Err(Mp4Error::NotMp4),
+    };
+    // (track id, timescale, trex defaults) of the video track, from moov.
+    let mut video: Option<(u32, u32, Trex)> = None;
+    let mut out = FragmentKeys::default();
+    // Decode time where the next fragment starts without a tfdt, in media units.
+    let mut next_dts = 0i128;
+    // A truncated tail (a crash mid-fragment) ends the walk, keeping what came before.
+    while let Ok(Some(h)) = header(r, pos, len) {
+        pos = h.end;
+        match &h.kind {
+            b"moov" if video.is_none() => {
+                if h.len() > MAX_MOOV {
+                    return Err(Mp4Error::Io("moov box is too large".into()));
+                }
+                video = Some(fragment_video_track(&body(r, &h, MAX_MOOV)?)?);
+            }
+            b"moof" => {
+                let Some((id, scale, trex)) = video else {
+                    return Err(Mp4Error::NotMp4);
+                };
+                if h.len() > MAX_MOOF {
+                    break;
+                }
+                let Ok(b) = body(r, &h, MAX_MOOF) else { break };
+                if parse_moof(&b, id, scale, trex, &mut next_dts, &mut out).is_err() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if video.is_none() {
+        return Err(Mp4Error::NotMp4);
+    }
+    out.keys_100ns.sort_unstable();
+    out.keys_100ns.dedup();
+    Ok(out)
+}
+
+/// The child boxes of an in-memory body, `(kind, body)`, up to the first one that
+/// does not fit.
+fn boxes(b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        let h = b.get(at..at.checked_add(8)?)?;
+        let size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
+        let kind = [h[4], h[5], h[6], h[7]];
+        let (start, end) = match size {
+            0 => (at + 8, b.len()),
+            1 => {
+                let l = b.get(at + 8..at.checked_add(16)?)?;
+                let n = u64::from_be_bytes(l.try_into().ok()?);
+                (at + 16, at.checked_add(usize::try_from(n).ok()?)?)
+            }
+            n => (at + 8, at.checked_add(n)?),
+        };
+        if end > b.len() || end < start {
+            return None;
+        }
+        at = end;
+        Some((kind, &b[start..end]))
+    })
+}
+
+/// The video track of a fragmented `moov`: track id, media timescale and its `trex`.
+fn fragment_video_track(moov: &[u8]) -> Res<(u32, u32, Trex)> {
+    let mut tracks: Vec<(u32, u32, [u8; 4])> = Vec::new();
+    let mut trex: Vec<(u32, Trex)> = Vec::new();
+    for (kind, b) in boxes(moov) {
+        match &kind {
+            b"trak" => {
+                let (mut id, mut scale, mut handler) = (0u32, 0u32, [0u8; 4]);
+                for (k, t) in boxes(b) {
+                    match &k {
+                        b"tkhd" => {
+                            let mut t = Bytes::new(t);
+                            let skip = if version(&mut t)? == 1 { 16 } else { 8 };
+                            t.skip(skip)?;
+                            id = t.u32()?;
+                        }
+                        b"mdia" => {
+                            for (k, m) in boxes(t) {
+                                match &k {
+                                    b"mdhd" => scale = time_header(m)?.0,
+                                    b"hdlr" => {
+                                        let mut m = Bytes::new(m);
+                                        m.skip(8)?;
+                                        handler = m.take()?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                tracks.push((id, scale, handler));
+            }
+            b"mvex" => {
+                for (k, t) in boxes(b) {
+                    if &k == b"trex" {
+                        let mut t = Bytes::new(t);
+                        version(&mut t)?;
+                        let id = t.u32()?;
+                        t.skip(4)?; // sample description index
+                        let duration = t.u32()?;
+                        t.skip(4)?; // size
+                        let flags = t.u32()?;
+                        trex.push((id, Trex { duration, flags }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (id, scale, _) = tracks
+        .into_iter()
+        .find(|t| &t.2 == b"vide" && t.1 > 0)
+        .ok_or(Mp4Error::NoVideo)?;
+    let defaults = trex
+        .into_iter()
+        .find(|t| t.0 == id)
+        .map(|t| t.1)
+        .ok_or(Mp4Error::NotMp4)?;
+    Ok((id, scale, defaults))
+}
+
+/// Adds one `moof`'s video samples to `out`. All or nothing: a damaged fragment adds
+/// no samples.
+fn parse_moof(
+    moof: &[u8],
+    id: u32,
+    scale: u32,
+    trex: Trex,
+    next_dts: &mut i128,
+    out: &mut FragmentKeys,
+) -> Res<()> {
+    let mut add = FragmentKeys::default();
+    let mut dts_after = *next_dts;
+    for (kind, traf) in boxes(moof) {
+        if &kind != b"traf" {
+            continue;
+        }
+        let (mut duration, mut flags) = (trex.duration, trex.flags);
+        let mut ours = false;
+        let mut dts = dts_after;
+        for (k, b) in boxes(traf) {
+            match &k {
+                b"tfhd" => {
+                    let mut b = Bytes::new(b);
+                    let f = b.u32()? & 0xff_ffff;
+                    ours = b.u32()? == id;
+                    if f & 0x01 != 0 {
+                        b.skip(8)?; // base data offset
+                    }
+                    if f & 0x02 != 0 {
+                        b.skip(4)?; // sample description index
+                    }
+                    if f & 0x08 != 0 {
+                        duration = b.u32()?;
+                    }
+                    if f & 0x10 != 0 {
+                        b.skip(4)?; // size
+                    }
+                    if f & 0x20 != 0 {
+                        flags = b.u32()?;
+                    }
+                }
+                b"tfdt" if ours => {
+                    let mut b = Bytes::new(b);
+                    dts = if version(&mut b)? == 1 {
+                        b.u64()? as i128
+                    } else {
+                        b.u32()? as i128
+                    };
+                }
+                b"trun" if ours => {
+                    let mut b = Bytes::new(b);
+                    let v = b.u8()?;
+                    let f = u32::from_be_bytes([0, b.u8()?, b.u8()?, b.u8()?]);
+                    let n = b.u32()?;
+                    if f & 0x01 != 0 {
+                        b.skip(4)?; // data offset
+                    }
+                    let first = if f & 0x04 != 0 { Some(b.u32()?) } else { None };
+                    let entry = [0x100, 0x200, 0x400, 0x800]
+                        .iter()
+                        .filter(|&&bit| f & bit != 0)
+                        .count()
+                        * 4;
+                    let n = if entry > 0 {
+                        (n as u64).min(b.room(entry))
+                    } else {
+                        (n as u64).min(MAX_SAMPLES)
+                    };
+                    for i in 0..n {
+                        let d = if f & 0x100 != 0 { b.u32()? } else { duration };
+                        if f & 0x200 != 0 {
+                            b.skip(4)?;
+                        }
+                        let sf = if f & 0x400 != 0 { b.u32()? } else { flags };
+                        let sf = if i == 0 { first.unwrap_or(sf) } else { sf };
+                        let cto = if f & 0x800 != 0 {
+                            let raw = b.u32()?;
+                            if v == 0 {
+                                raw as i128
+                            } else {
+                                raw as i32 as i128
+                            }
+                        } else {
+                            0
+                        };
+                        let pts = dts + cto;
+                        if sf & NON_SYNC == 0 {
+                            add.keys_100ns.push(to_100ns(pts, scale));
+                        }
+                        add.end_100ns = add.end_100ns.max(to_100ns(pts + d as i128, scale));
+                        add.samples += 1;
+                        dts += d as i128;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ours {
+            dts_after = dts;
+        }
+    }
+    *next_dts = dts_after;
+    out.keys_100ns.extend(add.keys_100ns);
+    out.end_100ns = out.end_100ns.max(add.end_100ns);
+    out.samples += add.samples;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1304,151 @@ mod tests {
                 let _ = info(&g, d);
             }
         }
+    }
+
+    /// A fragmented track header: `id` in tkhd v0 (after creation and modification).
+    fn frag_trak(id: u32, handler: &[u8; 4], scale: u32) -> Vec<u8> {
+        let mut t = full(0, &be32(&[0, 0, id]));
+        t.extend_from_slice(&[0; 72 - 12]);
+        t.extend(be32(&[0, 0]));
+        let mut mdia = mdhd(scale, 0);
+        mdia.extend(hdlr(handler));
+        let mut b = bx(b"tkhd", &t);
+        b.extend(bx(b"mdia", &mdia));
+        bx(b"trak", &b)
+    }
+
+    /// One fragment of track `id`: tfdt `dts` and `(duration, sync)` per sample, with
+    /// per-sample duration and flags in the trun (MF's layout).
+    fn frag(id: u32, dts: Option<u32>, samples: &[(u32, bool)]) -> Vec<u8> {
+        let mut traf = bx(b"tfhd", &full(0, &be32(&[id])));
+        if let Some(d) = dts {
+            traf.extend(bx(b"tfdt", &full(0, &be32(&[d]))));
+        }
+        // data offset, duration, size, flags.
+        let mut trun = vec![0, 0, 0x07, 0x01];
+        trun.extend(be32(&[samples.len() as u32, 0]));
+        for &(d, sync) in samples {
+            trun.extend(be32(&[d, 100, if sync { 0 } else { NON_SYNC }]));
+        }
+        traf.extend(bx(b"trun", &trun));
+        bx(b"moof", &bx(b"traf", &traf))
+    }
+
+    /// ftyp + a moov with an audio track (id 1) and a video track (id 2), trex defaults
+    /// of 1000 units and non-sync, at timescale 10 000.
+    fn frag_file(moofs: &[Vec<u8>]) -> Vec<u8> {
+        let mut m = bx(b"mvhd", &full(0, &be32(&[0, 0, 1000, 0, 0])));
+        m.extend(frag_trak(1, b"soun", 48_000));
+        m.extend(frag_trak(2, b"vide", 10_000));
+        let mut mvex = bx(b"trex", &full(0, &be32(&[1, 1, 1024, 0, 0])));
+        mvex.extend(bx(b"trex", &full(0, &be32(&[2, 1, 1000, 0, NON_SYNC]))));
+        m.extend(bx(b"mvex", &mvex));
+        let mut f = bx(b"ftyp", b"isom");
+        f.extend(bx(b"moov", &m));
+        for moof in moofs {
+            f.extend(moof);
+            f.extend(bx(b"mdat", &[0; 16]));
+        }
+        f
+    }
+
+    fn fkeys(b: &[u8]) -> Res<FragmentKeys> {
+        fragment_keys(&mut Cursor::new(b))
+    }
+
+    #[test]
+    fn fragment_keys_come_from_the_trun_flags() {
+        // Fragments of 10 samples at 30 fps (333 units of 10 kHz): keys on samples 0
+        // and 30 only, the shape of a segment. The first sample of the second fragment
+        // is not a key, though Media Foundation says it is.
+        let s = |i: u32| (333, i.is_multiple_of(30));
+        let moofs: Vec<Vec<u8>> = (0..4)
+            .map(|f| {
+                let samples: Vec<_> = (f * 10..f * 10 + 10).map(s).collect();
+                frag(2, Some(f * 3330), &samples)
+            })
+            .collect();
+        let k = fkeys(&frag_file(&moofs)).unwrap();
+        assert_eq!(k.keys_100ns, vec![0, 30 * 333_000]);
+        assert_eq!(k.samples, 40);
+        assert_eq!(k.end_100ns, 40 * 333_000);
+    }
+
+    #[test]
+    fn fragment_keys_skip_other_tracks_and_use_defaults() {
+        let mut f = frag_file(&[]);
+        // An audio fragment (track 1, every sample a "sync" sample) is ignored.
+        f.extend(frag(1, Some(0), &[(1024, true), (1024, true)]));
+        // No tfdt, no per-sample duration or flags: trex defaults (1000, non-sync),
+        // with first_sample_flags making sample 0 a key.
+        let mut traf = bx(b"tfhd", &full(0, &be32(&[2])));
+        let mut trun = vec![0, 0, 0x00, 0x05];
+        trun.extend(be32(&[3, 0, 0]));
+        traf.extend(bx(b"trun", &trun));
+        f.extend(bx(b"moof", &bx(b"traf", &traf)));
+        // A second fragment without tfdt continues where the first ended.
+        f.extend(frag(2, None, &[(1000, true), (1000, false)]));
+        let k = fkeys(&f).unwrap();
+        assert_eq!(k.keys_100ns, vec![0, 3_000_000]);
+        assert_eq!(k.samples, 5);
+        assert_eq!(k.end_100ns, 5_000_000);
+    }
+
+    #[test]
+    fn fragment_keys_keep_what_precedes_a_cut() {
+        let a = frag(2, Some(0), &[(1000, true), (1000, false)]);
+        let b = frag(2, Some(2000), &[(1000, true), (1000, false)]);
+        let f = frag_file(&[a.clone(), b]);
+        // Cut inside the second moof: only the first fragment counts.
+        let cut = frag_file(&[a]).len() + 20;
+        let k = fkeys(&f[..cut]).unwrap();
+        assert_eq!(k.keys_100ns, vec![0]);
+        assert_eq!(k.end_100ns, 2_000_000);
+        // Every prefix and a few thousand flipped bytes never panic.
+        for n in 0..f.len() {
+            let _ = fkeys(&f[..n]);
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..2_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mut g = f.clone();
+            let at = (x % g.len() as u64) as usize;
+            g[at] ^= (x >> 32) as u8 | 1;
+            let _ = fkeys(&g);
+        }
+    }
+
+    #[test]
+    fn fragment_keys_decide_what_they_cover() {
+        let k = FragmentKeys {
+            keys_100ns: vec![0, 10_000_000],
+            end_100ns: 20_000_000,
+            samples: 60,
+        };
+        // MF's false clean point at 0.333 s is dropped; a real key MF missed is kept.
+        assert!(!k.is_key(3_333_000, true));
+        assert!(k.is_key(10_000_000, false));
+        // Times read through MF round differently; within the tolerance they match.
+        assert!(k.is_key(9_999_666, true));
+        assert!(k.is_key(KEY_MATCH_100NS, false));
+        assert!(!k.is_key(KEY_MATCH_100NS + 1, true));
+        // Past the parsed fragments the report stands.
+        assert!(k.is_key(20_000_000, true));
+        assert!(!k.is_key(25_000_000, false));
+    }
+
+    #[test]
+    fn fragment_keys_need_a_fragmented_video_track() {
+        assert_eq!(fkeys(b"not an mp4"), Err(Mp4Error::NotMp4));
+        // A plain (indexed) file has no trex for its video track.
+        assert_eq!(fkeys(&file(&Spec::default())), Err(Mp4Error::NotMp4));
+        // A moof before any moov.
+        let mut f = bx(b"ftyp", b"isom");
+        f.extend(frag(2, Some(0), &[(1000, true)]));
+        assert_eq!(fkeys(&f), Err(Mp4Error::NotMp4));
     }
 
     #[test]

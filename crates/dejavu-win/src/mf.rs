@@ -434,8 +434,14 @@ pub fn scan_keyframes(path: &Path) -> std::result::Result<(i64, Vec<i64>), Strin
             }
             Ok(true)
         })?;
+        // Media Foundation flags a false clean point in fragmented files; the
+        // fragments' own flags win where they parse.
+        if let Ok(k) = dejavu_core::mp4::fragment_keys_path(path) {
+            keys.retain(|&t| k.is_key(t, true));
+            keys.extend(k.keys_100ns.iter().copied());
+        }
         keys.sort_unstable();
-        keys.dedup();
+        keys.dedup_by(|a, b| (*a - *b).abs() <= dejavu_core::mp4::KEY_MATCH_100NS);
         Ok((end, keys))
     };
     run().map_err(hr_text)
