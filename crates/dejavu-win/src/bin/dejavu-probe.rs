@@ -11,7 +11,7 @@ use dejavu_win::audio::{AudioLoopback, dump_audio_sessions};
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
-use dejavu_win::{dll, mf, native, paths, testutil};
+use dejavu_win::{dll, mf, native, paths, testutil, worker};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
 };
@@ -28,6 +28,11 @@ fn main() -> ExitCode {
         Some("spin3d") => report(spin3d()),
         Some("partloop") if args.len() > 3 => part_loop(Path::new(&args[2]), &args[3..]),
         Some("vmaf") => vmaf_cmd(&args[2..]),
+        Some("worker") => std::process::exit(worker::serve(
+            std::io::BufReader::new(std::io::stdin()),
+            std::io::stdout(),
+        )),
+        Some("parent") if args.len() > 4 => parent(&args[2], &args[3], &args[4]),
         Some("audiopid") if args.len() > 2 => match args[2].parse() {
             Ok(pid) => audio_pid(pid),
             Err(_) => {
@@ -38,6 +43,35 @@ fn main() -> ExitCode {
         other => {
             eprintln!("unknown command: {other:?}");
             ExitCode::from(2)
+        }
+    }
+}
+
+/// `parent <exe> <src> <part>`: spawns a shrink worker (`<exe> worker`), prints its
+/// pid, then exits without dropping the handle, so only kill-on-close can end it.
+fn parent(exe: &str, src: &str, part: &str) -> ExitCode {
+    let req = dejavu_core::job_proto::Request::Shrink {
+        src: src.into(),
+        part: part.into(),
+        threads: 2,
+        min_free_bytes: 0,
+    };
+    match worker::WorkerHandle::spawn(
+        Path::new(exe),
+        &["worker"],
+        worker::Priority::Idle,
+        &req,
+        Box::new(|_| {}),
+    ) {
+        Ok(w) => {
+            use std::io::Write;
+            println!("worker pid {}", w.pid());
+            let _ = std::io::stdout().flush();
+            std::process::exit(0)
+        }
+        Err(e) => {
+            eprintln!("parent: {e}");
+            ExitCode::FAILURE
         }
     }
 }

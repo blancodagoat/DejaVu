@@ -274,3 +274,17 @@ impl Drop for SvtEncoder {
         self.handle = ptr::null_mut();
     }
 }
+
+/// The linked SVT-AV1 version string, for the log.
+pub fn version() -> String {
+    // SAFETY: `svt_av1_get_version` returns a pointer to a static NUL-terminated string
+    // (or null), valid for the life of the process.
+    unsafe {
+        let p = svt_av1_get_version();
+        if p.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+}

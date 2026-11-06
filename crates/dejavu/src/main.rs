@@ -31,13 +31,21 @@ fn main() {
     // 1. Before anything can load a game-folder dxgi.dll or d3d11.dll.
     dll::pin_system_dlls();
 
-    // 2. "Restart as administrator" hands over the old instance's pid: it needs seconds
-    // to finalize its in-flight segment, and grabbing the mutex before it dies used to
-    // end the relaunch as "already running".
+    // 1b. A background media job: no mutex, no log, no window, no config.
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if args == ["--media-worker"] {
+        std::process::exit(dejavu_win::worker::serve(
+            std::io::BufReader::new(std::io::stdin()),
+            std::io::stdout(),
+        ));
+    }
+
+    // 2. "Restart as administrator" hands over the old instance's pid: it needs seconds
+    // to finalize its in-flight segment, and grabbing the mutex before it dies used to
+    // end the relaunch as "already running".
     if let Some(pid) = shell::takeover_pid(&args) {
         wait_for_exit(pid);
     }

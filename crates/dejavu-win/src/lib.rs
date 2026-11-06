@@ -22,3 +22,4 @@ pub mod testutil;
 pub mod thumbs;
 pub mod transcode;
 pub mod verify;
+pub mod worker;
