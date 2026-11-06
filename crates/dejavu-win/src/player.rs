@@ -1,0 +1,1565 @@
+//! The clip player: a child video surface over the window, and one MTA video thread that
+//! owns the D3D11 device, the `IMFMediaEngine` (frame-server mode) and a flip-model
+//! swapchain on that surface (stage 2 spike, `.superpowers/spikes/stage2-mediaengine`).
+
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use dejavu_core::library::fit_rect;
+use dejavu_core::log;
+use dejavu_core::mp4::{self, Detail, MediaInfo};
+use windows::Win32::Foundation::{
+    DXGI_STATUS_OCCLUDED, E_POINTER, ERROR_CLASS_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+    RECT, S_OK, WPARAM,
+};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassExW,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+    WINDOW_EX_STYLE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+};
+use windows::core::{BSTR, HRESULT, HSTRING, Interface, PCWSTR, Result as WinResult, implement, w};
+
+use crate::com::{self, spawn_mta};
+use crate::dll;
+use crate::imaging::Rgba;
+use crate::mf::{ensure_started, hr_text};
+
+/// How long a seek may wait after `SEEKED` for its frame before it counts as settled on
+/// the frame already shown (the spike's rule).
+const SETTLE_AFTER_DONE: Duration = Duration::from_millis(150);
+/// A seek that never reports `SEEKED` is given up after this long.
+const SEEK_GIVE_UP: Duration = Duration::from_secs(3);
+/// A frame step that never shows a frame is given up after this long.
+const STEP_GIVE_UP: Duration = Duration::from_millis(1500);
+/// `Time` events while playing: at most 30 per second.
+const TIME_EVERY: Duration = Duration::from_micros(33_334);
+
+/// A seek or a frame step asked for while another is in flight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Request {
+    Seek(i64),
+    Step(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Op {
+    Seek,
+    Step,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    op: Op,
+    issued: Instant,
+    done: Option<Instant>,
+    frame: bool,
+}
+
+/// What `Seeker::poll` found.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Settled {
+    /// Nothing finished.
+    No,
+    /// The last request finished and nothing is queued: report `Seeked`.
+    Final,
+    /// A request finished and this queued one must be issued now (no `Seeked` yet).
+    Next(Request),
+}
+
+/// Latest-wins coalescing of seeks and steps. Only one is ever in flight; while it is,
+/// a new seek replaces the queued request, and steps add up.
+#[derive(Debug, Default)]
+pub(crate) struct Seeker {
+    inflight: Option<InFlight>,
+    pending: Option<Request>,
+}
+
+impl Seeker {
+    /// `Some(r)` when `r` must be issued now; `None` when it was queued.
+    pub(crate) fn request(&mut self, r: Request) -> Option<Request> {
+        if self.inflight.is_none() && self.pending.is_none() {
+            return Some(r);
+        }
+        self.pending = Some(match (self.pending, r) {
+            (Some(Request::Step(a)), Request::Step(b)) => Request::Step(a.saturating_add(b)),
+            _ => r,
+        });
+        None
+    }
+
+    /// The caller issued `op`.
+    pub(crate) fn started(&mut self, op: Op, now: Instant) {
+        self.inflight = Some(InFlight {
+            op,
+            issued: now,
+            done: None,
+            frame: false,
+        });
+    }
+
+    /// The engine's own completion event (`SEEKED`, `FRAMESTEPCOMPLETED`) for `op`.
+    pub(crate) fn engine_done(&mut self, op: Op, now: Instant) {
+        if let Some(f) = self.inflight.as_mut()
+            && f.op == op
+            && f.done.is_none()
+        {
+            f.done = Some(now);
+        }
+    }
+
+    /// `OnVideoStreamTick` gave a new frame.
+    pub(crate) fn frame(&mut self) {
+        if let Some(f) = self.inflight.as_mut() {
+            f.frame = true;
+        }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.inflight.is_some() || self.pending.is_some()
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant) -> Settled {
+        let Some(f) = self.inflight else {
+            return match self.pending.take() {
+                Some(r) => Settled::Next(r),
+                None => Settled::No,
+            };
+        };
+        let after_done = f
+            .done
+            .is_some_and(|d| now.saturating_duration_since(d) >= SETTLE_AFTER_DONE);
+        let age = now.saturating_duration_since(f.issued);
+        let finished = match f.op {
+            Op::Seek => (f.done.is_some() && (f.frame || after_done)) || age >= SEEK_GIVE_UP,
+            Op::Step => f.frame || after_done || age >= STEP_GIVE_UP,
+        };
+        if !finished {
+            return Settled::No;
+        }
+        self.inflight = None;
+        match self.pending.take() {
+            Some(r) => Settled::Next(r),
+            None => Settled::Final,
+        }
+    }
+
+    /// Forgets everything (a new clip, a close, an error).
+    pub(crate) fn reset(&mut self) {
+        *self = Seeker::default();
+    }
+}
+
+/// `Time` events while playing, at most one per `TIME_EVERY`.
+#[derive(Debug, Default)]
+pub(crate) struct TimeGate {
+    last: Option<Instant>,
+}
+
+impl TimeGate {
+    pub(crate) fn due(&mut self, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|l| now.saturating_duration_since(l) >= TIME_EVERY);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+
+    /// An event was sent outside the gate (after a seek or a pause).
+    pub(crate) fn sent(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+}
+
+/// The index of the frame showing at `t_100ns`, `floor(t * fps)` with a hundredth of a
+/// frame of slack for times that sit a rounding error below a frame start.
+pub(crate) fn frame_at(t_100ns: i64, fps_milli: u32) -> i64 {
+    if t_100ns <= 0 || fps_milli == 0 {
+        return 0;
+    }
+    (t_100ns as f64 * fps_milli as f64 / 1e10 + 0.001).floor() as i64
+}
+
+/// The middle of frame `frame`, in 100 ns, for an accurate seek onto that frame.
+pub(crate) fn frame_middle(frame: i64, fps_milli: u32) -> i64 {
+    if fps_milli == 0 {
+        return 0;
+    }
+    ((frame as f64 + 0.5) * 1e10 / fps_milli as f64).round() as i64
+}
+
+/// Where `step(n)` lands from `current_100ns`: the middle of frame `current + n`, kept
+/// inside `0..frames` (`frames` 0 means unknown, so only the lower bound holds).
+pub(crate) fn step_target(current_100ns: i64, n: i32, fps_milli: u32, frames: u32) -> i64 {
+    let mut f = (frame_at(current_100ns, fps_milli) + n as i64).max(0);
+    if frames > 0 {
+        f = f.min(frames as i64 - 1);
+    }
+    frame_middle(f, fps_milli)
+}
+
+/// `MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED`.
+pub(crate) const ERR_SRC_NOT_SUPPORTED: u32 = 4;
+
+/// The message for an engine error: a missing Store codec by name, otherwise the HRESULT.
+pub(crate) fn error_text(err: u32, hr: u32, codec: Option<[u8; 4]>) -> String {
+    if err == ERR_SRC_NOT_SUPPORTED {
+        match codec.as_ref().map(|c| &c[..]) {
+            Some(b"av01") => {
+                return "Windows can't decode AV1 here. Install the AV1 Video Extension from the Microsoft Store.".into();
+            }
+            Some(b"hvc1" | b"hev1") => {
+                return "Windows can't decode HEVC here. Install the HEVC Video Extensions from the Microsoft Store.".into();
+            }
+            _ => {}
+        }
+    }
+    if hr != 0 {
+        format!("This clip can't be played: 0x{hr:08X}.")
+    } else {
+        format!("This clip can't be played: media engine error {err}.")
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// The video surface (caller's thread, which must be the parent's thread)
+// ---------------------------------------------------------------------------------
+
+const SURFACE_CLASS: PCWSTR = w!("DejaVu.Video");
+
+extern "system" fn surface_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        // Clicks and hover go to the window under it (the Slint view).
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        // The swapchain paints every pixel; GDI must not flash a background first.
+        WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(h, m, w, l) },
+    }
+}
+
+fn register_surface_class() -> Result<(), String> {
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    REGISTERED
+        .get_or_init(|| unsafe {
+            let inst = GetModuleHandleW(None).map_err(hr_text)?;
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(surface_proc),
+                hInstance: inst.into(),
+                lpszClassName: SURFACE_CLASS,
+                ..Default::default()
+            };
+            if RegisterClassExW(&wc) == 0 {
+                let e = windows::core::Error::from_thread();
+                if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                    return Err(format!("video surface class: {}", hr_text(e)));
+                }
+            }
+            Ok(())
+        })
+        .clone()
+}
+
+fn hwnd(h: isize) -> HWND {
+    HWND(h as *mut c_void)
+}
+
+/// Creates the hidden video surface: a `DejaVu.Video` child of `parent` at `rect`
+/// (`x, y, width, height` in the parent's client pixels). Call it on the parent's
+/// thread; `place_surface` shows it.
+pub fn create_surface(parent: isize, rect: (i32, i32, u32, u32)) -> Result<isize, String> {
+    register_surface_class()?;
+    let (x, y, w, h) = rect;
+    unsafe {
+        let inst = GetModuleHandleW(None).map_err(hr_text)?;
+        let child = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            SURFACE_CLASS,
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            x,
+            y,
+            w.max(1) as i32,
+            h.max(1) as i32,
+            Some(hwnd(parent)),
+            None,
+            Some(inst.into()),
+            None,
+        )
+        .map_err(|e| format!("video surface: {}", hr_text(e)))?;
+        Ok(child.0 as isize)
+    }
+}
+
+/// Moves and sizes the surface, and shows or hides it. On the parent's thread.
+pub fn place_surface(surface: isize, rect: (i32, i32, u32, u32), visible: bool) {
+    let (x, y, w, h) = rect;
+    let show = if visible {
+        SWP_SHOWWINDOW
+    } else {
+        SWP_HIDEWINDOW
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd(surface),
+            None,
+            x,
+            y,
+            w.max(1) as i32,
+            h.max(1) as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | show,
+        );
+    }
+}
+
+/// Destroys the surface. On the parent's thread, after the `Player` on it is dropped.
+pub fn destroy_surface(surface: isize) {
+    unsafe {
+        let _ = DestroyWindow(hwnd(surface));
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// The player handle (any thread)
+// ---------------------------------------------------------------------------------
+
+/// How the engine starts out; `set_volume` and `set_muted` change it later.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerOptions {
+    pub muted: bool,
+    /// 0..1.
+    pub volume: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlayerEvent {
+    Loaded {
+        duration_100ns: i64,
+        width: u32,
+        height: u32,
+    },
+    /// At most 30 a second while playing, and once after each seek, pause, play or end.
+    Time {
+        position_100ns: i64,
+        playing: bool,
+    },
+    /// A seek or a frame step has settled on its frame (only the last of a coalesced
+    /// run reports it).
+    Seeked {
+        position_100ns: i64,
+    },
+    Ended,
+    /// Sent after `close()` has shut the engine down and closed the file.
+    Closed,
+    Error(String),
+}
+
+enum Cmd {
+    Open(PathBuf),
+    Play,
+    Pause,
+    Seek(i64),
+    Step(i32),
+    Volume(f64),
+    Muted(bool),
+    Resize(u32, u32),
+    Presenting(bool),
+    Close,
+    ReadBack(SyncSender<Option<Rgba>>),
+    Quit,
+}
+
+/// Engine op budget: thread setup, a load, a read-back.
+const ENGINE_OP: Duration = Duration::from_secs(6);
+/// `Drop` waits this long for the video thread, then leaves it (the duplication pump's
+/// rule: a wedged driver call must not hold the window or the exit).
+const JOIN: Duration = Duration::from_secs(2);
+
+/// The video thread's handle. Every call only posts a command; none blocks except
+/// `read_back` (tests) and `Drop` (bounded at 2 s).
+pub struct Player {
+    tx: Sender<Cmd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Player {
+    /// Starts `DejaVu video` on `surface` with a `size` swapchain. `events` runs on the
+    /// video thread, with no lock held.
+    pub fn spawn(
+        surface: isize,
+        size: (u32, u32),
+        opts: PlayerOptions,
+        events: Box<dyn Fn(PlayerEvent) + Send>,
+    ) -> Result<Player, String> {
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let thread = spawn_mta("DejaVu video", move || {
+            match Video::new(surface, size, opts, events) {
+                Ok(mut v) => {
+                    let _ = ready_tx.send(Ok(()));
+                    v.run(&rx);
+                    v.shutdown();
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            }
+        });
+        match ready_rx.recv_timeout(ENGINE_OP) {
+            Ok(Ok(())) => Ok(Player {
+                tx,
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                Err("the video thread stopped while starting".into())
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let _ = tx.send(Cmd::Quit);
+                log::write("video thread did not start within 6 s; leaving it");
+                Err("the video thread did not start within 6 s".into())
+            }
+        }
+    }
+
+    fn send(&self, c: Cmd) {
+        let _ = self.tx.send(c);
+    }
+
+    pub fn open(&self, path: &Path) {
+        self.send(Cmd::Open(path.to_path_buf()));
+    }
+
+    pub fn play(&self) {
+        self.send(Cmd::Play);
+    }
+
+    pub fn pause(&self) {
+        self.send(Cmd::Pause);
+    }
+
+    /// An accurate seek; while one is in flight only the newest target is kept.
+    pub fn seek(&self, t_100ns: i64) {
+        self.send(Cmd::Seek(t_100ns));
+    }
+
+    /// Pauses and moves `frames` frames (negative is back).
+    pub fn step(&self, frames: i32) {
+        self.send(Cmd::Step(frames));
+    }
+
+    pub fn set_volume(&self, v: f64) {
+        self.send(Cmd::Volume(v));
+    }
+
+    pub fn set_muted(&self, m: bool) {
+        self.send(Cmd::Muted(m));
+    }
+
+    /// The swapchain's new size in physical pixels (after `place_surface`).
+    pub fn resize(&self, w: u32, h: u32) {
+        self.send(Cmd::Resize(w, h));
+    }
+
+    /// Off while the surface is hidden: the engine keeps ticking every 50 ms.
+    pub fn set_presenting(&self, on: bool) {
+        self.send(Cmd::Presenting(on));
+    }
+
+    /// Shuts the engine down and closes the file, then sends `Closed`.
+    pub fn close(&self) {
+        self.send(Cmd::Close);
+    }
+
+    /// The current frame drawn at the swapchain's size, as the screen would show it.
+    #[doc(hidden)]
+    pub fn read_back(&self) -> Option<Rgba> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::ReadBack(tx));
+        rx.recv_timeout(ENGINE_OP).ok().flatten()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Quit);
+        let Some(h) = self.thread.take() else {
+            return;
+        };
+        let deadline = Instant::now() + JOIN;
+        while !h.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+        } else {
+            log::write("video thread did not stop within 2 s; leaving it");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// The video thread
+// ---------------------------------------------------------------------------------
+
+/// The swapchain clear and letterbox colour, `bg` (`#12100e`).
+const BG: [f32; 4] = [18.0 / 255.0, 16.0 / 255.0, 14.0 / 255.0, 1.0];
+const BORDER: MFARGB = MFARGB {
+    rgbBlue: 0x0e,
+    rgbGreen: 0x10,
+    rgbRed: 0x12,
+    rgbAlpha: 0xff,
+};
+/// Frame rate when the clip's `moov` can't be read.
+const FALLBACK_FPS_MILLI: u32 = 60_000;
+const SLOW_TICK: Duration = Duration::from_millis(50);
+const BUSY_TICK: Duration = Duration::from_millis(4);
+/// Pacing when the surface is on no output (off-screen): about 120 Hz.
+const NO_OUTPUT_TICK: Duration = Duration::from_millis(8);
+const OUTPUT_REFRESH: Duration = Duration::from_secs(1);
+const OCCLUDED_RETRY: Duration = Duration::from_millis(250);
+/// Engine notifications kept between two passes; the loop drains far more often.
+const QUEUE_CAP: usize = 256;
+const DEVICE_RESET: &str = "The graphics device was reset. Open the clip again.";
+
+type Queue = Arc<Mutex<Vec<(u32, usize, u32)>>>;
+
+/// `IMFMediaEngineNotify`: called on Media Foundation threads, so it only queues. The
+/// video thread makes every engine call.
+#[implement(IMFMediaEngineNotify)]
+struct Notify(Queue);
+
+impl IMFMediaEngineNotify_Impl for Notify_Impl {
+    fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> WinResult<()> {
+        let e = MF_MEDIA_ENGINE_EVENT(event as i32);
+        if e == MF_MEDIA_ENGINE_EVENT_NOTIFYSTABLESTATE {
+            // Only sent with WAITFORSTABLE_STATE, which is not set; answer it anyway so
+            // the engine can never wait on us.
+            unsafe {
+                let _ = SetEvent(HANDLE(param1 as *mut c_void));
+            }
+            return Ok(());
+        }
+        let wanted = [
+            MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
+            MF_MEDIA_ENGINE_EVENT_SEEKED,
+            MF_MEDIA_ENGINE_EVENT_FRAMESTEPCOMPLETED,
+            MF_MEDIA_ENGINE_EVENT_ENDED,
+            MF_MEDIA_ENGINE_EVENT_ERROR,
+        ];
+        if wanted.contains(&e) {
+            let mut q = com::lock(&self.0);
+            if q.len() < QUEUE_CAP || e == MF_MEDIA_ENGINE_EVENT_ERROR {
+                q.push((event, param1, param2));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The open clip: its engine, the byte stream it reads and what the `moov` said.
+struct Clip {
+    engine: IMFMediaEngine,
+    ex: IMFMediaEngineEx,
+    stream: IMFByteStream,
+    queue: Queue,
+    info: Option<MediaInfo>,
+    opened: Instant,
+    loaded: bool,
+    native: (u32, u32),
+    duration_100ns: i64,
+    have_frame: bool,
+    was_playing: bool,
+    /// A seek or step asked for before the metadata arrived.
+    early: Option<Request>,
+}
+
+impl Clip {
+    fn fps_milli(&self) -> u32 {
+        match &self.info {
+            Some(i) if i.fps_milli > 0 => i.fps_milli,
+            _ => FALLBACK_FPS_MILLI,
+        }
+    }
+
+    fn position(&self) -> i64 {
+        let t = unsafe { self.engine.GetCurrentTime() } * 1e7;
+        if t.is_finite() {
+            t.round().max(0.0) as i64
+        } else {
+            0
+        }
+    }
+
+    fn playing(&self) -> bool {
+        unsafe { !self.engine.IsPaused().as_bool() && !self.engine.IsEnded().as_bool() }
+    }
+
+    /// `OnVideoStreamTick` through the raw vtable: windows-rs maps S_FALSE ("no new
+    /// frame") to `Ok`.
+    fn tick(&self) -> HRESULT {
+        let mut pts = 0i64;
+        unsafe {
+            (Interface::vtable(&self.engine).OnVideoStreamTick)(
+                Interface::as_raw(&self.engine),
+                &mut pts,
+            )
+        }
+    }
+
+    /// Shuts the engine down, then closes the file.
+    fn shut(self) {
+        unsafe {
+            let _ = self.engine.Shutdown();
+            let _ = self.stream.Close();
+        }
+    }
+}
+
+enum Pace {
+    VBlank(IDXGIOutput),
+    Wait(Duration),
+}
+
+struct Video {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    manager: IMFDXGIDeviceManager,
+    swap: IDXGISwapChain1,
+    size: (u32, u32),
+    output: Option<IDXGIOutput>,
+    output_at: Option<Instant>,
+    opts: PlayerOptions,
+    events: Box<dyn Fn(PlayerEvent) + Send>,
+    clip: Option<Clip>,
+    seeker: Seeker,
+    gate: TimeGate,
+    presenting: bool,
+    occluded: bool,
+    occluded_retry: Instant,
+    dirty: bool,
+    lost: bool,
+}
+
+/// 0..1; NaN is silence.
+fn clamp_volume(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// The adapter that drives the monitor `surface` is on, if DXGI lists it.
+fn adapter_for(surface: HWND) -> Option<IDXGIAdapter> {
+    let monitor = unsafe { MonitorFromWindow(surface, MONITOR_DEFAULTTONEAREST) };
+    let factory = dll::create_dxgi_factory1().ok()?;
+    for i in 0.. {
+        let adapter = unsafe { factory.EnumAdapters1(i) }.ok()?;
+        for j in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(j) }) else {
+                break;
+            };
+            if unsafe { output.GetDesc() }.is_ok_and(|d| d.Monitor == monitor) {
+                return adapter.cast().ok();
+            }
+        }
+    }
+    None
+}
+
+/// A video-capable device on the window's adapter, else on the default adapter.
+fn create_device(surface: HWND) -> WinResult<(ID3D11Device, ID3D11DeviceContext)> {
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    if let Some(adapter) = adapter_for(surface) {
+        match dll::d3d11_create_device_on(Some(&adapter), flags) {
+            Ok(d) => return Ok(d),
+            Err(e) => log::write(&format!(
+                "player: device on the window's adapter failed ({}); using the default",
+                hr_text(e)
+            )),
+        }
+    }
+    dll::d3d11_create_device(flags)
+}
+
+fn texture(device: &ID3D11Device, (w, h): (u32, u32), staging: bool) -> WinResult<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: if staging {
+            D3D11_USAGE_STAGING
+        } else {
+            D3D11_USAGE_DEFAULT
+        },
+        BindFlags: if staging {
+            0
+        } else {
+            D3D11_BIND_RENDER_TARGET.0 as u32
+        },
+        CPUAccessFlags: if staging {
+            D3D11_CPU_ACCESS_READ.0 as u32
+        } else {
+            0
+        },
+        MiscFlags: 0,
+    };
+    let mut t = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t))? };
+    t.ok_or_else(|| E_POINTER.into())
+}
+
+impl Video {
+    fn new(
+        surface: isize,
+        size: (u32, u32),
+        opts: PlayerOptions,
+        events: Box<dyn Fn(PlayerEvent) + Send>,
+    ) -> Result<Video, String> {
+        let surface = hwnd(surface);
+        let size = (size.0.max(1), size.1.max(1));
+        let opts = PlayerOptions {
+            muted: opts.muted,
+            volume: clamp_volume(opts.volume),
+        };
+        let setup = || -> WinResult<_> {
+            ensure_started()?;
+            let (device, ctx) = create_device(surface)?;
+            let mt: ID3D11Multithread = ctx.cast()?;
+            let _ = unsafe { mt.SetMultithreadProtected(true) };
+
+            let (mut token, mut manager) = (0u32, None);
+            unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager)? };
+            let manager: IMFDXGIDeviceManager = manager.ok_or(E_POINTER)?;
+            unsafe { manager.ResetDevice(&device, token)? };
+
+            let factory: IDXGIFactory2 =
+                unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()? };
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: size.0,
+                Height: size.1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: 0,
+                ..Default::default()
+            };
+            let swap =
+                unsafe { factory.CreateSwapChainForHwnd(&device, surface, &desc, None, None)? };
+            // A child surface: DXGI must never take Alt+Enter or watch the window.
+            unsafe {
+                let _ = factory.MakeWindowAssociation(
+                    surface,
+                    DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES,
+                );
+            }
+            Ok((device, ctx, manager, swap))
+        };
+        let (device, ctx, manager, swap) =
+            setup().map_err(|e| format!("player: {}", hr_text(e)))?;
+        let mut v = Video {
+            device,
+            ctx,
+            manager,
+            swap,
+            size,
+            output: None,
+            output_at: None,
+            opts,
+            events,
+            clip: None,
+            seeker: Seeker::default(),
+            gate: TimeGate::default(),
+            presenting: true,
+            occluded: false,
+            occluded_retry: Instant::now(),
+            dirty: true,
+            lost: false,
+        };
+        v.present();
+        Ok(v)
+    }
+
+    fn emit(&self, e: PlayerEvent) {
+        (self.events)(e);
+    }
+
+    /// The loop: commands, pacing, engine events, tick, draw, settle, `Time`.
+    fn run(&mut self, rx: &Receiver<Cmd>) {
+        loop {
+            loop {
+                match rx.try_recv() {
+                    Ok(c) => {
+                        if !self.command(c) {
+                            return;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
+            if self.lost {
+                return;
+            }
+            match self.pace() {
+                Pace::VBlank(output) => {
+                    // No lock is held here.
+                    if unsafe { output.WaitForVBlank() }.is_err() {
+                        self.output = None;
+                        self.output_at = None;
+                    }
+                }
+                Pace::Wait(d) => match rx.recv_timeout(d) {
+                    Ok(c) => {
+                        if !self.command(c) {
+                            return;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+            }
+            self.pass();
+            if self.lost {
+                return;
+            }
+        }
+    }
+
+    fn pace(&mut self) -> Pace {
+        let Some(clip) = &self.clip else {
+            return Pace::Wait(SLOW_TICK);
+        };
+        let busy = self.seeker.busy() || !clip.loaded;
+        if !self.presenting || self.occluded {
+            return Pace::Wait(if busy { BUSY_TICK } else { SLOW_TICK });
+        }
+        let stale = self.output_at.is_none_or(|t| t.elapsed() >= OUTPUT_REFRESH);
+        if stale {
+            self.output = unsafe { self.swap.GetContainingOutput() }.ok();
+            self.output_at = Some(Instant::now());
+        }
+        match &self.output {
+            Some(o) => Pace::VBlank(o.clone()),
+            None => Pace::Wait(if busy { BUSY_TICK } else { NO_OUTPUT_TICK }),
+        }
+    }
+
+    /// `false` on `Quit`.
+    fn command(&mut self, c: Cmd) -> bool {
+        match c {
+            Cmd::Open(p) => self.open(&p),
+            Cmd::Play => {
+                if let Some(c) = &self.clip {
+                    let _ = unsafe { c.engine.Play() };
+                }
+            }
+            Cmd::Pause => {
+                if let Some(c) = &self.clip {
+                    let _ = unsafe { c.engine.Pause() };
+                }
+            }
+            Cmd::Seek(t) => self.request(Request::Seek(t)),
+            Cmd::Step(0) => {}
+            Cmd::Step(n) => self.request(Request::Step(n)),
+            Cmd::Volume(v) => {
+                self.opts.volume = clamp_volume(v);
+                if let Some(c) = &self.clip {
+                    let _ = unsafe { c.engine.SetVolume(self.opts.volume) };
+                }
+            }
+            Cmd::Muted(m) => {
+                self.opts.muted = m;
+                if let Some(c) = &self.clip {
+                    let _ = unsafe { c.engine.SetMuted(m) };
+                }
+            }
+            Cmd::Resize(w, h) => self.resize(w, h),
+            Cmd::Presenting(on) => {
+                self.presenting = on;
+                if on {
+                    self.occluded = false;
+                    self.dirty = true;
+                }
+            }
+            Cmd::Close => {
+                self.drop_clip();
+                self.emit(PlayerEvent::Closed);
+            }
+            Cmd::ReadBack(tx) => {
+                let _ = tx.send(self.read_back());
+            }
+            Cmd::Quit => return false,
+        }
+        true
+    }
+
+    fn open(&mut self, path: &Path) {
+        self.drop_clip();
+        let info = mp4::read_info_path(path, Detail::Summary).ok();
+        let codec = info.as_ref().map(|i| i.codec);
+        match self.new_clip(path, info) {
+            Ok(c) => self.clip = Some(c),
+            Err(e) => self.emit(PlayerEvent::Error(error_text(0, e.code().0 as u32, codec))),
+        }
+    }
+
+    fn new_clip(&self, path: &Path, info: Option<MediaInfo>) -> WinResult<Clip> {
+        let queue: Queue = Arc::default();
+        unsafe {
+            let notify: IMFMediaEngineNotify = Notify(queue.clone()).into();
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 3)?;
+            let attrs: IMFAttributes = attrs.ok_or(E_POINTER)?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &self.manager)?;
+            attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+            attrs.SetUINT32(
+                &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+                DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
+            )?;
+            let factory: IMFMediaEngineClassFactory =
+                CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+            // No PLAYBACK_HWND: frame-server mode.
+            let engine = factory.CreateInstance(0, &attrs)?;
+            let set_up = || -> WinResult<(IMFMediaEngineEx, IMFByteStream)> {
+                engine.SetAutoPlay(false)?;
+                engine.SetLoop(false)?;
+                engine.SetMuted(self.opts.muted)?;
+                engine.SetVolume(self.opts.volume)?;
+                let ex: IMFMediaEngineEx = engine.cast()?;
+                let wide = HSTRING::from(path.as_os_str());
+                let stream = MFCreateFile(
+                    MF_ACCESSMODE_READ,
+                    MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                    MF_FILEFLAGS_NONE,
+                    &wide,
+                )?;
+                if let Err(e) = ex.SetSourceFromByteStream(&stream, &BSTR::from_wide(&wide)) {
+                    let _ = stream.Close();
+                    return Err(e);
+                }
+                Ok((ex, stream))
+            };
+            match set_up() {
+                Ok((ex, stream)) => Ok(Clip {
+                    engine,
+                    ex,
+                    stream,
+                    queue,
+                    info,
+                    opened: Instant::now(),
+                    loaded: false,
+                    native: (0, 0),
+                    duration_100ns: 0,
+                    have_frame: false,
+                    was_playing: false,
+                    early: None,
+                }),
+                Err(e) => {
+                    let _ = engine.Shutdown();
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Shuts the clip down (closing its file), forgets its seeks and clears the
+    /// surface.
+    fn drop_clip(&mut self) {
+        if let Some(c) = self.clip.take() {
+            c.shut();
+        }
+        self.seeker.reset();
+        self.gate = TimeGate::default();
+        self.dirty = true;
+    }
+
+    fn fail(&mut self, msg: String) {
+        self.drop_clip();
+        self.emit(PlayerEvent::Error(msg));
+    }
+
+    fn device_lost(&mut self) {
+        if self.lost {
+            return;
+        }
+        self.lost = true;
+        log::write("player: the graphics device was removed");
+        self.emit(PlayerEvent::Error(DEVICE_RESET.into()));
+    }
+
+    fn removed(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+
+    fn request(&mut self, r: Request) {
+        let Some(clip) = self.clip.as_mut() else {
+            return;
+        };
+        let r = match r {
+            Request::Seek(t) => {
+                let end = if clip.duration_100ns > 0 {
+                    clip.duration_100ns
+                } else {
+                    i64::MAX
+                };
+                Request::Seek(t.clamp(0, end))
+            }
+            r => r,
+        };
+        if !clip.loaded {
+            clip.early = Some(r);
+            return;
+        }
+        if let Some(r) = self.seeker.request(r) {
+            self.issue(r);
+        }
+    }
+
+    fn issue(&mut self, r: Request) {
+        let now = Instant::now();
+        let Some(clip) = &self.clip else {
+            return;
+        };
+        let (op, ok) = unsafe {
+            match r {
+                Request::Seek(t) => (Op::Seek, clip.engine.SetCurrentTime(t as f64 / 1e7).is_ok()),
+                Request::Step(n) => {
+                    if clip.playing() {
+                        let _ = clip.engine.Pause();
+                    }
+                    if n == 1 {
+                        // Exact, under 1 ms. FrameStep(false) is not (it skips 2-3 frames).
+                        (Op::Step, clip.ex.FrameStep(true).is_ok())
+                    } else {
+                        let frames = clip.info.as_ref().map_or(0, |i| i.frames);
+                        let t = step_target(clip.position(), n, clip.fps_milli(), frames);
+                        (Op::Seek, clip.engine.SetCurrentTime(t as f64 / 1e7).is_ok())
+                    }
+                }
+            }
+        };
+        self.seeker.started(op, now);
+        if !ok {
+            // Settles on the frame already shown.
+            self.seeker.engine_done(op, now);
+        }
+    }
+
+    fn resize(&mut self, w: u32, h: u32) {
+        let size = (w.max(1), h.max(1));
+        if size == self.size {
+            return;
+        }
+        // ResizeBuffers needs every back-buffer reference gone; the draws hold none
+        // past their call, and the context must not keep one bound.
+        unsafe {
+            self.ctx.OMSetRenderTargets(None, None);
+            self.ctx.Flush();
+        }
+        let resize = || unsafe {
+            self.swap.ResizeBuffers(
+                0,
+                size.0,
+                size.1,
+                DXGI_FORMAT_UNKNOWN,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        };
+        let mut r = resize();
+        if r.is_err() && !self.removed() {
+            unsafe {
+                self.ctx.ClearState();
+                self.ctx.Flush();
+            }
+            r = resize();
+        }
+        match r {
+            Ok(()) => {
+                self.size = size;
+                self.dirty = true;
+            }
+            Err(e) => {
+                if self.removed() {
+                    self.device_lost();
+                } else {
+                    log::write(&format!(
+                        "player: resize to {}x{}: {}",
+                        size.0,
+                        size.1,
+                        hr_text(e)
+                    ));
+                }
+            }
+        }
+    }
+
+    /// One pass after the pacing wait.
+    fn pass(&mut self) {
+        let now = Instant::now();
+        let Some(clip) = self.clip.as_ref() else {
+            if self.dirty && self.presenting {
+                self.present();
+            }
+            return;
+        };
+        let events = std::mem::take(&mut *com::lock(&clip.queue));
+        for (e, p1, p2) in events {
+            self.engine_event(MF_MEDIA_ENGINE_EVENT(e as i32), p1, p2, now);
+            if self.clip.is_none() || self.lost {
+                return;
+            }
+        }
+        let Some(clip) = self.clip.as_mut() else {
+            return;
+        };
+        if !clip.loaded {
+            if now.saturating_duration_since(clip.opened) >= ENGINE_OP {
+                self.fail("This clip can't be played: it did not open within 6 s.".into());
+            }
+            return;
+        }
+
+        let hr = clip.tick();
+        let new_frame = hr == S_OK;
+        if new_frame {
+            clip.have_frame = true;
+            self.seeker.frame();
+        } else if hr.is_err() && self.removed() {
+            self.device_lost();
+            return;
+        }
+
+        let retry = self.occluded && now >= self.occluded_retry;
+        if self.presenting && (new_frame || (self.dirty && !self.occluded) || retry) {
+            self.present();
+            if self.lost {
+                return;
+            }
+        }
+
+        match self.seeker.poll(now) {
+            Settled::No => {}
+            Settled::Next(r) => self.issue(r),
+            Settled::Final => {
+                if let Some(c) = &self.clip {
+                    let (pos, playing) = (c.position(), c.playing());
+                    self.emit(PlayerEvent::Seeked {
+                        position_100ns: pos,
+                    });
+                    self.emit(PlayerEvent::Time {
+                        position_100ns: pos,
+                        playing,
+                    });
+                    self.gate.sent(now);
+                }
+            }
+        }
+
+        let Some(clip) = self.clip.as_mut() else {
+            return;
+        };
+        let playing = clip.playing();
+        let changed = playing != clip.was_playing;
+        clip.was_playing = playing;
+        let pos = clip.position();
+        if changed {
+            self.gate.sent(now);
+            self.emit(PlayerEvent::Time {
+                position_100ns: pos,
+                playing,
+            });
+        } else if playing && self.gate.due(now) {
+            self.emit(PlayerEvent::Time {
+                position_100ns: pos,
+                playing,
+            });
+        }
+    }
+
+    fn engine_event(&mut self, e: MF_MEDIA_ENGINE_EVENT, p1: usize, p2: u32, now: Instant) {
+        if e == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA {
+            let Some(clip) = self.clip.as_mut() else {
+                return;
+            };
+            if clip.loaded {
+                return;
+            }
+            let (mut w, mut h) = (0u32, 0u32);
+            let _ = unsafe { clip.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h)) };
+            let engine_secs = unsafe { clip.engine.GetDuration() };
+            let duration = match &clip.info {
+                Some(i) if i.duration_100ns > 0 => i.duration_100ns,
+                _ if engine_secs.is_finite() && engine_secs > 0.0 => {
+                    (engine_secs * 1e7).round() as i64
+                }
+                _ => 0,
+            };
+            clip.loaded = true;
+            clip.native = (w, h);
+            clip.duration_100ns = duration;
+            let early = clip.early.take();
+            self.emit(PlayerEvent::Loaded {
+                duration_100ns: duration,
+                width: w,
+                height: h,
+            });
+            if let Some(r) = early {
+                self.request(r);
+            }
+        } else if e == MF_MEDIA_ENGINE_EVENT_SEEKED {
+            self.seeker.engine_done(Op::Seek, now);
+        } else if e == MF_MEDIA_ENGINE_EVENT_FRAMESTEPCOMPLETED {
+            self.seeker.engine_done(Op::Step, now);
+        } else if e == MF_MEDIA_ENGINE_EVENT_ENDED {
+            self.emit(PlayerEvent::Ended);
+        } else if e == MF_MEDIA_ENGINE_EVENT_ERROR {
+            let codec = self
+                .clip
+                .as_ref()
+                .and_then(|c| c.info.as_ref())
+                .map(|i| i.codec);
+            self.fail(error_text(p1 as u32, p2, codec));
+        }
+    }
+
+    /// Clears `dst` to `bg` and draws the current frame into it, fitted.
+    fn draw(&self, dst: &ID3D11Texture2D, size: (u32, u32)) -> WinResult<()> {
+        unsafe {
+            let mut rtv = None;
+            self.device
+                .CreateRenderTargetView(dst, None, Some(&mut rtv))?;
+            let rtv = rtv.ok_or(E_POINTER)?;
+            self.ctx.ClearRenderTargetView(&rtv, &BG);
+        }
+        let Some(clip) = self.clip.as_ref().filter(|c| c.have_frame) else {
+            return Ok(());
+        };
+        let (x, y, w, h) = fit_rect(clip.native, size);
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let rect = RECT {
+            left: x as i32,
+            top: y as i32,
+            right: (x + w) as i32,
+            bottom: (y + h) as i32,
+        };
+        unsafe {
+            clip.engine
+                .TransferVideoFrame(dst, None, &rect, Some(&BORDER))
+        }
+    }
+
+    fn present(&mut self) {
+        let drawn = unsafe { self.swap.GetBuffer::<ID3D11Texture2D>(0) }
+            .and_then(|bb| self.draw(&bb, self.size));
+        if drawn.is_err() && self.removed() {
+            self.device_lost();
+            return;
+        }
+        // Present(0): WaitForVBlank already paces the loop (the spike's measurement).
+        let hr = unsafe { self.swap.Present(0, DXGI_PRESENT(0)) };
+        if hr == DXGI_STATUS_OCCLUDED {
+            self.occluded = true;
+            self.occluded_retry = Instant::now() + OCCLUDED_RETRY;
+        } else if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
+            self.device_lost();
+        } else if hr.is_ok() {
+            self.occluded = false;
+            self.dirty = false;
+        } else if self.removed() {
+            self.device_lost();
+        }
+    }
+
+    fn read_back(&self) -> Option<Rgba> {
+        self.clip.as_ref().filter(|c| c.have_frame)?;
+        let run = || -> WinResult<Rgba> {
+            let target = texture(&self.device, self.size, false)?;
+            let staging = texture(&self.device, self.size, true)?;
+            self.draw(&target, self.size)?;
+            let (w, h) = self.size;
+            let mut pixels = vec![0u8; w as usize * h as usize * 4];
+            unsafe {
+                self.ctx.CopyResource(&staging, &target);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+                let pitch = m.RowPitch as usize;
+                for (y, row) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
+                    let src = std::slice::from_raw_parts(
+                        (m.pData as *const u8).add(y * pitch),
+                        w as usize * 4,
+                    );
+                    for (d, s) in row
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<4>().0)
+                    {
+                        *d = [s[2], s[1], s[0], 0xff];
+                    }
+                }
+                self.ctx.Unmap(&staging, 0);
+            }
+            Ok(Rgba {
+                width: w,
+                height: h,
+                pixels,
+            })
+        };
+        run().ok()
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(c) = self.clip.take() {
+            c.shut();
+        }
+        unsafe {
+            self.ctx.ClearState();
+            self.ctx.Flush();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FPS60: u32 = 60_000;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn the_first_request_is_issued_at_once() {
+        let mut s = Seeker::default();
+        assert!(!s.busy());
+        assert_eq!(s.request(Request::Seek(10)), Some(Request::Seek(10)));
+    }
+
+    #[test]
+    fn seeks_in_flight_coalesce_to_the_latest() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        assert_eq!(s.request(Request::Seek(1)), Some(Request::Seek(1)));
+        s.started(Op::Seek, t0);
+        assert!(s.busy());
+        for t in 2..30 {
+            assert_eq!(s.request(Request::Seek(t)), None);
+        }
+        s.engine_done(Op::Seek, t0 + ms(40));
+        s.frame();
+        // The first finishes and hands over only the newest target.
+        assert_eq!(s.poll(t0 + ms(41)), Settled::Next(Request::Seek(29)));
+        s.started(Op::Seek, t0 + ms(41));
+        assert_eq!(s.poll(t0 + ms(42)), Settled::No);
+        s.engine_done(Op::Seek, t0 + ms(90));
+        s.frame();
+        assert_eq!(s.poll(t0 + ms(91)), Settled::Final);
+        assert!(!s.busy());
+        assert_eq!(s.poll(t0 + ms(92)), Settled::No);
+    }
+
+    #[test]
+    fn queued_steps_add_up_and_a_seek_replaces_them() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        s.request(Request::Seek(5));
+        s.started(Op::Seek, t0);
+        assert_eq!(s.request(Request::Step(1)), None);
+        assert_eq!(s.request(Request::Step(1)), None);
+        assert_eq!(s.request(Request::Step(-3)), None);
+        assert_eq!(s.pending, Some(Request::Step(-1)));
+        assert_eq!(s.request(Request::Seek(7)), None);
+        assert_eq!(s.pending, Some(Request::Seek(7)));
+    }
+
+    #[test]
+    fn a_seek_needs_its_frame_or_150_ms_after_seeked() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        s.request(Request::Seek(5));
+        s.started(Op::Seek, t0);
+        // A frame alone is not enough: SEEKED has not arrived.
+        s.frame();
+        assert_eq!(s.poll(t0 + ms(10)), Settled::No);
+        s.engine_done(Op::Seek, t0 + ms(60));
+        assert_eq!(s.poll(t0 + ms(61)), Settled::Final);
+
+        // Same frame as before: no new frame comes, so it settles 150 ms after SEEKED.
+        let mut s = Seeker::default();
+        s.request(Request::Seek(5));
+        s.started(Op::Seek, t0);
+        s.engine_done(Op::Seek, t0 + ms(50));
+        assert_eq!(s.poll(t0 + ms(199)), Settled::No);
+        assert_eq!(s.poll(t0 + ms(200)), Settled::Final);
+    }
+
+    #[test]
+    fn a_step_settles_on_its_frame() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        s.request(Request::Step(1));
+        s.started(Op::Step, t0);
+        assert_eq!(s.poll(t0 + ms(5)), Settled::No);
+        s.frame();
+        assert_eq!(s.poll(t0 + ms(6)), Settled::Final);
+    }
+
+    #[test]
+    fn a_stuck_seek_or_step_is_given_up() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        s.request(Request::Seek(5));
+        s.started(Op::Seek, t0);
+        assert_eq!(s.poll(t0 + SEEK_GIVE_UP - ms(1)), Settled::No);
+        assert_eq!(s.poll(t0 + SEEK_GIVE_UP), Settled::Final);
+
+        let mut s = Seeker::default();
+        s.request(Request::Step(1));
+        s.started(Op::Step, t0);
+        assert_eq!(s.poll(t0 + STEP_GIVE_UP), Settled::Final);
+    }
+
+    #[test]
+    fn a_completion_for_another_op_is_ignored() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        s.request(Request::Step(1));
+        s.started(Op::Step, t0);
+        s.engine_done(Op::Seek, t0 + ms(1));
+        assert_eq!(s.poll(t0 + ms(400)), Settled::No);
+    }
+
+    #[test]
+    fn reset_forgets_the_queue() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        s.request(Request::Seek(5));
+        s.started(Op::Seek, t0);
+        s.request(Request::Seek(6));
+        s.reset();
+        assert!(!s.busy());
+        assert_eq!(s.poll(t0 + ms(10)), Settled::No);
+        assert_eq!(s.request(Request::Seek(8)), Some(Request::Seek(8)));
+    }
+
+    #[test]
+    fn time_events_are_capped_at_30_a_second() {
+        let t0 = Instant::now();
+        let mut g = TimeGate::default();
+        assert!(g.due(t0));
+        assert!(!g.due(t0 + ms(20)));
+        assert!(g.due(t0 + ms(34)));
+        let sent: usize = (0..1000)
+            .map(|i| g.due(t0 + ms(100) + ms(i)) as usize)
+            .sum();
+        assert!(sent <= 30, "{sent} events in one second");
+        g.sent(t0 + ms(2000));
+        assert!(!g.due(t0 + ms(2010)));
+    }
+
+    #[test]
+    fn frames_are_floor_of_time_times_fps() {
+        assert_eq!(frame_at(0, FPS60), 0);
+        // 1/60 s rounds to 166_667 ticks, and truncates to 166_666.
+        assert_eq!(frame_at(166_667, FPS60), 1);
+        assert_eq!(frame_at(166_666, FPS60), 1);
+        assert_eq!(frame_at(166_000, FPS60), 0);
+        assert_eq!(frame_at(10_000_000, FPS60), 60);
+        assert_eq!(frame_at(9_999_999, FPS60), 60);
+        assert_eq!(frame_at(9_990_000, FPS60), 59);
+        // 59.94 fps
+        assert_eq!(frame_at(10_010_000, 59_940), 60);
+        assert_eq!(frame_at(-5, FPS60), 0);
+        assert_eq!(frame_at(1_000, 0), 0);
+    }
+
+    #[test]
+    fn frame_middles_land_inside_their_frame() {
+        assert_eq!(frame_middle(0, FPS60), 83_333);
+        for f in [0, 1, 59, 300, 599] {
+            assert_eq!(frame_at(frame_middle(f, FPS60), FPS60), f);
+            assert_eq!(frame_at(frame_middle(f, 59_940), 59_940), f);
+        }
+    }
+
+    #[test]
+    fn steps_move_whole_frames_and_stay_in_the_clip() {
+        let at = |f: i64| frame_middle(f, FPS60);
+        assert_eq!(step_target(at(300), -1, FPS60, 600), at(299));
+        assert_eq!(step_target(at(300), 5, FPS60, 600), at(305));
+        // From a frame start too (GetCurrentTime after a frame step).
+        assert_eq!(step_target(5 * 10_000_000, -1, FPS60, 600), at(299));
+        assert_eq!(step_target(at(0), -1, FPS60, 600), at(0));
+        assert_eq!(step_target(at(598), 4, FPS60, 600), at(599));
+        assert_eq!(step_target(at(598), 4, FPS60, 0), at(602));
+    }
+
+    #[test]
+    fn missing_store_codecs_are_named() {
+        let av1 = error_text(ERR_SRC_NOT_SUPPORTED, 0xC00D_5212, Some(*b"av01"));
+        assert_eq!(
+            av1,
+            "Windows can't decode AV1 here. Install the AV1 Video Extension from the Microsoft Store."
+        );
+        let hevc = "Windows can't decode HEVC here. Install the HEVC Video Extensions from the Microsoft Store.";
+        assert_eq!(error_text(ERR_SRC_NOT_SUPPORTED, 1, Some(*b"hvc1")), hevc);
+        assert_eq!(error_text(ERR_SRC_NOT_SUPPORTED, 1, Some(*b"hev1")), hevc);
+    }
+
+    #[test]
+    fn other_errors_carry_the_hresult() {
+        assert_eq!(
+            error_text(ERR_SRC_NOT_SUPPORTED, 0xC00D_36C4, Some(*b"avc1")),
+            "This clip can't be played: 0xC00D36C4."
+        );
+        assert_eq!(
+            error_text(ERR_SRC_NOT_SUPPORTED, 0xC00D_36C4, None),
+            "This clip can't be played: 0xC00D36C4."
+        );
+        // A decode error on an AV1 clip is not a missing extension.
+        assert_eq!(
+            error_text(3, 0x8000_4005, Some(*b"av01")),
+            "This clip can't be played: 0x80004005."
+        );
+        // No HRESULT: the engine's error code instead.
+        assert_eq!(
+            error_text(3, 0, None),
+            "This clip can't be played: media engine error 3."
+        );
+    }
+}

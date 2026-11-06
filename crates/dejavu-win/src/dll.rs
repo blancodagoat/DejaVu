@@ -5,16 +5,18 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{E_POINTER, HMODULE};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, ID3D11Device, ID3D11DeviceContext,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows::core::{HRESULT, HSTRING, IInspectable, Interface, PCSTR, Result, s};
+use windows::core::{GUID, HRESULT, HSTRING, IInspectable, Interface, PCSTR, Result, s};
 
 /// Restricts DLL search to System32 process-wide, then loads d3d11 and dxgi by full
 /// System32 path. The first half also covers d3d11's own dxgi import (issue #3).
@@ -28,6 +30,15 @@ pub fn pin_system_dlls() {
 
 /// `D3D11CreateDevice` on the default adapter, hardware driver, default feature levels.
 pub fn d3d11_create_device(
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    d3d11_create_device_on(None, flags)
+}
+
+/// `D3D11CreateDevice` on `adapter` (driver type unknown, as the API requires), or on
+/// the default adapter with the hardware driver when `None`. Default feature levels.
+pub fn d3d11_create_device_on(
+    adapter: Option<&IDXGIAdapter>,
     flags: D3D11_CREATE_DEVICE_FLAG,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     type CreateDevice = unsafe extern "system" fn(
@@ -46,8 +57,11 @@ pub fn d3d11_create_device(
     let (mut device, mut context) = (None, None);
     unsafe {
         f(
-            std::ptr::null_mut(),
-            D3D_DRIVER_TYPE_HARDWARE.0,
+            adapter.map_or(std::ptr::null_mut(), |a| a.as_raw()),
+            match adapter {
+                Some(_) => D3D_DRIVER_TYPE_UNKNOWN.0,
+                None => D3D_DRIVER_TYPE_HARDWARE.0,
+            },
             std::ptr::null_mut(),
             flags.0,
             std::ptr::null(),
@@ -60,6 +74,21 @@ pub fn d3d11_create_device(
         .ok()?;
     }
     Ok((device.ok_or(E_POINTER)?, context.ok_or(E_POINTER)?))
+}
+
+/// `CreateDXGIFactory1` from the System32 dxgi module.
+pub fn create_dxgi_factory1() -> Result<IDXGIFactory1> {
+    type Create = unsafe extern "system" fn(riid: *const GUID, out: *mut *mut c_void) -> HRESULT;
+    let module = load_system("dxgi.dll")?;
+    let f = unsafe { GetProcAddress(module, s!("CreateDXGIFactory1")) }
+        .ok_or_else(windows::core::Error::from_thread)?;
+    let f: Create = unsafe { std::mem::transmute(f) };
+    let mut raw = std::ptr::null_mut();
+    unsafe { f(&IDXGIFactory1::IID, &mut raw).ok()? };
+    if raw.is_null() {
+        return Err(E_POINTER.into());
+    }
+    Ok(unsafe { IDXGIFactory1::from_raw(raw) })
 }
 
 /// `CreateDirect3D11DeviceFromDXGIDevice`: the WinRT `IDirect3DDevice` for WGC.

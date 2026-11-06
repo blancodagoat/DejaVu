@@ -10,6 +10,7 @@ pub mod imaging;
 pub mod mf;
 pub mod native;
 pub mod paths;
+pub mod player;
 pub mod recovery;
 pub mod remux;
 pub mod shellops;
