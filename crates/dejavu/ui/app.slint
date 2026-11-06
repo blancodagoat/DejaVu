@@ -87,6 +87,9 @@ export global LibraryVm {
 export global PlayerVm {
     in-out property <string> title;
     in-out property <string> meta;
+    in-out property <string> job;
+    in-out property <float> job-pct: -1;
+    in-out property <bool> job-running;
     in-out property <bool> playing;
     in-out property <string> position-text: "0:00";
     in-out property <string> duration-text: "0:00";
@@ -166,6 +169,8 @@ export struct CaptionGeom {
     back-width: length,
     save-x: length,
     save-width: length,
+    jobs-x: length,
+    jobs-width: length,
 }
 
 export component AppWindow inherits Window {
@@ -186,6 +191,8 @@ export component AppWindow inherits Window {
     in property <string> codec-text;
     in property <string> save-label: "Save replay";
     in property <[string]> keys;
+    in property <string> jobs-text;
+    in property <bool> jobs-running;
     in property <bool> show-back: root.view != 0;
     in property <string> crumb;
     // The back pill names where Back goes: the home filter's title.
@@ -213,12 +220,15 @@ export component AppWindow inherits Window {
     out property <length> settings-visible-height: settings.visible-height;
     // Where the title bar's rec dot sits, for the status renders.
     out property <length> rec-dot-x: bar.rec-dot-x;
+    // Where the settings page's shrink row sits in its content, for the jobs link.
+    out property <length> settings-shrink-y: settings.shrink-y;
 
     callback minimize-clicked;
     callback maximize-clicked;
     callback close-clicked;
     callback save-clicked;
     callback back-clicked;
+    callback jobs-clicked;
     // `caption-geom` moved; Rust reads it again.
     callback caption-geom-changed;
 
@@ -233,6 +243,8 @@ export component AppWindow inherits Window {
         back-width: bar.back-width,
         save-x: bar.save-x,
         save-width: bar.save-width,
+        jobs-x: bar.jobs-x,
+        jobs-width: bar.jobs-width,
     };
     changed caption-geom => {
         root.caption-geom-changed();
@@ -302,6 +314,8 @@ export component AppWindow inherits Window {
             codec-text: root.view == 1 ? "" : root.codec-text;
             save-label: root.save-label;
             keys: root.keys;
+            jobs-text: root.jobs-text;
+            jobs-running: root.jobs-running;
             show-back: root.show-back;
             crumb: root.crumb;
             back-label: root.back-label;
@@ -316,6 +330,9 @@ export component AppWindow inherits Window {
             }
             save-clicked => {
                 root.save-clicked();
+            }
+            jobs-clicked => {
+                root.jobs-clicked();
             }
             back-clicked => {
                 root.leave-view();
@@ -439,6 +456,9 @@ export component AppWindow inherits Window {
                 height: body.height;
                 title: PlayerVm.title;
                 meta: PlayerVm.meta;
+                job: PlayerVm.job;
+                job-pct: PlayerVm.job-pct;
+                job-running: PlayerVm.job-running;
                 playing: PlayerVm.playing;
                 position-text: PlayerVm.position-text;
                 duration-text: PlayerVm.duration-text;

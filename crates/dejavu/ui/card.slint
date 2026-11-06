@@ -21,8 +21,13 @@ export struct ClipCard {
     // The hover strip: `Strip.tiles` equal tiles side by side, once decoded.
     strip: image,
     has-strip: bool,
-    // Reserved for the stage 3 background jobs; always "" in stage 2 and never drawn.
+    // The background job's words ("Re-encoding 42%"), or "" when none shows. While it
+    // shows it takes the meta line's place.
     job: string,
+    // The job's progress, 0..1, or -1 when it has none (waiting).
+    job-pct: float,
+    // Running, not paused or waiting: the words are text color, else dim.
+    job-running: bool,
 }
 
 // Title and meta under the poster: 8px gap, 12.5px and 11.5px lines (mockup 1.45 leading).
@@ -54,7 +59,8 @@ export component Card {
     accessible-role: list-item;
     accessible-label: root.card.title;
     accessible-description: root.card.meta + (root.card.duration == "" ? "" : ", " + root.card.duration)
-        + (root.card.is-new ? ", new" : "") + ". Comma and period step through a preview.";
+        + (root.card.is-new ? ", new" : "") + (root.card.job != "" ? ", " + root.card.job : "")
+        + ". Comma and period step through a preview.";
     accessible-item-selected: root.selected;
     accessible-action-default => {
         root.clicked();
@@ -86,6 +92,19 @@ export component Card {
             source-clip-height: root.card.strip.height;
             image-fit: fill;
             accessible-role: none;
+        }
+        // The job's progress along the poster's bottom edge: accent done, border to go.
+        // Under the scrub mark, which wins while the pointer previews.
+        if root.card.job != "" && root.card.job-pct >= 0: Rectangle {
+            y: parent.height - 2px;
+            width: parent.width;
+            height: 2px;
+            background: Theme.border;
+            Rectangle {
+                x: 0;
+                width: parent.width * clamp(root.card.job-pct, 0, 1);
+                background: Theme.accent;
+            }
         }
         // The scrub mark: where in the clip the tile sits.
         Rectangle {
@@ -163,10 +182,10 @@ export component Card {
         y: root.poster-height + 25px;
         width: root.width;
         height: 17px;
-        text: root.card.meta;
+        text: root.card.job != "" ? root.card.job : root.card.meta;
         font-family: Theme.font-text;
         font-size: Theme.small;
-        color: Theme.dim;
+        color: root.card.job != "" && root.card.job-running ? Theme.text : Theme.dim;
         overflow: elide;
         vertical-alignment: center;
         accessible-role: none;

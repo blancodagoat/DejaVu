@@ -359,6 +359,9 @@ export component SettingsPage {
     in-out property <length> viewport-y <=> scroll.content-y;
     out property <length> content-height: scroll.content-height;
     out property <length> visible-height: scroll.visible-height;
+    // Where the title bar's jobs link scrolls to: the end of Saving, where the shrink
+    // switch goes.
+    out property <length> shrink-y: folder-row.y;
 
     callback pick-capture(int);
     callback pick-buffer(int);
@@ -573,7 +576,7 @@ export component SettingsPage {
                             picked(i) => { root.pick-indicator(i); }
                         }
                     }
-                    Row {
+                    folder-row := Row {
                         label: "Replays folder";
                         description: root.saving.folder;
                         description-label: root.saving.folder-full;

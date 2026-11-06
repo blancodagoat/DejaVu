@@ -18,13 +18,15 @@ mod testkit;
 mod trim;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use dejavu_core::job_proto::{JobState, jobs_text};
 use dejavu_core::log;
 use dejavu_core::panic::payload_text;
 use dejavu_win::com::{ComGuard, lock};
@@ -49,16 +51,8 @@ const END_SESSION_WAIT: Duration = Duration::from_secs(10);
 /// `SetWindowSubclass` id of the end-session guard.
 const GUARD_ID: usize = 0x444A_5645; // "DJVE"
 
-/// What an open shows. The views behind `Clip` and `Settings` come with later tasks;
-/// until then every target shows the window as it is.
+/// What an open shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the player (Clip) and Settings opens arrive with their views"
-    )
-)]
 pub enum OpenTarget {
     Home,
     Clip(PathBuf),
@@ -173,7 +167,27 @@ thread_local! {
     static PENDING_CLIP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The soak's re-open timers (`DEJAVU_TEST_OPEN_EVERY_S`), kept for the session.
     static TEST_TIMERS: RefCell<Vec<slint::Timer>> = const { RefCell::new(Vec::new()) };
+    /// The job updates on their way to the views, at most four a second per clip.
+    static JOB_FEED: RefCell<status::Coalesce<JobUpdate>> =
+        RefCell::new(status::Coalesce::new(status::JOB_GAP));
+    /// Fires when the next held job update falls due.
+    static JOB_FLUSH: slint::Timer = slint::Timer::default();
+    /// Every clip's shown job state (never `Queued`), so views made later start current.
+    static JOB_STATES: RefCell<HashMap<String, JobState>> = RefCell::new(HashMap::new());
+    /// The jobs link was clicked: the settings page opens at the shrink row.
+    static SCROLL_TO_SHRINK: Cell<bool> = const { Cell::new(false) };
 }
+
+/// One update for the views: a clip's job state, or the service's whole for the title
+/// bar (`queued`, the running job's state).
+#[derive(Debug, Clone)]
+enum JobUpdate {
+    Clip(Option<JobState>),
+    Overall(u32, Option<JobState>),
+}
+
+/// `JOB_FEED`'s key for the service's whole; clip keys are file names, never empty.
+const OVERALL: &str = "";
 
 /// True only while the loop runs and the window has not failed. Read live, every time.
 pub fn available() -> bool {
@@ -349,6 +363,7 @@ fn loop_started() {
     let queued = lock(&GATE).run();
     // winit's hidden event-target window gets WM_ENDSESSION too.
     guard_thread_windows();
+    start_jobs();
     if let Some(target) = queued {
         open_now(target);
     }
@@ -391,6 +406,7 @@ fn show(target: OpenTarget) -> Result<(), String> {
         start_home(&made);
         start_settings(&made);
         start_status();
+        start_jobs();
         *w = Some(made.clone_strong());
         Ok((made, true))
     })?;
@@ -505,6 +521,7 @@ fn wire_title_bar(ui: &AppWindow) {
             link.request_save();
         }
     });
+    ui.on_jobs_clicked(|| jobs_clicked(request_open));
     let weak = ui.as_weak();
     ui.on_caption_geom_changed(move || {
         if let Some(ui) = weak.upgrade() {
@@ -513,10 +530,118 @@ fn wire_title_bar(ui: &AppWindow) {
     });
 }
 
+/// The title bar's jobs link: Settings, opened at the shrink row. Navigation only.
+fn jobs_clicked(open: impl Fn(OpenTarget)) {
+    SCROLL_TO_SHRINK.with(|s| s.set(true));
+    open(OpenTarget::Settings);
+}
+
+/// Main thread: the settings page scrolled so the shrink row shows.
+fn scroll_to_shrink(ui: &AppWindow) {
+    let max = (ui.get_settings_content_height() - ui.get_settings_visible_height()).max(0.0);
+    let y = (ui.get_settings_shrink_y() - 24.0).clamp(0.0, max);
+    ui.global::<SettingsVm>().set_viewport_y(-y);
+}
+
+/// The job service's events, once it runs. They arrive on the jobs thread and hop to
+/// the loop; a loop that is gone drops them. Main thread; again once the window is made
+/// (the service may start after the loop).
+fn start_jobs() {
+    if let Some(j) = crate::jobs::global() {
+        j.set_listener(Some(Arc::new(|ev| {
+            let _ = slint::invoke_from_event_loop(move || job_event(ev));
+        })));
+    }
+}
+
+/// Main thread: one job event, applied now or held until its clip's gap has passed.
+fn job_event(ev: crate::jobs::JobEvent) {
+    use crate::jobs::JobEvent;
+    let (key, update) = match ev {
+        JobEvent::Shrink { key, state } => (key, JobUpdate::Clip(state)),
+        JobEvent::Overall { queued, state, .. } => {
+            (OVERALL.to_owned(), JobUpdate::Overall(queued, state))
+        }
+        JobEvent::Replaced { .. } | JobEvent::Export(_) => return,
+    };
+    let ready = JOB_FEED.with(|f| f.borrow_mut().offer(&key, update, Instant::now()));
+    if let Some(u) = ready {
+        apply_job(&key, u);
+    }
+    arm_job_flush();
+}
+
+/// Main thread: the flush timer, set for the next held update unless it already runs.
+fn arm_job_flush() {
+    let Some(at) = JOB_FEED.with(|f| f.borrow().next_due()) else {
+        return;
+    };
+    JOB_FLUSH.with(|t| {
+        if !t.running() {
+            let wait = at.saturating_duration_since(Instant::now());
+            t.start(slint::TimerMode::SingleShot, wait, flush_jobs);
+        }
+    });
+}
+
+fn flush_jobs() {
+    let due = JOB_FEED.with(|f| f.borrow_mut().due(Instant::now()));
+    for (key, u) in due {
+        apply_job(&key, u);
+    }
+    arm_job_flush();
+}
+
+/// Main thread: one update into the views and the title bar.
+fn apply_job(key: &str, u: JobUpdate) {
+    match u {
+        JobUpdate::Clip(state) => {
+            let shown = state.filter(|s| *s != JobState::Queued);
+            JOB_STATES.with(|m| {
+                let mut m = m.borrow_mut();
+                match &shown {
+                    Some(s) => m.insert(key.to_owned(), s.clone()),
+                    None => m.remove(key),
+                };
+            });
+            with_home(|h| h.set_job(key, shown.as_ref()));
+            with_player(|p| p.set_job(key, shown.as_ref()));
+        }
+        JobUpdate::Overall(queued, state) => {
+            let text = jobs_text(queued, state.as_ref());
+            let running = matches!(state, Some(JobState::Running { .. }));
+            status::set_jobs(text.clone(), running);
+            if let Some(ui) = current_window() {
+                status::apply_jobs(&ui, &text, running);
+            }
+        }
+    }
+}
+
+/// Every clip's job state the views should show now.
+fn job_states() -> Vec<(String, JobState)> {
+    JOB_STATES.with(|m| {
+        m.borrow()
+            .iter()
+            .map(|(k, s)| (k.clone(), s.clone()))
+            .collect()
+    })
+}
+
 /// The home view and the library's events. Events arrive on the library thread and hop
 /// to the loop; a loop that is gone drops them.
 fn start_home(ui: &AppWindow) {
-    let view = home::HomeView::new(ui);
+    let mut view = home::HomeView::new(ui);
+    let mut player_jobs = Vec::new();
+    for (key, s) in job_states() {
+        view.set_job(&key, Some(&s));
+        player_jobs.push((key, s));
+    }
+    with_player(|p| {
+        for (key, s) in &player_jobs {
+            p.set_job(key, Some(s));
+        }
+    });
     HOME.with(|h| *h.borrow_mut() = Some(view));
     if let Some(lib) = crate::library::global() {
         lib.set_listener(Some(Arc::new(|ev| {
@@ -555,8 +680,12 @@ fn with_settings(f: impl FnOnce(&settings::SettingsView)) {
 pub(crate) fn show_settings() {
     with_player(player::PlayerController::leave);
     with_settings(settings::SettingsView::opened);
+    let scroll = SCROLL_TO_SHRINK.with(|s| s.replace(false));
     if let Some(ui) = current_window() {
         ui.set_view(2);
+        if scroll {
+            scroll_to_shrink(&ui);
+        }
     }
 }
 
@@ -699,7 +828,11 @@ fn caption_layout(g: &CaptionGeom) -> CaptionLayout {
         min: full(g.min_x, g.button_width),
         max: full(g.max_x, g.button_width),
         close: full(g.close_x, g.button_width),
-        controls: vec![full(g.back_x, g.back_width), full(g.save_x, g.save_width)],
+        controls: vec![
+            full(g.back_x, g.back_width),
+            full(g.save_x, g.save_width),
+            full(g.jobs_x, g.jobs_width),
+        ],
     }
 }
 

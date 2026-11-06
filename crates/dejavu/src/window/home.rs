@@ -18,6 +18,7 @@
 //! Borrow rule: nothing calls the loader or an action while `Inner` is borrowed, so a
 //! loader that answers at once (the tests' does) never re-enters a borrow.
 
+use dejavu_core::job_proto::{JobState, job_fraction, job_text};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -147,6 +148,10 @@ struct Inner {
     strip_asked: HashSet<String>,
     icons: HashMap<PathBuf, Option<Image>>,
     hint: Option<(String, u32)>,
+    /// Background job states by clip key; a queued clip has none.
+    jobs: HashMap<String, JobState>,
+    /// Clips whose job changed while their row was out of view: written when it shows.
+    job_stale: HashSet<String>,
 }
 
 /// The home screen's Rust side. Cheap to keep; the window holds one for its life.
@@ -222,6 +227,8 @@ impl HomeView {
             strip_asked: HashSet::new(),
             icons: HashMap::new(),
             hint: None,
+            jobs: HashMap::new(),
+            job_stale: HashSet::new(),
         }));
         let mut view = HomeView {
             inner,
@@ -372,6 +379,29 @@ impl HomeView {
         i.refresh_all_rows();
     }
 
+    /// One clip's background job (`None` when it has none, or is only queued). Only a
+    /// card in view is written now; one out of view is written when its row shows.
+    pub fn set_job(&mut self, key: &str, state: Option<&JobState>) {
+        let mut i = self.inner.borrow_mut();
+        let state = state.filter(|s| **s != JobState::Queued);
+        if i.jobs.get(key) == state {
+            return;
+        }
+        match state {
+            Some(s) => i.jobs.insert(key.to_owned(), s.clone()),
+            None => i.jobs.remove(key),
+        };
+        let Some(&(r, _)) = i.place.get(key) else {
+            return;
+        };
+        if i.visible_rows().contains(&r) {
+            i.job_stale.remove(key);
+            i.refresh_card(key);
+        } else {
+            i.job_stale.insert(key.to_owned());
+        }
+    }
+
     /// The window was hidden after being seen: "New" is spent.
     pub fn window_hidden(&mut self) {
         let mut i = self.inner.borrow_mut();
@@ -402,7 +432,11 @@ impl HomeView {
     }
 
     fn row_shown(&mut self, row: usize) {
-        let loads = self.inner.borrow_mut().row_loads(row);
+        let loads = {
+            let mut i = self.inner.borrow_mut();
+            i.stale_jobs_shown(row);
+            i.row_loads(row)
+        };
         self.start(loads);
     }
 
@@ -551,6 +585,8 @@ impl Inner {
                 is_new: false,
                 starred: c.starred,
                 job: SharedString::new(),
+                job_pct: -1.0,
+                job_running: false,
             })
             .collect();
         self.base = base;
@@ -821,7 +857,28 @@ impl Inner {
             card.has_strip = true;
         }
         card.is_new = self.new_keys.contains(card.key.as_str());
+        if let Some(s) = self.jobs.get(card.key.as_str()) {
+            card.job = ss(job_text(s));
+            card.job_pct = job_fraction(s);
+            card.job_running = matches!(s, JobState::Running { .. });
+        }
         card
+    }
+
+    /// Row `r` came into view: its cards whose job changed meanwhile are written.
+    fn stale_jobs_shown(&mut self, r: usize) {
+        if self.job_stale.is_empty() {
+            return;
+        }
+        let Some(Row::Cards(start, end)) = self.rows.get(r).cloned() else {
+            return;
+        };
+        for &c in &self.order[start..end] {
+            let key = self.base[c].key.to_string();
+            if self.job_stale.remove(&key) {
+                self.refresh_card(&key);
+            }
+        }
     }
 
     /// Updates one card in place. Its row and the row's other cards keep their
@@ -1998,5 +2055,106 @@ mod tests {
         let took = t.elapsed();
         println!("apply of 5,000 clips: {took:?}");
         assert!(took < Duration::from_millis(10), "{took:?}");
+    }
+
+    #[test]
+    fn job_progress_on_cards() {
+        let mut r = rig_with(mockup_clips());
+        let _ = shot(&r);
+        let keys = r.view.shown_keys();
+        r.view
+            .set_job(&keys[0], Some(&JobState::Running { pct: 42 }));
+        r.view.set_job(
+            &keys[1],
+            Some(&JobState::Paused {
+                pct: 42,
+                reason: dejavu_core::idle::REASON_GAME,
+            }),
+        );
+        // Queued dresses nothing.
+        r.view.set_job(&keys[2], Some(&JobState::Queued));
+        let img = shot(&r);
+        save_png("home-shrinking", &img);
+        let cards = Cards::of(&r);
+        let bottom = (cards.y0 + cards.h) as u32 - 1;
+        for n in 0..2 {
+            let x0 = cards.x0 + n as f32 * (cards.w + COLUMN_GAP);
+            let done = (x0 + cards.w * 0.42 - 4.0) as u32;
+            let rest = (x0 + cards.w * 0.42 + 4.0) as u32;
+            assert_eq!(px(&img, done, bottom), ACCENT, "card {n}: accent to 42 %");
+            assert_eq!(px(&img, done, bottom - 1), ACCENT, "card {n}: 2px tall");
+            assert_eq!(
+                px(&img, rest, bottom),
+                BORDER,
+                "card {n}: border after 42 %"
+            );
+            assert_ne!(px(&img, done, bottom - 3), ACCENT, "card {n}: only 2px");
+        }
+        let x0 = cards.x0 + 2.0 * (cards.w + COLUMN_GAP);
+        assert_ne!(
+            px(&img, (x0 + cards.w * 0.2) as u32, bottom),
+            ACCENT,
+            "a queued card has no bar"
+        );
+        // The words in the meta line's place: text while running, dim while paused.
+        let meta = |n: usize| {
+            let x0 = cards.x0 + n as f32 * (cards.w + COLUMN_GAP);
+            let y0 = (cards.y0 + cards.h + 27.0) as u32;
+            let mut bright = 0;
+            let mut drawn = 0;
+            for y in y0..y0 + 14 {
+                for x in x0 as u32..(x0 + cards.w * 0.6) as u32 {
+                    let p = px(&img, x, y);
+                    if p[0] > 200 {
+                        bright += 1;
+                    }
+                    if p[0] > 90 {
+                        drawn += 1;
+                    }
+                }
+            }
+            (bright, drawn)
+        };
+        let (bright, _) = meta(0);
+        assert!(bright > 20, "running words are text color ({bright})");
+        let (bright, drawn) = meta(1);
+        assert_eq!(bright, 0, "paused words are dim");
+        assert!(drawn > 20, "paused words are drawn");
+        let row = r.ui.global::<LibraryVm>().get_rows().row_data(1).unwrap();
+        let card = |n| row.cards.row_data(n).unwrap();
+        assert_eq!(card(0).job, "Re-encoding 42%");
+        assert_eq!(card(1).job, "Re-encoding paused");
+        assert_eq!(card(2).job, "");
+        assert!((card(0).job_pct - 0.42).abs() < 1e-6);
+        assert!(card(0).job_running && !card(1).job_running);
+
+        // The job ends: the meta line comes back.
+        r.view.set_job(&keys[0], None);
+        let row = r.ui.global::<LibraryVm>().get_rows().row_data(1).unwrap();
+        assert_eq!(row.cards.row_data(0).unwrap().job, "");
+    }
+
+    #[test]
+    fn job_out_of_view_is_written_when_its_row_shows() {
+        let mut r = rig_with(mockup_clips());
+        let _ = shot(&r);
+        let keys = r.view.shown_keys();
+        let last = keys.last().unwrap().clone();
+        let place = r.view.inner.borrow().place.get(&last).copied().unwrap();
+        r.ui.global::<LibraryVm>().set_list_height(100.0);
+        assert!(!r.view.inner.borrow().visible_rows().contains(&place.0));
+        r.view.set_job(&last, Some(&JobState::Running { pct: 10 }));
+        let card = |r: &Rig| {
+            r.ui.global::<LibraryVm>()
+                .get_rows()
+                .row_data(place.0)
+                .unwrap()
+                .cards
+                .row_data(place.1)
+                .unwrap()
+        };
+        assert_eq!(card(&r).job, "", "out of view: not written yet");
+        r.view.row_shown(place.0);
+        assert_eq!(card(&r).job, "Re-encoding 10%", "written as the row shows");
     }
 }

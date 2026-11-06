@@ -20,6 +20,7 @@
 //! snapped start and the out-point to `Library::trim`; one trim writes at a time, and
 //! the original stays open and untouched.
 
+use dejavu_core::job_proto::{JobState, job_fraction, job_text};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -82,6 +83,9 @@ pub trait Backend {
     fn load_keys(&mut self, path: &Path);
     /// Asks the library for a trim; `false` when there is no library to ask.
     fn trim(&mut self, src: &Path, start_key: i64, out: i64) -> bool;
+    /// The clip the player has open, or `None` once it let go: the job service never
+    /// swaps the open clip.
+    fn set_open_clip(&mut self, path: Option<&Path>);
 }
 
 /// The link after the notice.
@@ -174,6 +178,8 @@ struct Inner {
     frame: i64,
     strip: Option<Image>,
     strip_asked: bool,
+    /// Background job states by clip key; a queued clip has none.
+    jobs: HashMap<String, JobState>,
 }
 
 /// The player's Rust side. The window keeps one for its life.
@@ -247,6 +253,7 @@ impl PlayerController {
             frame: trim::frame_100ns(0),
             strip: None,
             strip_asked: false,
+            jobs: HashMap::new(),
         }));
         let c = PlayerController { inner, loader };
         c.wire(&vm);
@@ -358,6 +365,20 @@ impl PlayerController {
         let ui = self.inner.borrow().ui.upgrade();
         if let Some(ui) = ui {
             ui.invoke_go_home();
+        }
+    }
+
+    /// One clip's background job (`None` when it has none, or is only queued). Shown
+    /// under the meta row while that clip is open.
+    pub fn set_job(&mut self, key: &str, state: Option<&JobState>) {
+        let mut i = self.inner.borrow_mut();
+        let key = key.to_lowercase();
+        match state.filter(|s| **s != JobState::Queued) {
+            Some(s) => i.jobs.insert(key.clone(), s.clone()),
+            None => i.jobs.remove(&key),
+        };
+        if i.open && i.key == key {
+            i.show_job();
         }
     }
 
@@ -698,6 +719,7 @@ impl Inner {
             ui.invoke_focus_player();
         }
         if !same {
+            self.backend.set_open_clip(Some(&path));
             self.backend.open(&path);
             self.backend.play();
             self.backend.load_keys(&path);
@@ -923,6 +945,28 @@ impl Inner {
             .unwrap_or_default()
     }
 
+    /// The open clip's job under the meta row, or nothing.
+    fn show_job(&self) {
+        let job = if self.open {
+            self.jobs.get(&self.key)
+        } else {
+            None
+        };
+        let (text, pct, running) = match job {
+            Some(s) => (
+                job_text(s),
+                job_fraction(s),
+                matches!(s, JobState::Running { .. }),
+            ),
+            None => (String::new(), -1.0, false),
+        };
+        self.vm(|vm| {
+            vm.set_job(ss(&text));
+            vm.set_job_pct(pct);
+            vm.set_job_running(running);
+        });
+    }
+
     /// Title, meta, star, times and the error from the current state.
     fn show_clip(&self) {
         let Some(clip) = &self.clip else { return };
@@ -937,6 +981,7 @@ impl Inner {
         );
         let delete = self.delete.confirm_kind();
         let starred = clip.starred;
+        self.show_job();
         self.vm(|vm| {
             vm.set_title(ss(&title));
             vm.set_meta(ss(&meta));
@@ -1107,6 +1152,8 @@ impl Inner {
         self.playing = false;
         self.place();
         self.backend.close();
+        self.backend.set_open_clip(None);
+        self.show_job();
         self.notice_gen += 1;
         self.notice_action = NoticeAction::None;
         self.vm(|vm| {
@@ -1688,6 +1735,11 @@ fn with_ready(f: impl FnOnce(&Player)) {
 }
 
 impl Backend for LiveBackend {
+    fn set_open_clip(&mut self, path: Option<&Path>) {
+        if let Some(j) = crate::jobs::global() {
+            j.set_open_clip(path.map(Path::to_path_buf));
+        }
+    }
     fn open(&mut self, path: &Path) {
         self.send(Pending::Open(path.to_path_buf()));
     }
@@ -1952,6 +2004,7 @@ mod tests {
         Audio,
         LoadKeys(PathBuf),
         Trim(PathBuf, i64, i64),
+        OpenClip(Option<PathBuf>),
     }
 
     type Calls = Rc<RefCell<Vec<Call>>>;
@@ -1959,6 +2012,11 @@ mod tests {
     struct Fake(Calls);
 
     impl Backend for Fake {
+        fn set_open_clip(&mut self, path: Option<&Path>) {
+            self.0
+                .borrow_mut()
+                .push(Call::OpenClip(path.map(Path::to_path_buf)));
+        }
         fn open(&mut self, path: &Path) {
             self.0.borrow_mut().push(Call::Open(path.to_path_buf()));
         }
@@ -2936,5 +2994,102 @@ mod tests {
         r.calls.borrow_mut().clear();
         c.layout_changed((20.0, 58.0, 1.0, 400.0), 1.0);
         assert_eq!(r.calls.borrow().as_slice(), [Call::Place(false)]);
+    }
+
+    fn open_clips(calls: &Calls) -> Vec<Option<PathBuf>> {
+        calls
+            .borrow()
+            .iter()
+            .filter_map(|c| match c {
+                Call::OpenClip(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn player_reports_open_clip() {
+        let r = rig();
+        let mut c = r.c;
+        assert_eq!(open_clips(&r.calls), [Some(PathBuf::from(CURRENT))]);
+        r.calls.borrow_mut().clear();
+        c.next(1);
+        let next = r
+            .calls
+            .borrow()
+            .iter()
+            .find_map(|c| match c {
+                Call::Open(p) => Some(p.clone()),
+                _ => None,
+            })
+            .expect("next opens a clip");
+        assert_ne!(next, PathBuf::from(CURRENT));
+        c.leave();
+        assert_eq!(open_clips(&r.calls), [Some(next.clone()), None]);
+        // The swap may go ahead only after the engine was asked to let go.
+        let calls = r.calls.borrow().clone();
+        let close = calls.iter().rposition(|c| *c == Call::Close).unwrap();
+        let none = calls
+            .iter()
+            .rposition(|c| *c == Call::OpenClip(None))
+            .unwrap();
+        assert!(close < none);
+
+        // Opened again, then the window hides: it ends with `None` too.
+        r.calls.borrow_mut().clear();
+        c.open("eldenring_2026-11-05_224500.mp4", &r.snap);
+        c.window_hidden();
+        assert_eq!(open_clips(&r.calls), [Some(PathBuf::from(CURRENT)), None]);
+    }
+
+    #[test]
+    fn job_shows_under_the_meta_row() {
+        let r = rig();
+        let mut c = r.c;
+        let vm = r.ui.global::<PlayerVm>();
+        assert_eq!(vm.get_job(), "");
+        assert_eq!(vm.get_job_pct(), -1.0);
+        c.set_job(
+            "valorant_2026-11-05_211903.mp4",
+            Some(&JobState::Running { pct: 9 }),
+        );
+        assert_eq!(vm.get_job(), "", "another clip's job is not shown");
+        c.set_job(
+            "eldenring_2026-11-05_224500.mp4",
+            Some(&JobState::Running { pct: 42 }),
+        );
+        assert_eq!(vm.get_job(), "Re-encoding 42%");
+        assert!((vm.get_job_pct() - 0.42).abs() < 1e-6);
+        assert!(vm.get_job_running());
+        let _ = render(r.ui.window(), 1120, 680, 1.0);
+        advance(200);
+        let img = render(r.ui.window(), 1120, 680, 1.0);
+        save_png("player-shrinking", &img);
+        // The 120px bar: accent to 42 %, border after, left under the title.
+        let accent = (0..680u32)
+            .find(|&y| {
+                (0..400u32)
+                    .filter(|&x| px(&img, x, y) == [0xe0, 0x91, 0x3f])
+                    .count()
+                    >= 45
+            })
+            .expect("an accent bar row");
+        let run = (0..400u32)
+            .filter(|&x| px(&img, x, accent) == [0xe0, 0x91, 0x3f])
+            .count();
+        assert!((48..=52).contains(&run), "42 % of 120px is accent ({run})");
+        c.set_job(
+            "eldenring_2026-11-05_224500.mp4",
+            Some(&JobState::Paused {
+                pct: 42,
+                reason: dejavu_core::idle::REASON_GAME,
+            }),
+        );
+        assert_eq!(vm.get_job(), "Re-encoding paused");
+        assert!(!vm.get_job_running());
+        c.leave();
+        assert_eq!(vm.get_job(), "", "nothing once the player let go");
+        c.open("valorant_2026-11-05_211903.mp4", &r.snap);
+        assert_eq!(vm.get_job(), "Re-encoding 9%", "a later open shows its job");
     }
 }

@@ -64,7 +64,7 @@ const FORGET_WAIT: Duration = Duration::from_millis(200);
 const RECYCLE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// `JobState::Waiting` while the idle gate holds the next job.
-pub const WAIT_IDLE: &str = "idle";
+pub use dejavu_core::job_proto::WAIT_IDLE;
 /// `JobState::Waiting` while the clip's volume lacks room for the recorder.
 pub const WAIT_DISK: &str = "low disk space";
 /// `JobState::Paused` while an export runs.

@@ -113,6 +113,54 @@ pub enum JobState {
     Paused { pct: u8, reason: &'static str },
 }
 
+/// The `JobState::Waiting` reason while the idle gate holds the next job.
+pub const WAIT_IDLE: &str = "idle";
+
+/// One clip's job as its card and the player show it. A queued clip shows nothing: a
+/// queue of hundreds must not dress every card.
+pub fn job_text(s: &JobState) -> String {
+    match s {
+        JobState::Queued => String::new(),
+        JobState::Running { pct } => format!("Re-encoding {pct}%"),
+        JobState::Paused { .. } => "Re-encoding paused".to_owned(),
+        JobState::Waiting(r) if *r == WAIT_IDLE => "Waiting for the PC to be idle".to_owned(),
+        JobState::Waiting(r) => format!("Waiting: {r}"),
+    }
+}
+
+/// The card's and the player's bar, 0..1, or -1 when the state has no percent.
+pub fn job_fraction(s: &JobState) -> f32 {
+    match s {
+        JobState::Running { pct } | JobState::Paused { pct, .. } => f32::from(*pct) / 100.0,
+        JobState::Queued | JobState::Waiting(_) => -1.0,
+    }
+}
+
+/// The short words for a pause reason in the title bar's brackets.
+pub fn pause_words(reason: &str) -> &str {
+    match reason {
+        crate::idle::REASON_GAME | "game" | "fullscreen" => "game running",
+        _ => reason,
+    }
+}
+
+/// The title bar's jobs text: `Re-encoding 2 clips · 42%` while one runs (it and the
+/// ones queued behind it), `Re-encoding paused (game running)` while it is paused, and
+/// nothing when no job runs.
+pub fn jobs_text(queued: u32, state: Option<&JobState>) -> String {
+    match state {
+        Some(JobState::Running { pct }) => {
+            let n = queued.saturating_add(1);
+            let clips = if n == 1 { "clip" } else { "clips" };
+            format!("Re-encoding {n} {clips} · {pct}%")
+        }
+        Some(JobState::Paused { reason, .. }) => {
+            format!("Re-encoding paused ({})", pause_words(reason))
+        }
+        _ => String::new(),
+    }
+}
+
 /// The share of encode in the overall percent; verify takes the rest.
 const ENCODE_SHARE: u64 = 85;
 
@@ -312,5 +360,67 @@ mod tests {
             JobState::Waiting("a")
         );
         assert_ne!(JobState::Queued, JobState::Running { pct: 0 });
+    }
+
+    #[test]
+    fn job_text_for_each_state() {
+        assert_eq!(job_text(&JobState::Running { pct: 42 }), "Re-encoding 42%");
+        assert_eq!(
+            job_text(&JobState::Paused {
+                pct: 42,
+                reason: crate::idle::REASON_GAME
+            }),
+            "Re-encoding paused"
+        );
+        assert_eq!(
+            job_text(&JobState::Waiting(WAIT_IDLE)),
+            "Waiting for the PC to be idle"
+        );
+        assert_eq!(
+            job_text(&JobState::Waiting("low disk space")),
+            "Waiting: low disk space"
+        );
+        assert_eq!(job_text(&JobState::Queued), "");
+    }
+
+    #[test]
+    fn job_fraction_only_with_a_percent() {
+        assert_eq!(job_fraction(&JobState::Running { pct: 42 }), 0.42);
+        assert_eq!(
+            job_fraction(&JobState::Paused {
+                pct: 7,
+                reason: "exporting"
+            }),
+            0.07
+        );
+        assert_eq!(job_fraction(&JobState::Queued), -1.0);
+        assert_eq!(job_fraction(&JobState::Waiting(WAIT_IDLE)), -1.0);
+    }
+
+    #[test]
+    fn jobs_text_for_the_title_bar() {
+        assert_eq!(
+            jobs_text(1, Some(&JobState::Running { pct: 42 })),
+            "Re-encoding 2 clips · 42%"
+        );
+        assert_eq!(
+            jobs_text(0, Some(&JobState::Running { pct: 5 })),
+            "Re-encoding 1 clip · 5%"
+        );
+        let paused = |reason| JobState::Paused { pct: 42, reason };
+        assert_eq!(
+            jobs_text(3, Some(&paused(crate::idle::REASON_GAME))),
+            "Re-encoding paused (game running)"
+        );
+        assert_eq!(
+            jobs_text(0, Some(&paused(crate::idle::REASON_BATTERY))),
+            "Re-encoding paused (on battery)"
+        );
+        assert_eq!(
+            jobs_text(0, Some(&paused("exporting"))),
+            "Re-encoding paused (exporting)"
+        );
+        assert_eq!(jobs_text(9, None), "");
+        assert_eq!(jobs_text(9, Some(&JobState::Waiting(WAIT_IDLE))), "");
     }
 }

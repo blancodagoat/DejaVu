@@ -1,13 +1,17 @@
 //! The title bar's live status: the buffer's state and fill, the detected game, the
-//! codec and quality, and the save control's words and keys.
+//! codec and quality, the background jobs, and the save control's words and keys.
 //!
 //! One worker reads `AppLink` once a second, only while the window is visible and not
 //! minimized; a hidden window costs nothing. Every read is lock-free or a read lock
 //! (`BufferStatus` never waits behind an engine op), so the feed can never stall the
 //! recorder, and the sink only hops to the Slint loop.
+//!
+//! The jobs text comes from the job service's events instead (`set_jobs`), which
+//! `Coalesce` thins to at most four updates a second per clip.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dejavu_core::capture_math::Codec;
 use dejavu_core::config::{Config, Quality};
@@ -33,6 +37,99 @@ pub struct StatusVm {
     pub codec: String,
     pub save_label: String,
     pub keys: Vec<String>,
+    /// The background jobs: `Re-encoding 2 clips · 42%`, `Re-encoding paused (game
+    /// running)`, or "" when none runs or shrink is off.
+    pub jobs: String,
+    /// A job runs (not paused): the title bar adds the accent dot.
+    pub jobs_running: bool,
+}
+
+/// The last jobs text the job service's events gave, for the next reading.
+static JOBS: Mutex<(String, bool)> = Mutex::new((String::new(), false));
+
+/// The job service's latest title bar words. Any thread; never blocks for more than the
+/// flag lock.
+pub fn set_jobs(text: String, running: bool) {
+    *JOBS.lock().unwrap_or_else(PoisonError::into_inner) = (text, running);
+}
+
+fn jobs() -> (String, bool) {
+    JOBS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// The least time between two applied job updates of one clip: at most four a second.
+pub const JOB_GAP: Duration = Duration::from_millis(250);
+
+/// Thins a stream of per-key updates to one per `gap` per key, never losing the last.
+/// An update arriving early waits as the key's pending value (a newer one replaces it)
+/// until `due` hands it out.
+pub struct Coalesce<V> {
+    gap: Duration,
+    last: HashMap<String, Instant>,
+    pending: HashMap<String, V>,
+}
+
+impl<V> Coalesce<V> {
+    pub fn new(gap: Duration) -> Coalesce<V> {
+        Coalesce {
+            gap,
+            last: HashMap::new(),
+            pending: HashMap::new(),
+        }
+    }
+
+    /// `Some(v)` to apply now; `None` when it waits for `due`.
+    pub fn offer(&mut self, key: &str, v: V, now: Instant) -> Option<V> {
+        let gap = self.gap;
+        if self.last.len() > 256 {
+            let pending = &self.pending;
+            self.last
+                .retain(|k, t| pending.contains_key(k) || now.saturating_duration_since(*t) < gap);
+        }
+        let free = !self.pending.contains_key(key)
+            && self
+                .last
+                .get(key)
+                .is_none_or(|t| now.saturating_duration_since(*t) >= gap);
+        if free {
+            self.last.insert(key.to_owned(), now);
+            Some(v)
+        } else {
+            self.pending.insert(key.to_owned(), v);
+            None
+        }
+    }
+
+    /// The pending updates whose gap has passed, to apply now.
+    pub fn due(&mut self, now: Instant) -> Vec<(String, V)> {
+        let gap = self.gap;
+        let ready: Vec<String> = self
+            .pending
+            .keys()
+            .filter(|k| {
+                self.last
+                    .get(*k)
+                    .is_none_or(|t| now.saturating_duration_since(*t) >= gap)
+            })
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(ready.len());
+        for k in ready {
+            if let Some(v) = self.pending.remove(&k) {
+                self.last.insert(k.clone(), now);
+                out.push((k, v));
+            }
+        }
+        out
+    }
+
+    /// When the next pending update falls due, if any waits.
+    pub fn next_due(&self) -> Option<Instant> {
+        self.pending
+            .keys()
+            .filter_map(|k| self.last.get(k).map(|t| *t + self.gap))
+            .min()
+    }
 }
 
 /// The view model for one reading. `name_of` turns a process-name key into the
@@ -66,6 +163,8 @@ pub fn build(
             .split('+')
             .map(str::to_owned)
             .collect(),
+        jobs: String::new(),
+        jobs_running: false,
     }
 }
 
@@ -90,12 +189,14 @@ fn codec_text(codec: Option<Codec>, quality: Quality) -> String {
 /// One reading from the shell.
 fn read(link: &AppLink) -> StatusVm {
     let key = link.last_game_key();
-    build(&link.status(), &link.config(), key.as_deref(), |k| {
+    let mut vm = build(&link.status(), &link.config(), key.as_deref(), |k| {
         crate::library::global().map_or_else(
             || dejavu_core::library::display_game_fallback(k),
             |lib| lib.game_name_for_key(k),
         )
-    })
+    });
+    (vm.jobs, vm.jobs_running) = jobs();
+    vm
 }
 
 #[derive(Debug, Default)]
@@ -239,6 +340,13 @@ pub fn apply(ui: &super::AppWindow, vm: &StatusVm) {
     ui.set_save_label(vm.save_label.as_str().into());
     let keys: Vec<SharedString> = vm.keys.iter().map(|k| k.as_str().into()).collect();
     ui.set_keys(ModelRc::new(VecModel::from(keys)));
+    apply_jobs(ui, &vm.jobs, vm.jobs_running);
+}
+
+/// The jobs link's words and dot. Main thread.
+pub fn apply_jobs(ui: &super::AppWindow, text: &str, running: bool) {
+    ui.set_jobs_text(text.into());
+    ui.set_jobs_running(running && !text.is_empty());
 }
 
 #[cfg(test)]
@@ -298,6 +406,8 @@ mod tests {
                 codec: "AV1 High".into(),
                 save_label: "Save last 15 min".into(),
                 keys: vec!["Alt".into(), "F10".into()],
+                jobs: String::new(),
+                jobs_running: false,
             }
         );
     }
@@ -555,5 +665,118 @@ mod tests {
         // The status words are drag area, not a button.
         click(ui.window(), dot as f32 + 30.0, 20.0);
         assert_eq!(saves.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn coalescing_keeps_four_a_second_and_the_last() {
+        let t0 = Instant::now();
+        let mut c = Coalesce::new(JOB_GAP);
+        let mut applied = Vec::new();
+        // 100 events in 100 ms for one clip, ticking the flush each millisecond.
+        for i in 0..100u32 {
+            let now = t0 + Duration::from_millis(u64::from(i));
+            if let Some(v) = c.offer("a", i, now) {
+                applied.push(v);
+            }
+            applied.extend(c.due(now).into_iter().map(|(_, v)| v));
+        }
+        let mut t = t0 + Duration::from_millis(100);
+        while let Some(at) = c.next_due() {
+            t = t.max(at);
+            applied.extend(c.due(t).into_iter().map(|(_, v)| v));
+        }
+        assert!(applied.len() <= 1 + 4, "{applied:?}");
+        assert_eq!(applied.first(), Some(&0), "the first applies at once");
+        assert_eq!(applied.last(), Some(&99), "the last is never lost");
+        assert!(
+            t - t0 <= Duration::from_millis(250),
+            "and waits one gap at most"
+        );
+
+        // Keys are thinned on their own: another clip applies at once.
+        let now = t0 + Duration::from_millis(600);
+        assert_eq!(c.offer("a", 1, now), Some(1));
+        assert_eq!(c.offer("b", 2, now), Some(2));
+        assert_eq!(c.offer("a", 3, now), None);
+        assert_eq!(c.due(now), []);
+        assert_eq!(c.next_due(), Some(now + JOB_GAP));
+        assert_eq!(c.due(now + JOB_GAP), [("a".to_string(), 3)]);
+        assert_eq!(c.next_due(), None);
+    }
+
+    fn jobs_vm(text: &str, running: bool) -> StatusVm {
+        StatusVm {
+            jobs: text.into(),
+            jobs_running: running,
+            ..reading(true, false)
+        }
+    }
+
+    #[test]
+    fn titlebar_shows_the_jobs() {
+        let accent = hex(0xe0913f);
+        let (ui, img) = window_with(&jobs_vm("Re-encoding 2 clips · 42%", true));
+        save_png("titlebar-jobs", &img);
+        let geom = ui.get_caption_geom();
+        assert!(geom.jobs_width > 100.0, "the jobs link has words");
+        // Right of the status: past the rec dot and the status words.
+        assert!(geom.jobs_x > ui.get_rec_dot_x() + 60.0);
+        let x0 = geom.jobs_x as u32;
+        let dot = (x0..x0 + 20)
+            .flat_map(|x| (16..24).map(move |y| (x, y)))
+            .filter(|&(x, y)| px(&img, x, y) == accent)
+            .count();
+        assert!(dot >= 12, "a 6px accent dot while running ({dot})");
+        // The words are dim, never text color.
+        let x1 = (geom.jobs_x + geom.jobs_width) as u32;
+        let mut dim = 0;
+        for y in 12..28 {
+            for x in x0 + 16..x1 {
+                let p = px(&img, x, y);
+                assert!(p[0] < 200, "jobs words are dim, {p:?} at {x},{y}");
+                if p[0] > 100 {
+                    dim += 1;
+                }
+            }
+        }
+        assert!(dim > 20, "the words are drawn");
+
+        let (ui, img) = window_with(&jobs_vm("Re-encoding paused (game running)", false));
+        save_png("titlebar-jobs-paused", &img);
+        let geom = ui.get_caption_geom();
+        let x0 = geom.jobs_x as u32;
+        let dot = (x0..x0 + 20)
+            .flat_map(|x| (16..24).map(move |y| (x, y)))
+            .filter(|&(x, y)| px(&img, x, y) == accent)
+            .count();
+        assert_eq!(dot, 0, "no dot while paused");
+
+        let (ui, _) = window_with(&jobs_vm("", false));
+        assert_eq!(ui.get_caption_geom().jobs_width, 0.0, "no jobs, no link");
+    }
+
+    #[test]
+    fn jobs_click_opens_settings() {
+        let (ui, _) = window_with(&jobs_vm("Re-encoding 2 clips · 42%", true));
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let o = opened.clone();
+        ui.on_jobs_clicked(move || {
+            let o = o.clone();
+            super::super::jobs_clicked(move |t| o.lock().unwrap().push(t));
+        });
+        let geom = ui.get_caption_geom();
+        // Client area for the chrome's hit test, not drag area.
+        let rects = super::super::caption_layout(&geom).controls;
+        assert!(
+            rects
+                .iter()
+                .any(|r| r.x == geom.jobs_x && r.w == geom.jobs_width && r.w > 0.0),
+            "the jobs link is a control"
+        );
+        click(ui.window(), geom.jobs_x + geom.jobs_width / 2.0, 20.0);
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [super::super::OpenTarget::Settings]
+        );
     }
 }

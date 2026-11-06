@@ -126,7 +126,11 @@ export component TitleBar inherits Rectangle {
     in property <bool> maximized;
     // The pointer is on the maximize button (forwarded from WM_NCMOUSEMOVE).
     in property <bool> caption-hover;
+    // The background jobs ("Re-encoding 2 clips · 42%"), or "". A link to Settings.
+    in property <string> jobs-text;
+    in property <bool> jobs-running;
     callback back-clicked;
+    callback jobs-clicked;
     callback save-clicked;
     callback minimize;
     callback maximize-toggle;
@@ -139,11 +143,15 @@ export component TitleBar inherits Rectangle {
     // window. x and width in the bar's own coordinates; all of them span its height.
     out property <length> back-x: wordmark.x + wordmark.width + Theme.s6;
     out property <length> back-width: root.show-back ? root.back-live-width : 0;
+    out property <length> jobs-x: jobs-slot.x + Theme.s4;
+    out property <length> jobs-width: root.jobs-text != "" ? root.jobs-live-width : 0;
     out property <length> save-x: save.absolute-position.x - root.absolute-position.x;
     out property <length> save-width: save.width;
     out property <length> button-width: 46px;
     // Written by the back pill, which lives inside an `if` and so cannot be named here.
     property <length> back-live-width;
+    // Written by the jobs link, which also lives inside an `if`.
+    property <length> jobs-live-width;
 
     property <string> rest: (root.game-text != "" ? " · " + root.game-text : "")
         + (root.codec-text != "" ? " · " + root.codec-text : "");
@@ -264,6 +272,51 @@ export component TitleBar inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
+            }
+        }
+
+        // Right of the status: what the background jobs do. Navigation only.
+        jobs-slot := HorizontalLayout {
+            padding-left: Theme.s4;
+            horizontal-stretch: 0;
+            if root.jobs-text != "": VerticalLayout {
+            alignment: center;
+            jobs := BarControl {
+                label: root.jobs-text + ". Opens Settings.";
+                height: 28px;
+                width: jobs-row.preferred-width;
+                init => {
+                    root.jobs-live-width = self.width;
+                }
+                changed width => {
+                    root.jobs-live-width = self.width;
+                }
+                clicked => {
+                    root.jobs-clicked();
+                }
+                jobs-row := HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 7px;
+                    if root.jobs-running: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.accent;
+                        }
+                    }
+                    Text {
+                        text: root.jobs-text;
+                        font-family: Theme.font-figures;
+                        font-size: Theme.meta;
+                        // Dim turns text on hover (dim on hover fails AA).
+                        color: jobs.has-hover ? Theme.text : Theme.dim;
+                        vertical-alignment: center;
+                    }
+                }
+            }
             }
         }
 
