@@ -26,11 +26,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, NaiveDateTime};
-use dejavu_core::library::{ClipRecord, game_counts, parse_clip_name};
+use dejavu_core::library::{ClipRecord, display_game_fallback, game_counts, parse_clip_name};
 use dejavu_core::library_store::{
     self, Index, MediaEntry, ThumbState, clip_key, game_id, pick_game_name, thumb_id,
 };
@@ -160,7 +160,11 @@ pub struct Library {
     listener: Arc<Mutex<Option<Listener>>>,
     /// Bytes the last full scan read from clip files.
     scan_bytes: Arc<AtomicU64>,
+    /// `Index::names_by_key` as of the last snapshot, for the title bar on any thread.
+    names: Names,
 }
+
+type Names = Arc<RwLock<HashMap<String, String>>>;
 
 /// What the worker calls for work that needs a GPU or an exe; tests swap in fakes.
 struct Hooks {
@@ -207,6 +211,7 @@ impl Library {
         let (tx, rx) = mpsc::channel();
         let listener: Arc<Mutex<Option<Listener>>> = Arc::new(Mutex::new(None));
         let scan_bytes = Arc::new(AtomicU64::new(0));
+        let names = Names::default();
         let _ = tx.send(Job::Rescan);
         let worker = Worker {
             paths,
@@ -214,6 +219,7 @@ impl Library {
             hooks,
             listener: listener.clone(),
             scan_bytes: scan_bytes.clone(),
+            names: names.clone(),
             index: Index::default(),
             records: Vec::new(),
             root: PathBuf::new(),
@@ -229,6 +235,7 @@ impl Library {
             tx,
             listener,
             scan_bytes,
+            names,
         }
     }
 
@@ -275,6 +282,16 @@ impl Library {
         self.send(Job::Delete { path, permanently });
     }
 
+    /// The display name of a process-name key (`eldenring`): the index's rename or the
+    /// name read from the exe, else the fallback. Any thread; a read lock only.
+    pub fn game_name_for_key(&self, key: &str) -> String {
+        let names = self.names.read().unwrap_or_else(PoisonError::into_inner);
+        names
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| display_game_fallback(key))
+    }
+
     /// Events go to `f` on the worker thread; `None` stops them.
     pub fn set_listener(&self, f: Option<Arc<dyn Fn(LibEvent) + Send + Sync>>) {
         *lock(&self.listener) = f;
@@ -305,6 +322,7 @@ struct Worker {
     hooks: Hooks,
     listener: Arc<Mutex<Option<Listener>>>,
     scan_bytes: Arc<AtomicU64>,
+    names: Names,
     index: Index,
     /// The last scan's clips, before index fields are applied.
     records: Vec<ClipRecord>,
@@ -715,6 +733,9 @@ impl Worker {
     }
 
     fn emit_snapshot(&mut self) {
+        // Built before the write lock: a reader never waits on the index walk.
+        let names = self.index.names_by_key();
+        *self.names.write().unwrap_or_else(PoisonError::into_inner) = names;
         let snap = self.snapshot();
         self.emit(LibEvent::Snapshot(Arc::new(snap)));
     }
@@ -1615,6 +1636,8 @@ mod tests {
         let second = put_clip(&root, "game_2026-11-06_100000.mp4");
         let r = rig(&tmp, root, true);
         snapshot(&r.events);
+        // The title bar's name for a key nobody has read yet is the fallback.
+        assert_eq!(r.lib.game_name_for_key("game"), "Game");
 
         let alpha = r"C:\Games\Alpha\game.exe";
         let beta = r"D:\Beta\Game.exe";
@@ -1623,6 +1646,8 @@ mod tests {
         let s = snapshot_at_saved(&r.events);
         let a = game_id("game", Some(alpha));
         assert_eq!(s.clips.iter().find(|c| c.path == first).unwrap().game, a);
+        assert_eq!(r.lib.game_name_for_key("game"), "Alpha");
+        assert_eq!(r.lib.game_name_for_key("valorant"), "Valorant");
 
         r.lib
             .note_saved(vec![second.clone()], "game".into(), Some(beta.into()));

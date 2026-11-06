@@ -354,6 +354,32 @@ fn minutes_clock(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// What the title bar's status says, read from the buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusFacts {
+    pub running: bool,
+    /// The user paused it (tray); a give-up cool-down is not a pause.
+    pub paused: bool,
+    /// Seconds a save made now would hold.
+    pub buffered: u32,
+    /// The buffer length in seconds.
+    pub window: u32,
+}
+
+/// The title bar's state (1 buffering, 2 paused, 3 not recording), its words and the
+/// dim detail that follows them: `Buffering` `14:32 of 15:00`, `Paused` `· 14:32
+/// buffered`, `Not recording`. A pause wins over a running flag still catching up.
+pub fn status_line(s: &StatusFacts) -> (u8, String, String) {
+    if s.paused {
+        let b = minutes_clock(s.buffered.min(s.window));
+        (2, "Paused".into(), format!("· {b} buffered"))
+    } else if s.running {
+        (1, "Buffering".into(), fill_text(s.buffered, s.window))
+    } else {
+        (3, "Not recording".into(), String::new())
+    }
+}
+
 /// `src` fitted into `dst` with its aspect kept and centered: `(x, y, w, h)`. The size
 /// never exceeds `dst` and is rounded down to even; the offsets are not.
 pub fn fit_rect(src: (u32, u32), dst: (u32, u32)) -> (u32, u32, u32, u32) {
@@ -689,6 +715,33 @@ mod tests {
         assert_eq!(fill_text(872, 900), "14:32 of 15:00");
         assert_eq!(fill_text(999, 900), "15:00 of 15:00");
         assert_eq!(fill_text(0, 3600), "0:00 of 60:00");
+    }
+
+    #[test]
+    fn status_line_names_each_state() {
+        let facts = |running, paused, buffered| StatusFacts {
+            running,
+            paused,
+            buffered,
+            window: 900,
+        };
+        assert_eq!(
+            status_line(&facts(true, false, 872)),
+            (1, "Buffering".into(), "14:32 of 15:00".into())
+        );
+        assert_eq!(
+            status_line(&facts(false, true, 872)),
+            (2, "Paused".into(), "· 14:32 buffered".into())
+        );
+        // A pause wins over a running flag that has not caught up yet.
+        assert_eq!(status_line(&facts(true, true, 872)).0, 2);
+        assert_eq!(
+            status_line(&facts(false, false, 872)),
+            (3, "Not recording".into(), String::new())
+        );
+        // Buffered time never reads past the window.
+        assert_eq!(status_line(&facts(false, true, 5000)).2, "· 15:00 buffered");
+        assert_eq!(status_line(&facts(true, false, 0)).2, "0:00 of 15:00");
     }
 
     #[test]

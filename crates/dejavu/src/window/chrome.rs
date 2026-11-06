@@ -32,13 +32,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-    HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, MINMAXINFO,
-    NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_RESTORED, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE,
-    SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DPICHANGED,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_SHOWWINDOW, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible, IsZoomed,
+    MINMAXINFO, NCCALCSIZE_PARAMS, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SHOWWINDOW, WM_SIZE, WM_SYSCHAR,
+    WM_SYSKEYDOWN,
 };
 
 /// `SetWindowSubclass` id of the chrome.
@@ -417,6 +418,13 @@ unsafe fn handle(
         WM_SIZE => {
             let r = next();
             let kind = wparam.0 as u32;
+            // The status feed sleeps while minimized; a hidden window gets no WM_SIZE
+            // from ShowWindow(SW_HIDE), and WM_SHOWWINDOW below turns it off.
+            if kind == SIZE_MINIMIZED {
+                super::shown_changed(false);
+            } else if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                super::shown_changed(true);
+            }
             if kind == SIZE_MAXIMIZED || kind == SIZE_RESTORED {
                 let max = kind == SIZE_MAXIMIZED;
                 if caption.maximized.swap(max, Ordering::SeqCst) != max {
@@ -432,6 +440,7 @@ unsafe fn handle(
             Some(r)
         }
         WM_SHOWWINDOW if wparam.0 == 0 => {
+            super::shown_changed(false);
             super::placement::hidden(hwnd);
             None
         }

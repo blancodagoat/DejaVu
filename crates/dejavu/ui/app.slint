@@ -92,6 +92,8 @@ export component AppWindow inherits Window {
     out property <bool> search-focused: home.search-focused;
     out property <bool> grid-focused: home.grid-focused;
     out property <length> home-viewport-y: home.viewport-y;
+    // Where the title bar's rec dot sits, for the status renders.
+    out property <length> rec-dot-x: bar.rec-dot-x;
 
     callback minimize-clicked;
     callback maximize-clicked;

@@ -8,7 +8,7 @@
 
 use crate::library::{display_game_fallback, parse_clip_name};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -148,6 +148,21 @@ impl Index {
             .and_then(|g| g.rename.clone())
             .or_else(|| entry.and_then(|g| g.detected.clone()))
             .unwrap_or_else(|| display_game_fallback(key_part(id)))
+    }
+
+    /// Each process-name key's display name, for the title bar's detected game. Several
+    /// ids can share a key (one per exe): one with a rename or a detected name wins over
+    /// a fallback, and among equals the first id in order.
+    pub fn names_by_key(&self) -> HashMap<String, String> {
+        let mut out: HashMap<String, (bool, String)> = HashMap::new();
+        for (id, g) in &self.games {
+            let known = g.rename.is_some() || g.detected.is_some();
+            let key = key_part(id);
+            if out.get(key).is_none_or(|(had, _)| known && !had) {
+                out.insert(key.to_owned(), (known, self.game_name(id)));
+            }
+        }
+        out.into_iter().map(|(k, (_, n))| (k, n)).collect()
     }
 
     /// Fills a missing entry, or the empty fields of an existing one. Never overwrites a
@@ -702,6 +717,26 @@ mod tests {
         assert_eq!(i.clips[f].title.as_deref(), Some("é".repeat(120).as_str()));
         i.set_title(f, None);
         assert!(i.clips.get(f).is_none_or(|m| m.title.is_none()));
+    }
+
+    #[test]
+    fn names_by_key_prefer_a_known_name_over_a_fallback() {
+        let mut i = Index::default();
+        assert!(i.names_by_key().is_empty());
+        // A bare key with no name read yet, and the same process with its exe.
+        i.note_detected("fsd", None, None, None);
+        i.note_detected(
+            &game_id("fsd", Some(r"C:\G\FSD.exe")),
+            Some("Deep Rock Galactic".into()),
+            None,
+            None,
+        );
+        i.note_detected("eldenring", Some("ELDEN RING".into()), None, None);
+        i.rename_game("eldenring", Some("Elden Ring".into()));
+        let names = i.names_by_key();
+        assert_eq!(names["fsd"], "Deep Rock Galactic");
+        assert_eq!(names["eldenring"], "Elden Ring");
+        assert_eq!(names.len(), 2);
     }
 
     #[test]

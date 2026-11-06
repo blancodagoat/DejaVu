@@ -10,6 +10,7 @@ mod glprobe;
 mod home;
 mod images;
 mod placement;
+mod status;
 #[cfg(test)]
 mod testkit;
 
@@ -17,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -144,6 +145,8 @@ impl Gate {
 static GATE: Mutex<Gate> = Mutex::new(Gate::new());
 /// "window unavailable: event loop not running" is logged once.
 static LOOP_GONE_LOGGED: AtomicBool = AtomicBool::new(false);
+/// The title bar's live status, started with the window and active only while it shows.
+static FEED: OnceLock<status::StatusFeed> = OnceLock::new();
 
 thread_local! {
     // Main thread only.
@@ -195,6 +198,7 @@ pub fn hide_for_exit() {
         if let Some(w) = window {
             let _ = w.hide();
         }
+        status_active(false);
     });
 }
 
@@ -318,10 +322,12 @@ fn show(_target: OpenTarget) -> Result<(), String> {
         // Close and Alt+F4 hide; recording never stops.
         made.window().on_close_requested(|| {
             home_hidden();
+            status_active(false);
             slint::CloseRequestResponse::HideWindow
         });
         wire_title_bar(&made);
         start_home(&made);
+        start_status();
         *w = Some(made.clone_strong());
         Ok((made, true))
     })?;
@@ -346,6 +352,7 @@ fn show(_target: OpenTarget) -> Result<(), String> {
         window.window().set_minimized(false);
     }
     after_shown(window, no_activate, 0);
+    status_active(true);
     // Clips added or removed in Explorer since the last look; cheap with a warm cache.
     if let Some(lib) = crate::library::global() {
         lib.rescan();
@@ -416,9 +423,14 @@ fn wire_title_bar(ui: &AppWindow) {
         if let Some(ui) = weak.upgrade() {
             let _ = ui.hide();
             home_hidden();
+            status_active(false);
         }
     });
-    ui.on_save_clicked(crate::ui::request_save_from_window);
+    ui.on_save_clicked(|| {
+        if let Some(link) = crate::ui::link() {
+            link.request_save();
+        }
+    });
     let weak = ui.as_weak();
     ui.on_caption_geom_changed(move || {
         if let Some(ui) = weak.upgrade() {
@@ -437,6 +449,36 @@ fn start_home(ui: &AppWindow) {
             let _ = slint::invoke_from_event_loop(move || with_home(|h| h.on_event(ev)));
         })));
     }
+}
+
+/// The status feed, once: its readings hop to the loop and land in the title bar. With
+/// no shell link (it is set before the loop can open a window) the bar stays idle.
+fn start_status() {
+    let Some(link) = crate::ui::link() else {
+        return;
+    };
+    let _ = FEED.get_or_init(|| {
+        status::StatusFeed::start(link, |vm| {
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = current_window() {
+                    status::apply(&ui, &vm);
+                }
+            });
+        })
+    });
+}
+
+/// The feed runs only while the window is visible and not minimized. Any thread.
+fn status_active(on: bool) {
+    if let Some(feed) = FEED.get() {
+        feed.set_active(on);
+    }
+}
+
+/// From the chrome: the window was minimized (`false`), or restored or maximized while
+/// visible (`true`).
+fn shown_changed(on: bool) {
+    status_active(on);
 }
 
 /// Main thread. Skipped when the view is busy (a re-entrant call from inside it).

@@ -24,7 +24,7 @@ use dejavu_core::ui::{
     BACKENDS, BalloonState, Click, INDICATOR_CHOICES, apply_indicator_choice, backend_label,
     display_label, indicator_choice, target_checked, tray_tip, window_label,
 };
-use dejavu_win::buffer::ReplayBuffer;
+use dejavu_win::buffer::{BufferStatus, ReplayBuffer};
 use dejavu_win::com::{ComGuard, lock, spawn_mta};
 use dejavu_win::{native, paths, shellops};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -180,6 +180,8 @@ pub fn run_shell() -> i32 {
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     let _ = LINK.set(AppLink {
         settings: app.settings.clone(),
+        buffer: app.buffer.clone(),
+        fps_choices: app.fps_choices.clone(),
     });
     app.start(shell.hwnd());
     if test_panic_shell() {
@@ -871,15 +873,6 @@ fn test_no_error_dialog() -> bool {
         && std::env::var_os("DEJAVU_TEST_NO_ERROR_DIALOG").is_some_and(|v| v == "1")
 }
 
-/// The title bar's save control: the same save as the hotkey's. Any thread.
-pub fn request_save_from_window() {
-    post(|| {
-        if let Some(app) = app() {
-            app.request_save();
-        }
-    });
-}
-
 static LINK: OnceLock<AppLink> = OnceLock::new();
 
 /// The window's one door to the shell. Any thread; nothing here blocks for more than a
@@ -887,12 +880,53 @@ static LINK: OnceLock<AppLink> = OnceLock::new();
 #[derive(Clone)]
 pub(crate) struct AppLink {
     settings: Settings,
+    buffer: ReplayBuffer,
+    fps_choices: Arc<Vec<u32>>,
 }
 
 impl AppLink {
     /// The live config, copied.
     pub(crate) fn config(&self) -> Config {
         self.settings.read().clone()
+    }
+
+    /// The frame-rate choices the tray offers, from the fastest display at startup.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the settings page (Task 20) offers them")
+    )]
+    pub(crate) fn fps_choices(&self) -> Vec<u32> {
+        self.fps_choices.as_ref().clone()
+    }
+
+    /// The buffer's lock-free snapshot: atomics, a directory listing and the config
+    /// read lock. Never waits behind an engine op.
+    pub(crate) fn status(&self) -> BufferStatus {
+        self.buffer.status()
+    }
+
+    /// The title bar's save: the hotkey's save, run from the shell thread. With the
+    /// window in front the clip is named after the last game (`save_name_source`).
+    pub(crate) fn request_save(&self) {
+        post(|| {
+            if let Some(app) = app() {
+                app.request_save();
+            }
+        });
+    }
+
+    /// Whether DejaVu runs elevated (read once per process).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the settings page (Task 20) shows it")
+    )]
+    pub(crate) fn elevated(&self) -> bool {
+        elevation::is_elevated()
+    }
+
+    /// The last foreground app that named a game, `None` before one was seen.
+    pub(crate) fn last_game_key(&self) -> Option<String> {
+        last_game_key()
     }
 
     /// Runs `cmd` on the shell thread, as the tray menu would (`run_command`).
@@ -2308,6 +2342,36 @@ mod tests {
 
     /// One test at a time owns the process-wide shell statics.
     static SERIAL: StdMutex<()> = StdMutex::new(());
+
+    #[test]
+    fn app_link_reads_without_the_shell() {
+        let dir = std::env::temp_dir().join(format!("dejavu-link-{}", std::process::id()));
+        let mut config = Config::defaults(dir.join("clips"));
+        config.buffer_minutes = 15;
+        let settings = Settings::new(config, dir.join("config.json"), true);
+        let buffer = ReplayBuffer::new(
+            settings.config.clone(),
+            dir.join("buffer"),
+            SEGMENT_SECONDS,
+            Arc::new(|_: String| {}),
+        );
+        let link = AppLink {
+            settings,
+            buffer,
+            fps_choices: Arc::new(vec![30, 60, 120]),
+        };
+        assert_eq!(link.fps_choices(), [30, 60, 120]);
+        assert_eq!(link.elevated(), elevation::is_elevated());
+        assert_eq!(link.last_game_key(), last_game_key());
+        let s = link.status();
+        assert!(!s.running && !s.paused_by_user);
+        assert_eq!((s.buffered_secs, s.window_secs, s.codec), (0, 900, None));
+        // A config change shows in the next status.
+        link.settings.update(|c| c.buffer_minutes = 5);
+        assert_eq!(link.status().window_secs, 300);
+        drop(link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn post_before_the_shell_is_dropped() {
