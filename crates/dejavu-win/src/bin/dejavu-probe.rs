@@ -29,8 +29,7 @@ fn main() -> ExitCode {
         Some("spin3d") => report(spin3d()),
         Some("partloop") if args.len() > 3 => part_loop(Path::new(&args[2]), &args[3..]),
         Some("vmaf") => vmaf_cmd(&args[2..]),
-        Some("shrinkstat") if args.len() > 2 => stat_cmd(StatKind::Shrink, &args[2..]),
-        Some("exportstat") if args.len() > 2 => stat_cmd(StatKind::Export, &args[2..]),
+        Some("shrinkstat") if args.len() > 2 => shrink_stat(&args[2..]),
         Some("sinkrec") if args.len() > 7 => sink_record(&args[2..8]),
         Some("worker") => std::process::exit(worker::serve(
             std::io::BufReader::new(std::io::stdin()),
@@ -60,13 +59,7 @@ fn parent(exe: &str, src: &str, part: &str) -> ExitCode {
         threads: 2,
         min_free_bytes: 0,
     };
-    match worker::WorkerHandle::spawn(
-        Path::new(exe),
-        &["worker"],
-        worker::Priority::Idle,
-        &req,
-        Box::new(|_| {}),
-    ) {
+    match worker::WorkerHandle::spawn(Path::new(exe), &["worker"], &req, Box::new(|_| {})) {
         Ok(w) => {
             use std::io::Write;
             println!("worker pid {}", w.pid());
@@ -551,18 +544,12 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 }
 
 // ---------------------------------------------------------------------------------------
-// Stage 3 measurements: shrinkstat, exportstat, sinkrec
+// Stage 3 measurements: shrinkstat, sinkrec
 // ---------------------------------------------------------------------------------------
 
 /// `shrinkstat` copies each passing output into this folder (for a cross-check with
 /// libvmaf) before deleting it.
 const KEEP_ENV: &str = "DEJAVU_PROBE_KEEP";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StatKind {
-    Shrink,
-    Export,
-}
 
 /// One measured shrink: a CSV row of `shrinkstat`.
 #[derive(Debug, Clone, PartialEq)]
@@ -590,24 +577,6 @@ struct ShrinkRow {
 
 const SHRINK_HEADER: &str = "name,codec,resolution,fps,seconds,source_mbps,crf,out_bytes,\
 pct_smaller,vmaf_min_window,vmaf_mean,encode_s,verify_s,passes,note";
-
-/// One measured export: a CSV row of `exportstat`.
-#[derive(Debug, Clone, PartialEq)]
-struct ExportRow {
-    name: String,
-    seconds: f64,
-    mbps: f64,
-    out_bytes: Option<u64>,
-    /// `WxH@fps`, empty when the export failed.
-    rung: String,
-    attempts: u32,
-    vmaf_mean: Option<f64>,
-    export_s: f64,
-    note: String,
-}
-
-const EXPORT_HEADER: &str =
-    "name,seconds,source_mbps,out_bytes,fits,rung,attempts,vmaf_mean,export_s,note";
 
 fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
@@ -701,47 +670,6 @@ impl ShrinkRow {
 
     fn rejected(&self) -> bool {
         self.crf.is_none() && !self.failed()
-    }
-}
-
-impl ExportRow {
-    fn fits(&self) -> bool {
-        self.out_bytes
-            .is_some_and(|b| b <= dejavu_core::size_policy::DISCORD_LIMIT_BYTES)
-    }
-
-    fn to_csv(&self) -> String {
-        format!(
-            "{},{:.2},{:.2},{},{},{},{},{},{:.1},{}",
-            quote(&self.name),
-            self.seconds,
-            self.mbps,
-            opt(self.out_bytes),
-            if self.fits() { "yes" } else { "no" },
-            self.rung,
-            self.attempts,
-            opt_f(self.vmaf_mean, 2),
-            self.export_s,
-            quote(&self.note),
-        )
-    }
-
-    fn from_csv(line: &str) -> Option<ExportRow> {
-        let f = split_csv(line);
-        if f.len() != 10 || f[0] == "name" {
-            return None;
-        }
-        Some(ExportRow {
-            name: f[0].clone(),
-            seconds: f[1].parse().ok()?,
-            mbps: f[2].parse().ok()?,
-            out_bytes: f[3].parse().ok(),
-            rung: f[5].clone(),
-            attempts: f[6].parse().ok()?,
-            vmaf_mean: f[7].parse().ok(),
-            export_s: f[8].parse().ok()?,
-            note: f[9].clone(),
-        })
     }
 }
 
@@ -862,31 +790,7 @@ VMAF min window median | needed CRF 26 | rejected | failed | encode+verify x rea
     out
 }
 
-fn export_summary_lines(rows: &[ExportRow]) -> Vec<String> {
-    let done: Vec<&ExportRow> = rows.iter().filter(|r| r.out_bytes.is_some()).collect();
-    let max = done.iter().filter_map(|r| r.out_bytes).max();
-    vec![format!(
-        "# summary: {} exports, {} made, {} fit under {} bytes, largest {}, attempts {}, \
-VMAF mean median {}, export s per clip s {:.2}",
-        rows.len(),
-        done.len(),
-        done.iter().filter(|r| r.fits()).count(),
-        dejavu_core::size_policy::DISCORD_LIMIT_BYTES,
-        opt(max),
-        done.iter()
-            .map(|r| r.attempts.to_string())
-            .collect::<Vec<_>>()
-            .join("/"),
-        opt_f(median(done.iter().filter_map(|r| r.vmaf_mean).collect()), 2),
-        {
-            let secs: f64 = done.iter().map(|r| r.seconds).sum();
-            let work: f64 = done.iter().map(|r| r.export_s).sum();
-            if secs > 0.0 { work / secs } else { 0.0 }
-        }
-    )]
-}
-
-/// What a source clip is, for both rows.
+/// What a source clip is, for its row.
 struct Source {
     name: String,
     codec: String,
@@ -995,58 +899,15 @@ fn shrink_row(src: &Source, events: &[(f64, Event)]) -> ShrinkRow {
     row
 }
 
-fn export_row(src: &Source, events: &[(f64, Event)]) -> ExportRow {
-    let start = events
-        .iter()
-        .find(|(_, e)| matches!(e, Event::Started { .. }))
-        .map_or(0.0, |(t, _)| *t);
-    let mut row = ExportRow {
-        name: src.name.clone(),
-        seconds: src.seconds,
-        mbps: src.mbps(),
-        out_bytes: None,
-        rung: String::new(),
-        attempts: 0,
-        vmaf_mean: None,
-        export_s: 0.0,
-        note: "failed: no final event".into(),
-    };
-    if let Some((t, ev)) = events.iter().find(|(_, e)| e.is_final()) {
-        row.export_s = t - start;
-        match ev {
-            Event::Exported {
-                out,
-                bytes,
-                width,
-                height,
-                fps,
-                vmaf_mean,
-                attempts,
-            } => {
-                // The bytes on disk are what Discord sees.
-                row.out_bytes = Some(std::fs::metadata(out).map_or(*bytes, |m| m.len()));
-                row.rung = format!("{width}x{height}@{fps}");
-                row.attempts = *attempts;
-                row.vmaf_mean = *vmaf_mean;
-                row.note = String::new();
-            }
-            Event::Failed { reason } => row.note = format!("failed: {reason}"),
-            _ => row.note = "failed: not an export event".into(),
-        }
-    }
-    row
-}
-
 /// Runs one worker job from this exe (`dejavu-probe worker`, the real `worker::serve`)
 /// and returns its events stamped with seconds since the spawn, up to the final one.
-fn run_job(req: &dejavu_core::job_proto::Request, priority: worker::Priority) -> Vec<(f64, Event)> {
+fn run_job(req: &dejavu_core::job_proto::Request) -> Vec<(f64, Event)> {
     let t0 = std::time::Instant::now();
     let exe = std::env::current_exe().unwrap_or_else(|_| "dejavu-probe.exe".into());
     let (tx, rx) = std::sync::mpsc::channel();
     let handle = match worker::WorkerHandle::spawn(
         &exe,
         &["worker"],
-        priority,
         req,
         Box::new(move |e| {
             let _ = tx.send((t0.elapsed().as_secs_f64(), e));
@@ -1110,11 +971,11 @@ fn source_of(name: &str, copy: &Path) -> Result<Source, String> {
     })
 }
 
-/// `shrinkstat <dir>` / `exportstat <dir>`: copies each clip of `<dir>` to a temp folder
-/// (never touching `<dir>`), runs the real worker job on the copy and prints one CSV row
-/// per clip, then `# ` summary lines. `shrinkstat --summary <out.csv>...` (and the same
-/// for `exportstat`) re-summarizes saved outputs, so runs made one clip at a time add up.
-fn stat_cmd(kind: StatKind, args: &[String]) -> ExitCode {
+/// `shrinkstat <dir>`: copies each clip of `<dir>` to a temp folder (never touching
+/// `<dir>`), runs the real shrink job on the copy and prints one CSV row per clip, then
+/// `# ` summary lines. `shrinkstat --summary <out.csv>...` re-summarizes saved outputs,
+/// so runs made one clip at a time add up.
+fn shrink_stat(args: &[String]) -> ExitCode {
     use std::io::Write;
     if args[0] == "--summary" {
         let mut text = String::new();
@@ -1127,21 +988,14 @@ fn stat_cmd(kind: StatKind, args: &[String]) -> ExitCode {
                 }
             }
         }
-        let lines = text.lines().filter(|l| !l.starts_with('#'));
-        match kind {
-            StatKind::Shrink => {
-                let rows: Vec<_> = lines.filter_map(ShrinkRow::from_csv).collect();
-                shrink_summary_lines(&rows)
-                    .iter()
-                    .for_each(|l| println!("{l}"));
-            }
-            StatKind::Export => {
-                let rows: Vec<_> = lines.filter_map(ExportRow::from_csv).collect();
-                export_summary_lines(&rows)
-                    .iter()
-                    .for_each(|l| println!("{l}"));
-            }
-        }
+        let rows: Vec<_> = text
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(ShrinkRow::from_csv)
+            .collect();
+        shrink_summary_lines(&rows)
+            .iter()
+            .for_each(|l| println!("{l}"));
         return ExitCode::SUCCESS;
     }
     let clips = match clips_in(Path::new(&args[0])) {
@@ -1159,14 +1013,8 @@ fn stat_cmd(kind: StatKind, args: &[String]) -> ExitCode {
     let threads = dejavu_core::size_policy::encode_threads(
         std::thread::available_parallelism().map_or(4, |n| n.get() as u32),
     );
-    println!(
-        "{}",
-        match kind {
-            StatKind::Shrink => SHRINK_HEADER,
-            StatKind::Export => EXPORT_HEADER,
-        }
-    );
-    let (mut shrinks, mut exports) = (Vec::new(), Vec::new());
+    println!("{SHRINK_HEADER}");
+    let mut shrinks = Vec::new();
     for clip in clips {
         let name = clip
             .file_name()
@@ -1180,56 +1028,31 @@ fn stat_cmd(kind: StatKind, args: &[String]) -> ExitCode {
         }
         match source_of(&name, &copy) {
             Err(e) => eprintln!("{name}: not a readable MP4: {e}"),
-            Ok(src) => match kind {
-                StatKind::Shrink => {
-                    let part = tmp.join(format!("{name}.part.mp4"));
-                    let req = dejavu_core::job_proto::Request::Shrink {
-                        src: copy.clone(),
-                        part: part.clone(),
-                        threads,
-                        min_free_bytes: 0,
-                    };
-                    let row = shrink_row(&src, &run_job(&req, worker::Priority::Idle));
-                    println!("{}", row.to_csv());
-                    if let Some(keep) = std::env::var_os(KEEP_ENV) {
-                        let _ = std::fs::copy(
-                            &part,
-                            Path::new(&keep).join(format!("{name}.shrunk.mp4")),
-                        );
-                    }
-                    let _ = std::fs::remove_file(&part);
-                    shrinks.push(row);
+            Ok(src) => {
+                let part = tmp.join(format!("{name}.part.mp4"));
+                let req = dejavu_core::job_proto::Request::Shrink {
+                    src: copy.clone(),
+                    part: part.clone(),
+                    threads,
+                    min_free_bytes: 0,
+                };
+                let row = shrink_row(&src, &run_job(&req));
+                println!("{}", row.to_csv());
+                if let Some(keep) = std::env::var_os(KEEP_ENV) {
+                    let _ =
+                        std::fs::copy(&part, Path::new(&keep).join(format!("{name}.shrunk.mp4")));
                 }
-                StatKind::Export => {
-                    let (out, part) = dejavu_win::export::paths_for(&copy);
-                    let req = dejavu_core::job_proto::Request::Export {
-                        src: copy.clone(),
-                        part: part.clone(),
-                        threads,
-                    };
-                    let events = run_job(&req, worker::Priority::BelowNormal);
-                    let row = export_row(&src, &events);
-                    println!("{}", row.to_csv());
-                    for (_, e) in &events {
-                        if let Event::Exported { out, .. } = e {
-                            let _ = std::fs::remove_file(out);
-                        }
-                    }
-                    let _ = std::fs::remove_file(&part);
-                    let _ = std::fs::remove_file(&out);
-                    exports.push(row);
-                }
-            },
+                let _ = std::fs::remove_file(&part);
+                shrinks.push(row);
+            }
         }
         let _ = std::io::stdout().flush();
         let _ = std::fs::remove_file(&copy);
     }
     let _ = std::fs::remove_dir_all(&tmp);
-    let summary = match kind {
-        StatKind::Shrink => shrink_summary_lines(&shrinks),
-        StatKind::Export => export_summary_lines(&exports),
-    };
-    summary.iter().for_each(|l| println!("{l}"));
+    shrink_summary_lines(&shrinks)
+        .iter()
+        .for_each(|l| println!("{l}"));
     ExitCode::SUCCESS
 }
 
@@ -1470,28 +1293,5 @@ mod tests {
         assert!((a.rejected - 1.0 / 3.0).abs() < 1e-9);
         assert!((a.times_real - 1.0).abs() < 1e-9);
         assert_eq!((g[1].codec.as_str(), g[1].bucket), ("h264", "50+ Mbps"));
-    }
-
-    #[test]
-    fn export_rows_report_fit() {
-        let ev = vec![
-            (1.0, started()),
-            (
-                9.0,
-                Event::Exported {
-                    out: "Z:\\missing.mp4".into(),
-                    bytes: 9_600_000,
-                    width: 1280,
-                    height: 720,
-                    fps: 60,
-                    vmaf_mean: Some(88.0),
-                    attempts: 1,
-                },
-            ),
-        ];
-        let r = export_row(&src(), &ev);
-        assert!(r.fits());
-        assert_eq!((r.rung.as_str(), r.export_s), ("1280x720@60", 8.0));
-        assert_eq!(ExportRow::from_csv(&r.to_csv()), Some(r));
     }
 }

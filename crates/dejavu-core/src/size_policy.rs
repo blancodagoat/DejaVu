@@ -1,10 +1,10 @@
-//! What the background shrink and the Discord export decide before any file is opened:
-//! which clips are shrunk, the quality bar, the VMAF windows and the export's size budget.
+//! What the background shrink decides before any file is opened: which clips are
+//! shrunk, the quality bar and the VMAF windows.
 //! Pure: the encode, the verify and the swap live in `dejavu-win`.
 
 use crate::library::parse_clip_name;
 
-/// The VMAF score a shrunk or exported copy must reach against its source.
+/// The VMAF score a shrunk copy must reach against its source.
 pub const VMAF_BAR: f64 = 95.0;
 /// The allowed error of the VMAF port against libvmaf's default model, per clip mean. Never set
 /// below the measured error. Measured 2026-11-06 (gated `dejavu-win` test `vmaf`, libvmaf in
@@ -24,26 +24,10 @@ pub const SHRINK_MAX_ATTEMPTS: u32 = 2;
 /// Off until the owner decides whether clips saved before shrink was on are shrunk too.
 pub const SHRINK_BACKFILL: bool = false;
 
-pub const DISCORD_LIMIT_BYTES: u64 = 10_000_000;
-pub const EXPORT_TARGET_BYTES: u64 = 9_700_000;
-/// Bytes per second of the track-1 mix in an export.
-pub const EXPORT_AUDIO_MIX_BPS: u32 = 16_000;
-/// Bytes per second of every other audio track in an export.
-pub const EXPORT_AUDIO_EXTRA_BPS: u32 = 12_000;
-pub const EXPORT_MIN_VIDEO_KBPS: u32 = 200;
-pub const EXPORT_MIN_BPP: f64 = 0.009;
-pub const EXPORT_MAX_ATTEMPTS: u32 = 3;
-pub const EXPORT_WATCHABLE_VMAF: f64 = 70.0;
-
 /// Frames per VMAF window.
 pub const VMAF_WINDOW: u32 = 24;
 
 const TICKS_PER_SEC: i64 = 10_000_000;
-/// The frame rate the export budget assumes for its container overhead.
-const BUDGET_FPS: f64 = 60.0;
-/// AAC frames per second per track at 48 kHz (48_000 / 1024).
-const AAC_FRAMES_PER_SEC: f64 = 46.875;
-
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x40000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x400000;
@@ -106,7 +90,6 @@ pub struct Candidate {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Skip {
     NotDejaVuClip,
-    Export,
     CloudOnly,
     AlreadyShrunk,
     DerivedFromShrunk,
@@ -157,9 +140,6 @@ pub fn decide(c: &Candidate, caps: &Caps) -> Decision {
     if name.stamp.is_none() {
         return skip(Skip::NotDejaVuClip);
     }
-    if name.discord {
-        return skip(Skip::Export);
-    }
     // Before any media field: those are not filled for a cloud-only file.
     if c.cloud_only {
         return skip(Skip::CloudOnly);
@@ -201,7 +181,6 @@ pub fn decide(c: &Candidate, caps: &Caps) -> Decision {
 pub fn skip_text(s: &Skip) -> &'static str {
     match s {
         Skip::NotDejaVuClip => "not a DejaVu clip",
-        Skip::Export => "a Discord export",
         Skip::CloudOnly => "stored in the cloud only",
         Skip::AlreadyShrunk => "already re-encoded",
         Skip::DerivedFromShrunk => "made from a re-encoded clip",
@@ -270,175 +249,9 @@ pub fn passes(window_means: &[f64], margin: f64) -> bool {
     !window_means.is_empty() && window_means.iter().all(|&m| m >= VMAF_BAR + margin)
 }
 
-/// One export size and speed. `width` is the long side for the table; `pick_rung` returns
-/// the output size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rung {
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub preset: u8,
-}
-
-/// The export ladder, best first.
-pub const RUNGS: [Rung; 4] = [
-    Rung {
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        preset: 6,
-    },
-    Rung {
-        width: 1920,
-        height: 1080,
-        fps: 30,
-        preset: 6,
-    },
-    Rung {
-        width: 1280,
-        height: 720,
-        fps: 30,
-        preset: 4,
-    },
-    Rung {
-        width: 960,
-        height: 540,
-        fps: 30,
-        preset: 4,
-    },
-];
-
-/// How an export's bytes are shared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Budget {
-    pub video_kbps: u32,
-    pub audio_bytes: u64,
-    pub overhead_bytes: u64,
-}
-
-/// The `moov` and box overhead estimate for an MP4 with this many samples.
-pub fn container_overhead(video_frames: u64, audio_frames: u64) -> u64 {
-    8_192 + 16 * (video_frames + audio_frames)
-}
-
-/// The video bitrate that fits `target` bytes after the audio and the container.
-pub fn export_budget(duration_100ns: i64, audio_tracks: u32, target: u64) -> Budget {
-    let d = duration_100ns.max(0);
-    let rate = if audio_tracks == 0 {
-        0
-    } else {
-        EXPORT_AUDIO_MIX_BPS as u64 + (audio_tracks as u64 - 1) * EXPORT_AUDIO_EXTRA_BPS as u64
-    };
-    let audio_bytes = (d as u128 * rate as u128 / TICKS_PER_SEC as u128) as u64;
-    let secs = d as f64 / TICKS_PER_SEC as f64;
-    let video_frames = (secs * BUDGET_FPS).ceil() as u64;
-    let audio_frames = (secs * AAC_FRAMES_PER_SEC * audio_tracks as f64).ceil() as u64;
-    let overhead_bytes = container_overhead(video_frames, audio_frames);
-    let video_kbps = if d == 0 {
-        0
-    } else {
-        let left = target
-            .saturating_sub(audio_bytes)
-            .saturating_sub(overhead_bytes);
-        (left as u128 * 8 * TICKS_PER_SEC as u128 / d as u128 / 1000).min(u32::MAX as u128) as u32
-    };
-    Budget {
-        video_kbps,
-        audio_bytes,
-        overhead_bytes,
-    }
-}
-
-fn even(v: u64) -> u32 {
-    (v.max(2) & !1).min(u32::MAX as u64 & !1) as u32
-}
-
-/// The rung's output size for a source, keeping the source's aspect, or `None` when the
-/// rung is larger than the source. Landscape matches by height; portrait puts the rung's
-/// long side on the source's long side.
-fn fit(src_w: u32, src_h: u32, r: &Rung) -> Option<(u32, u32)> {
-    let (sw, sh) = (src_w as u64, src_h as u64);
-    if sh > sw {
-        let long = r.width as u64;
-        (sh >= long).then(|| (even((sw * long + sh / 2) / sh), even(long)))
-    } else {
-        let h = r.height as u64;
-        (sh >= h).then(|| (even((sw * h + sh / 2) / sh), even(h)))
-    }
-}
-
-/// The export size and speed for a source `(width, height, fps)` at `video_kbps`, or
-/// `None` when the bitrate is below `EXPORT_MIN_VIDEO_KBPS` (the clip must be trimmed).
-pub fn pick_rung(src: (u32, u32, u32), video_kbps: u32) -> Option<Rung> {
-    if video_kbps < EXPORT_MIN_VIDEO_KBPS {
-        return None;
-    }
-    let (sw, sh, sfps) = src;
-    if sw == 0 || sh == 0 {
-        return None;
-    }
-    let sized = |any_fps: bool| -> Vec<Rung> {
-        RUNGS
-            .iter()
-            .filter(|r| any_fps || r.fps <= sfps)
-            .filter_map(|r| {
-                fit(sw, sh, r).map(|(width, height)| Rung {
-                    width,
-                    height,
-                    fps: r.fps.min(sfps.max(1)),
-                    preset: r.preset,
-                })
-            })
-            .collect()
-    };
-    let mut eligible = sized(false);
-    if eligible.is_empty() {
-        // A source slower than every rung (24 or 25 fps) keeps its own rate.
-        eligible = sized(true);
-    }
-    let bpp =
-        |r: &Rung| video_kbps as f64 * 1000.0 / (r.width as f64 * r.height as f64 * r.fps as f64);
-    if let Some(r) = eligible.iter().find(|r| bpp(r) >= EXPORT_MIN_BPP) {
-        return Some(*r);
-    }
-    if let Some(r) = eligible.last() {
-        return Some(*r);
-    }
-    // A source smaller or slower than every rung keeps its own size, at most 30 fps.
-    Some(Rung {
-        width: even(sw as u64),
-        height: even(sh as u64),
-        fps: sfps.clamp(1, 30),
-        preset: RUNGS[RUNGS.len() - 1].preset,
-    })
-}
-
-/// The bitrate for the next attempt after one came out at `got_bytes`.
-pub fn next_kbps(kbps: u32, got_bytes: u64, target: u64) -> u32 {
-    if got_bytes == 0 {
-        return kbps.max(1);
-    }
-    let next = kbps as f64 * target as f64 * 0.97 / got_bytes as f64;
-    (next.floor().min(u32::MAX as f64) as u32).max(1)
-}
-
-/// The longest whole number of seconds that still fits the export at the lowest bitrate.
-pub fn max_fit_seconds(audio_tracks: u32) -> u32 {
-    let mut best = 0;
-    for d in 1..=100_000u32 {
-        let b = export_budget(d as i64 * TICKS_PER_SEC, audio_tracks, EXPORT_TARGET_BYTES);
-        if b.video_kbps < EXPORT_MIN_VIDEO_KBPS {
-            break;
-        }
-        best = d;
-    }
-    best
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::parse_clip_name;
 
     const CAPS: Caps = Caps {
         hw_av1_decode: true,
@@ -496,22 +309,6 @@ mod tests {
 
     #[test]
     fn decide_names() {
-        // The Export case must hold because of the discord flag, not through a missing stamp.
-        assert!(
-            parse_clip_name("eldenring_2026-11-05_224512_discord.mp4")
-                .stamp
-                .is_some()
-        );
-        assert!(parse_clip_name("eldenring_2026-11-05_224512_discord.mp4").discord);
-        assert!(parse_clip_name("valorant_2026-11-05_211903_trim_discord_2.mp4").discord);
-        assert!(!parse_clip_name("valorant_2026-11-05_211903_trim_2.mp4").discord);
-        assert_eq!(
-            decide(
-                &c("eldenring_2026-11-05_224512_discord.mp4", SourceCodec::Av1),
-                &CAPS
-            ),
-            skip(Skip::Export)
-        );
         assert_eq!(
             decide(&c("My video.mp4", SourceCodec::H264), &CAPS),
             skip(Skip::NotDejaVuClip)
@@ -520,10 +317,6 @@ mod tests {
         let mut f = c("My video.mp4", SourceCodec::H264);
         f.cloud_only = true;
         assert_eq!(decide(&f, &CAPS), skip(Skip::NotDejaVuClip));
-        // An export wins over cloud-only.
-        let mut e = c("eldenring_2026-11-05_224512_discord.mp4", SourceCodec::H264);
-        e.cloud_only = true;
-        assert_eq!(decide(&e, &CAPS), skip(Skip::Export));
         // Trims, emergencies and runs are still clips.
         for n in [
             "eldenring_2026-11-05_224512_trim.mp4",
@@ -657,69 +450,5 @@ mod tests {
         assert!(passes(&[95.2, 96.0], 0.1));
         assert!(!passes(&[95.09, 99.0], 0.1));
         assert!(!passes(&[], 0.1));
-    }
-
-    #[test]
-    fn export_budget_and_rungs() {
-        let b = export_budget(1_200_000_000, 1, EXPORT_TARGET_BYTES); // 120 s, one track
-        assert_eq!(b.audio_bytes, 1_920_000);
-        assert!((480..=520).contains(&b.video_kbps), "{}", b.video_kbps);
-        let b2 = export_budget(1_200_000_000, 2, EXPORT_TARGET_BYTES);
-        assert_eq!(b2.audio_bytes, 3_360_000);
-        assert!(b2.video_kbps < b.video_kbps);
-        assert_eq!(export_budget(0, 1, EXPORT_TARGET_BYTES).video_kbps, 0);
-        assert_eq!(
-            export_budget(100_000_000_000, 1, EXPORT_TARGET_BYTES).video_kbps,
-            0,
-            "saturates"
-        );
-        assert_eq!(container_overhead(0, 0), 8_192);
-        assert_eq!(container_overhead(10, 5), 8_192 + 240);
-
-        assert_eq!(pick_rung((1920, 1080, 60), 2400).unwrap().fps, 60); // 30 s clip
-        assert_eq!(pick_rung((1920, 1080, 60), 1150).unwrap().height, 1080); // 60 s
-        assert_eq!(pick_rung((1920, 1080, 60), 500).unwrap().height, 720); // 120 s
-        assert_eq!(pick_rung((1280, 720, 30), 2400).unwrap().width, 1280); // never upscale
-        assert!(pick_rung((1920, 1080, 60), 150).is_none());
-        // 1440p source, aspect kept.
-        let r = pick_rung((2560, 1440, 120), 5000).unwrap();
-        assert_eq!((r.width, r.height, r.fps), (1920, 1080, 60));
-        // Ultrawide keeps its aspect at the rung's height.
-        let r = pick_rung((3440, 1440, 60), 600).unwrap();
-        assert_eq!(r.height, 720);
-        assert_eq!(r.width % 2, 0);
-        assert_eq!(r.width, 1720);
-        // Portrait: the long side gets the rung's long side.
-        let r = pick_rung((1080, 1920, 60), 500).unwrap();
-        assert_eq!((r.width, r.height), (720, 1280));
-        // The lowest bitrate gets the smallest rung.
-        let r = pick_rung((1920, 1080, 60), EXPORT_MIN_VIDEO_KBPS).unwrap();
-        assert_eq!((r.width, r.height, r.fps), (960, 540, 30));
-        // A 24 fps source keeps 24 fps and still scales down.
-        let r = pick_rung((1920, 1080, 24), 400).unwrap();
-        assert_eq!((r.width, r.height, r.fps), (1280, 720, 24));
-        // A 30 fps source never gets the 60 fps rung.
-        assert_eq!(pick_rung((1920, 1080, 30), 5000).unwrap().fps, 30);
-        // Smaller than every rung: its own size, at most 30 fps.
-        let r = pick_rung((640, 360, 60), 1000).unwrap();
-        assert_eq!((r.width, r.height, r.fps), (640, 360, 30));
-    }
-
-    #[test]
-    fn retry_and_fit() {
-        assert_eq!(next_kbps(1000, 11_300_000, 9_700_000), 832);
-        assert_eq!(next_kbps(1, 100_000_000, 1), 1);
-        assert_eq!(next_kbps(500, 0, 9_700_000), 500);
-        let one = max_fit_seconds(1);
-        assert!((220..=250).contains(&one), "{one}");
-        assert!(
-            export_budget(one as i64 * 10_000_000, 1, EXPORT_TARGET_BYTES).video_kbps
-                >= EXPORT_MIN_VIDEO_KBPS
-        );
-        assert!(
-            export_budget((one as i64 + 1) * 10_000_000, 1, EXPORT_TARGET_BYTES).video_kbps
-                < EXPORT_MIN_VIDEO_KBPS
-        );
-        assert!(max_fit_seconds(3) < one);
     }
 }

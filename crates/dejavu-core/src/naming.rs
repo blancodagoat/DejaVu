@@ -252,12 +252,6 @@ fn numbered(original: &Path, tag: &str, exists: &dyn Fn(&Path) -> bool) -> PathB
     path
 }
 
-/// Where a Discord export of `original` goes: `<stem>_discord.mp4`, then
-/// `<stem>_discord_2.mp4`, and so on.
-pub fn discord_clip_path(original: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
-    numbered(original, "_discord", exists)
-}
-
 /// Where a shrink of `clip` writes: `<stem>.shrink.mp4.part.mp4`, a part file the
 /// start-up sweep deletes.
 pub fn shrink_part_path(clip: &Path) -> PathBuf {
@@ -740,15 +734,6 @@ mod tests {
     #[test]
     fn stage3_names() {
         use crate::library::parse_clip_name;
-        let src = p(r"D:\c\elden_2026-11-05_224500.mp4");
-        let first = p(r"D:\c\elden_2026-11-05_224500_discord.mp4");
-        assert_eq!(discord_clip_path(&src, &|_| false), first);
-        assert_eq!(
-            discord_clip_path(&src, &|x| x == first),
-            p(r"D:\c\elden_2026-11-05_224500_discord_2.mp4")
-        );
-        assert!(parse_clip_name("elden_2026-11-05_224500_discord_2.mp4").discord);
-
         let part = shrink_part_path(&p(r"D:\c\a_2026-11-05_224500.mp4"));
         assert_eq!(part, p(r"D:\c\a_2026-11-05_224500.shrink.mp4.part.mp4"));
         assert!(is_part_file(&part));

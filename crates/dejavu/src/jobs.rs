@@ -11,11 +11,6 @@
 //! passed and a cheap parent-side check of the part; the original goes to the Recycle
 //! Bin. A clip the player has open is never swapped: the part waits and the swap is
 //! tried again every minute for an hour.
-//!
-//! The Discord export runs here too, never queued behind a shrink: one at a time, in a
-//! below-normal worker that is never paused, while a running shrink is suspended with
-//! the reason `exporting` and resumed afterwards. Its part is renamed into place
-//! without replacing anything, and the library adds the new file with its source's game.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -38,16 +33,15 @@ use dejavu_core::panic::payload_text;
 use dejavu_core::prefs::{self, Prefs};
 use dejavu_core::shrink_store::{self, Entry, Outcome, ShrinkStore};
 use dejavu_core::size_policy::{
-    Budget, Candidate, Caps, Decision, EXPORT_TARGET_BYTES, EXPORT_WATCHABLE_VMAF, Rung,
-    SHRINK_BACKFILL, SHRINK_MAX_ATTEMPTS, SHRINK_MIN_AGE_SECS, SHRINK_MIN_SAVING, Skip,
-    SourceCodec, decide, encode_threads, is_cloud_only, skip_text, worthwhile,
+    Candidate, Caps, Decision, SHRINK_BACKFILL, SHRINK_MAX_ATTEMPTS, SHRINK_MIN_AGE_SECS,
+    SHRINK_MIN_SAVING, Skip, SourceCodec, decide, encode_threads, is_cloud_only, skip_text,
+    worthwhile,
 };
-use dejavu_win::export::{self, EXPORT_FREE_BYTES, ExportRefusal};
 use dejavu_win::com::{lock, spawn_mta};
 use dejavu_win::idle_sense::IdleSensors;
 use dejavu_win::shellops::{self, RecycleError};
 use dejavu_win::swap::{self, IN_USE, Journal};
-use dejavu_win::worker::{Priority, WorkerHandle};
+use dejavu_win::worker::WorkerHandle;
 
 pub use dejavu_core::job_proto::JobState;
 
@@ -67,42 +61,6 @@ const RECYCLE_DEADLINE: Duration = Duration::from_secs(30);
 pub use dejavu_core::job_proto::WAIT_IDLE;
 /// `JobState::Waiting` while the clip's volume lacks room for the recorder.
 pub const WAIT_DISK: &str = "low disk space";
-/// `JobState::Paused` while an export runs.
-pub const PAUSE_EXPORT: &str = "exporting";
-/// `ExportEvent::Failed` for a second export while one runs.
-pub const EXPORT_BUSY: &str = "An export is already running.";
-const EXPORT_NO_ROOM: &str = "There isn't enough free disk space to export this clip.";
-/// `ExportEvent::Failed` after `cancel_export`: the window says nothing.
-pub const EXPORT_CANCELLED: &str = "Export cancelled.";
-const EXPORT_DELETED: &str = "The clip was deleted.";
-
-/// What the window hears about the Discord export.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ExportEvent {
-    Started {
-        src: PathBuf,
-    },
-    Progress {
-        src: PathBuf,
-        pct: u8,
-    },
-    /// `out` is in the library; `rough` when its VMAF is below `EXPORT_WATCHABLE_VMAF`.
-    Done {
-        src: PathBuf,
-        out: PathBuf,
-        bytes: u64,
-        rough: bool,
-    },
-    /// Too long for 10 MB: trim it to `max_secs`.
-    Refused {
-        src: PathBuf,
-        max_secs: u32,
-    },
-    Failed {
-        src: PathBuf,
-        message: String,
-    },
-}
 
 #[derive(Debug, Clone)]
 pub enum JobEvent {
@@ -119,7 +77,6 @@ pub enum JobEvent {
     },
     /// `path` now holds its verified re-encode.
     Replaced { path: PathBuf, from: u64, to: u64 },
-    Export(ExportEvent),
 }
 
 type Listener = Arc<dyn Fn(JobEvent) + Send + Sync>;
@@ -193,17 +150,8 @@ pub(crate) trait Env: Send {
     fn spawn(
         &mut self,
         req: &Request,
-        priority: Priority,
         on_event: Box<dyn Fn(Event) + Send>,
     ) -> Result<Arc<dyn Running>, String>;
-    /// `export::plan`.
-    fn export_plan(&self, src: &Path) -> Result<(Rung, Budget), ExportRefusal>;
-    /// The part file a new export of `src` writes.
-    fn export_part(&self, src: &Path) -> PathBuf;
-    /// `export::place`: the part renamed to the next free `_discord` name, never replacing.
-    fn place(&self, src: &Path, part: &Path) -> Result<PathBuf, String>;
-    /// The library adds `out` with `src`'s game.
-    fn exported(&self, src: &Path, out: &Path);
     fn swap(&mut self, clip: &Path, part: &Path, store: &SharedStore) -> Result<(), String>;
     fn recover(&mut self, root: &Path, store: &SharedStore);
     fn remove(&self, p: &Path);
@@ -219,8 +167,6 @@ enum Msg {
     OpenClip(Option<PathBuf>),
     KnownGames(HashSet<String>),
     Worker { generation: u64, ev: Event },
-    Export(PathBuf),
-    CancelExport,
 }
 
 /// The running worker, as `forget` and `shutdown` reach it from other threads.
@@ -233,8 +179,6 @@ struct Shared {
     enabled: AtomicBool,
     down: AtomicBool,
     current: Mutex<Option<Current>>,
-    /// The export worker, for `shutdown`.
-    export: Mutex<Option<Arc<dyn Running>>>,
     states: Mutex<HashMap<String, JobState>>,
     stats: Mutex<(u32, u64)>,
     listener: Mutex<Option<Listener>>,
@@ -309,7 +253,6 @@ impl JobService {
             enabled: AtomicBool::new(true),
             down: AtomicBool::new(false),
             current: Mutex::new(None),
-            export: Mutex::new(None),
             states: Mutex::new(HashMap::new()),
             stats: Mutex::new((0, 0)),
             listener: Mutex::new(None),
@@ -412,17 +355,6 @@ impl JobService {
         *lock(&self.shared.listener) = f;
     }
 
-    /// Starts a Discord export of `src`, never queued behind a shrink. A second one
-    /// while one runs gets `ExportEvent::Failed { message: EXPORT_BUSY }`.
-    pub fn export(&self, src: PathBuf) {
-        self.send(Msg::Export(src));
-    }
-
-    /// Stops the running export and deletes its part.
-    pub fn cancel_export(&self) {
-        self.send(Msg::CancelExport);
-    }
-
     /// The process-name keys of the games that name clips, for the idle sensors.
     pub fn set_known_games(&self, games: HashSet<String>) {
         self.send(Msg::KnownGames(games));
@@ -436,10 +368,6 @@ impl JobService {
         let current = lock(&self.shared.current).take();
         if let Some(c) = current {
             c.worker.kill();
-        }
-        let export = lock(&self.shared.export).take();
-        if let Some(w) = export {
-            w.kill();
         }
     }
 }
@@ -469,14 +397,6 @@ struct Run {
     started: Instant,
 }
 
-struct ExportRun {
-    src: PathBuf,
-    part: PathBuf,
-    generation: u64,
-    worker: Arc<dyn Running>,
-    pct: u8,
-}
-
 struct PendingSwap {
     job: QJob,
     part: PathBuf,
@@ -504,7 +424,6 @@ struct Core {
     /// Decided this run but not stored (caps, read errors): the key and its stamp.
     seen: HashMap<String, (u64, i64)>,
     run: Option<Run>,
-    export: Option<ExportRun>,
     swaps: Vec<PendingSwap>,
     gate: IdleGate,
     ticks: u64,
@@ -564,7 +483,6 @@ impl Core {
             young: Vec::new(),
             seen: HashMap::new(),
             run: None,
-            export: None,
             swaps: Vec::new(),
             gate: IdleGate::new(),
             ticks: 0,
@@ -677,22 +595,6 @@ impl Core {
                     .is_some_and(|r| r.generation == generation)
                 {
                     self.on_event(ev);
-                } else if self
-                    .export
-                    .as_ref()
-                    .is_some_and(|e| e.generation == generation)
-                {
-                    self.on_export_event(ev);
-                }
-            }
-            Msg::Export(src) => self.start_export(src),
-            Msg::CancelExport => {
-                if let Some(e) = self.end_export(true) {
-                    log::write("export cancelled");
-                    self.shared.emit(JobEvent::Export(ExportEvent::Failed {
-                        src: e.src,
-                        message: EXPORT_CANCELLED.into(),
-                    }));
                 }
             }
         }
@@ -856,7 +758,6 @@ impl Core {
         if let Decision::Skip(s) = decide(&c, &caps) {
             match s {
                 Skip::NotDejaVuClip
-                | Skip::Export
                 | Skip::CloudOnly
                 | Skip::DerivedFromShrunk
                 | Skip::BeforeBackfill
@@ -944,11 +845,6 @@ impl Core {
         if self.run.is_none() && self.queue.is_empty() {
             // Nothing to do: the next job waits the full start hold again.
             self.gate = IdleGate::new();
-            self.publish();
-            return;
-        }
-        if self.export.is_some() {
-            // Export suspends shrink: the gate waits until it is done.
             self.publish();
             return;
         }
@@ -1060,7 +956,7 @@ impl Core {
         let on_event = Box::new(move |ev| {
             let _ = tx.send(Msg::Worker { generation, ev });
         });
-        match self.env.spawn(&req, Priority::Idle, on_event) {
+        match self.env.spawn(&req, on_event) {
             Ok(worker) => {
                 *lock(&self.shared.current) = Some(Current {
                     path: job.path.clone(),
@@ -1153,7 +1049,6 @@ impl Core {
                     self.failed(r.job, &reason);
                 }
             }
-            Event::Exported { .. } => {}
         }
     }
 
@@ -1284,17 +1179,6 @@ impl Core {
 
     fn forget(&mut self, path: &Path) {
         if self
-            .export
-            .as_ref()
-            .is_some_and(|e| same_path(&e.src, path))
-            && let Some(e) = self.end_export(true)
-        {
-            self.shared.emit(JobEvent::Export(ExportEvent::Failed {
-                src: e.src,
-                message: EXPORT_DELETED.into(),
-            }));
-        }
-        if self
             .run
             .as_ref()
             .is_some_and(|r| same_path(&r.job.path, path))
@@ -1352,207 +1236,6 @@ impl Core {
             self.queue.push(s.job);
         }
     }
-}
-
-impl Core {
-    fn export_failed(&self, src: PathBuf, message: String) {
-        log::write(&format!("export failed: {message}"));
-        self.shared
-            .emit(JobEvent::Export(ExportEvent::Failed { src, message }));
-    }
-
-    fn start_export(&mut self, src: PathBuf) {
-        if self.export.is_some() {
-            self.shared.emit(JobEvent::Export(ExportEvent::Failed {
-                src,
-                message: EXPORT_BUSY.into(),
-            }));
-            return;
-        }
-        match self.env.export_plan(&src) {
-            Ok(_) => {}
-            Err(ExportRefusal::TooLong { max_secs }) => {
-                log::write(&format!(
-                    "export refused: {} is too long (at most {max_secs} s fit)",
-                    file_text(&src)
-                ));
-                self.shared
-                    .emit(JobEvent::Export(ExportEvent::Refused { src, max_secs }));
-                return;
-            }
-            Err(e) => return self.export_failed(src, e.text()),
-        }
-        // The recorder's room on the volume comes first, as for a shrink.
-        let dir = src.parent().unwrap_or(Path::new(".")).to_owned();
-        let need = EXPORT_FREE_BYTES + self.env.reserve(&dir);
-        let free = self.env.free_space(&dir).unwrap_or(0);
-        if free < need {
-            return self.export_failed(src, EXPORT_NO_ROOM.into());
-        }
-        let part = self.env.export_part(&src);
-        self.env.remove(&part);
-        let threads =
-            encode_threads(std::thread::available_parallelism().map_or(2, |n| n.get() as u32));
-        let req = Request::Export {
-            src: src.clone(),
-            part: part.clone(),
-            threads,
-        };
-        self.generation += 1;
-        let generation = self.generation;
-        let tx = self.tx.clone();
-        let on_event = Box::new(move |ev| {
-            let _ = tx.send(Msg::Worker { generation, ev });
-        });
-        match self.env.spawn(&req, Priority::BelowNormal, on_event) {
-            Ok(worker) => {
-                *lock(&self.shared.export) = Some(worker.clone());
-                // As in `spawn`: either `shutdown` saw this worker, or this sees `down`.
-                if self.down() {
-                    worker.kill();
-                    lock(&self.shared.export).take();
-                    return;
-                }
-                self.export = Some(ExportRun {
-                    src: src.clone(),
-                    part,
-                    generation,
-                    worker,
-                    pct: 0,
-                });
-                self.pause_for_export();
-                self.shared
-                    .emit(JobEvent::Export(ExportEvent::Started { src }));
-            }
-            Err(e) => self.export_failed(src, format!("The export didn't start ({e}).")),
-        }
-    }
-
-    /// A running shrink is suspended while the export runs.
-    fn pause_for_export(&mut self) {
-        let Some(r) = &mut self.run else { return };
-        if r.paused.is_none()
-            && let Err(e) = r.worker.suspend()
-        {
-            log::write(&format!("shrink: pause failed ({e})"));
-        }
-        r.paused = Some(PAUSE_EXPORT);
-        let (key, pct) = (r.job.key.clone(), r.pct);
-        log::write(&format!("shrink paused: {PAUSE_EXPORT}"));
-        self.set_state(
-            &key,
-            Some(JobState::Paused {
-                pct,
-                reason: PAUSE_EXPORT,
-            }),
-        );
-    }
-
-    /// The shrink the export suspended goes on; the idle gate decides again next tick.
-    fn resume_after_export(&mut self) {
-        let Some(r) = &mut self.run else { return };
-        if r.paused != Some(PAUSE_EXPORT) {
-            return;
-        }
-        if let Err(e) = r.worker.resume() {
-            log::write(&format!("shrink: resume failed ({e})"));
-        }
-        r.paused = None;
-        let (key, pct) = (r.job.key.clone(), r.pct);
-        log::write("shrink resumed");
-        self.set_state(&key, Some(JobState::Running { pct }));
-    }
-
-    /// Ends the export and lets the shrink go on. `kill` (cancel, delete) also kills the
-    /// worker and deletes the part.
-    fn end_export(&mut self, kill: bool) -> Option<ExportRun> {
-        let e = self.export.take()?;
-        {
-            let mut g = lock(&self.shared.export);
-            if g.as_ref().is_some_and(|w| Arc::ptr_eq(w, &e.worker)) {
-                g.take();
-            }
-        }
-        if kill {
-            e.worker.kill();
-            self.env.remove(&e.part);
-        }
-        self.resume_after_export();
-        Some(e)
-    }
-
-    fn on_export_event(&mut self, ev: Event) {
-        match ev {
-            Event::Progress { done, total, .. } => {
-                let pct = (u64::from(done) * 100 / u64::from(total.max(1))).min(99) as u8;
-                if let Some(e) = &mut self.export
-                    && e.pct != pct
-                {
-                    e.pct = pct;
-                    let src = e.src.clone();
-                    self.shared
-                        .emit(JobEvent::Export(ExportEvent::Progress { src, pct }));
-                }
-            }
-            Event::Log { msg } => log::write(&format!("export worker: {msg}")),
-            Event::Exported {
-                bytes,
-                width,
-                height,
-                fps,
-                vmaf_mean,
-                attempts,
-                ..
-            } => {
-                let Some(e) = self.end_export(false) else {
-                    return;
-                };
-                // The cheap parent-side guard: the part is there and fits.
-                let size = self.env.stamp(&e.part).map(|s| s.0);
-                if size.is_none_or(|s| s == 0 || s > EXPORT_TARGET_BYTES) {
-                    self.env.remove(&e.part);
-                    return self.export_failed(e.src, "The export did not check out.".into());
-                }
-                match self.env.place(&e.src, &e.part) {
-                    Ok(out) => {
-                        // In the library before the window hears it is done.
-                        self.env.exported(&e.src, &out);
-                        let score =
-                            vmaf_mean.map_or_else(|| "n/a".to_owned(), |m| format!("{m:.1}"));
-                        log::write(&format!(
-                            "export: {} -> {} {bytes} bytes, {width}x{height}@{fps}, \
-                             {attempts} attempt(s), VMAF {score}",
-                            file_text(&e.src),
-                            file_text(&out)
-                        ));
-                        self.shared.emit(JobEvent::Export(ExportEvent::Done {
-                            src: e.src,
-                            out,
-                            bytes,
-                            rough: vmaf_mean.is_some_and(|m| m < EXPORT_WATCHABLE_VMAF),
-                        }));
-                    }
-                    Err(err) => {
-                        self.env.remove(&e.part);
-                        self.export_failed(e.src, err);
-                    }
-                }
-            }
-            Event::Failed { reason } => {
-                let Some(e) = self.end_export(false) else {
-                    return;
-                };
-                self.env.remove(&e.part);
-                self.export_failed(e.src, reason);
-            }
-            Event::Started { .. } | Event::Shrunk { .. } | Event::Rejected { .. } => {}
-        }
-    }
-}
-
-fn file_text(p: &Path) -> String {
-    p.file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
 fn clip_key_of(p: &Path) -> String {
@@ -1755,29 +1438,10 @@ impl Env for LiveEnv {
     fn spawn(
         &mut self,
         req: &Request,
-        priority: Priority,
         on_event: Box<dyn Fn(Event) + Send>,
     ) -> Result<Arc<dyn Running>, String> {
-        WorkerHandle::spawn(&self.exe, &["--media-worker"], priority, req, on_event)
+        WorkerHandle::spawn(&self.exe, &["--media-worker"], req, on_event)
             .map(|w| Arc::new(w) as Arc<dyn Running>)
-    }
-
-    fn export_plan(&self, src: &Path) -> Result<(Rung, Budget), ExportRefusal> {
-        export::plan(src)
-    }
-
-    fn export_part(&self, src: &Path) -> PathBuf {
-        export::paths_for(src).1
-    }
-
-    fn place(&self, src: &Path, part: &Path) -> Result<PathBuf, String> {
-        export::place(src, part)
-    }
-
-    fn exported(&self, src: &Path, out: &Path) {
-        if let Some(lib) = library::global() {
-            lib.note_exported(src.to_owned(), out.to_owned());
-        }
     }
 
     fn swap(&mut self, clip: &Path, part: &Path, store: &SharedStore) -> Result<(), String> {

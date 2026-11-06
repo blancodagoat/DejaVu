@@ -10,11 +10,10 @@ use std::time::{Duration, Instant};
 use dejavu_core::job_proto::{Event, Phase, Request, VerdictWire};
 use dejavu_core::size_policy::encode_threads;
 use dejavu_win::testutil::write_detail_fixture;
-use dejavu_win::worker::{Priority, WorkerHandle};
+use dejavu_win::worker::WorkerHandle;
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE,
-    WaitForSingleObject,
+    IDLE_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 const PROBE: &str = env!("CARGO_BIN_EXE_dejavu-probe");
@@ -49,12 +48,11 @@ fn shrink_req(src: &Path, part: &Path) -> Request {
     }
 }
 
-fn spawn(req: &Request, priority: Priority) -> (WorkerHandle, Receiver<Event>) {
+fn spawn(req: &Request) -> (WorkerHandle, Receiver<Event>) {
     let (tx, rx) = channel();
     let w = WorkerHandle::spawn(
         Path::new(PROBE),
         &["worker"],
-        priority,
         req,
         Box::new(move |e| {
             let _ = tx.send(e);
@@ -135,7 +133,7 @@ fn files(d: &Path) -> Vec<String> {
 
 /// Runs a shrink to the end and returns its verdict.
 fn run_to_shrunk(src: &Path, part: &Path) -> (Vec<Event>, VerdictWire, u8) {
-    let (w, rx) = spawn(&shrink_req(src, part), Priority::Idle);
+    let (w, rx) = spawn(&shrink_req(src, part));
     let (seen, fin) = until_final(&rx);
     let Event::Shrunk { verdict, crf } = fin else {
         panic!("expected Shrunk, got {fin:?}");
@@ -212,7 +210,7 @@ fn worker_shrinks_a_fixture() {
 fn kill_leaves_no_process() {
     let d = dir("kill");
     let (src, part) = fixture(&d);
-    let (w, rx) = spawn(&shrink_req(&src, &part), Priority::Idle);
+    let (w, rx) = spawn(&shrink_req(&src, &part));
     until(&rx, |e| matches!(e, Event::Progress { .. }));
     let pid = w.pid();
     let t = Instant::now();
@@ -234,7 +232,7 @@ fn kill_leaves_no_process() {
 fn kill_while_suspended() {
     let d = dir("killsusp");
     let (src, part) = fixture(&d);
-    let (w, rx) = spawn(&shrink_req(&src, &part), Priority::Idle);
+    let (w, rx) = spawn(&shrink_req(&src, &part));
     until(&rx, |e| matches!(e, Event::Progress { .. }));
     w.suspend().unwrap();
     let pid = w.pid();
@@ -287,7 +285,7 @@ fn pause_resume() {
     let (_, plain, plain_crf) = run_to_shrunk(&src, &part);
     std::fs::remove_file(&part).unwrap();
 
-    let (w, rx) = spawn(&shrink_req(&src, &part), Priority::Idle);
+    let (w, rx) = spawn(&shrink_req(&src, &part));
     until(&rx, |e| matches!(e, Event::Progress { .. }));
     w.suspend().unwrap();
     // Drain what was in flight, then expect silence.
@@ -322,7 +320,7 @@ fn cpu_growth_while_suspended(w: &WorkerHandle) -> u64 {
 fn pause_stops_cpu() {
     let d = dir("cpu");
     let (src, part) = fixture(&d);
-    let (w, rx) = spawn(&shrink_req(&src, &part), Priority::Idle);
+    let (w, rx) = spawn(&shrink_req(&src, &part));
     until(
         &rx,
         |e| matches!(e, Event::Progress { phase: Phase::Encode, done, .. } if *done > 0),
@@ -353,7 +351,7 @@ fn pause_stops_cpu() {
 fn priority_is_idle() {
     let d = dir("prio");
     let (src, part) = fixture(&d);
-    let (w, rx) = spawn(&shrink_req(&src, &part), Priority::Idle);
+    let (w, rx) = spawn(&shrink_req(&src, &part));
     // Priorities are lowered before Started. Memory priority 2 (low), not 1: 1 is what
     // background mode sets, and background mode caps the working set at about 32 MB.
     until(&rx, |e| matches!(e, Event::Started { .. }));
@@ -368,22 +366,5 @@ fn priority_is_idle() {
     let pid = w.pid();
     drop(w);
     assert!(gone_within(pid, Duration::from_millis(200)));
-
-    let export = Request::Export {
-        src: d.join("missing.mp4"),
-        part: d.join("missing_discord.mp4.part"),
-        threads: 1,
-    };
-    let (w, rx) = spawn(&export, Priority::BelowNormal);
-    until(&rx, |e| matches!(e, Event::Started { .. }));
-    assert_eq!(w.priority_class(), BELOW_NORMAL_PRIORITY_CLASS.0);
-    let mem = w.memory_priority();
-    println!("export memory priority {mem:?}");
-    assert_eq!(mem, Some(5), "export worker has lowered memory priority");
-    assert!(w.suspend().is_err(), "an export was paused");
-    let (_, fin) = until_final(&rx);
-    assert!(matches!(fin, Event::Failed { .. }), "{fin:?}");
-    assert_eq!(w.wait(Duration::from_secs(5)), Some(1));
-    drop(w);
     let _ = std::fs::remove_dir_all(&d);
 }

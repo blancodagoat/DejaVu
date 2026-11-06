@@ -29,7 +29,7 @@ use windows::Win32::System::Threading::{
 static LOW: AtomicBool = AtomicBool::new(false);
 
 /// Lowers this process's memory priority and turns on the low I/O hint for every file the
-/// job opens from now on. Called by the shrink worker only; an export keeps normal priority.
+/// job opens from now on. Called by the shrink worker.
 pub fn lower_for_shrink() -> Result<(), String> {
     LOW.store(true, Ordering::SeqCst);
     let info = MEMORY_PRIORITY_INFORMATION {

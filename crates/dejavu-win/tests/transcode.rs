@@ -558,115 +558,6 @@ fn measure_shrink() {
     let _ = std::fs::remove_dir_all(out);
 }
 
-/// Step 4: the two Discord playback samples in `D:\Temp\dejavu-s3-discord` (only with
-/// `DEJAVU_DISCORD_SAMPLES=1`): a 30 s 1080p60 detail fixture through `SvtEncoder` at
-/// VBR 1800 kbit/s muxed by `Mp4Writer` with its AAC track, and an ffmpeg control.
-#[test]
-#[ignore = "media"]
-fn discord_samples() {
-    use dejavu_core::mp4_write::av1c_from_sequence_header;
-    use dejavu_win::frames::{FrameSource, FrameSpec};
-    use dejavu_win::svt::{BT709_LIMITED, Rc, SvtEncoder, SvtParams};
-    if std::env::var_os("DEJAVU_DISCORD_SAMPLES").is_none() {
-        println!("SKIP: set DEJAVU_DISCORD_SAMPLES=1 to write the samples");
-        return;
-    }
-    let _com = ComGuard::mta();
-    let d = PathBuf::from(r"D:\Temp\dejavu-s3-discord");
-    std::fs::create_dir_all(&d).unwrap();
-    let src = d.join("source_detail_1080p60_30s.mp4");
-    if !src.exists() {
-        write_detail_fixture(&src, 1920, 1080, 60, 30, 1).unwrap();
-    }
-    let t = tracks(&src);
-    let a = audio_of(&t)[0].clone();
-    let rung = dejavu_core::size_policy::RUNGS[0];
-    let mut frames = FrameSource::open(&src, FrameSpec::default()).unwrap();
-    let (w, h) = frames.size();
-    let mut enc = SvtEncoder::new(&SvtParams {
-        width: w,
-        height: h,
-        fps_num: 60,
-        fps_den: 1,
-        preset: rung.preset,
-        rc: Rc::Vbr { kbps: 1800 },
-        keyint_frames: 120,
-        threads: threads(),
-        colour: BT709_LIMITED,
-    })
-    .unwrap();
-    let out = d.join("dejavu_svt_vbr1800.mp4");
-    let mut wr = Mp4Writer::create(&out, MdatMode::Temp).unwrap();
-    let vid = wr.add_video(VideoTrack {
-        width: w,
-        height: h,
-        timescale: 90_000,
-        av1c: av1c_from_sequence_header(enc.sequence_header()).unwrap(),
-        colour: Some(BT709_LIMITED),
-        edits: Vec::new(),
-    });
-    let aid = wr.add_audio(AudioTrack {
-        timescale: a.timescale,
-        channels: 2,
-        asc: a.asc.clone().unwrap(),
-        avg_bitrate: 192_000,
-        max_bitrate: 192_000,
-        handler: a.name.clone(),
-        edits: Vec::new(),
-        tkhd: None,
-    });
-    let mut f = File::open(&src).unwrap();
-    let mut next_audio = 0usize;
-    let mut packets = Vec::new();
-    while let Some(fr) = frames.next().unwrap() {
-        packets.extend(enc.send(&fr).unwrap());
-    }
-    packets.extend(enc.finish().unwrap());
-    for (i, p) in packets.iter().enumerate() {
-        let ticks = (p.pts * 9 + 500) / 1000;
-        wr.write(vid, ticks, 1500, p.key, &p.data).unwrap();
-        let limit = (i as f64 + 1.0) / 60.0 + 0.5;
-        while let Some(s) = a.samples.get(next_audio) {
-            if s.dts as f64 / a.timescale as f64 > limit && i + 1 < packets.len() {
-                break;
-            }
-            let mut b = vec![0u8; s.size as usize];
-            f.seek(SeekFrom::Start(s.offset)).unwrap();
-            f.read_exact(&mut b).unwrap();
-            wr.write(aid, s.dts, s.duration, s.key, &b).unwrap();
-            next_audio += 1;
-        }
-    }
-    let bytes = wr.finish().unwrap();
-    println!("SAMPLE {}: {bytes} B", out.display());
-    let control = d.join("ffmpeg_libsvtav1_1800k.mp4");
-    let st = Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-i"])
-        .arg(&src)
-        .args([
-            "-c:v",
-            "libsvtav1",
-            "-b:v",
-            "1800k",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&control)
-        .status();
-    match st {
-        Ok(s) if s.success() => println!(
-            "SAMPLE {}: {} B",
-            control.display(),
-            std::fs::metadata(&control).unwrap().len()
-        ),
-        other => println!("SKIP ffmpeg control: {other:?}"),
-    }
-}
-
 /// WGC delivers frames only when the screen changes: a small topmost window that keeps
 /// moving (never activated) gives the test desktop something to compose.
 struct Activity(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
@@ -745,7 +636,7 @@ struct Shrinker {
 impl Shrinker {
     fn start(src: &Path, part: &Path) -> Shrinker {
         use dejavu_core::job_proto::{Event, Phase, Request};
-        use dejavu_win::worker::{Priority, WorkerHandle};
+        use dejavu_win::worker::WorkerHandle;
         let stop = Arc::new(AtomicBool::new(false));
         let stats: EncodeCount = Arc::default();
         let (flag, sink) = (stop.clone(), stats.clone());
@@ -763,7 +654,6 @@ impl Shrinker {
                 let w = WorkerHandle::spawn(
                     Path::new(env!("CARGO_BIN_EXE_dejavu-probe")),
                     &["worker"],
-                    Priority::Idle,
                     &req,
                     Box::new(move |e| {
                         let _ = tx.send((Instant::now(), e));

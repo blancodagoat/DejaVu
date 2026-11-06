@@ -567,10 +567,6 @@ fn job_event(ev: crate::jobs::JobEvent) {
             with_settings(settings::SettingsView::refresh);
             return;
         }
-        JobEvent::Export(e) => {
-            with_player(|p| p.export_event(&e));
-            return;
-        }
     };
     let ready = JOB_FEED.with(|f| f.borrow_mut().offer(&key, update, Instant::now()));
     if let Some(u) = ready {

@@ -130,9 +130,6 @@ export global PlayerVm {
     in-out property <bool> starts-early;
     in-out property <float> frame-secs: 1 / 60;
     in-out property <string> notice-action;
-    in-out property <int> export-state;
-    in-out property <float> export-pct;
-    in-out property <string> export-text;
     // Read back by Rust.
     in-out property <bool> renaming;
     in-out property <length> vx;
@@ -164,10 +161,6 @@ export global PlayerVm {
     callback trim-drag-end;
     callback save-trim;
     callback notice-act;
-    callback export;
-    callback cancel-export;
-    callback show-export;
-    callback copy-export;
 }
 
 // The title bar's hit-test geometry in logical px, window coordinates. Every rect
@@ -513,9 +506,6 @@ export component AppWindow inherits Window {
                 starts-early: PlayerVm.starts-early;
                 frame-secs: PlayerVm.frame-secs;
                 notice-action: PlayerVm.notice-action;
-                export-state: PlayerVm.export-state;
-                export-pct: PlayerVm.export-pct;
-                export-text: PlayerVm.export-text;
                 changed renaming => {
                     PlayerVm.renaming = self.renaming;
                     PlayerVm.renaming-changed();
@@ -595,18 +585,6 @@ export component AppWindow inherits Window {
                 }
                 notice-act => {
                     PlayerVm.notice-act();
-                }
-                export => {
-                    PlayerVm.export();
-                }
-                cancel-export => {
-                    PlayerVm.cancel-export();
-                }
-                show-export => {
-                    PlayerVm.show-export();
-                }
-                copy-export => {
-                    PlayerVm.copy-export();
                 }
             }
         }

@@ -46,16 +46,6 @@ pub struct Verdict {
     pub src_bytes: u64,
 }
 
-/// How distorted frames are paired with reference frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Align {
-    /// Frame `i` with frame `i`: a shrink keeps every frame.
-    Index,
-    /// Each distorted frame with the reference frame nearest its pts: an export may drop
-    /// frames.
-    NearestPts,
-}
-
 /// Checks that `out`, a shrink of `src`, may replace it. `progress(done, total)` counts
 /// the frames of the full decode plus the scored frames, at most 4 times a second (and
 /// once as scoring starts).
@@ -81,20 +71,6 @@ pub fn check_shrink(
     v
 }
 
-/// The mean VMAF of each window of `distorted` against `reference`. Window frames
-/// count the distorted source's frames; each window is scored with one frame of
-/// context on either side for motion, so `first` must be at least 1 and the frame after
-/// the window must exist. Both sources must emit frames of the same size.
-pub fn score_windows(
-    reference: &mut FrameSource,
-    distorted: &mut FrameSource,
-    windows: &[Window],
-    align: Align,
-    ctl: &Control,
-) -> Result<Vec<f64>, String> {
-    score_windows_with(reference, distorted, windows, align, ctl, &mut || {})
-}
-
 fn plane(f: &Frame) -> Plane<'_> {
     Plane {
         data: &f.y,
@@ -104,66 +80,18 @@ fn plane(f: &Frame) -> Plane<'_> {
     }
 }
 
-/// The reference frame nearest each distorted pts, decoding forward. Targets are
-/// expected to rise; one that goes back restarts the reference from frame 0.
-struct Nearest {
-    cur: Option<Frame>,
-    ahead: Option<Frame>,
-    last_target: i64,
-}
-
-impl Nearest {
-    fn new() -> Nearest {
-        Nearest {
-            cur: None,
-            ahead: None,
-            last_target: i64::MIN,
-        }
-    }
-
-    fn at(&mut self, src: &mut FrameSource, t: i64, ctl: &Control) -> Result<&Frame, String> {
-        if t < self.last_target {
-            src.seek_frame(0)?;
-            self.cur = None;
-            self.ahead = None;
-        }
-        self.last_target = t;
-        if self.cur.is_none() {
-            self.cur = Some(src.next()?.ok_or("reference has no frames")?);
-        }
-        loop {
-            ctl.checkpoint()?;
-            let next = match self.ahead.take() {
-                Some(f) => Some(f),
-                None => src.next()?,
-            };
-            let Some(next) = next else { break };
-            let cur = self
-                .cur
-                .as_ref()
-                .map_or(i64::MAX, |c| (c.pts_100ns - t).abs());
-            if (next.pts_100ns - t).abs() <= cur {
-                self.cur = Some(next);
-            } else {
-                self.ahead = Some(next);
-                break;
-            }
-        }
-        self.cur
-            .as_ref()
-            .ok_or_else(|| "reference has no frames".into())
-    }
-}
-
-pub(crate) fn score_windows_with(
+/// The mean VMAF of each window of `distorted` against `reference`, frame `i` with frame
+/// `i` (a shrink keeps every frame). Window frames count the distorted source's frames;
+/// each window is scored with one frame of context on either side for motion, so `first`
+/// must be at least 1 and the frame after the window must exist. Both sources must emit
+/// frames of the same size. `scored` runs once per scored frame.
+fn score_windows(
     reference: &mut FrameSource,
     distorted: &mut FrameSource,
     windows: &[Window],
-    align: Align,
     ctl: &Control,
     scored: &mut dyn FnMut(),
 ) -> Result<Vec<f64>, String> {
-    let mut nearest = Nearest::new();
     let mut out = Vec::with_capacity(windows.len());
     for w in windows {
         if w.first == 0 || w.len == 0 {
@@ -171,9 +99,7 @@ pub(crate) fn score_windows_with(
         }
         let start = w.first - 1;
         distorted.seek_frame(start)?;
-        if align == Align::Index {
-            reference.seek_frame(start)?;
-        }
+        reference.seek_frame(start)?;
         let mut scorer: Option<Scorer> = None;
         let mut scores = Vec::with_capacity(w.len as usize);
         for k in 0..w.len + 2 {
@@ -182,16 +108,9 @@ pub(crate) fn score_windows_with(
             let d = distorted
                 .next()?
                 .ok_or_else(|| format!("distorted ends before frame {at}"))?;
-            let held;
-            let r: &Frame = match align {
-                Align::Index => {
-                    held = reference
-                        .next()?
-                        .ok_or_else(|| format!("reference ends before frame {at}"))?;
-                    &held
-                }
-                Align::NearestPts => nearest.at(reference, d.pts_100ns, ctl)?,
-            };
+            let r = reference
+                .next()?
+                .ok_or_else(|| format!("reference ends before frame {at}"))?;
             if (r.width, r.height) != (d.width, d.height) {
                 return Err(format!(
                     "frame sizes differ: {}x{} reference, {}x{} distorted",
@@ -200,7 +119,7 @@ pub(crate) fn score_windows_with(
             }
             let s = scorer
                 .get_or_insert_with(|| Scorer::new(d.width, d.height))
-                .push(&plane(r), &plane(&d));
+                .push(&plane(&r), &plane(&d));
             // The first push has no score and the second scores the context frame.
             if k >= 2 {
                 scores.push(s.ok_or("VMAF gave no score")?);
@@ -426,17 +345,10 @@ fn run(
     // 5. Quality.
     tick(done, true);
     let mut reference = FrameSource::open(src, FrameSpec::default()).map_err(source_s)?;
-    let scores = score_windows_with(
-        &mut reference,
-        &mut dist,
-        &windows,
-        Align::Index,
-        ctl,
-        &mut || {
-            done += 1;
-            tick(done, false);
-        },
-    )?;
+    let scores = score_windows(&mut reference, &mut dist, &windows, ctl, &mut || {
+        done += 1;
+        tick(done, false);
+    })?;
     v.vmaf_mean = vmaf::mean(&scores);
     v.vmaf_windows = scores;
     if !passes(&v.vmaf_windows, VMAF_PORT_MARGIN) {

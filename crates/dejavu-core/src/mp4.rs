@@ -1048,7 +1048,7 @@ pub fn read_marker_path(p: &Path) -> Option<String> {
     read_marker(&mut f)
 }
 
-/// The UTF-8 payload of `moov/udta/dejv`, the marker a shrink or export leaves. `None`
+/// The UTF-8 payload of `moov/udta/dejv`, the marker a shrink leaves. `None`
 /// when the file has none or is not an MP4. Reads only box headers and the marker.
 pub fn read_marker<R: Read + Seek>(r: &mut R) -> Option<String> {
     let moov = find_moov(r).ok()?;

@@ -275,11 +275,6 @@ export component PlayerView {
     in property <float> frame-secs: 1 / 60;
     // A link after the notice ("Open", "Try again"), or "".
     in property <string> notice-action;
-    // Export for Discord: 0 idle, 1 running, 2 done, 3 refused, 4 failed; its progress
-    // (0..1) and the words of its own notice row (states 2 to 4).
-    in property <int> export-state;
-    in property <float> export-pct;
-    in property <string> export-text;
     in-out property <length> list-viewport-y;
     // The rename editor is open (Rust hides the video surface).
     out property <bool> renaming: root.editing;
@@ -328,11 +323,6 @@ export component PlayerView {
     callback trim-drag-end;
     callback save-trim;
     callback notice-act;
-    // Export for Discord (also its Try again), Cancel, and the Done row's two actions.
-    callback export;
-    callback cancel-export;
-    callback show-export;
-    callback copy-export;
 
     property <bool> editing;
 
@@ -632,23 +622,6 @@ export component PlayerView {
                                 root.save-trim();
                             }
                         }
-                        // While running the button carries the progress; a click then
-                        // does nothing (Rust ignores it), Cancel stops the export.
-                        Button {
-                            text: root.export-state == 1
-                                ? "Exporting for Discord " + Math.round(clamp(root.export-pct, 0, 1) * 100) + "%"
-                                : "Export for Discord";
-                            clicked => {
-                                root.export();
-                            }
-                        }
-                        if root.export-state == 1: Button {
-                            text: "Cancel";
-                            kind: ButtonKind.quiet;
-                            clicked => {
-                                root.cancel-export();
-                            }
-                        }
                     }
                     if root.confirm-delete != 0: HorizontalLayout {
                         spacing: 8px;
@@ -699,55 +672,6 @@ export component PlayerView {
                         color: root.job-running ? Theme.text : Theme.dim;
                         vertical-alignment: center;
                         accessible-role: text;
-                    }
-                }
-
-                // The export's notice: in the meta area, never over the video. Done
-                // has two actions, so it gets this row rather than the transport's.
-                if root.export-state >= 2: HorizontalLayout {
-                    padding-left: 2px;
-                    padding-bottom: 10px;
-                    spacing: 10px;
-                    if root.export-state != 2: VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 7px;
-                            height: 7px;
-                            border-radius: 3.5px;
-                            background: Theme.warning;
-                        }
-                    }
-                    Text {
-                        horizontal-stretch: 1;
-                        min-width: 0;
-                        text: root.export-text;
-                        font-family: Theme.font-text;
-                        font-size: Theme.meta;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                        vertical-alignment: center;
-                        accessible-role: text;
-                    }
-                    if root.export-state == 2: Button {
-                        text: "Show in folder";
-                        kind: ButtonKind.quiet;
-                        clicked => {
-                            root.show-export();
-                        }
-                    }
-                    if root.export-state == 2: Button {
-                        text: "Copy";
-                        kind: ButtonKind.quiet;
-                        clicked => {
-                            root.copy-export();
-                        }
-                    }
-                    if root.export-state == 4: Button {
-                        text: "Try again";
-                        kind: ButtonKind.quiet;
-                        clicked => {
-                            root.export();
-                        }
                     }
                 }
 

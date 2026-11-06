@@ -1,9 +1,9 @@
-//! The moov-first MP4 writer Stage 3 uses for shrink and export: one AV1 video track and
-//! any number of AAC tracks copied through, in source order.
+//! The moov-first MP4 writer Stage 3 uses for shrink and for trims of shrunk clips: one AV1
+//! video track and any number of AAC tracks copied through, in source order.
 //!
 //! The layout is fixed: `ftyp`, `moov`, then `mdat`, so a player or a browser starts at
 //! once. Two ways to get there:
-//! - `MdatMode::Temp` (export) streams the media to `<part>.mdat.tmp` and assembles the
+//! - `MdatMode::Temp` streams the media to `<part>.mdat.tmp` and assembles the
 //!   part file at `finish`.
 //! - `MdatMode::Reserved` (shrink) reserves room for `moov` after `ftyp` and writes the
 //!   media in place, so peak disk use is the output size, not twice it. A `moov` larger
@@ -367,7 +367,7 @@ impl Mp4Writer {
 }
 
 impl Drop for Mp4Writer {
-    /// An abandoned export leaves no temp mdat behind. A part file stays for the caller
+    /// An abandoned `Temp` write leaves no temp mdat behind. A part file stays for the caller
     /// (or the start-up sweep) to delete.
     fn drop(&mut self) {
         self.out = None;
@@ -1136,7 +1136,7 @@ mod tests {
             kind(w.write(a, -1, 1024, true, &[1])),
             io::ErrorKind::InvalidInput
         );
-        // Dropping an unfinished export removes its temp mdat.
+        // Dropping an unfinished `Temp` write removes its temp mdat.
         assert!(tmp_path(&part).exists());
         drop(w);
         assert!(!tmp_path(&part).exists());

@@ -16,8 +16,6 @@ pub struct ClipName {
     pub emergency: bool,
     pub recovered: bool,
     pub trim: bool,
-    /// A `_discord` export copy.
-    pub discord: bool,
     /// The run or collision number (`_3`), not the trim's own number.
     pub run: Option<u32>,
 }
@@ -60,7 +58,7 @@ const UNKNOWN: &str = "unknown";
 const RECOVERED: &str = "recovered";
 
 /// Parses `<game>_<yyyy-MM-dd>_<HHmmss><rest>.mp4`, where `rest` is any sequence of
-/// `_emergency`, `_N`, `_trim[_N]` and `_discord[_N]`. Anything else is `unknown` with no stamp.
+/// `_emergency`, `_N` and `_trim[_N]`. Anything else is `unknown` with no stamp.
 pub fn parse_clip_name(file_name: &str) -> ClipName {
     let unknown = ClipName {
         game: UNKNOWN.into(),
@@ -68,7 +66,6 @@ pub fn parse_clip_name(file_name: &str) -> ClipName {
         emergency: false,
         recovered: false,
         trim: false,
-        discord: false,
         run: None,
     };
     let Some(stem) = strip_mp4(file_name) else {
@@ -93,7 +90,6 @@ pub fn parse_clip_name(file_name: &str) -> ClipName {
             stamp,
             emergency: tags.emergency,
             trim: tags.trim,
-            discord: tags.discord,
             run: tags.run,
         };
     }
@@ -135,7 +131,6 @@ fn parse_stamp(s: &str) -> Option<(Option<NaiveDateTime>, &str)> {
 struct Tags {
     emergency: bool,
     trim: bool,
-    discord: bool,
     run: Option<u32>,
 }
 
@@ -150,13 +145,9 @@ fn parse_rest(rest: &str) -> Option<Tags> {
         let p = parts[i];
         if p.eq_ignore_ascii_case("emergency") {
             tags.emergency = true;
-        } else if p.eq_ignore_ascii_case("trim") || p.eq_ignore_ascii_case("discord") {
-            if p.eq_ignore_ascii_case("trim") {
-                tags.trim = true;
-            } else {
-                tags.discord = true;
-            }
-            // A trim's or export's own collision number belongs to it, not the run.
+        } else if p.eq_ignore_ascii_case("trim") {
+            tags.trim = true;
+            // A trim's own collision number belongs to it, not the run.
             if parts.get(i + 1).is_some_and(|n| number(n).is_some()) {
                 i += 1;
             }
@@ -491,25 +482,6 @@ mod tests {
         let m = parse_clip_name("game_2026-11-06_120000_emergency_2_1.mp4");
         assert!(m.emergency);
         assert_eq!(m.run, Some(1));
-    }
-
-    #[test]
-    fn parses_discord_exports() {
-        let d = parse_clip_name("eldenring_2026-11-05_224512_discord.mp4");
-        assert!(d.discord && !d.trim);
-        assert!(d.stamp.is_some());
-        assert_eq!(d.game, "eldenring");
-        let d = parse_clip_name("valorant_2026-11-05_211903_trim_discord_2.mp4");
-        assert!(d.discord && d.trim);
-        assert_eq!(d.run, None, "the export's number is not a run");
-        let d = parse_clip_name("valorant_2026-11-05_211903_trim_3_discord.mp4");
-        assert!(d.discord && d.trim);
-        assert_eq!(d.run, None);
-        let d = parse_clip_name("valorant_2026-11-05_211903_2_discord_4.mp4");
-        assert!(d.discord);
-        assert_eq!(d.run, Some(2));
-        assert!(!parse_clip_name("valorant_2026-11-05_211903_trim_2.mp4").discord);
-        assert!(!parse_clip_name("valorant_2026-11-05_211903.mp4").discord);
     }
 
     #[test]

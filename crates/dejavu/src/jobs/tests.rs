@@ -56,11 +56,7 @@ struct State {
     sample: Sample,
     forced: bool,
     spawned: Vec<Request>,
-    priorities: Vec<Priority>,
     workers: Vec<Arc<FakeWorker>>,
-    /// Clips `export_plan` refuses as too long.
-    too_long: HashSet<PathBuf>,
-    exported: Vec<(PathBuf, PathBuf)>,
     swap_results: Vec<Result<(), String>>,
     swaps: Vec<PathBuf>,
     removed: Vec<PathBuf>,
@@ -169,47 +165,13 @@ impl Env for Fake {
     fn spawn(
         &mut self,
         req: &Request,
-        priority: Priority,
         _on_event: Box<dyn Fn(Event) + Send>,
     ) -> Result<Arc<dyn Running>, String> {
         let w = Arc::new(FakeWorker::default());
         let mut s = self.s();
         s.spawned.push(req.clone());
-        s.priorities.push(priority);
         s.workers.push(w.clone());
         Ok(w)
-    }
-    fn export_plan(&self, src: &Path) -> Result<(Rung, Budget), ExportRefusal> {
-        let s = self.s();
-        if s.too_long.contains(src) {
-            return Err(ExportRefusal::TooLong { max_secs: 236 });
-        }
-        if !s.files.contains_key(src) {
-            return Err(ExportRefusal::Unreadable("gone".into()));
-        }
-        Ok((
-            dejavu_core::size_policy::RUNGS[0],
-            Budget {
-                video_kbps: 2000,
-                audio_bytes: 0,
-                overhead_bytes: 0,
-            },
-        ))
-    }
-    fn export_part(&self, src: &Path) -> PathBuf {
-        let s = self.s();
-        let out = dejavu_core::naming::discord_clip_path(src, &|p| s.files.contains_key(p));
-        export::part_path(&out)
-    }
-    fn place(&self, src: &Path, part: &Path) -> Result<PathBuf, String> {
-        let mut s = self.s();
-        let out = dejavu_core::naming::discord_clip_path(src, &|p| s.files.contains_key(p));
-        let f = s.files.remove(part).ok_or("no part")?;
-        s.files.insert(out.clone(), f);
-        Ok(out)
-    }
-    fn exported(&self, src: &Path, out: &Path) {
-        self.s().exported.push((src.to_owned(), out.to_owned()));
     }
     fn swap(&mut self, clip: &Path, part: &Path, _store: &SharedStore) -> Result<(), String> {
         let mut s = self.s();
@@ -277,7 +239,6 @@ fn rig_with(test: &str, on: bool) -> Rig {
         enabled: AtomicBool::new(on),
         down: AtomicBool::new(false),
         current: Mutex::new(None),
-        export: Mutex::new(None),
         states: Mutex::new(HashMap::new()),
         stats: Mutex::new((0, 0)),
         listener: Mutex::new(None),
@@ -377,7 +338,6 @@ fn queue_order_and_skips() {
     let old = r.clip("game_2026-11-06_100000.mp4", 120);
     let mid = r.clip("game_2026-11-06_110000.mp4", 45);
     let new = r.clip("game_2026-11-06_113000.mp4", 30);
-    let discord = r.clip("game_2026-11-06_113100_discord.mp4", 29);
     let marked = r.dir.join("game_2026-11-06_113200.mp4");
     r.fake.add_ex(
         &marked,
@@ -387,21 +347,19 @@ fn queue_order_and_skips() {
         *b"av01",
         Some(r#"{"v":1,"from":"h264","srcBytes":2000,"crf":32}"#),
     );
-    r.offer(&[&old, &mid, &new, &discord, &marked]);
+    r.offer(&[&old, &mid, &new, &marked]);
     // `old` predates shrinkSince: never queued, recorded as such.
     assert_eq!(r.queued(), vec![new.clone(), mid.clone()]);
     assert!(matches!(
         r.entry(&old).unwrap().outcome,
         Outcome::Skipped { ref reason } if reason == skip_text(&Skip::BeforeBackfill)
     ));
-    assert!(r.entry(&discord).is_some());
     assert!(matches!(
         r.entry(&marked).unwrap().outcome,
         Outcome::Skipped { ref reason } if reason == skip_text(&Skip::AlreadyShrunk)
     ));
     // The skips that need no contents never opened the file.
     assert_eq!(r.fake.s().media_calls.get(&old), None);
-    assert_eq!(r.fake.s().media_calls.get(&discord), None);
 
     r.ticks(1);
     assert_eq!(r.fake.spawned(), vec![new.clone()]);
@@ -414,7 +372,7 @@ fn queue_order_and_skips() {
     assert_eq!(r.fake.spawned().len(), 2, "nothing else ever starts");
     // A second offer of the same files decides nothing again.
     let calls = r.fake.s().media_calls.values().sum::<u32>();
-    r.offer(&[&old, &mid, &new, &discord, &marked]);
+    r.offer(&[&old, &mid, &new, &marked]);
     assert_eq!(r.fake.s().media_calls.values().sum::<u32>(), calls);
     assert!(r.queued().is_empty());
 }
@@ -876,234 +834,4 @@ fn exit_kill_is_not_an_attempt() {
     assert!(r.entry(&p).is_none(), "the exit counted as an attempt");
     r.ticks(3);
     assert_eq!(r.fake.spawned().len(), 1);
-}
-
-fn listen(r: &Rig) -> Arc<Mutex<Vec<JobEvent>>> {
-    let events: Arc<Mutex<Vec<JobEvent>>> = Arc::default();
-    let sink = events.clone();
-    *lock(&r.core.shared.listener) = Some(Arc::new(move |e| lock(&sink).push(e)));
-    events
-}
-
-fn export_events(events: &Arc<Mutex<Vec<JobEvent>>>) -> Vec<ExportEvent> {
-    lock(events)
-        .iter()
-        .filter_map(|e| match e {
-            JobEvent::Export(x) => Some(x.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The export worker leaves a part that fits and reports `Exported`.
-fn exported(r: &mut Rig, part: &Path) {
-    r.fake.add(part, 9_000_000, NOW_MS);
-    r.event(Event::Exported {
-        out: part.to_owned(),
-        bytes: 9_000_000,
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        vmaf_mean: Some(82.0),
-        attempts: 1,
-    });
-}
-
-fn export_part_of(r: &Rig, i: usize) -> PathBuf {
-    match &r.fake.s().spawned[i] {
-        Request::Export { part, .. } => part.clone(),
-        other => panic!("not an export: {other:?}"),
-    }
-}
-
-#[test]
-fn export_preempts_shrink() {
-    let mut r = rig("export-preempts");
-    let events = listen(&r);
-    r.fake.s().forced = true;
-    let p = r.clip("game_2026-11-06_110000.mp4", 45);
-    let q = r.clip("game_2026-11-06_113000.mp4", 30);
-    r.offer(&[&p]);
-    r.ticks(1);
-    assert!(r.core.run.is_some());
-    r.core.handle(Msg::Export(q.clone()));
-    let shrink = r.fake.worker(0);
-    assert!(shrink.suspended.load(Ordering::SeqCst), "shrink kept running");
-    let key = clip_key("game_2026-11-06_110000.mp4");
-    assert_eq!(
-        r.core.shared.states.lock().unwrap().get(&key),
-        Some(&JobState::Paused {
-            pct: 0,
-            reason: PAUSE_EXPORT
-        })
-    );
-    // The idle gate says run, but the export holds the shrink.
-    r.ticks(3);
-    assert!(shrink.suspended.load(Ordering::SeqCst));
-    assert_eq!(r.fake.s().spawned.len(), 2);
-    r.event(Event::Progress {
-        phase: Phase::Encode,
-        done: 370,
-        total: 1000,
-    });
-    let part = export_part_of(&r, 1);
-    assert_eq!(
-        part.file_name().unwrap().to_str().unwrap(),
-        "game_2026-11-06_113000_discord.mp4.part.mp4"
-    );
-    exported(&mut r, &part);
-    assert!(!shrink.suspended.load(Ordering::SeqCst), "shrink not resumed");
-    assert_eq!(
-        r.core.shared.states.lock().unwrap().get(&key),
-        Some(&JobState::Running { pct: 0 })
-    );
-    let out = r.dir.join("game_2026-11-06_113000_discord.mp4");
-    assert_eq!(r.fake.s().exported, [(q.clone(), out.clone())]);
-    let seen = export_events(&events);
-    assert_eq!(
-        seen,
-        [
-            ExportEvent::Started { src: q.clone() },
-            ExportEvent::Progress {
-                src: q.clone(),
-                pct: 37
-            },
-            ExportEvent::Done {
-                src: q,
-                out,
-                bytes: 9_000_000,
-                rough: false
-            },
-        ]
-    );
-    assert!(r.core.export.is_none());
-}
-
-#[test]
-fn second_export_refused() {
-    let mut r = rig("export-second");
-    let events = listen(&r);
-    let p = r.clip("game_2026-11-06_110000.mp4", 45);
-    let q = r.clip("game_2026-11-06_113000.mp4", 30);
-    r.core.handle(Msg::Export(p.clone()));
-    r.core.handle(Msg::Export(q.clone()));
-    assert_eq!(r.fake.s().spawned.len(), 1);
-    let seen = export_events(&events);
-    assert!(
-        seen.contains(&ExportEvent::Failed {
-            src: q,
-            message: EXPORT_BUSY.into()
-        }),
-        "{seen:?}"
-    );
-    // The first goes on; once it ends, another may start.
-    let part = export_part_of(&r, 0);
-    exported(&mut r, &part);
-    r.core.handle(Msg::Export(p));
-    assert_eq!(r.fake.s().spawned.len(), 2);
-}
-
-#[test]
-fn export_spawns_below_normal() {
-    let mut r = rig("export-prio");
-    r.fake.s().forced = true;
-    let p = r.clip("game_2026-11-06_110000.mp4", 45);
-    let q = r.clip("game_2026-11-06_113000.mp4", 30);
-    r.offer(&[&p]);
-    r.ticks(1);
-    r.core.handle(Msg::Export(q));
-    assert_eq!(
-        r.fake.s().priorities,
-        [Priority::Idle, Priority::BelowNormal]
-    );
-}
-
-#[test]
-fn export_refusals_and_cancel() {
-    let mut r = rig("export-refuse");
-    let events = listen(&r);
-    let long = r.clip("game_2026-11-06_100000.mp4", 120);
-    r.fake.s().too_long.insert(long.clone());
-    r.core.handle(Msg::Export(long.clone()));
-    let p = r.clip("game_2026-11-06_110000.mp4", 45);
-    r.fake.s().free = GIB;
-    r.core.handle(Msg::Export(p.clone()));
-    assert!(r.fake.s().spawned.is_empty());
-    r.fake.s().free = 100 * GIB;
-    r.core.handle(Msg::Export(p.clone()));
-    let part = export_part_of(&r, 0);
-    r.core.handle(Msg::CancelExport);
-    assert!(r.fake.worker(0).killed.load(Ordering::SeqCst));
-    assert!(r.fake.s().removed.contains(&part));
-    // A failure the worker reports after the cancel is not shown twice.
-    r.event(Event::Failed {
-        reason: "worker exited (code 1)".into(),
-    });
-    let seen = export_events(&events);
-    assert_eq!(
-        seen,
-        [
-            ExportEvent::Refused {
-                src: long,
-                max_secs: 236
-            },
-            ExportEvent::Failed {
-                src: p.clone(),
-                message: EXPORT_NO_ROOM.into()
-            },
-            ExportEvent::Started { src: p.clone() },
-            ExportEvent::Failed {
-                src: p,
-                message: EXPORT_CANCELLED.into()
-            },
-        ]
-    );
-}
-
-#[test]
-fn export_failure_deletes_the_part() {
-    let mut r = rig("export-fail");
-    let events = listen(&r);
-    let p = r.clip("game_2026-11-06_110000.mp4", 45);
-    r.core.handle(Msg::Export(p.clone()));
-    let part = export_part_of(&r, 0);
-    r.event(Event::Failed {
-        reason: export::TOO_BIG.into(),
-    });
-    assert!(r.fake.s().removed.contains(&part));
-    assert!(r.fake.s().exported.is_empty());
-    assert_eq!(
-        export_events(&events).last(),
-        Some(&ExportEvent::Failed {
-            src: p,
-            message: export::TOO_BIG.into()
-        })
-    );
-}
-
-#[test]
-fn shutdown_kills_the_export() {
-    let (j, fake, p, dir) = service("export-shutdown");
-    let wait_for = |n: usize| {
-        let end = Instant::now() + Duration::from_secs(5);
-        while fake.s().workers.len() < n || lock(&j.shared.export).is_none() {
-            assert!(Instant::now() < end, "no export worker");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    j.export(p.clone());
-    wait_for(2);
-    j.cancel_export();
-    let end = Instant::now() + Duration::from_secs(5);
-    while !fake.worker(1).killed.load(Ordering::SeqCst) || lock(&j.shared.export).is_some() {
-        assert!(Instant::now() < end, "cancel did not kill the export");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    j.export(p);
-    wait_for(3);
-    let at = Instant::now();
-    j.shutdown();
-    assert!(at.elapsed() < Duration::from_millis(100));
-    assert!(fake.worker(2).killed.load(Ordering::SeqCst));
-    let _ = fs::remove_dir_all(&dir);
 }

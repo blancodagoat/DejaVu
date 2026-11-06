@@ -1,5 +1,5 @@
-//! The media worker: a child process (`DejaVu.exe --media-worker`) that runs one shrink or
-//! export job, and the app side handle that starts, pauses and kills it.
+//! The media worker: a child process (`DejaVu.exe --media-worker`) that runs one shrink
+//! job, and the app side handle that starts, pauses and kills it.
 //!
 //! The worker reads `job_proto::Request` lines on stdin and writes `job_proto::Event`
 //! lines on stdout. It never takes the single-instance mutex, never logs to `log.txt`,
@@ -31,11 +31,10 @@ use windows::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess,
-    GetExitCodeProcess, GetPriorityClass, GetProcessInformation, GetProcessTimes,
-    IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, OpenThread, ProcessMemoryPriority,
-    ResumeThread, SetPriorityClass, SuspendThread, THREAD_SUSPEND_RESUME, TerminateProcess,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetExitCodeProcess, GetPriorityClass,
+    GetProcessInformation, GetProcessTimes, IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION,
+    OpenThread, ProcessMemoryPriority, ResumeThread, SetPriorityClass, SuspendThread,
+    THREAD_SUSPEND_RESUME, TerminateProcess, WaitForSingleObject,
 };
 
 use crate::com::{self, ComGuard};
@@ -97,7 +96,7 @@ impl<W: Write> Out<W> {
 }
 
 /// Runs one job read from `input`'s first line, writing events to `output`, and returns
-/// the exit code: 0 after `Shrunk`, `Rejected` or `Exported`, 1 after `Failed`, 2 for a
+/// the exit code: 0 after `Shrunk` or `Rejected`, 1 after `Failed`, 2 for a
 /// first line that is not a job.
 pub fn serve(mut input: impl BufRead + Send + 'static, output: impl Write) -> i32 {
     let ctl = Control::default();
@@ -113,7 +112,6 @@ pub fn serve(mut input: impl BufRead + Send + 'static, output: impl Write) -> i3
     };
     let (req, min_free) = match req {
         Some(r @ Request::Shrink { min_free_bytes, .. }) => (r, min_free_bytes),
-        Some(r @ Request::Export { .. }) => (r, 0),
         _ => {
             out.emit(&Event::Failed {
                 reason: "bad request".into(),
@@ -121,17 +119,14 @@ pub fn serve(mut input: impl BufRead + Send + 'static, output: impl Write) -> i3
             return 2;
         }
     };
-    if matches!(req, Request::Shrink { .. }) {
-        // Idle CPU priority plus low memory and I/O priority, set one by one: background
-        // mode would cap the working set at about 32 MB and starve SVT-AV1
-        // (`io_priority`). An export keeps normal memory and I/O priority.
-        if let Err(e) = crate::io_priority::lower_for_shrink() {
-            out.log(e);
-        }
-        // SAFETY: the pseudo handle of this process is always valid.
-        if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) } {
-            out.log(format!("idle priority: {e}"));
-        }
+    // Idle CPU priority plus low memory and I/O priority, set one by one: background
+    // mode would cap the working set at about 32 MB and starve SVT-AV1 (`io_priority`).
+    if let Err(e) = crate::io_priority::lower_for_shrink() {
+        out.log(e);
+    }
+    // SAFETY: the pseudo handle of this process is always valid.
+    if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) } {
+        out.log(format!("idle priority: {e}"));
     }
     let ctl = Control {
         min_free_bytes: min_free,
@@ -169,7 +164,6 @@ pub fn serve(mut input: impl BufRead + Send + 'static, output: impl Write) -> i3
         Request::Shrink {
             src, part, threads, ..
         } => shrink_job(src, part, *threads, &ctl, &mut out),
-        Request::Export { src, part, threads } => export_job(src, part, *threads, &ctl, &mut out),
         _ => Event::Failed {
             reason: "bad request".into(),
         },
@@ -273,52 +267,13 @@ fn shrink_job<W: Write>(
     }
 }
 
-/// One export: `export::run`, its progress as `Encode` events out of
-/// `export::PROGRESS_UNITS`, and `Exported` with the part it wrote.
-fn export_job<W: Write>(
-    src: &Path,
-    part: &Path,
-    threads: u32,
-    ctl: &Control,
-    out: &mut Out<W>,
-) -> Event {
-    let r = crate::export::run(src, part, threads, ctl, &mut |done, total| {
-        out.emit(&Event::Progress {
-            phase: Phase::Encode,
-            done,
-            total,
-        })
-    });
-    match r {
-        Ok(r) => Event::Exported {
-            out: r.out,
-            bytes: r.bytes,
-            width: r.rung.width,
-            height: r.rung.height,
-            fps: r.rung.fps,
-            vmaf_mean: r.vmaf_mean,
-            attempts: r.attempts,
-        },
-        Err(reason) => Event::Failed { reason },
-    }
-}
-
 // ---------------------------------------------------------------------------------------
 // App side
 // ---------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Priority {
-    /// Shrink: idle CPU priority, and the worker lowers its memory and I/O priority.
-    Idle,
-    /// Export: below normal, never paused.
-    BelowNormal,
-}
-
 /// A running worker. Dropping it kills the worker.
 pub struct WorkerHandle {
     pid: u32,
-    priority: Priority,
     process: Arc<OwnedHandle>,
     job: OwnedHandle,
     stdin: Mutex<Option<ChildStdin>>,
@@ -379,21 +334,16 @@ fn wait_exit(process: &OwnedHandle, t: Duration) -> Option<i32> {
 }
 
 impl WorkerHandle {
-    /// Starts `exe args…` suspended at `priority` with no window, puts it in a fresh
+    /// Starts `exe args…` suspended at idle priority with no window, puts it in a fresh
     /// kill-on-close job, resumes it, sends `req` and starts the event reader, which
     /// calls `on_event` on its own thread with no lock held. An EOF without a final event
     /// becomes `Failed { reason: "worker exited (code {c})" }`.
     pub fn spawn(
         exe: &Path,
         args: &[&str],
-        priority: Priority,
         req: &Request,
         on_event: Box<dyn Fn(Event) + Send>,
     ) -> Result<WorkerHandle, String> {
-        let class = match priority {
-            Priority::Idle => IDLE_PRIORITY_CLASS,
-            Priority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
-        };
         let (reader, writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
         let err_writer = writer.try_clone().map_err(|e| format!("pipe: {e}"))?;
         let mut child = {
@@ -404,7 +354,7 @@ impl WorkerHandle {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::from(writer))
                 .stderr(Stdio::from(err_writer))
-                .creation_flags((CREATE_SUSPENDED | CREATE_NO_WINDOW | class).0);
+                .creation_flags((CREATE_SUSPENDED | CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS).0);
             cmd.spawn()
                 .map_err(|e| format!("spawn {}: {e}", exe.display()))?
         };
@@ -440,7 +390,6 @@ impl WorkerHandle {
 
         let worker = WorkerHandle {
             pid,
-            priority,
             process: process.clone(),
             job,
             stdin: Mutex::new(stdin),
@@ -488,11 +437,8 @@ impl WorkerHandle {
     }
 
     /// The hard pause: sends `Pause`, then suspends every thread of the worker, repeating
-    /// the snapshot until a pass finds no new thread. Refused for an export worker.
+    /// the snapshot until a pass finds no new thread.
     pub fn suspend(&self) -> Result<(), String> {
-        if self.priority == Priority::BelowNormal {
-            return Err("an export is never paused".into());
-        }
         if self.suspending.swap(true, Ordering::SeqCst) {
             return Ok(());
         }

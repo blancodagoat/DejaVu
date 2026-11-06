@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// A line from the app to the worker. The first line is the job (`Shrink` or `Export`);
-/// the rest are controls.
+/// A line from the app to the worker. The first line is the job (`Shrink`); the rest
+/// are controls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
@@ -18,11 +18,6 @@ pub enum Request {
         part: PathBuf,
         threads: u32,
         min_free_bytes: u64,
-    },
-    Export {
-        src: PathBuf,
-        part: PathBuf,
-        threads: u32,
     },
     Pause,
     Resume,
@@ -52,43 +47,17 @@ pub enum Phase {
     Verify,
 }
 
-/// A line from the worker to the app. `Shrunk`, `Rejected`, `Exported` and `Failed` are
-/// final: the worker exits after sending one.
+/// A line from the worker to the app. `Shrunk`, `Rejected` and `Failed` are final: the
+/// worker exits after sending one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Event {
-    Started {
-        pid: u32,
-        svt: String,
-    },
-    Progress {
-        phase: Phase,
-        done: u32,
-        total: u32,
-    },
-    Log {
-        msg: String,
-    },
-    Shrunk {
-        verdict: VerdictWire,
-        crf: u8,
-    },
-    Rejected {
-        reason: String,
-        crf_tried: Vec<u8>,
-    },
-    Exported {
-        out: PathBuf,
-        bytes: u64,
-        width: u32,
-        height: u32,
-        fps: u32,
-        vmaf_mean: Option<f64>,
-        attempts: u32,
-    },
-    Failed {
-        reason: String,
-    },
+    Started { pid: u32, svt: String },
+    Progress { phase: Phase, done: u32, total: u32 },
+    Log { msg: String },
+    Shrunk { verdict: VerdictWire, crf: u8 },
+    Rejected { reason: String, crf_tried: Vec<u8> },
+    Failed { reason: String },
 }
 
 impl Event {
@@ -96,10 +65,7 @@ impl Event {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            Event::Shrunk { .. }
-                | Event::Rejected { .. }
-                | Event::Exported { .. }
-                | Event::Failed { .. }
+            Event::Shrunk { .. } | Event::Rejected { .. } | Event::Failed { .. }
         )
     }
 }
@@ -204,11 +170,6 @@ mod tests {
             threads: 6,
             min_free_bytes: 12_345_678_901,
         });
-        round(Request::Export {
-            src: PathBuf::from("a.mp4"),
-            part: PathBuf::from("a_discord.mp4.part"),
-            threads: 4,
-        });
         round(Request::Pause);
         round(Request::Resume);
         round(Request::Cancel);
@@ -249,24 +210,6 @@ mod tests {
         round(Event::Rejected {
             reason: "quality 93.10 below 95".into(),
             crf_tried: vec![32, 26],
-        });
-        round(Event::Exported {
-            out: PathBuf::from("a_discord.mp4"),
-            bytes: 9_600_000,
-            width: 1280,
-            height: 720,
-            fps: 30,
-            vmaf_mean: Some(81.5),
-            attempts: 2,
-        });
-        round(Event::Exported {
-            out: PathBuf::from("b_discord.mp4"),
-            bytes: 1,
-            width: 2,
-            height: 3,
-            fps: 4,
-            vmaf_mean: None,
-            attempts: 1,
         });
         round(Event::Failed {
             reason: "low disk space".into(),
@@ -389,7 +332,7 @@ mod tests {
         assert_eq!(
             job_fraction(&JobState::Paused {
                 pct: 7,
-                reason: "exporting"
+                reason: crate::idle::REASON_GAME
             }),
             0.07
         );
@@ -415,10 +358,6 @@ mod tests {
         assert_eq!(
             jobs_text(0, Some(&paused(crate::idle::REASON_BATTERY))),
             "Re-encoding paused (on battery)"
-        );
-        assert_eq!(
-            jobs_text(0, Some(&paused("exporting"))),
-            "Re-encoding paused (exporting)"
         );
         assert_eq!(jobs_text(9, None), "");
         assert_eq!(jobs_text(9, Some(&JobState::Waiting(WAIT_IDLE))), "");
