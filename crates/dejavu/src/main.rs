@@ -89,8 +89,21 @@ const SHELL_PANIC_EXIT: i32 = 101;
 /// (`Shell::new`, `App::start`, ...) unwinds only the shell thread: without this the
 /// main thread would sit in the Slint loop forever, holding the single-instance mutex
 /// with no tray icon left to quit it.
+///
+/// Not `panic::contained`: that marks the whole shell thread as contained for the life
+/// of the process, and the panic hook skips contained threads. Every panic the WndProc
+/// wrapper or `drain` catches would then show the error dialog with nothing in the log.
 fn shell_exit_code(run: impl FnOnce() -> i32) -> i32 {
-    dejavu_core::panic::contained("DejaVu shell", run).unwrap_or(SHELL_PANIC_EXIT)
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(code) => code,
+        Err(payload) => {
+            log::write(&format!(
+                "DejaVu shell panicked: {}",
+                dejavu_core::panic::payload_text(&*payload)
+            ));
+            SHELL_PANIC_EXIT
+        }
+    }
 }
 
 /// Waits up to 15 s for `pid` to exit; a process that cannot be opened is already gone.
@@ -111,6 +124,16 @@ mod tests {
     fn shell_exit_code_passes_the_shell_code_through() {
         assert_eq!(shell_exit_code(|| 0), 0);
         assert_eq!(shell_exit_code(|| 1), 1);
+    }
+
+    /// The panic hook skips contained threads: the shell must not run as one, or the
+    /// panics its WndProc wrapper catches are never logged.
+    #[test]
+    fn the_shell_does_not_run_contained() {
+        assert_eq!(
+            shell_exit_code(|| i32::from(dejavu_core::panic::is_contained())),
+            0
+        );
     }
 
     #[test]

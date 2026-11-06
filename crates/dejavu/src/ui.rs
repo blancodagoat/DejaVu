@@ -183,6 +183,9 @@ pub fn run_shell() -> i32 {
     if test_panic_shell() {
         panic!("DEJAVU_TEST_PANIC_SHELL");
     }
+    if test_panic_post() {
+        post(|| panic!("DEJAVU_TEST_PANIC_POST"));
+    }
     // No window at startup, except on the first run. The gate holds the open if the
     // Slint loop is not running yet.
     if app.first_run {
@@ -831,6 +834,19 @@ fn test_panic_shell() -> bool {
     cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_PANIC_SHELL").is_some_and(|v| v == "1")
 }
 
+/// `DEJAVU_TEST_PANIC_POST=1` (debug builds only): a posted job panics, so the exe test
+/// can check a panic `drain` catches still reaches the log through the hook.
+fn test_panic_post() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_PANIC_POST").is_some_and(|v| v == "1")
+}
+
+/// `DEJAVU_TEST_NO_ERROR_DIALOG=1` (debug builds only): `report` logs the message it
+/// would show instead of opening a modal box that takes the foreground.
+fn test_no_error_dialog() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os("DEJAVU_TEST_NO_ERROR_DIALOG").is_some_and(|v| v == "1")
+}
+
 /// The shell thread's `App`, if it is built.
 fn app() -> Option<App> {
     APP.with(|a| a.borrow().clone())
@@ -1059,6 +1075,13 @@ fn drain() {
 
 /// 1.4's ThreadException dialog: the message, the app name, a warning icon.
 fn report(payload: &(dyn Any + Send)) {
+    if test_no_error_dialog() {
+        log::write(&format!(
+            "error dialog (test, not shown): {}",
+            payload_text(payload)
+        ));
+        return;
+    }
     error_dialog(payload_text(payload));
 }
 

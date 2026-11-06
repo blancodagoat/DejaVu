@@ -216,13 +216,13 @@ pub fn run_main(shell: JoinHandle<()>) -> ! {
             Some(match queued {
                 Err(e) => format!("{e}"),
                 Ok(()) => {
-                    let ran = dejavu_core::panic::contained("DejaVu window", || {
-                        slint::run_event_loop_until_quit()
-                    });
+                    // Not `panic::contained`: the hook would skip the panic and log
+                    // only its payload, with no location or backtrace.
+                    let ran = catch_unwind(AssertUnwindSafe(slint::run_event_loop_until_quit));
                     match ran {
-                        Some(Ok(())) => "the loop returned".to_string(),
-                        Some(Err(e)) => format!("{e}"),
-                        None => "a panic".to_string(),
+                        Ok(Ok(())) => "the loop returned".to_string(),
+                        Ok(Err(e)) => format!("{e}"),
+                        Err(payload) => format!("a panic: {}", payload_text(&*payload)),
                     }
                 }
             })

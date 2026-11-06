@@ -548,3 +548,45 @@ fn shell_thread_panic_ends_the_process() {
     );
     home.assert_run_value_unchanged();
 }
+
+/// A panic the shell catches (here in a posted job) keeps the app running and still
+/// reaches the log through the panic hook, with its location, before the dialog.
+#[test]
+#[ignore = "desktop"]
+fn caught_shell_panic_is_logged() {
+    let mut home = TestHome::new("caught-panic");
+    let Some(_pid) = start(
+        &mut home,
+        &[
+            ("DEJAVU_TEST_PANIC_POST", "1"),
+            ("DEJAVU_TEST_NO_ERROR_DIALOG", "1"),
+        ],
+    ) else {
+        return;
+    };
+    assert!(
+        home.wait_log(
+            "error dialog (test, not shown): DEJAVU_TEST_PANIC_POST",
+            secs(10)
+        ),
+        "the posted panic never reached report:\n{}",
+        home.log()
+    );
+    let log = home.log();
+    let hook = log
+        .find("unhandled: ")
+        .unwrap_or_else(|| panic!("no hook line for the caught panic:\n{log}"));
+    let dialog = log.find("error dialog (test, not shown)").unwrap();
+    assert!(hook < dialog, "the hook line must come first:\n{log}");
+    assert!(
+        log[hook..dialog].contains("DEJAVU_TEST_PANIC_POST"),
+        "{log}"
+    );
+    assert!(log[hook..dialog].contains("ui.rs"), "no location:\n{log}");
+    assert!(!log.contains("DejaVu shell panicked"), "{log}");
+
+    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    let status = home.wait_exit(secs(10));
+    assert!(status.is_some(), "still running 10 s after the quit event");
+    home.assert_run_value_unchanged();
+}
