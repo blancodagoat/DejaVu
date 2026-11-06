@@ -20,7 +20,7 @@ use dejavu_win::mf::{measure_audio_level, probe_video};
 use dejavu_win::native;
 use dejavu_win::paths::quarantine_dir_of;
 use dejavu_win::recovery::{recover, recover_with, with_timeout};
-use dejavu_win::testutil::{FixtureSpec, write_fixture};
+use dejavu_win::testutil::{FixtureSpec, test_display, write_fixture};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE,
@@ -366,7 +366,7 @@ fn panicking_work_is_not_a_timeout() {
 
 fn config(clips: &Path) -> Config {
     let mut config = Config::defaults(clips.to_path_buf());
-    if let Some((_, device)) = native::list_displays().into_iter().next() {
+    if let Some(device) = test_display() {
         config.capture_target = device;
     }
     config
@@ -459,12 +459,17 @@ fn desktop_ok() -> bool {
 
 /// WGC delivers frames only when the screen changes. A small topmost window that keeps
 /// moving gives a static test desktop something to compose.
-struct Activity(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+struct Activity {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+    hwnd: isize,
+}
 
 impl Activity {
     fn start() -> Activity {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
         let t = thread::spawn(move || unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -481,6 +486,7 @@ impl Activity {
                 None,
             )
             .unwrap();
+            let _ = tx.send(hwnd.0 as isize);
             let mut i = 0;
             while !flag.load(Ordering::SeqCst) {
                 i = (i + 4) % 400;
@@ -501,17 +507,36 @@ impl Activity {
             }
             let _ = DestroyWindow(hwnd);
         });
-        Activity(stop, Some(t))
+        let hwnd = rx.recv().expect("activity window");
+        Activity {
+            stop,
+            thread: Some(t),
+            hwnd,
+        }
     }
 }
 
 impl Drop for Activity {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-        if let Some(t) = self.1.take() {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
+}
+
+/// WGC delivers frames only when pixels change, so the display the soak captures must be
+/// the one the Activity window moves on. With two monitors the first enumerated display
+/// is not always the primary one, and a static capture produces zero-frame segments, a
+/// fallback to the main display and a clip that drops everything before it.
+#[test]
+#[ignore = "desktop"]
+fn test_display_hosts_the_activity_window() {
+    let activity = Activity::start();
+    let hosting = native::window_display_device(activity.hwnd).expect("activity display");
+    let captured = test_display().expect("a display to capture");
+    println!("activity on {hosting}; tests capture {captured}");
+    assert_eq!(captured.to_lowercase(), hosting.to_lowercase());
 }
 
 #[test]
@@ -605,7 +630,10 @@ fn soak() {
         .map_or(1, |d| d.as_nanos() as u64)
         | 1;
     let mut rand = Rng(seed);
-    println!("soak: {cycles} cycles, seed {seed}");
+    println!(
+        "soak: {cycles} cycles, seed {seed}, capturing {}",
+        test_display().unwrap_or_default()
+    );
 
     for i in 0..cycles {
         // First cycle kills a near-empty buffer; one late cycle runs long enough for

@@ -11,7 +11,7 @@ use dejavu_win::audio::{AudioLoopback, dump_audio_sessions};
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
-use dejavu_win::{dll, mf, native, paths};
+use dejavu_win::{dll, mf, native, paths, testutil};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
 };
@@ -98,13 +98,15 @@ fn probe_file(path: &Path) -> ExitCode {
 /// Buffers 4 s segments into `paths::buffer_dir()` (the soak test points it elsewhere
 /// with `DEJAVU_BUFFER_DIR`) until killed: the crash half of the soak test.
 /// As 1.4's soak config: clips and the log go under `%TEMP%\DejaVu.Soak`, never the
-/// user's folders, and capture is pinned to the first display.
+/// user's folders. Capture is pinned to `testutil::test_display`, the display the
+/// soak test's Activity window moves on.
 fn soak_record() -> ExitCode {
     let root = std::env::temp_dir().join("DejaVu.Soak");
     let _ = std::fs::create_dir_all(&root);
     log::init(root.join("log.txt"));
     let mut config = Config::defaults(root.clone());
-    if let Some((_, device)) = native::list_displays().into_iter().next() {
+    if let Some(device) = testutil::test_display() {
+        println!("      soakrecord: capturing {device}");
         config.capture_target = device;
     }
     let buffer = ReplayBuffer::new(
