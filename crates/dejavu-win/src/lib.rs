@@ -7,6 +7,7 @@ pub mod dll;
 pub mod engine;
 pub mod frames;
 pub mod gameinfo;
+pub mod idle_sense;
 pub mod imaging;
 pub mod mf;
 pub mod native;

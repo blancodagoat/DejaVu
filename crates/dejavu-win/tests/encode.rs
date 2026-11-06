@@ -2,12 +2,16 @@
 //! `cargo test -p dejavu-win --test encode -- --ignored --test-threads=1`.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use dejavu_core::capture_math::{Codec, KEYFRAME_SECONDS, frame_ticks, pick_codec};
+use dejavu_core::capture_math::{
+    Codec, KEYFRAME_SECONDS, RateControl, bitrate_for, frame_ticks, pick_codec, rate_control_line,
+};
+use dejavu_core::log;
 use dejavu_core::mp4::{Detail, MediaInfo, read_info_path};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::device::GpuDevice;
-use dejavu_win::engine::sink::Sink;
+use dejavu_win::engine::sink::{self, Sink, Step};
 use dejavu_win::engine::{av1_available, av1_rejected};
 use dejavu_win::mf::probe_video;
 use dejavu_win::remux::concat;
@@ -16,6 +20,29 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DEFAULT, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Media::MediaFoundation::{
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MFCreateSourceReaderFromURL, MFNominalRange_16_235, MFVideoTransferMatrix_BT709,
+};
+use windows::core::HSTRING;
+
+/// One log file for the whole test binary: the logger is process-global.
+fn log_file() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!("dejavu-encode-log-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        log::init(p.clone());
+        p
+    })
+}
+
+fn log_count(needle: &str) -> usize {
+    std::fs::read_to_string(log_file())
+        .unwrap_or_default()
+        .matches(needle)
+        .count()
+}
 
 fn dir(test: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("dejavu-encode-{}-{test}", std::process::id()));
@@ -156,6 +183,183 @@ fn prints_rate_control() {
         }
     );
     Sink::finalize(sink.take_writer().unwrap());
+}
+
+/// Stage 3 Task 2: the rate control is what the encoder reports after `BeginWriting`,
+/// not what it accepted. The spike found CBR under a claimed quality mode.
+#[test]
+#[ignore = "desktop"]
+fn rate_control_is_read_back() {
+    let _com = ComGuard::mta();
+    let Some(gpu) = gpu() else { return };
+    log_file();
+    let codec = pick_codec(av1_available(), av1_rejected());
+    let mut sink = Sink::new(&gpu, 640, 360, 60, 85, codec).unwrap();
+    let before = log_count("rate control: ");
+    sink.create_writer(&dir("readback").join("a.mp4")).unwrap();
+    let rc = sink.rate_control();
+    let line = rate_control_line(sink.codec(), rc, bitrate_for(85), 85);
+    println!("{line}");
+    Sink::finalize(sink.take_writer().unwrap());
+    assert_eq!(log_count(&line), 1, "the line is logged once");
+    // A second writer on the same sink (a segment rotation) logs nothing.
+    sink.create_writer(&dir("readback").join("b.mp4")).unwrap();
+    Sink::finalize(sink.take_writer().unwrap());
+    assert_eq!(log_count("rate control: "), before + 1);
+    if rc == RateControl::Quality {
+        println!("this PC's encoder really runs quality mode");
+        assert!(sink.quality_mode_active());
+    } else {
+        assert_eq!(rc, RateControl::Cbr, "{line}");
+        assert!(!sink.quality_mode_active());
+    }
+}
+
+/// The video stream's colour tags as the MF source reader reports them.
+fn mf_colour(path: &Path) -> (u32, u32) {
+    dejavu_win::mf::ensure_started().unwrap();
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None).unwrap();
+        let t = reader
+            .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+            .unwrap();
+        (
+            t.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0),
+            t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(0),
+        )
+    }
+}
+
+/// `color_space`, `color_range` and `color_primaries` of the first video stream, or
+/// `None` without ffprobe.
+fn ffprobe_colour(path: &Path) -> Option<(String, String, String)> {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_streams"])
+        .args(["-of", "default=nw=1", "-i"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Some((
+        get("color_space"),
+        get("color_range"),
+        get("color_primaries"),
+    ))
+}
+
+fn assert_tagged(path: &Path, what: &str) {
+    let (matrix, range) = mf_colour(path);
+    assert_eq!(
+        matrix, MFVideoTransferMatrix_BT709.0 as u32,
+        "{what}: MF matrix"
+    );
+    assert_eq!(range, MFNominalRange_16_235.0 as u32, "{what}: MF range");
+    match ffprobe_colour(path) {
+        Some((space, range, primaries)) => {
+            println!("{what}: {space} {range} {primaries}");
+            assert_eq!(space, "bt709", "{what}: color_space");
+            assert_eq!(range, "tv", "{what}: color_range");
+            assert_eq!(primaries, "bt709", "{what}: color_primaries");
+        }
+        None => println!("SKIP: ffprobe absent (MF read-back still checked)"),
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn colour_tags_reach_the_file() {
+    let _com = ComGuard::mta();
+    let Some(gpu) = gpu() else { return };
+    sink::reset_colour_tags();
+    for codec in key_codecs() {
+        let tex = texture(&gpu, 640, 360, 0x80);
+        let mut sink = Sink::new(&gpu, 640, 360, 60, 85, codec).unwrap();
+        let out = dir(&format!("colour-{codec:?}")).join("seg.mp4");
+        encode(&mut sink, &tex, 60, frame_ticks(60), &out);
+        assert_eq!(sink.codec(), codec, "the encoder fell back");
+        assert!(sink.colour_tagged(), "{codec:?}: written untagged");
+        assert_tagged(&out, &format!("{codec:?} segment"));
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn concat_keeps_colour_tags() {
+    let _com = ComGuard::mta();
+    let Some(gpu) = gpu() else { return };
+    sink::reset_colour_tags();
+    for codec in key_codecs() {
+        let d = dir(&format!("concat-colour-{codec:?}"));
+        let tex = texture(&gpu, 640, 360, 0x80);
+        let mut sink = Sink::new(&gpu, 640, 360, 60, 85, codec).unwrap();
+        let segs = [d.join("a.mp4"), d.join("b.mp4")];
+        for s in &segs {
+            encode(&mut sink, &tex, 60, frame_ticks(60), s);
+            sink.reset_segment();
+            assert!(sink.colour_tagged());
+        }
+        let clip = d.join("clip.mp4");
+        concat(&segs, &clip).unwrap();
+        assert_tagged(&clip, &format!("{codec:?} clip"));
+    }
+}
+
+/// Turns the injected failure off and the tags back on, also when a case panics.
+struct HookReset;
+
+impl Drop for HookReset {
+    fn drop(&mut self) {
+        sink::fail_tagged_at(None);
+        sink::reset_colour_tags();
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn tag_refusal_never_poisons_av1() {
+    let _com = ComGuard::mta();
+    if !av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    let Some(gpu) = gpu() else { return };
+    log_file();
+    let tex = texture(&gpu, 640, 360, 0x80);
+    for step in [Step::AddStream, Step::SetInputMediaType, Step::BeginWriting] {
+        let _reset = HookReset;
+        sink::reset_colour_tags();
+        sink::fail_tagged_at(Some(step));
+        let before = log_count("encoder refused colour tags");
+        let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::Av1).unwrap();
+        let out = dir(&format!("refuse-{step:?}")).join("seg.mp4");
+        let frames = encode(&mut sink, &tex, 60, frame_ticks(60), &out);
+        assert_eq!(sink.codec(), Codec::Av1, "{step:?}: fell back to H.264");
+        assert!(!av1_rejected(), "{step:?}: AV1 poisoned");
+        assert!(!sink.colour_tagged(), "{step:?}: still tagged");
+        assert!(!sink::colour_tags_on(), "{step:?}: tags not turned off");
+        assert!(frames > 0);
+        assert!(probe_video(&out, 30).unwrap().frames > 0, "{step:?}");
+        // A second writer skips the tags without another attempt or log line.
+        let out2 = out.with_file_name("seg2.mp4");
+        sink.reset_segment();
+        encode(&mut sink, &tex, 30, frame_ticks(60), &out2);
+        assert!(!sink.colour_tagged());
+        assert_eq!(
+            log_count("encoder refused colour tags"),
+            before + 1,
+            "{step:?}: logged once"
+        );
+    }
 }
 
 const SECOND: i64 = 10_000_000;

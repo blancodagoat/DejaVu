@@ -68,6 +68,7 @@ struct Inner {
     // Mirrors of the sink's counters, readable without waiting on a busy writer.
     frames: AtomicU32,
     av1: AtomicBool,
+    tagged: AtomicBool,
     width: u32,
     height: u32,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
@@ -78,6 +79,7 @@ impl Inner {
         self.frames
             .store(sink.frames_in_segment(), Ordering::SeqCst);
         self.av1.store(sink.codec() == Codec::Av1, Ordering::SeqCst);
+        self.tagged.store(sink.colour_tagged(), Ordering::SeqCst);
     }
 
     fn codec(&self) -> Codec {
@@ -129,9 +131,15 @@ impl Inner {
         // identically (#7). Poison AV1 so the restart comes back on H264. Mid-stream
         // failures are device losses, not codec mismatches; those are left alone.
         let frames = self.frames.load(Ordering::SeqCst);
+        // A segment written with colour tags may have died of the tags: drop them for
+        // the process first, and poison AV1 only if an untagged segment dies too.
         if poisons_av1(self.codec(), frames, av1_rejected()) {
-            reject_av1();
-            log::write("AV1 failed before its first sample; H264 for the rest of this session");
+            if self.tagged.load(Ordering::SeqCst) {
+                sink::colour_tags_refused();
+            } else {
+                reject_av1();
+                log::write("AV1 failed before its first sample; H264 for the rest of this session");
+            }
         }
         let first = lock(&self.latch).trip();
         if first {
@@ -189,6 +197,7 @@ impl CaptureEngine {
             latch: Mutex::new(ErrorLatch::default()),
             frames: AtomicU32::new(0),
             av1: AtomicBool::new(codec == Codec::Av1),
+            tagged: AtomicBool::new(false),
             width,
             height,
             on_error,

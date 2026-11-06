@@ -96,6 +96,44 @@ pub fn pick_codec(av1_available: bool, av1_rejected: bool) -> Codec {
     }
 }
 
+/// The rate control the encoder reports after `BeginWriting`
+/// (`CODECAPI_AVEncCommonRateControlMode`), which is not always what it accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateControl {
+    Cbr,
+    Quality,
+    Other(u32),
+    Unknown,
+}
+
+/// Maps the read-back `eAVEncCommonRateControlMode`; `None` is a failed read.
+pub fn rate_control_from(mode: Option<u32>) -> RateControl {
+    match mode {
+        Some(0) => RateControl::Cbr,
+        Some(3) => RateControl::Quality,
+        Some(m) => RateControl::Other(m),
+        None => RateControl::Unknown,
+    }
+}
+
+/// The log line for a sink's rate control.
+pub fn rate_control_line(codec: Codec, rc: RateControl, bitrate: u32, quality: u32) -> String {
+    let name = match codec {
+        Codec::H264 => "H.264",
+        Codec::Av1 => "AV1",
+    };
+    match rc {
+        RateControl::Cbr => format!("rate control: {name} CBR {} Mbps", bitrate / 1_000_000),
+        RateControl::Quality => format!("rate control: {name} quality {quality}"),
+        RateControl::Other(m) => {
+            format!("rate control: {name} mode {m} (asked for quality {quality})")
+        }
+        RateControl::Unknown => {
+            format!("rate control: {name} unknown (asked for quality {quality})")
+        }
+    }
+}
+
 /// An AV1 segment that failed before writing a single frame marks AV1 as
 /// rejected for the rest of the process.
 pub fn poisons_av1(c: Codec, frames_in_segment: u32, rejected: bool) -> bool {
@@ -349,5 +387,33 @@ mod tests {
     fn luma() {
         assert_eq!(sample_luma(&[10u8; 753]), (20, 2));
         assert_eq!(sample_luma(&[]), (0, 0));
+    }
+
+    #[test]
+    fn rate_control_read_back() {
+        assert_eq!(rate_control_from(Some(0)), RateControl::Cbr);
+        assert_eq!(rate_control_from(Some(3)), RateControl::Quality);
+        assert_eq!(rate_control_from(Some(7)), RateControl::Other(7));
+        assert_eq!(rate_control_from(None), RateControl::Unknown);
+    }
+
+    #[test]
+    fn rate_control_lines() {
+        assert_eq!(
+            rate_control_line(Av1, RateControl::Cbr, 45_000_000, 85),
+            "rate control: AV1 CBR 45 Mbps"
+        );
+        assert_eq!(
+            rate_control_line(H264, RateControl::Quality, 45_000_000, 85),
+            "rate control: H.264 quality 85"
+        );
+        assert_eq!(
+            rate_control_line(Av1, RateControl::Unknown, 45_000_000, 85),
+            "rate control: AV1 unknown (asked for quality 85)"
+        );
+        assert_eq!(
+            rate_control_line(H264, RateControl::Other(7), 25_000_000, 70),
+            "rate control: H.264 mode 7 (asked for quality 70)"
+        );
     }
 }

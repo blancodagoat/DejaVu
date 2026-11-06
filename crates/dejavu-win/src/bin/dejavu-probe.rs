@@ -25,6 +25,7 @@ fn main() -> ExitCode {
         Some("probe") => probe(),
         Some("probefile") if args.len() > 2 => probe_file(Path::new(&args[2])),
         Some("soakrecord") => soak_record(),
+        Some("spin3d") => report(spin3d()),
         Some("partloop") if args.len() > 3 => part_loop(Path::new(&args[2]), &args[3..]),
         Some("vmaf") => vmaf_cmd(&args[2..]),
         Some("audiopid") if args.len() > 2 => match args[2].parse() {
@@ -342,4 +343,171 @@ impl Frames {
         .map_err(|e| e.to_string())?;
         Ok(true)
     }
+}
+
+unsafe extern "system" fn spin_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PostQuitMessage, WM_DESTROY};
+    if msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0) };
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// A 320x240 window, shown without activation, that draws a full-window pixel-shader
+/// quad and presents with sync interval 0, so its own 3D engine use is well above the
+/// idle gate's `GAME_GPU`: the "windowed game" of the idle test. Prints `hwnd <n>`,
+/// then runs until the window is closed (at most 60 s). No sound.
+fn spin3d() -> windows::core::Result<()> {
+    use std::io::Write;
+    use std::time::Instant;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+    use windows::Win32::Graphics::Direct3D11::{D3D11_VIEWPORT, ID3D11Texture2D};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DispatchMessageW,
+        MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow,
+        TranslateMessage, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::{Interface, PCSTR, s, w};
+
+    const SHADER: &str = r#"
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 p = float2((id << 1) & 2, id & 2);
+    return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps(float4 pos : SV_Position) : SV_Target {
+    float v = pos.x * 0.01 + pos.y * 0.013;
+    [loop] for (int i = 0; i < 48; i++) { v = sin(v * 1.7 + cos(v + i)); }
+    return float4(v * 0.5 + 0.5, 0.2, 0.4, 1);
+}
+"#;
+    let compile = |entry: PCSTR, target: PCSTR| -> windows::core::Result<ID3DBlob> {
+        let mut blob = None;
+        unsafe {
+            D3DCompile(
+                SHADER.as_ptr().cast(),
+                SHADER.len(),
+                PCSTR::null(),
+                None,
+                None,
+                entry,
+                target,
+                0,
+                0,
+                &mut blob,
+                None,
+            )?
+        };
+        blob.ok_or_else(windows::core::Error::empty)
+    };
+    let bytes = |b: &ID3DBlob| unsafe {
+        std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+    };
+
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let class = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(spin_proc),
+        hInstance: instance.into(),
+        lpszClassName: w!("DejaVuProbe.Spin3d"),
+        ..Default::default()
+    };
+    unsafe { RegisterClassW(&class) };
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 320,
+        bottom: 240,
+    };
+    unsafe { AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false)? };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            w!("DejaVuProbe.Spin3d"),
+            w!("spin3d"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            r.right - r.left,
+            r.bottom - r.top,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?
+    };
+
+    let (device, context) = dll::d3d11_create_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT)?;
+    let factory: IDXGIFactory2 =
+        unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()? };
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: 320,
+        Height: 240,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        ..Default::default()
+    };
+    let chain = unsafe { factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)? };
+    let back: ID3D11Texture2D = unsafe { chain.GetBuffer(0)? };
+    let mut rtv = None;
+    unsafe { device.CreateRenderTargetView(&back, None, Some(&mut rtv))? };
+    let vs_blob = compile(s!("vs"), s!("vs_5_0"))?;
+    let ps_blob = compile(s!("ps"), s!("ps_5_0"))?;
+    let (mut vs, mut ps) = (None, None);
+    unsafe {
+        device.CreateVertexShader(bytes(&vs_blob), None, Some(&mut vs))?;
+        device.CreatePixelShader(bytes(&ps_blob), None, Some(&mut ps))?;
+    }
+    let viewport = D3D11_VIEWPORT {
+        Width: 320.0,
+        Height: 240.0,
+        MaxDepth: 1.0,
+        ..Default::default()
+    };
+
+    unsafe { _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    println!("hwnd {}", hwnd.0 as isize);
+    let _ = std::io::stdout().flush();
+    let start = Instant::now();
+    let mut msg = MSG::default();
+    while start.elapsed() < Duration::from_secs(60) {
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return Ok(());
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        unsafe {
+            context.OMSetRenderTargets(Some(&[rtv.clone()]), None);
+            context.RSSetViewports(Some(&[viewport]));
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(vs.as_ref(), None);
+            context.PSSetShader(ps.as_ref(), None);
+            context.Draw(3, 0);
+            let _ = chain.Present(0, DXGI_PRESENT(0));
+        }
+    }
+    Ok(())
 }
