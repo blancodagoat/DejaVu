@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -665,4 +665,274 @@ fn discord_samples() {
         ),
         other => println!("SKIP ffmpeg control: {other:?}"),
     }
+}
+
+/// WGC delivers frames only when the screen changes: a small topmost window that keeps
+/// moving (never activated) gives the test desktop something to compose.
+struct Activity(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+
+impl Activity {
+    fn start() -> Activity {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+            SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        // SAFETY: the window is created, moved and destroyed on this one thread.
+        let t = std::thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("dejavu contention activity"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let mut i = 0;
+            while !flag.load(Ordering::SeqCst) {
+                i = (i + 4) % 400;
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    i,
+                    i,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        Activity(stop, Some(t))
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        if let Some(t) = self.1.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Encoded frames and seconds spent encoding.
+type EncodeCount = Arc<Mutex<(u64, f64)>>;
+
+/// Real shrink workers (`dejavu-probe worker`: idle priority, background mode) on one
+/// source, one after another until finished. Counts encoded frames and encode time.
+struct Shrinker {
+    stop: Arc<AtomicBool>,
+    stats: EncodeCount,
+    thread: Option<std::thread::JoinHandle<Vec<u32>>>,
+}
+
+impl Shrinker {
+    fn start(src: &Path, part: &Path) -> Shrinker {
+        use dejavu_core::job_proto::{Event, Phase, Request};
+        use dejavu_win::worker::{Priority, WorkerHandle};
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats: EncodeCount = Arc::default();
+        let (flag, sink) = (stop.clone(), stats.clone());
+        let (src, part) = (src.to_path_buf(), part.to_path_buf());
+        let thread = std::thread::spawn(move || {
+            let mut pids = Vec::new();
+            while !flag.load(Ordering::SeqCst) {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let req = Request::Shrink {
+                    src: src.clone(),
+                    part: part.clone(),
+                    threads: threads(),
+                    min_free_bytes: 0,
+                };
+                let w = WorkerHandle::spawn(
+                    Path::new(env!("CARGO_BIN_EXE_dejavu-probe")),
+                    &["worker"],
+                    Priority::Idle,
+                    &req,
+                    Box::new(move |e| {
+                        let _ = tx.send((Instant::now(), e));
+                    }),
+                )
+                .expect("spawn the worker");
+                pids.push(w.pid());
+                let mut last: Option<(Instant, u32)> = None;
+                loop {
+                    if flag.load(Ordering::SeqCst) {
+                        w.kill();
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(100)) {
+                        Ok((t, Event::Progress { phase, done, .. })) => {
+                            if phase != Phase::Encode {
+                                last = None;
+                                continue;
+                            }
+                            if let Some((t0, d0)) = last
+                                && done >= d0
+                            {
+                                let mut s = sink.lock().unwrap();
+                                s.0 += u64::from(done - d0);
+                                s.1 += (t - t0).as_secs_f64();
+                            }
+                            last = Some((t, done));
+                        }
+                        Ok((_, e)) if e.is_final() => break,
+                        Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(_) => break,
+                    }
+                }
+                assert!(
+                    w.wait(Duration::from_secs(5)).is_some(),
+                    "the worker lingered"
+                );
+                let _ = std::fs::remove_file(&part);
+                let _ = std::fs::remove_file(tmp_of(&part));
+            }
+            pids
+        });
+        Shrinker {
+            stop,
+            stats,
+            thread: Some(thread),
+        }
+    }
+
+    fn fps(&self) -> f64 {
+        let s = *self.stats.lock().unwrap();
+        if s.1 > 0.0 { s.0 as f64 / s.1 } else { 0.0 }
+    }
+
+    fn reset(&self) {
+        *self.stats.lock().unwrap() = (0, 0.0);
+    }
+
+    /// Kills the current worker and returns every worker's pid.
+    fn finish(mut self) -> Vec<u32> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+impl Drop for Shrinker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// `frames_in_segment` after a 60 fps capture of the primary display for `d`.
+fn capture_frames(out: &Path, d: Duration) -> u32 {
+    use dejavu_win::engine::{CaptureEngine, Target};
+    let errors: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = errors.clone();
+    let engine = CaptureEngine::new(
+        Target::Monitor(dejavu_win::native::primary_monitor()),
+        60,
+        85,
+        false,
+        Arc::new(move |e| sink.lock().unwrap().push(e)),
+    )
+    .expect("a capture engine");
+    engine.start(out).unwrap();
+    std::thread::sleep(d);
+    let n = engine.frames_in_segment();
+    engine.stop();
+    let errors = errors.lock().unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    n
+}
+
+fn alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    // SAFETY: the handle is closed before return.
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(h) => {
+                let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                let _ = CloseHandle(h);
+                running
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// Review Focus 2: a 60 fps capture keeps >= 98 % of its frames while a shrink worker
+/// re-encodes a 1080p60 clip, against a capture of the same length without one. Also
+/// prints the worker's encode fps under capture against with no capture. CPU and GPU
+/// heavy: take the lock, and run in release:
+/// `cargo test -p dejavu-win --test transcode --release --locked -- --ignored
+/// --test-threads=1 capture_keeps_up_while_shrinking`.
+#[test]
+#[ignore = "desktop"]
+fn capture_keeps_up_while_shrinking() {
+    const CAPTURE: Duration = Duration::from_secs(60);
+    const IDLE_SAMPLE: Duration = Duration::from_secs(20);
+    let _com = ComGuard::mta();
+    let d = dir("contention");
+    let fixture = d.join("src.mp4");
+    write_detail_fixture(&fixture, 1920, 1080, 60, 20, 1).expect("detail fixture");
+    let part = d.join("src.part.mp4");
+
+    // The worker on its own: its encode rate with no capture running.
+    let shrinker = Shrinker::start(&fixture, &part);
+    std::thread::sleep(Duration::from_secs(3));
+    shrinker.reset();
+    std::thread::sleep(IDLE_SAMPLE);
+    let idle_fps = shrinker.fps();
+    let mut pids = shrinker.finish();
+
+    let activity = Activity::start();
+    std::thread::sleep(Duration::from_millis(500));
+    let base = capture_frames(&d.join("base.mp4"), CAPTURE);
+
+    let shrinker = Shrinker::start(&fixture, &part);
+    std::thread::sleep(Duration::from_secs(3));
+    shrinker.reset();
+    let with = capture_frames(&d.join("with.mp4"), CAPTURE);
+    let busy_fps = shrinker.fps();
+    pids.extend(shrinker.finish());
+    drop(activity);
+
+    let ratio = f64::from(with) / f64::from(base.max(1));
+    println!(
+        "CONTENTION capture {base} frames alone, {with} with a shrink running = {:.1} %; \
+         worker encode {idle_fps:.1} fps without capture, {busy_fps:.1} fps under capture",
+        ratio * 100.0
+    );
+    for pid in &pids {
+        assert!(!alive(*pid), "worker {pid} outlived the test");
+    }
+    assert!(base > 0, "the baseline capture got no frames");
+    assert!(
+        idle_fps > 0.0 && busy_fps > 0.0,
+        "the worker encoded nothing"
+    );
+    assert!(
+        ratio >= 0.98,
+        "the capture kept {:.1} % of its frames with a shrink running (bar 98 %)",
+        ratio * 100.0
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }

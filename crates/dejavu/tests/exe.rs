@@ -1791,3 +1791,123 @@ fn exit_kills_the_worker() {
     assert!(!real_dejavu_running(), "a DejaVu is still running");
     home.assert_run_value_unchanged();
 }
+
+/// Stage 3 acceptance: the quit event (what tray Exit does) with a shrink running and with
+/// a Discord export running, three times each. Every exit is inside the 10 s watchdog, the
+/// emergency clip is written and no worker is left; prints each time and the max. Run in
+/// release: `cargo test -p dejavu --release --features test-hooks --test exe --locked --
+/// --ignored --test-threads=1 exit_timing_with_jobs`.
+#[test]
+#[ignore = "desktop"]
+fn exit_timing_with_jobs() {
+    use chrono::{Duration as Span, Local};
+    use std::time::SystemTime;
+
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    // One 20 s 1080p60 source, long enough that both jobs are still running at the quit.
+    let fixture =
+        std::env::temp_dir().join(format!("dejavu-exit-timing-{}.mp4", std::process::id()));
+    {
+        let _com = dejavu_win::com::ComGuard::mta();
+        dejavu_win::testutil::write_detail_fixture(&fixture, 1920, 1080, 60, 20, 1)
+            .expect("detail fixture");
+    }
+    let mut times: Vec<(&str, Duration)> = Vec::new();
+    for job in ["shrink", "export"] {
+        for round in 0..3 {
+            let mut home = TestHome::new(&format!("exit-{job}-{round}"));
+            let stamp = Local::now() - Span::hours(2);
+            let clip = home
+                .clips
+                .join(format!("testgame_{}.mp4", stamp.format("%Y-%m-%d_%H%M%S")));
+            std::fs::copy(&fixture, &clip).unwrap();
+            let clip_text = clip.to_string_lossy().into_owned();
+            let bin = home.root.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let bin_text = bin.to_string_lossy().into_owned();
+            let mut env = vec![
+                ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+                ("DEJAVU_TEST_RECYCLE_DIR", bin_text.as_str()),
+            ];
+            if job == "shrink" {
+                // Old enough to shrink, and the idle gate always open.
+                let mtime = SystemTime::now() - Duration::from_secs(2 * 3600);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&clip)
+                    .unwrap()
+                    .set_modified(mtime)
+                    .unwrap();
+                let since = (Local::now() - Span::hours(3)).naive_local();
+                std::fs::write(
+                    home.data.join("prefs.json"),
+                    format!(
+                        r#"{{"schema":1,"shrinkClips":true,"shrinkSince":"{}"}}"#,
+                        since.format("%Y-%m-%dT%H:%M:%S")
+                    ),
+                )
+                .unwrap();
+                env.push(("DEJAVU_TEST_IDLE", "always"));
+            } else {
+                // A fresh clip is never shrunk; the hook starts the export.
+                env.push(("DEJAVU_TEST_EXPORT", clip_text.as_str()));
+            }
+            let original_len = std::fs::metadata(&clip).unwrap().len();
+            let Some(pid) = start(&mut home, &env) else {
+                return;
+            };
+            let end = Instant::now() + secs(60);
+            let worker = loop {
+                if let Some(&w) = children_of(pid).first() {
+                    break w;
+                }
+                assert!(
+                    Instant::now() < end,
+                    "no --media-worker for the {job} within 60 s:\n{}",
+                    home.log()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            std::thread::sleep(secs(2));
+            assert!(
+                alive(worker),
+                "the {job} worker finished before the quit:\n{}",
+                home.log()
+            );
+            let quit = Instant::now();
+            quit_and_wait(&mut home);
+            let took = quit.elapsed();
+            println!("EXIT with a {job} running, round {round}: {took:?}");
+            times.push((job, took));
+            let end = Instant::now() + secs(2);
+            while alive(worker) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!alive(worker), "the {job} worker outlived the app");
+            assert!(!real_dejavu_running(), "a DejaVu is still running");
+            let log = home.log();
+            assert!(log.contains("emergency save: saved"), "{log}");
+            assert_eq!(
+                std::fs::metadata(&clip).unwrap().len(),
+                original_len,
+                "the clip changed"
+            );
+            home.children.clear();
+            home.assert_run_value_unchanged();
+        }
+    }
+    let _ = std::fs::remove_file(&fixture);
+    for job in ["shrink", "export"] {
+        let max = times
+            .iter()
+            .filter(|(j, _)| *j == job)
+            .map(|(_, t)| *t)
+            .max()
+            .unwrap();
+        println!("EXIT max with a {job} running: {max:?}");
+        assert!(max < secs(10), "an exit with a {job} running took {max:?}");
+    }
+}

@@ -51,6 +51,17 @@ const EXIT_CODE_WAIT: Duration = Duration::from_secs(2);
 const MAX_SUSPEND_PASSES: usize = 32;
 const STILL_ACTIVE: u32 = 259;
 
+/// Whether a shrink enters `PROCESS_MODE_BACKGROUND_BEGIN`; on unless a measurement turns it off.
+static BACKGROUND_MODE: AtomicBool = AtomicBool::new(true);
+
+/// Measurement hook (`dejavu-probe worker` under `shrinkstat --foreground`): a shrink keeps
+/// idle priority but skips background mode, whose working-set cap (about 32 MB) makes SVT-AV1
+/// page-fault millions of times a second. Inert unless called; the app never calls it.
+#[doc(hidden)]
+pub fn set_background_mode(on: bool) {
+    BACKGROUND_MODE.store(on, Ordering::SeqCst);
+}
+
 impl From<&Verdict> for VerdictWire {
     fn from(v: &Verdict) -> VerdictWire {
         let min = v.vmaf_windows.iter().copied().fold(f64::INFINITY, f64::min);
@@ -124,8 +135,9 @@ pub fn serve(mut input: impl BufRead + Send + 'static, output: impl Write) -> i3
     if matches!(req, Request::Shrink { .. }) {
         // Lower I/O and memory priority as well as CPU. An export stays in normal mode.
         // SAFETY: the pseudo handle of this process is always valid.
-        if let Err(e) =
-            unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN) }
+        if BACKGROUND_MODE.load(Ordering::SeqCst)
+            && let Err(e) =
+                unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN) }
         {
             out.log(format!("background mode: {e}"));
         }

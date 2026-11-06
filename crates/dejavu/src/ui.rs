@@ -661,6 +661,14 @@ impl App {
             paths::shrink_state_path(),
             Arc::new(move || settings.read().save_root.clone()),
         ));
+        // `DEJAVU_TEST_EXPORT=<clip>` (test hooks only): a Discord export of that clip at
+        // start, so an exe test can quit with an export running.
+        if test_hooks_enabled()
+            && let Some(clip) = std::env::var_os("DEJAVU_TEST_EXPORT")
+            && let Some(j) = jobs::global()
+        {
+            j.export(PathBuf::from(clip));
+        }
 
         // After the startup worker: the library's first scan reads the disk too, and
         // recovery comes first.
