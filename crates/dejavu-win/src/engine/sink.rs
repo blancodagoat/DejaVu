@@ -6,7 +6,8 @@
 use std::path::Path;
 
 use dejavu_core::capture_math::{
-    Codec, Pacer, SegmentClock, bitrate_for, fit_encoder, frame_ticks, pack_rate, pack_size,
+    Codec, KeyClock, Pacer, SegmentClock, bitrate_for, fit_encoder, frame_ticks, gop_frames,
+    pack_rate, pack_size,
 };
 use dejavu_core::log;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Texture2D};
@@ -33,6 +34,15 @@ pub struct Sink {
     clock: SegmentClock,
     frames: u32,
     quality_mode: bool,
+    /// The current writer's encoder, for forced keyframes; `None` when it has none
+    /// or refused one.
+    codec_api: Option<ICodecAPI>,
+    keys: KeyClock,
+    /// False only in the key-interval cost measurement, which needs the encoder default.
+    key_control: bool,
+    /// Each refusal is logged once per sink.
+    gop_refusal_logged: bool,
+    force_refusal_logged: bool,
 }
 
 fn subtype(c: Codec) -> GUID {
@@ -87,6 +97,11 @@ impl Sink {
                 clock: SegmentClock::default(),
                 frames: 0,
                 quality_mode: false,
+                codec_api: None,
+                keys: KeyClock::default(),
+                key_control: true,
+                gop_refusal_logged: false,
+                force_refusal_logged: false,
             })
         };
         run().map_err(hr_text)
@@ -107,6 +122,7 @@ impl Sink {
             }
             Err(e) => return Err(hr_text(e)),
         };
+        self.codec_api = codec_api(&writer, self.stream);
         self.writer = Some(writer);
         Ok(())
     }
@@ -127,6 +143,13 @@ impl Sink {
         let stream = unsafe { writer.AddStream(&output)? };
         unsafe { writer.SetInputMediaType(stream, &self.input_type, None)? };
         self.quality_mode = try_set_quality_mode(&writer, stream, quality);
+        let gop = gop_frames(self.fps);
+        if self.key_control && !try_set_gop(&writer, stream, gop) && !self.gop_refusal_logged {
+            self.gop_refusal_logged = true;
+            log::write(&format!(
+                "encoder refused GOP size {gop}; keyframes at the encoder's default"
+            ));
+        }
         unsafe { writer.BeginWriting()? };
         self.stream = stream;
         Ok(writer)
@@ -154,6 +177,18 @@ impl Sink {
             return Ok(());
         };
         let at = |stage: &'static str| move |e: windows::core::Error| (stage, hr_text(e));
+        // The GOP bounds the key gap at full frame rate; this bounds it in sample time
+        // when frames arrive only on change. A refusal leaves the GOP keys.
+        if self.key_control && self.keys.force_due(time) {
+            let forced = self.codec_api.as_ref().is_some_and(|api| unsafe {
+                api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))
+                    .is_ok()
+            });
+            if !forced && !self.force_refusal_logged {
+                self.force_refusal_logged = true;
+                log::write("encoder refused forced keyframes");
+            }
+        }
         unsafe {
             let buffer = sample.GetBufferByIndex(0).map_err(at("sample-buffer"))?;
             let dxgi: IMFDXGIBuffer = buffer.cast().map_err(at("sample-buffer"))?;
@@ -180,11 +215,14 @@ impl Sink {
     }
 
     pub fn take_writer(&mut self) -> Option<IMFSinkWriter> {
+        // The encoder goes with its writer; nothing may hold it past Finalize.
+        self.codec_api = None;
         self.writer.take()
     }
 
     /// Puts back a writer taken for a rotation whose replacement failed.
     pub(crate) fn restore_writer(&mut self, w: Option<IMFSinkWriter>) {
+        self.codec_api = w.as_ref().and_then(|w| codec_api(w, self.stream));
         self.writer = w;
     }
 
@@ -196,7 +234,16 @@ impl Sink {
     /// A new segment: sample times restart at zero. The pacer carries on.
     pub fn reset_segment(&mut self) {
         self.clock.reset();
+        self.keys.reset();
         self.frames = 0;
+    }
+
+    /// Turns the GOP size and forced keys off, leaving keyframes at the encoder's
+    /// default; call it before `create_writer`. Only the gated cost measurement in
+    /// `tests/encode.rs` calls it.
+    #[doc(hidden)]
+    pub fn set_key_control(&mut self, on: bool) {
+        self.key_control = on;
     }
 
     pub fn frames_in_segment(&self) -> u32 {
@@ -243,9 +290,8 @@ fn video_type(
     }
 }
 
-/// Best-effort constant-quality rate control on the encoder behind the writer.
-/// Encoders that refuse keep the bitrate on the output type.
-fn try_set_quality_mode(writer: &IMFSinkWriter, stream: u32, quality: u32) -> bool {
+/// The encoder behind the writer's stream, if the writer exposes one.
+fn codec_api(writer: &IMFSinkWriter, stream: u32) -> Option<ICodecAPI> {
     unsafe {
         let mut raw = std::ptr::null_mut();
         if writer
@@ -253,9 +299,28 @@ fn try_set_quality_mode(writer: &IMFSinkWriter, stream: u32, quality: u32) -> bo
             .is_err()
             || raw.is_null()
         {
-            return false;
+            return None;
         }
-        let api = ICodecAPI::from_raw(raw);
+        Some(ICodecAPI::from_raw(raw))
+    }
+}
+
+/// Best-effort GOP size in frames on the encoder behind the writer, before
+/// `BeginWriting`. False when the encoder has no `ICodecAPI` or refuses it.
+fn try_set_gop(writer: &IMFSinkWriter, stream: u32, frames: u32) -> bool {
+    codec_api(writer, stream).is_some_and(|api| unsafe {
+        api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(frames))
+            .is_ok()
+    })
+}
+
+/// Best-effort constant-quality rate control on the encoder behind the writer.
+/// Encoders that refuse keep the bitrate on the output type.
+fn try_set_quality_mode(writer: &IMFSinkWriter, stream: u32, quality: u32) -> bool {
+    let Some(api) = codec_api(writer, stream) else {
+        return false;
+    };
+    unsafe {
         let mode = &CODECAPI_AVEncCommonRateControlMode;
         // eAVEncCommonRateControlMode_Quality
         if api.SetValue(mode, &VARIANT::from(3u32)).is_err() {

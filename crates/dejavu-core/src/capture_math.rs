@@ -133,6 +133,44 @@ impl SegmentClock {
     }
 }
 
+/// The longest keyframe gap a recording may have, so a trim's start snaps close.
+/// The design allows 1 to 2 s.
+pub const KEYFRAME_SECONDS: i64 = 1;
+
+/// The encoder GOP size in frames: one keyframe every `KEYFRAME_SECONDS` at full rate.
+pub fn gop_frames(fps: u32) -> u32 {
+    fps.max(1) * KEYFRAME_SECONDS as u32
+}
+
+/// Forces a keyframe once `KEYFRAME_SECONDS` of sample time has passed. WGC delivers
+/// frames only on change, so a GOP counted in frames can span minutes of a static
+/// screen; this bounds the gap in time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KeyClock {
+    last_key: Option<i64>,
+}
+
+impl KeyClock {
+    /// True for the first frame of a segment and whenever at least
+    /// `KEYFRAME_SECONDS` have passed since the last forced key; a true result
+    /// records `now_100ns` as that key.
+    pub fn force_due(&mut self, now_100ns: i64) -> bool {
+        let due = match self.last_key {
+            None => true,
+            Some(k) => now_100ns - k >= KEYFRAME_SECONDS * 10_000_000,
+        };
+        if due {
+            self.last_key = Some(now_100ns);
+        }
+        due
+    }
+
+    /// A new segment: its first frame is a forced key.
+    pub fn reset(&mut self) {
+        self.last_key = None;
+    }
+}
+
 /// Where to draw the cursor icon on a monitor's surface, or `None` when the
 /// pointer is on another monitor.
 pub fn cursor_draw_pos(
@@ -226,6 +264,24 @@ mod tests {
         assert_eq!(c.rebase(700), 200);
         c.reset();
         assert_eq!(c.rebase(900), 0);
+    }
+
+    #[test]
+    fn keyframe_interval() {
+        assert_eq!(KEYFRAME_SECONDS, 1);
+        assert_eq!(gop_frames(60), 60);
+        assert_eq!(gop_frames(0), 1);
+        assert_eq!(gop_frames(144), 144);
+        let mut k = KeyClock::default();
+        assert!(k.force_due(0));
+        assert!(!k.force_due(5_000_000));
+        assert!(k.force_due(10_000_000));
+        assert!(!k.force_due(10_000_001));
+        k.reset();
+        assert!(k.force_due(10_000_002));
+        // A static screen: the next frame after a long gap is due at once.
+        assert!(k.force_due(40_000_000));
+        assert!(!k.force_due(40_166_666));
     }
 
     #[test]
