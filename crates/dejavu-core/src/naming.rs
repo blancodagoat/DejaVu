@@ -235,6 +235,81 @@ pub fn is_clip(path: &Path) -> bool {
     name.to_ascii_lowercase().ends_with(".mp4") && !is_part_file(path)
 }
 
+/// `<stem><tag>.mp4` next to `original`, then `<stem><tag>_2.mp4`, and so on; never
+/// `original` itself.
+fn numbered(original: &Path, tag: &str, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let dir = original.parent().unwrap_or(Path::new(""));
+    let stem = original
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut path = dir.join(format!("{stem}{tag}.mp4"));
+    let mut n = 2;
+    while exists(&path) || path == original {
+        path = dir.join(format!("{stem}{tag}_{n}.mp4"));
+        n += 1;
+    }
+    path
+}
+
+/// Where a Discord export of `original` goes: `<stem>_discord.mp4`, then
+/// `<stem>_discord_2.mp4`, and so on.
+pub fn discord_clip_path(original: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    numbered(original, "_discord", exists)
+}
+
+/// Where a shrink of `clip` writes: `<stem>.shrink.mp4.part.mp4`, a part file the
+/// start-up sweep deletes.
+pub fn shrink_part_path(clip: &Path) -> PathBuf {
+    let stem = clip
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    clip.with_file_name(format!("{stem}.shrink.mp4{PART_SUFFIX}"))
+}
+
+const BACKUP_SUFFIX: &str = ".dejavu-backup";
+const BROKEN_SUFFIX: &str = ".dejavu-broken";
+
+fn with_suffix(clip: &Path, suffix: &str) -> PathBuf {
+    let mut s = clip.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn name_ends_with(path: &Path, suffix: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(suffix))
+}
+
+/// The original's name while a verified shrink replaces it: `<file name>.dejavu-backup`.
+pub fn backup_path(clip: &Path) -> PathBuf {
+    with_suffix(clip, BACKUP_SUFFIX)
+}
+
+/// A backup left by an interrupted replace. A broken file never matches.
+pub fn is_backup(path: &Path) -> bool {
+    name_ends_with(path, BACKUP_SUFFIX)
+}
+
+/// Where recovery sets aside a file it cannot trust:
+/// `<file name>.broken-<stamp>.dejavu-broken`, never taken for a backup or a clip.
+pub fn broken_path(clip: &Path, stamp: &str) -> PathBuf {
+    with_suffix(clip, &format!(".broken-{stamp}{BROKEN_SUFFIX}"))
+}
+
+/// Where an original is kept beside its shrink: `<stem>.original.mp4`, then
+/// `<stem>.original_2.mp4`. Its name has no clip stamp, so it is never shrunk.
+pub fn original_path(clip: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    numbered(clip, ".original", exists)
+}
+
+/// The writer's temp media file, `<part>.mdat.tmp`.
+pub fn is_mdat_tmp(path: &Path) -> bool {
+    name_ends_with(path, ".mdat.tmp")
+}
+
 /// Lowercase, no path, no .exe, filename-safe.
 pub fn sanitise(name: Option<&str>) -> String {
     let Some(value) = name.map(str::trim).filter(|v| !v.is_empty()) else {
@@ -660,5 +735,60 @@ mod tests {
         assert!(!enough_space(100 << 20, 40 << 20));
         assert!(enough_space(104 << 20, 40 << 20));
         assert!(!enough_space(u64::MAX - 1, u64::MAX));
+    }
+
+    #[test]
+    fn stage3_names() {
+        use crate::library::parse_clip_name;
+        let src = p(r"D:\c\elden_2026-11-05_224500.mp4");
+        let first = p(r"D:\c\elden_2026-11-05_224500_discord.mp4");
+        assert_eq!(discord_clip_path(&src, &|_| false), first);
+        assert_eq!(
+            discord_clip_path(&src, &|x| x == first),
+            p(r"D:\c\elden_2026-11-05_224500_discord_2.mp4")
+        );
+        assert!(parse_clip_name("elden_2026-11-05_224500_discord_2.mp4").discord);
+
+        let part = shrink_part_path(&p(r"D:\c\a_2026-11-05_224500.mp4"));
+        assert_eq!(part, p(r"D:\c\a_2026-11-05_224500.shrink.mp4.part.mp4"));
+        assert!(is_part_file(&part));
+        assert!(!is_clip(&part));
+
+        let b = backup_path(&p(r"D:\c\a.mp4"));
+        assert_eq!(b, p(r"D:\c\a.mp4.dejavu-backup"));
+        assert!(!is_clip(&b));
+        assert!(is_backup(&b));
+        assert!(is_backup(&p(r"D:\c\A.MP4.DEJAVU-BACKUP")));
+        let broken = broken_path(&p(r"D:\c\a.mp4"), "20261106_101500");
+        assert_eq!(
+            broken,
+            p(r"D:\c\a.mp4.broken-20261106_101500.dejavu-broken")
+        );
+        assert!(!is_backup(&broken));
+        assert!(!is_clip(&broken));
+        assert!(!is_backup(&p(r"D:\c\a.mp4")));
+
+        let orig = p(r"D:\c\a_2026-11-05_224500.mp4");
+        let o1 = original_path(&orig, &|_| false);
+        assert_eq!(o1, p(r"D:\c\a_2026-11-05_224500.original.mp4"));
+        assert_eq!(
+            original_path(&orig, &|x| x == o1),
+            p(r"D:\c\a_2026-11-05_224500.original_2.mp4")
+        );
+        assert!(
+            parse_clip_name("a_2026-11-05_224500.original.mp4")
+                .stamp
+                .is_none()
+        );
+        assert!(
+            parse_clip_name("a_2026-11-05_224500.original_2.mp4")
+                .stamp
+                .is_none()
+        );
+        assert!(is_clip(&o1));
+
+        assert!(is_mdat_tmp(&p(r"D:\c\x.part.mp4.mdat.tmp")));
+        assert!(!is_mdat_tmp(&p(r"D:\c\x.part.mp4")));
+        assert!(!is_clip(&p(r"D:\c\x.part.mp4.mdat.tmp")));
     }
 }

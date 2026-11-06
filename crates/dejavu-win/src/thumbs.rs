@@ -288,7 +288,7 @@ fn paste(strip: &mut Rgba, tile: &[u8], x: u32) {
     }
 }
 
-fn seek(reader: &IMFSourceReader, t: i64) -> windows::core::Result<()> {
+pub(crate) fn seek(reader: &IMFSourceReader, t: i64) -> windows::core::Result<()> {
     let mut at = PROPVARIANT::default();
     // VT_I8 owns nothing, so the PROPVARIANT needs no clear.
     unsafe {
@@ -340,7 +340,7 @@ fn layout(reader: &IMFSourceReader) -> Result<Layout, Fail> {
 
 /// The shown size: the aperture when it starts at the origin and fits the frame,
 /// else the whole frame.
-fn aperture(area: &MFVideoArea, frame: (u32, u32)) -> (u32, u32) {
+pub(crate) fn aperture(area: &MFVideoArea, frame: (u32, u32)) -> (u32, u32) {
     let SIZE { cx, cy } = area.Area;
     let origin = area.OffsetX.value == 0
         && area.OffsetY.value == 0
@@ -394,7 +394,7 @@ fn to_rgba(sample: &IMFSample, layout: &Layout, dst: (u32, u32)) -> Result<Vec<u
 /// The Y plane's rows in a locked NV12 buffer: `len / pitch * 2 / 3` when the buffer
 /// is exactly whole NV12 rows (a decoder surface can be taller than the type's frame
 /// size, 1088 or more for 1080), else the type's coded height.
-fn plane_rows(len: usize, pitch: usize, coded: usize) -> usize {
+pub(crate) fn plane_rows(len: usize, pitch: usize, coded: usize) -> usize {
     let rows = len / pitch.max(1);
     if pitch > 0 && len.is_multiple_of(pitch) && rows.is_multiple_of(3) && rows / 3 * 2 >= coded {
         rows / 3 * 2

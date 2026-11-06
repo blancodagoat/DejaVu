@@ -24,6 +24,62 @@ pub struct MediaInfo {
     /// Presentation times of the video sync samples, ascending. Empty in `Summary`.
     pub keyframes_100ns: Vec<i64>,
     pub frames: u32,
+    /// Luma bit depth from `avcC`, `hvcC` or `av1C`; 8 when unknown.
+    pub bit_depth: u8,
+    /// The number of `soun` tracks; `has_audio == (audio_tracks > 0)`.
+    pub audio_tracks: u32,
+}
+
+/// One `elst` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edit {
+    /// In the movie timescale.
+    pub segment_duration: u64,
+    /// In the track timescale; -1 is an empty edit.
+    pub media_time: i64,
+    /// `media_rate_integer`.
+    pub rate: i16,
+}
+
+/// A `colr nclx` box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Colour {
+    pub primaries: u16,
+    pub transfer: u16,
+    pub matrix: u16,
+    pub full_range: bool,
+}
+
+/// One sample of a non-fragmented track, from its sample tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleRef {
+    pub offset: u64,
+    pub size: u32,
+    /// Decode time in the track timescale, from 0.
+    pub dts: i64,
+    pub duration: u32,
+    pub key: bool,
+}
+
+/// A track of a non-fragmented MP4 with everything a writer needs to copy it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrackTable {
+    pub track_id: u32,
+    pub handler: [u8; 4],
+    /// The `hdlr` name.
+    pub name: String,
+    pub timescale: u32,
+    pub tkhd_flags: u32,
+    pub alternate_group: u16,
+    pub edits: Vec<Edit>,
+    /// The whole first `stsd` entry, its box header included.
+    pub sample_entry: Vec<u8>,
+    /// The AudioSpecificConfig from `esds`.
+    pub asc: Option<Vec<u8>>,
+    /// The `av1C` body.
+    pub av1c: Option<Vec<u8>>,
+    pub colour: Option<Colour>,
+    pub samples: Vec<SampleRef>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -64,9 +120,15 @@ const MAX_MOOV: u64 = 256 << 20;
 const MAX_SAMPLES: u64 = 1 << 24;
 /// Most edit-list entries read; real files have one or two.
 const MAX_EDITS: u64 = 1024;
-/// Bytes of `stsd` read: the full-box header, entry count, entry header and the visual
-/// sample entry up to its height field.
-const STSD_BYTES: u64 = 8 + 8 + 28;
+/// Bytes of `stsd` read for the summary: the full-box header, entry count and the first
+/// entry with its codec configuration box (`avcC` with its parameter sets, `av1C`).
+const STSD_BYTES: u64 = 4096;
+/// Bytes of a visual sample entry's body before its child boxes.
+const VISUAL_ENTRY: usize = 78;
+/// Bytes of a version 0 audio sample entry's body before its child boxes.
+const AUDIO_ENTRY: usize = 28;
+/// Largest `dejv` marker read.
+const MAX_MARKER: u64 = 64 << 10;
 
 type Res<T> = Result<T, Mp4Error>;
 
@@ -286,8 +348,9 @@ struct Track {
     ctts: Vec<(u32, i64)>,
     /// 1-based sync sample numbers; `None` means every sample is a sync sample.
     stss: Option<Vec<u32>>,
-    /// `(segment_duration in movie timescale, media_time in media timescale)`.
-    edits: Vec<(u64, i64)>,
+    edits: Vec<Edit>,
+    /// 0 until a codec configuration box gives it.
+    bit_depth: u8,
 }
 
 #[derive(Default)]
@@ -424,35 +487,91 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Res<()> {
     if b.u32()? == 0 {
         return Ok(());
     }
-    b.skip(4)?; // entry size
+    let size = b.u32()? as usize;
     t.codec = b.take()?;
+    // The entry body, cut to what was read.
+    let entry = &b.b[b.at..b.b.len().min(b.at + size.saturating_sub(8))];
     // A visual sample entry: 6 reserved, data reference index, 16 pre-defined/reserved.
-    if b.skip(24).is_ok()
-        && let (Ok(w), Ok(h)) = (b.u16(), b.u16())
-    {
-        t.width = w as u32;
-        t.height = h as u32;
+    if entry.len() >= 28 {
+        t.width = u16::from_be_bytes([entry[24], entry[25]]) as u32;
+        t.height = u16::from_be_bytes([entry[26], entry[27]]) as u32;
+    }
+    if let Some(kids) = entry.get(VISUAL_ENTRY..) {
+        t.bit_depth = config_bit_depth(kids);
     }
     Ok(())
 }
 
+/// The luma bit depth from the codec configuration box among a visual sample entry's
+/// children; 0 when there is none.
+fn config_bit_depth(kids: &[u8]) -> u8 {
+    for (kind, b) in boxes(kids) {
+        match &kind {
+            b"av1C" if b.len() >= 3 => {
+                return match (b[2] & 0x40 != 0, b[2] & 0x20 != 0) {
+                    (true, true) => 12,
+                    (true, false) => 10,
+                    _ => 8,
+                };
+            }
+            b"hvcC" if b.len() >= 18 => return (b[17] & 7) + 8,
+            b"avcC" if b.len() >= 6 => return avcc_bit_depth(b),
+            _ => {}
+        }
+    }
+    0
+}
+
+/// `avcC`: the high profiles' extension carries `bit_depth_luma_minus8` after the
+/// parameter sets; without it the profile decides.
+fn avcc_bit_depth(b: &[u8]) -> u8 {
+    let profile = b[1];
+    // Skips `n` length-prefixed parameter sets starting at `at`.
+    let sets = |mut at: usize, n: u8| -> Option<usize> {
+        for _ in 0..n {
+            let len = u16::from_be_bytes([*b.get(at)?, *b.get(at + 1)?]) as usize;
+            at = at.checked_add(2 + len)?;
+        }
+        Some(at)
+    };
+    let ext = || -> Option<u8> {
+        let at = sets(6, b[5] & 0x1f)?;
+        let at = sets(at + 1, *b.get(at)?)?;
+        // chroma_format, then bit_depth_luma_minus8.
+        Some((b.get(at + 1)? & 7) + 8)
+    };
+    match profile {
+        100 | 110 | 122 | 144 | 244 => ext().unwrap_or(if profile == 100 { 8 } else { 10 }),
+        _ => 8,
+    }
+}
+
 fn parse_elst(b: &[u8], t: &mut Track) -> Res<()> {
+    t.edits = elst_entries(b)?;
+    Ok(())
+}
+
+fn elst_entries(b: &[u8]) -> Res<Vec<Edit>> {
     let mut b = Bytes::new(b);
     let v = version(&mut b)?;
     let size = if v == 1 { 20 } else { 12 };
     let n = (b.u32()? as u64).min(b.room(size)).min(MAX_EDITS);
-    t.edits = (0..n)
+    (0..n)
         .map(|_| {
-            let e = if v == 1 {
+            let (segment_duration, media_time) = if v == 1 {
                 (b.u64()?, b.u64()? as i64)
             } else {
                 (b.u32()? as u64, b.u32()? as i32 as i64)
             };
-            b.skip(4)?; // media rate
-            Ok(e)
+            let rate = b.u16()? as i16;
+            b.skip(2)?; // media_rate_fraction
+            Ok(Edit {
+                segment_duration,
+                media_time,
+                rate,
+            })
         })
-        .collect::<Res<_>>()?;
-    Ok(())
+        .collect()
 }
 
 /// `v` in `scale` units as 100 ns, rounded to nearest.
@@ -495,18 +614,21 @@ fn summarize(m: &Movie, detail: Detail) -> Res<MediaInfo> {
     } else {
         (v.tkhd_width, v.tkhd_height)
     };
+    let audio_tracks = m.tracks.iter().filter(|t| &t.handler == b"soun").count() as u32;
     Ok(MediaInfo {
         duration_100ns,
         width,
         height,
         fps_milli,
         codec: v.codec,
-        has_audio: m.tracks.iter().any(|t| &t.handler == b"soun"),
+        has_audio: audio_tracks > 0,
         keyframes_100ns: match detail {
             Detail::Summary => Vec::new(),
             Detail::Keyframes => keyframes(v, m.timescale),
         },
         frames: v.samples,
+        bit_depth: if v.bit_depth == 0 { 8 } else { v.bit_depth },
+        audio_tracks,
     })
 }
 
@@ -532,12 +654,12 @@ fn keyframes(t: &Track, movie_scale: u32) -> Vec<i64> {
     // Empty edits before the first media edit delay the track; the media edit's
     // media_time removes the composition (B-frame) delay.
     let (mut empty, mut media_time) = (0i128, 0i128);
-    for &(seg, mt) in &t.edits {
-        if mt >= 0 {
-            media_time = mt as i128;
+    for e in &t.edits {
+        if e.media_time >= 0 {
+            media_time = e.media_time as i128;
             break;
         }
-        empty += seg as i128;
+        empty += e.segment_duration as i128;
     }
     let empty_media = if movie_scale > 0 {
         empty * t.timescale as i128 / movie_scale as i128
@@ -868,6 +990,362 @@ fn parse_moof(
     Ok(())
 }
 
+/// The body range of the top-level `moov`, after an `ftyp` first box.
+fn find_moov<R: Read + Seek>(r: &mut R) -> Res<BoxHdr> {
+    let len = r.seek(SeekFrom::End(0)).map_err(io_err)?;
+    let mut pos = match header(r, 0, len) {
+        Ok(Some(h)) if &h.kind == b"ftyp" => h.end,
+        Err(Mp4Error::Io(e)) => return Err(Mp4Error::Io(e)),
+        _ => return Err(Mp4Error::NotMp4),
+    };
+    while let Some(h) = header(r, pos, len)? {
+        if &h.kind == b"moov" {
+            return Ok(h);
+        }
+        pos = h.end;
+    }
+    Err(Mp4Error::NotMp4)
+}
+
+/// Reads `p` with `read_marker`.
+pub fn read_marker_path(p: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(p).ok()?;
+    read_marker(&mut f)
+}
+
+/// The UTF-8 payload of `moov/udta/dejv`, the marker a shrink or export leaves. `None`
+/// when the file has none or is not an MP4. Reads only box headers and the marker.
+pub fn read_marker<R: Read + Seek>(r: &mut R) -> Option<String> {
+    let moov = find_moov(r).ok()?;
+    let find = |r: &mut R, start: u64, end: u64, kind: &[u8; 4]| -> Option<BoxHdr> {
+        let mut pos = start;
+        while let Some(h) = header(r, pos, end).ok()? {
+            if &h.kind == kind {
+                return Some(h);
+            }
+            pos = h.end;
+        }
+        None
+    };
+    let udta = find(r, moov.body, moov.end, b"udta")?;
+    let dejv = find(r, udta.body, udta.end, b"dejv")?;
+    if dejv.len() > MAX_MARKER {
+        return None;
+    }
+    String::from_utf8(body(r, &dejv, MAX_MARKER).ok()?).ok()
+}
+
+/// Reads `p` with `read_tracks`.
+pub fn read_tracks_path(p: &Path) -> Res<Vec<TrackTable>> {
+    let mut f = std::fs::File::open(p).map_err(|e| Mp4Error::Io(e.to_string()))?;
+    read_tracks(&mut f)
+}
+
+/// Every track of a non-fragmented MP4 in file order, with its sample table expanded:
+/// what shrink, verify and the trim of a shrunk clip copy from. Reads `moov` only.
+pub fn read_tracks<R: Read + Seek>(r: &mut R) -> Res<Vec<TrackTable>> {
+    let moov = find_moov(r)?;
+    if moov.len() > MAX_MOOV {
+        return Err(Mp4Error::Io(format!(
+            "moov box of {} bytes is too large",
+            moov.len()
+        )));
+    }
+    let buf = body(r, &moov, MAX_MOOV)?;
+    if boxes(&buf).any(|(kind, _)| &kind == b"mvex") {
+        return Err(Mp4Error::Fragmented);
+    }
+    let mut out = Vec::new();
+    for (kind, b) in boxes(&buf) {
+        if &kind == b"trak" {
+            out.push(track_table(b)?);
+        }
+    }
+    if out.is_empty() {
+        return Err(Mp4Error::NoVideo);
+    }
+    Ok(out)
+}
+
+/// The raw sample tables of one `stbl`.
+#[derive(Default)]
+struct Tables {
+    /// `(sample_size, count)`: a non-zero size applies to every sample.
+    stsz: (u32, u32),
+    sizes: Vec<u32>,
+    chunks: Vec<u64>,
+    /// `(first_chunk, samples_per_chunk)`.
+    stsc: Vec<(u32, u32)>,
+    stts: Vec<(u32, u32)>,
+    stss: Option<Vec<u32>>,
+    ctts: bool,
+}
+
+fn track_table(trak: &[u8]) -> Res<TrackTable> {
+    let mut t = TrackTable::default();
+    let mut tables = Tables::default();
+    for (kind, b) in boxes(trak) {
+        match &kind {
+            b"tkhd" => {
+                let mut b = Bytes::new(b);
+                let v = b.u8()?;
+                t.tkhd_flags = u32::from_be_bytes([0, b.u8()?, b.u8()?, b.u8()?]);
+                b.skip(if v == 1 { 16 } else { 8 })?;
+                t.track_id = b.u32()?;
+                b.skip(4 + if v == 1 { 8 } else { 4 })?;
+                b.skip(8 + 2)?; // reserved, layer
+                t.alternate_group = b.u16()?;
+            }
+            b"edts" => {
+                for (k, e) in boxes(b) {
+                    if &k == b"elst" {
+                        t.edits = elst_entries(e)?;
+                    }
+                }
+            }
+            b"mdia" => {
+                for (k, m) in boxes(b) {
+                    match &k {
+                        b"mdhd" => t.timescale = time_header(m)?.0,
+                        b"hdlr" => {
+                            let mut h = Bytes::new(m);
+                            h.skip(8)?;
+                            t.handler = h.take()?;
+                            let name = m.get(24..).unwrap_or(&[]);
+                            let name = name.split(|&c| c == 0).next().unwrap_or(&[]);
+                            t.name = String::from_utf8_lossy(name).into_owned();
+                        }
+                        b"minf" => {
+                            for (k, s) in boxes(m) {
+                                if &k == b"stbl" {
+                                    stbl_tables(s, &mut t, &mut tables)?;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if tables.ctts && t.sample_entry.get(4..8) == Some(b"av01") {
+        return Err(Mp4Error::Io("ctts".into()));
+    }
+    t.samples = expand(&tables)?;
+    Ok(t)
+}
+
+fn stbl_tables(stbl: &[u8], t: &mut TrackTable, x: &mut Tables) -> Res<()> {
+    let runs = |b: &[u8]| -> Res<Vec<(u32, u32)>> {
+        let mut b = Bytes::new(b);
+        version(&mut b)?;
+        let n = (b.u32()? as u64).min(b.room(8));
+        (0..n).map(|_| Ok((b.u32()?, b.u32()?))).collect()
+    };
+    for (kind, b) in boxes(stbl) {
+        match &kind {
+            b"stsd" => sample_entry(b, t)?,
+            b"stsz" => {
+                let mut b = Bytes::new(b);
+                version(&mut b)?;
+                let (size, count) = (b.u32()?, b.u32()?);
+                if (count as u64) > MAX_SAMPLES {
+                    return Err(Mp4Error::Io("too many samples".into()));
+                }
+                x.stsz = (size, count);
+                if size == 0 {
+                    let n = (count as u64).min(b.room(4));
+                    x.sizes = (0..n).map(|_| b.u32()).collect::<Res<_>>()?;
+                }
+            }
+            b"stco" | b"co64" => {
+                let wide = &kind == b"co64";
+                let mut b = Bytes::new(b);
+                version(&mut b)?;
+                let n = (b.u32()? as u64).min(b.room(if wide { 8 } else { 4 }));
+                x.chunks = (0..n)
+                    .map(|_| Ok(if wide { b.u64()? } else { b.u32()? as u64 }))
+                    .collect::<Res<_>>()?;
+            }
+            b"stsc" => {
+                let mut b = Bytes::new(b);
+                version(&mut b)?;
+                let n = (b.u32()? as u64).min(b.room(12));
+                x.stsc = (0..n)
+                    .map(|_| {
+                        let e = (b.u32()?, b.u32()?);
+                        b.skip(4)?; // sample description index
+                        Ok(e)
+                    })
+                    .collect::<Res<_>>()?;
+            }
+            b"stts" => x.stts = runs(b)?,
+            b"ctts" => x.ctts = true,
+            b"stss" => {
+                let mut b = Bytes::new(b);
+                version(&mut b)?;
+                let n = (b.u32()? as u64).min(b.room(4));
+                x.stss = Some((0..n).map(|_| b.u32()).collect::<Res<_>>()?);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The first `stsd` entry: its bytes and the configuration boxes the writer copies.
+fn sample_entry(stsd: &[u8], t: &mut TrackTable) -> Res<()> {
+    let mut b = Bytes::new(stsd);
+    version(&mut b)?;
+    if b.u32()? == 0 {
+        return Ok(());
+    }
+    let Some((kind, entry)) = boxes(&stsd[8..]).next() else {
+        return Err(Mp4Error::Truncated);
+    };
+    let end = entry.as_ptr() as usize - stsd.as_ptr() as usize + entry.len();
+    t.sample_entry = stsd[8..end].to_vec();
+    let kids_at = if &t.handler == b"soun" || &kind == b"mp4a" {
+        // QuickTime sound entry versions 1 and 2 add 16 and 36 bytes.
+        let v = entry
+            .get(8..10)
+            .map_or(0, |v| u16::from_be_bytes([v[0], v[1]]));
+        AUDIO_ENTRY
+            + match v {
+                1 => 16,
+                2 => 36,
+                _ => 0,
+            }
+    } else {
+        VISUAL_ENTRY
+    };
+    for (k, c) in boxes(entry.get(kids_at..).unwrap_or(&[])) {
+        match &k {
+            b"av1C" => t.av1c = Some(c.to_vec()),
+            b"esds" => t.asc = esds_asc(c),
+            b"colr" if c.len() >= 11 && &c[..4] == b"nclx" => {
+                t.colour = Some(Colour {
+                    primaries: u16::from_be_bytes([c[4], c[5]]),
+                    transfer: u16::from_be_bytes([c[6], c[7]]),
+                    matrix: u16::from_be_bytes([c[8], c[9]]),
+                    full_range: c[10] & 0x80 != 0,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The DecoderSpecificInfo (the AudioSpecificConfig) inside an `esds` body.
+fn esds_asc(b: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 4usize; // version and flags
+    while at < b.len() {
+        let tag = b[at];
+        at += 1;
+        let mut len = 0usize;
+        for _ in 0..4 {
+            let c = *b.get(at)?;
+            at += 1;
+            len = (len << 7) | (c & 0x7f) as usize;
+            if c & 0x80 == 0 {
+                break;
+            }
+        }
+        match tag {
+            // ES_Descriptor: its descriptors follow its own fields.
+            3 => {
+                let flags = *b.get(at + 2)?;
+                at += 3;
+                if flags & 0x80 != 0 {
+                    at += 2;
+                }
+                if flags & 0x40 != 0 {
+                    at += 1 + *b.get(at)? as usize;
+                }
+                if flags & 0x20 != 0 {
+                    at += 2;
+                }
+            }
+            // DecoderConfigDescriptor: 13 bytes of fields, then DecoderSpecificInfo.
+            4 => at += 13,
+            5 => return b.get(at..at.checked_add(len)?).map(<[u8]>::to_vec),
+            _ => at = at.checked_add(len)?,
+        }
+    }
+    None
+}
+
+/// Every sample of a track from its tables. `Truncated` when the tables disagree.
+fn expand(x: &Tables) -> Res<Vec<SampleRef>> {
+    let (fixed, count) = x.stsz;
+    let count = count as usize;
+    if fixed == 0 && x.sizes.len() < count {
+        return Err(Mp4Error::Truncated);
+    }
+    let size = |i: usize| if fixed != 0 { fixed } else { x.sizes[i] };
+    let mut out: Vec<SampleRef> = Vec::with_capacity(count);
+    // Offsets: stsc runs over the chunk list.
+    'runs: for (ri, &(first, per)) in x.stsc.iter().enumerate() {
+        let last = x
+            .stsc
+            .get(ri + 1)
+            .map_or(x.chunks.len() as u64, |n| (n.0 as u64).saturating_sub(1));
+        let mut chunk = first as u64;
+        while chunk >= 1 && chunk <= last {
+            let Some(&base) = x.chunks.get(chunk as usize - 1) else {
+                break 'runs;
+            };
+            let mut off = base;
+            for _ in 0..per {
+                if out.len() == count {
+                    break 'runs;
+                }
+                let s = size(out.len());
+                out.push(SampleRef {
+                    offset: off,
+                    size: s,
+                    dts: 0,
+                    duration: 0,
+                    key: x.stss.is_none(),
+                });
+                off = off.saturating_add(s as u64);
+            }
+            chunk += 1;
+        }
+    }
+    if out.len() < count {
+        return Err(Mp4Error::Truncated);
+    }
+    // Times: stts runs.
+    let mut i = 0usize;
+    let mut dts = 0i64;
+    for &(n, delta) in &x.stts {
+        for _ in 0..n {
+            let Some(s) = out.get_mut(i) else { break };
+            s.dts = dts;
+            s.duration = delta;
+            dts = dts.saturating_add(delta as i64);
+            i += 1;
+        }
+        if i == count {
+            break;
+        }
+    }
+    if i < count {
+        return Err(Mp4Error::Truncated);
+    }
+    if let Some(keys) = &x.stss {
+        for &k in keys {
+            if let Some(s) = (k as usize).checked_sub(1).and_then(|k| out.get_mut(k)) {
+                s.key = true;
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,6 +1383,11 @@ mod tests {
         audio: bool,
         mvex: bool,
         mdat: usize,
+        /// Two chunks of three samples in the mdat (stsc and stco), the way an indexed
+        /// H.264 clip stores them.
+        chunked: bool,
+        /// The video sample entry; `avc1(1920, 1080)` when `None`.
+        entry: Option<Vec<u8>>,
     }
 
     impl Default for Spec {
@@ -922,6 +1405,8 @@ mod tests {
                 audio: false,
                 mvex: false,
                 mdat: 64,
+                chunked: false,
+                entry: None,
             }
         }
     }
@@ -969,7 +1454,7 @@ mod tests {
 
     fn video_trak(s: &Spec) -> Vec<u8> {
         let n = samples(s);
-        let mut stbl = stsd(&avc1(1920, 1080));
+        let mut stbl = stsd(s.entry.as_deref().unwrap_or(&avc1(1920, 1080)));
         let mut stts = full(0, &be32(&[s.stts.len() as u32]));
         for &(c, d) in &s.stts {
             stts.extend(be32(&[c, d]));
@@ -988,6 +1473,11 @@ mod tests {
             stbl.extend(bx(b"stss", &b));
         }
         stbl.extend(stsz(n));
+        if s.chunked {
+            // ftyp is 24 bytes and the mdat header 8: the media starts at 32.
+            stbl.extend(bx(b"stsc", &full(0, &be32(&[1, 1, 3, 1]))));
+            stbl.extend(bx(b"stco", &full(0, &be32(&[2, 32, 332]))));
+        }
         let total: u32 = s.stts.iter().map(|&(c, d)| c * d).sum();
         let mut mdia = mdhd(s.scale, s.mdhd_duration.unwrap_or(total));
         mdia.extend(hdlr(b"vide"));
@@ -1066,6 +1556,8 @@ mod tests {
                 has_audio: false,
                 keyframes_100ns: vec![0, 500_000],
                 frames: 6,
+                bit_depth: 8,
+                audio_tracks: 0,
             }
         );
     }
@@ -1470,5 +1962,147 @@ mod tests {
             read_info_path(&p, Detail::Summary),
             Err(Mp4Error::Io(_))
         ));
+    }
+
+    #[test]
+    fn read_tracks_reads_an_indexed_h264_clip() {
+        // The test movie's audio track has samples but no chunk table: its samples
+        // cannot be placed, and a track that cannot be copied is an error.
+        let s = Spec {
+            audio: true,
+            chunked: true,
+            mdat: 600,
+            ..Spec::default()
+        };
+        assert_eq!(
+            read_tracks(&mut Cursor::new(&file(&s))),
+            Err(Mp4Error::Truncated)
+        );
+        let i = info(&file(&s), Detail::Summary).unwrap();
+        assert_eq!((i.audio_tracks, i.bit_depth), (1, 8));
+        let s = Spec { audio: false, ..s };
+        let f = file(&s);
+        let t = read_tracks(&mut Cursor::new(&f)).unwrap();
+        assert_eq!(t.len(), 1);
+        let v = &t[0];
+        assert_eq!(&v.handler, b"vide");
+        assert_eq!(&v.sample_entry[4..8], b"avc1");
+        assert_eq!(v.timescale, 90_000);
+        let offsets: Vec<u64> = v.samples.iter().map(|x| x.offset).collect();
+        assert_eq!(offsets, [32, 132, 232, 332, 432, 532]);
+        for x in &v.samples {
+            assert_eq!(x.size, 100);
+            assert!(x.offset >= 32 && x.offset + x.size as u64 <= 32 + 600);
+            assert_eq!(x.duration, 1500);
+        }
+        let dts: Vec<i64> = v.samples.iter().map(|x| x.dts).collect();
+        assert_eq!(dts, [0, 1500, 3000, 4500, 6000, 7500]);
+        let keys: Vec<bool> = v.samples.iter().map(|x| x.key).collect();
+        assert_eq!(keys, [true, false, false, true, false, false]);
+        // Fragmented files and garbage are errors.
+        let frag = Spec {
+            mvex: true,
+            ..Spec::default()
+        };
+        assert_eq!(
+            read_tracks(&mut Cursor::new(&file(&frag))),
+            Err(Mp4Error::Fragmented)
+        );
+        assert_eq!(
+            read_tracks(&mut Cursor::new(b"not an mp4")),
+            Err(Mp4Error::NotMp4)
+        );
+        for n in 0..f.len() {
+            let _ = read_tracks(&mut Cursor::new(&f[..n]));
+            let _ = read_marker(&mut Cursor::new(&f[..n]));
+        }
+        assert_eq!(read_marker(&mut Cursor::new(&f)), None);
+    }
+
+    #[test]
+    fn read_tracks_refuses_reordered_av1() {
+        let mut e = vec![0u8; 24];
+        e.extend(be32(&[(1920 << 16) | 1080]));
+        e.extend_from_slice(&[0; 50]);
+        let s = Spec {
+            chunked: true,
+            mdat: 600,
+            ctts: Some((0, vec![(6, 0)])),
+            entry: Some(bx(b"av01", &e)),
+            ..Spec::default()
+        };
+        assert_eq!(
+            read_tracks(&mut Cursor::new(&file(&s))),
+            Err(Mp4Error::Io("ctts".into()))
+        );
+        // H.264 with ctts reads; the composition offsets are not needed to copy.
+        let h = Spec {
+            chunked: true,
+            mdat: 600,
+            ctts: Some((0, vec![(6, 0)])),
+            ..Spec::default()
+        };
+        assert_eq!(
+            read_tracks(&mut Cursor::new(&file(&h))).unwrap()[0]
+                .samples
+                .len(),
+            6
+        );
+    }
+
+    /// A visual sample entry with `kids` after its 78 bytes of fields.
+    fn visual(kind: &[u8; 4], kids: &[u8]) -> Vec<u8> {
+        let mut e = vec![0u8; 24];
+        e.extend(be32(&[(1920 << 16) | 1080]));
+        e.extend_from_slice(&[0; 50]);
+        e.extend_from_slice(kids);
+        bx(kind, &e)
+    }
+
+    #[test]
+    fn bit_depth_comes_from_the_codec_configuration() {
+        let depth = |entry: Vec<u8>| {
+            let s = Spec {
+                entry: Some(entry),
+                ..Spec::default()
+            };
+            let f = file(&s);
+            let k = info(&f, Detail::Keyframes).unwrap().bit_depth;
+            assert_eq!(info(&f, Detail::Summary).unwrap().bit_depth, k);
+            k
+        };
+        // av1C byte 2: high_bitdepth 0x40, twelve_bit 0x20.
+        assert_eq!(
+            depth(visual(b"av01", &bx(b"av1C", &[0x81, 0x09, 0x0c, 0]))),
+            8
+        );
+        assert_eq!(
+            depth(visual(b"av01", &bx(b"av1C", &[0x81, 0x09, 0x4c, 0]))),
+            10
+        );
+        assert_eq!(
+            depth(visual(b"av01", &bx(b"av1C", &[0x81, 0x49, 0x6c, 0]))),
+            12
+        );
+        // avcC: Main is 8-bit; High 10 says so in its extension.
+        let sps = [0x67, 0x4d, 0x00, 0x28];
+        let mut main = vec![1, 77, 0, 40, 0xff, 0xe1, 0, 4];
+        main.extend_from_slice(&sps);
+        main.extend_from_slice(&[1, 0, 2, 0x68, 0xee]);
+        assert_eq!(depth(visual(b"avc1", &bx(b"avcC", &main))), 8);
+        let mut high10 = vec![1, 110, 0, 40, 0xff, 0xe1, 0, 4];
+        high10.extend_from_slice(&sps);
+        high10.extend_from_slice(&[1, 0, 2, 0x68, 0xee, 0xfd, 0xfa, 0xfa, 0]);
+        assert_eq!(depth(visual(b"avc1", &bx(b"avcC", &high10))), 10);
+        // High 10 without the extension still reads as 10-bit.
+        let mut bare = high10.clone();
+        bare.truncate(bare.len() - 4);
+        assert_eq!(depth(visual(b"avc1", &bx(b"avcC", &bare))), 10);
+        // hvcC byte 17: bitDepthLumaMinus8.
+        let mut hvcc = vec![0u8; 23];
+        hvcc[17] = 0xf8 | 2;
+        assert_eq!(depth(visual(b"hvc1", &bx(b"hvcC", &hvcc))), 10);
+        // No configuration box: 8.
+        assert_eq!(depth(visual(b"av01", &[])), 8);
     }
 }

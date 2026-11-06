@@ -5,6 +5,7 @@ pub mod buffer;
 pub mod com;
 pub mod dll;
 pub mod engine;
+pub mod frames;
 pub mod gameinfo;
 pub mod imaging;
 pub mod mf;
@@ -14,6 +15,8 @@ pub mod player;
 pub mod recovery;
 pub mod remux;
 pub mod shellops;
+pub mod svt;
 #[doc(hidden)]
 pub mod testutil;
 pub mod thumbs;
+pub mod transcode;

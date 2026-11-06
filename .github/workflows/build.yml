@@ -78,6 +78,13 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # SVT-AV1 is a pinned submodule that svt-av1-sys builds from source.
+          submodules: recursive
+
+      # SVT-AV1's assembly. Without NASM a release build fails (a C-only encoder is many times
+      # slower). CMake is already on PATH on windows-latest.
+      - uses: ilammy/setup-nasm@v1
 
       - name: Test
         run: cargo test --workspace --locked
