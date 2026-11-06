@@ -549,6 +549,58 @@ fn shell_thread_panic_ends_the_process() {
     home.assert_run_value_unchanged();
 }
 
+/// A window that fails after startup (here its first show) is noticed live: the
+/// recorder keeps going, and the next second launch takes the no-window path (the
+/// "already running" balloon), as the tray's menu shape does on its next open. The
+/// menu itself is not popped up: it would take focus. Shows two balloons (the third
+/// launch's and the save's).
+#[test]
+#[ignore = "desktop"]
+fn window_failure_after_startup_is_noticed() {
+    let mut home = TestHome::new("fail-window");
+    let Some(pid) = start(&mut home, &[("DEJAVU_TEST_FAIL_WINDOW", "1")]) else {
+        return;
+    };
+    // The second launch asks for the window; its first show fails.
+    assert!(home.second_launch().success());
+    assert!(
+        home.wait_log("window failed:", secs(5)),
+        "no \"window failed:\" within 5 s:\n{}",
+        home.log()
+    );
+    assert!(
+        windows_of(pid)
+            .iter()
+            .all(|w| !(w.visible && w.title == "DejaVu")),
+        "a window showed: {:?}",
+        windows_of(pid)
+    );
+    // The third launch sees the failure.
+    assert!(home.second_launch().success());
+    assert!(
+        home.wait_log("window unavailable", secs(3)),
+        "the third launch did not take the no-window path:\n{}",
+        home.log()
+    );
+    // Still recording: a save still writes a clip.
+    std::thread::sleep(secs(2));
+    let hotkey = hotkey_window(pid).expect("the hotkey window");
+    unsafe { PostMessageW(Some(hotkey), WM_HOTKEY, WPARAM(1), LPARAM(0)) }.unwrap();
+    assert!(
+        home.wait_log("saved ", secs(15)),
+        "no clip within 15 s after the window failed:\n{}",
+        home.log()
+    );
+    let clips = home.clips();
+    assert_eq!(clips.len(), 1, "{clips:?}");
+    assert!(decodes(&clips[0]) > 0);
+    assert!(
+        home.children[0].try_wait().unwrap().is_none(),
+        "the process ended"
+    );
+    home.assert_run_value_unchanged();
+}
+
 /// A panic the shell catches (here in a posted job) keeps the app running and still
 /// reaches the log through the panic hook, with its location, before the dialog.
 #[test]

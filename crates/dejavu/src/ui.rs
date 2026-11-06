@@ -592,11 +592,14 @@ impl App {
             Box::new(|signal| match signal {
                 // A second launch opens the window (queued while the loop starts).
                 // Without a window this session, 1.4's balloon is all there is.
-                Signal::ShowSettings if window::unavailable() => balloon(
-                    "DejaVu is already running",
-                    "Right-click the tray icon.",
-                    Icon::Info,
-                ),
+                Signal::ShowSettings if window::unavailable() => {
+                    log::write("second launch: window unavailable, tray balloon instead");
+                    balloon(
+                        "DejaVu is already running",
+                        "Right-click the tray icon.",
+                        Icon::Info,
+                    )
+                }
                 Signal::ShowSettings => window::request_open(OpenTarget::Home),
                 // Posted to the shell: a PostQuitMessage here would only end the
                 // hotkey thread's loop.
@@ -1664,19 +1667,78 @@ enum Entry {
     Capture,
 }
 
-/// The tray menu in `BuildMenu` order, minus the dropped "Clip folder cap". "Restart as
-/// administrator" is left out when `elevated`.
-fn menu_entries(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Vec<Entry> {
-    let toggle = |t: Toggle| Entry::Item(Command::Toggle(t), t.label().to_string());
-    let pause = if running {
+/// Which tray menu a right-click builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuShape {
+    /// Quick actions: the settings live in the window.
+    Quick,
+    /// Stage 1's full menu, for a session with no window (no backend, or the window
+    /// failed), so the settings are never out of reach.
+    Full,
+}
+
+impl MenuShape {
+    /// The bold default item.
+    fn default_id(self) -> u32 {
+        match self {
+            MenuShape::Quick => ID_OPEN_WINDOW,
+            MenuShape::Full => ID_SAVE,
+        }
+    }
+}
+
+/// Read live on every open, never once at startup: a window that fails later brings
+/// the full menu back on the next right-click. While the loop is still starting the
+/// quick menu shows, since an open then is queued, not lost.
+fn menu_shape() -> MenuShape {
+    if window::unavailable() {
+        MenuShape::Full
+    } else {
+        MenuShape::Quick
+    }
+}
+
+fn pause_label(running: bool) -> &'static str {
+    if running {
         "Pause buffering"
     } else {
         "Resume buffering"
-    };
-    let mut entries = vec![
+    }
+}
+
+/// The quick-actions tray menu. The ids of the items it dropped stay reserved: Settings
+/// and the fallback menu still run those commands.
+fn menu_entries(c: &Config, running: bool) -> Vec<Entry> {
+    vec![
         Entry::Item(Command::OpenWindow, "Open DejaVu".into()),
+        Entry::Item(Command::Save, format!("Save now\t{}", c.save_hotkey)),
+        Entry::Item(Command::Pause, pause_label(running).to_string()),
+        Entry::Sep,
+        Entry::Item(Command::OpenFolder, "Open clips folder".into()),
+        Entry::Item(Command::Exit, "Exit".into()),
+    ]
+}
+
+fn tray_entries(
+    shape: MenuShape,
+    c: &Config,
+    fps: &[u32],
+    running: bool,
+    elevated: bool,
+) -> Vec<Entry> {
+    match shape {
+        MenuShape::Quick => menu_entries(c, running),
+        MenuShape::Full => full_menu_entries(c, fps, running, elevated),
+    }
+}
+
+/// Stage 1's tray menu, in 1.4's `BuildMenu` order minus the dropped "Clip folder
+/// cap". "Restart as administrator" is left out when `elevated`.
+fn full_menu_entries(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Vec<Entry> {
+    let toggle = |t: Toggle| Entry::Item(Command::Toggle(t), t.label().to_string());
+    let mut entries = vec![
         Entry::Item(Command::Save, format!("Save replay\t{}", c.save_hotkey)),
-        Entry::Item(Command::Pause, pause.to_string()),
+        Entry::Item(Command::Pause, pause_label(running).to_string()),
         Entry::Sep,
         Entry::Capture,
         Entry::Choice(
@@ -2067,6 +2129,7 @@ impl Settings {
 
 /// The popup menu being shown, and its capture submenu. Only the shell thread uses them.
 struct OpenMenu {
+    shape: MenuShape,
     root: isize,
     capture: isize,
     entries: Vec<CaptureEntry>,
@@ -2104,9 +2167,16 @@ fn append_submenu(menu: HMENU, sub: HMENU, label: &str) {
     }
 }
 
-/// Builds the popup. Checks are left to `WM_INITMENUPOPUP`.
-fn build_menu(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Option<(HMENU, HMENU)> {
-    let entries = menu_entries(c, fps, running, elevated);
+/// Builds the popup; the capture submenu handle is invalid when the shape has none.
+/// Checks are left to `WM_INITMENUPOPUP`.
+fn build_menu(
+    shape: MenuShape,
+    c: &Config,
+    fps: &[u32],
+    running: bool,
+    elevated: bool,
+) -> Option<(HMENU, HMENU)> {
+    let entries = tray_entries(shape, c, fps, running, elevated);
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let mut capture = HMENU::default();
@@ -2130,8 +2200,9 @@ fn build_menu(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Option<
                 }
             }
         }
-        // The default item is drawn bold: the window, which a double-click also opens.
-        let _ = SetMenuDefaultItem(menu, ID_OPEN_WINDOW, 0);
+        // The default item is drawn bold: the window, which a double-click also opens,
+        // or Save replay, as in 1.4, when there is no window.
+        let _ = SetMenuDefaultItem(menu, shape.default_id(), 0);
         Some((menu, capture))
     }
 }
@@ -2174,14 +2245,21 @@ fn rebuild_capture(menu: HMENU) {
 }
 
 /// `WM_INITMENUPOPUP`: refills the capture submenu, then recomputes every check in the
-/// popup about to open.
+/// popup about to open. The quick menu has no checks.
 fn init_popup(menu: HMENU) {
     let Some(app) = app() else { return };
-    let (is_root, is_capture) = OPEN_MENU.with(|m| {
-        m.borrow().as_ref().map_or((false, false), |o| {
-            (o.root == menu.0 as isize, o.capture == menu.0 as isize)
+    let (full, is_root, is_capture) = OPEN_MENU.with(|m| {
+        m.borrow().as_ref().map_or((false, false, false), |o| {
+            (
+                o.shape == MenuShape::Full,
+                o.root == menu.0 as isize,
+                o.capture == menu.0 as isize,
+            )
         })
     });
+    if !full {
+        return;
+    }
     if is_capture {
         rebuild_capture(menu);
     }
@@ -2278,7 +2356,9 @@ fn set_startup_check(r: autostart::Reading) {
 /// delays a save.
 fn show_menu(hwnd: HWND) {
     let Some(app) = app() else { return };
+    let shape = menu_shape();
     let built = build_menu(
+        shape,
         &app.cfg(),
         &app.fps_choices,
         RUNNING.with(Cell::get),
@@ -2289,6 +2369,7 @@ fn show_menu(hwnd: HWND) {
     };
     OPEN_MENU.with(|m| {
         *m.borrow_mut() = Some(OpenMenu {
+            shape,
             root: menu.0 as isize,
             capture: capture.0 as isize,
             entries: Vec::new(),
@@ -2556,13 +2637,64 @@ mod tests {
     }
 
     #[test]
-    fn menu_order_and_labels_follow_1_4_without_the_cap() {
+    fn quick_menu_order_and_labels() {
         let c = cfg();
-        let entries = menu_entries(&c, &FPS, true, false);
+        let entries = menu_entries(&c, true);
         assert_eq!(
             labels(&entries),
             [
                 "Open DejaVu",
+                "Save now\tAlt+F10",
+                "Pause buffering",
+                "-",
+                "Open clips folder",
+                "Exit",
+            ]
+        );
+        assert!(matches!(&entries[0], Entry::Item(Command::OpenWindow, _)));
+        assert!(matches!(&entries[1], Entry::Item(Command::Save, _)));
+        assert!(matches!(&entries[2], Entry::Item(Command::Pause, _)));
+        assert!(matches!(&entries[4], Entry::Item(Command::OpenFolder, _)));
+        assert!(matches!(&entries[5], Entry::Item(Command::Exit, _)));
+        assert_eq!(labels(&menu_entries(&c, false))[2], "Resume buffering");
+        // The hotkey shown is the configured one.
+        let mut other = cfg();
+        other.save_hotkey = HotkeyBinding::parse("Ctrl+Shift+S").unwrap();
+        assert_eq!(
+            labels(&menu_entries(&other, true))[1],
+            "Save now\tCtrl+Shift+S"
+        );
+        assert_eq!(MenuShape::Quick.default_id(), ID_OPEN_WINDOW);
+    }
+
+    #[test]
+    fn menu_shape_follows_availability_live() {
+        let c = cfg();
+        // This thread's own gate: the process-wide one is left alone.
+        window::override_gate_for_test(false);
+        // Still starting: an open would be queued, so the quick menu shows.
+        assert_eq!(menu_shape(), MenuShape::Quick);
+        window::override_gate_for_test(true);
+        let first = tray_entries(menu_shape(), &c, &FPS, true, false);
+        assert_eq!(labels(&first), labels(&menu_entries(&c, true)));
+        // The window fails after startup: the very next build is the full menu.
+        window::mark_failed_for_test();
+        assert_eq!(menu_shape(), MenuShape::Full);
+        let next = tray_entries(menu_shape(), &c, &FPS, true, false);
+        assert_eq!(
+            labels(&next),
+            labels(&full_menu_entries(&c, &FPS, true, false))
+        );
+        window::clear_gate_override_for_test();
+    }
+
+    #[test]
+    fn fallback_menu_is_the_full_one_when_the_window_is_unavailable() {
+        let c = cfg();
+        let entries = full_menu_entries(&c, &FPS, true, false);
+        assert_eq!(
+            labels(&entries),
+            [
                 "Save replay\tAlt+F10",
                 "Pause buffering",
                 "-",
@@ -2588,14 +2720,21 @@ mod tests {
                 "Exit",
             ]
         );
-        assert_eq!(entries.len(), 24);
-        assert!(matches!(&entries[0], Entry::Item(Command::OpenWindow, _)));
+        // Stage 1's menu exactly: no Open DejaVu, and Save replay is the bold default.
+        assert_eq!(entries.len(), 23);
+        assert!(matches!(&entries[0], Entry::Item(Command::Save, _)));
+        assert!(
+            !entries
+                .iter()
+                .any(|e| matches!(e, Entry::Item(Command::OpenWindow, _)))
+        );
+        assert_eq!(MenuShape::Full.default_id(), ID_SAVE);
         assert_eq!(
-            labels(&menu_entries(&c, &FPS, false, false))[2],
+            labels(&full_menu_entries(&c, &FPS, false, false))[1],
             "Resume buffering"
         );
         // Elevated already: no restart item, everything else in place.
-        let elevated = labels(&menu_entries(&c, &FPS, true, true));
+        let elevated = labels(&full_menu_entries(&c, &FPS, true, true));
         let mut expected = labels(&entries);
         expected.retain(|l| l != "Restart as administrator");
         assert_eq!(elevated, expected);
@@ -2636,7 +2775,11 @@ mod tests {
     fn every_command_id_round_trips_and_ids_are_unique() {
         let c = cfg();
         let mut cmds = Vec::new();
-        for e in menu_entries(&c, &FPS, true, false) {
+        // The quick menu's commands are among these, plus Open DejaVu.
+        for e in full_menu_entries(&c, &FPS, true, false)
+            .into_iter()
+            .chain([Entry::Item(Command::OpenWindow, String::new())])
+        {
             match e {
                 Entry::Item(cmd, _) => cmds.push(cmd),
                 Entry::Choice(_, items) => cmds.extend(items.into_iter().map(|(c, _)| c)),
@@ -3156,31 +3299,57 @@ mod tests {
 
     #[test]
     #[ignore = "desktop"]
-    fn builds_the_native_menu_and_the_capture_submenu() {
-        let (menu, capture) = build_menu(&cfg(), &FPS, true, false).unwrap();
+    fn builds_the_native_quick_menu() {
+        let (menu, capture) = build_menu(MenuShape::Quick, &cfg(), &FPS, true, false).unwrap();
         unsafe {
-            // One native item per entry; the entry list itself is pinned by the label test.
-            let entries = menu_entries(&cfg(), &FPS, true, false).len() as i32;
-            assert_eq!(entries, 24);
-            assert_eq!(GetMenuItemCount(Some(menu)), entries);
-            // Open DejaVu is the bold default; Save replay is a plain item now.
+            assert!(capture.is_invalid());
+            assert_eq!(GetMenuItemCount(Some(menu)), 6);
+            // Open DejaVu is the bold default.
             assert_eq!(
                 GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
                 ID_OPEN_WINDOW
             );
             assert_eq!(item(menu, 0).1, "Open DejaVu");
-            assert_eq!(item(menu, 1).1, "Save replay	Alt+F10");
-            assert_eq!(item(menu, 4).1, "Capture");
-            assert_eq!(GetSubMenu(menu, 4), capture);
+            assert_eq!(item(menu, 1).1, "Save now\tAlt+F10");
+            assert_eq!(
+                item(menu, 4),
+                (ID_OPEN_FOLDER, "Open clips folder".to_string(), false)
+            );
+            assert_eq!(item(menu, 5), (ID_EXIT, "Exit".to_string(), false));
+            // No submenus: capture and every setting live in the window now.
+            for pos in 0..6 {
+                assert!(GetSubMenu(menu, pos).is_invalid(), "{pos}");
+            }
+            let _ = DestroyMenu(menu);
+        }
+    }
+
+    #[test]
+    #[ignore = "desktop"]
+    fn builds_the_native_menu_and_the_capture_submenu() {
+        let (menu, capture) = build_menu(MenuShape::Full, &cfg(), &FPS, true, false).unwrap();
+        unsafe {
+            // One native item per entry; the entry list itself is pinned by the label test.
+            let entries = full_menu_entries(&cfg(), &FPS, true, false).len() as i32;
+            assert_eq!(entries, 23);
+            assert_eq!(GetMenuItemCount(Some(menu)), entries);
+            // The fallback is stage 1's menu: Save replay is the bold default again.
+            assert_eq!(
+                GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
+                ID_SAVE
+            );
+            assert_eq!(item(menu, 0).1, "Save replay\tAlt+F10");
+            assert_eq!(item(menu, 3).1, "Capture");
+            assert_eq!(GetSubMenu(menu, 3), capture);
             // Choice submenus are radio items; toggles are plain checks.
-            let quality = GetSubMenu(menu, 6);
+            let quality = GetSubMenu(menu, 5);
             let (id, label, radio) = item(quality, 2);
             assert_eq!((label.as_str(), radio), ("High", true));
             assert_eq!(
                 Command::from_id(id, &FPS),
                 Some(Command::Quality(Quality::High))
             );
-            let (id, label, radio) = item(menu, 9);
+            let (id, label, radio) = item(menu, 8);
             assert_eq!((label.as_str(), radio), ("System audio", false));
             assert_eq!(
                 Command::from_id(id, &FPS),

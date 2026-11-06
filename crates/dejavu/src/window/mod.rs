@@ -175,12 +175,58 @@ thread_local! {
 
 /// True only while the loop runs and the window has not failed. Read live, every time.
 pub fn available() -> bool {
-    lock(&GATE).available()
+    read_gate(Gate::available)
 }
 
-/// No open will show a window this session: no backend, or the window failed.
+/// No open will show a window this session: no backend, or the window failed. Read
+/// live, every time: the tray picks its menu shape from it on each open.
 pub fn unavailable() -> bool {
-    lock(&GATE).dead()
+    read_gate(Gate::dead)
+}
+
+#[cfg(not(test))]
+fn read_gate(f: impl FnOnce(&Gate) -> bool) -> bool {
+    f(&lock(&GATE))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own gate, so a test can fail "the window" without touching the
+    /// process-wide gate other tests read.
+    static TEST_GATE: RefCell<Option<Gate>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn read_gate(f: impl Fn(&Gate) -> bool) -> bool {
+    TEST_GATE
+        .with(|g| g.borrow().as_ref().map(&f))
+        .unwrap_or_else(|| f(&lock(&GATE)))
+}
+
+/// Tests: this thread reads its own gate from now on, starting (`running` false) or
+/// with the loop running.
+#[cfg(test)]
+pub fn override_gate_for_test(running: bool) {
+    let mut gate = Gate::new();
+    if running {
+        gate.run();
+    }
+    TEST_GATE.with(|g| *g.borrow_mut() = Some(gate));
+}
+
+/// Tests: the window fails after startup, as a failed show or an ended loop marks it.
+#[cfg(test)]
+pub fn mark_failed_for_test() {
+    TEST_GATE.with(|g| {
+        if let Some(gate) = g.borrow_mut().as_mut() {
+            gate.failed = true;
+        }
+    });
+}
+
+#[cfg(test)]
+pub fn clear_gate_override_for_test() {
+    TEST_GATE.with(|g| *g.borrow_mut() = None);
 }
 
 /// Shows the window from any thread: creates it on first use, restores it if
@@ -358,6 +404,9 @@ fn show(target: OpenTarget) -> Result<(), String> {
                 .window()
                 .set_position(slint::PhysicalPosition::new(x, y));
         }
+    }
+    if fail_first_show_for_test() {
+        return Err("test: the first show fails".into());
     }
     // Outside the borrow: show pumps messages.
     window.show().map_err(|e| e.to_string())?;
@@ -715,6 +764,16 @@ fn bring_forward(hwnd: HWND) {
 /// Debug builds only: a release build has no test hooks.
 fn test_no_activate() -> bool {
     cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_NOACTIVATE").is_some_and(|v| v == "1")
+}
+
+/// `DEJAVU_TEST_FAIL_WINDOW=1` (debug builds only): the first `show` returns an error,
+/// as a GL context failure at first show would, so the exe tests can prove the tray
+/// notices a window that fails after startup. True once.
+fn fail_first_show_for_test() -> bool {
+    static FIRED: AtomicBool = AtomicBool::new(false);
+    cfg!(debug_assertions)
+        && std::env::var_os("DEJAVU_TEST_FAIL_WINDOW").is_some_and(|v| v == "1")
+        && !FIRED.swap(true, Ordering::SeqCst)
 }
 
 /// `DEJAVU_TEST_STALL_UI_MS` (debug builds only): once the window is open, the Slint
