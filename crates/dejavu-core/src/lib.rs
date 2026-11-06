@@ -9,6 +9,7 @@ pub mod exit;
 pub mod hotkey;
 pub mod issue;
 pub mod library;
+pub mod library_store;
 pub mod log;
 pub mod mp4;
 pub mod naming;

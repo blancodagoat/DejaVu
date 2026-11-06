@@ -75,6 +75,20 @@ pub fn window_state_path() -> PathBuf {
     data_dir().join("window.json")
 }
 
+/// `library.json` and the game icons: user data, so it roams with config.json.
+pub fn library_dir() -> PathBuf {
+    data_dir().join("library")
+}
+
+/// Posters and hover strips: a cache, so it stays local (`%LOCALAPPDATA%\DejaVu\thumbs`),
+/// or `DEJAVU_DATA_DIR\thumbs` when that is set so tests never touch the real cache.
+pub fn thumbs_dir() -> PathBuf {
+    match std::env::var_os("DEJAVU_DATA_DIR") {
+        Some(custom) if !custom.is_empty() => PathBuf::from(custom).join("thumbs"),
+        _ => known(&FOLDERID_LocalAppData, &[NAME, "thumbs"]),
+    }
+}
+
 /// `DEJAVU_BUFFER_DIR` verbatim when set and non-empty, else `%LOCALAPPDATA%\DejaVu\buffer`.
 pub fn buffer_dir() -> PathBuf {
     match std::env::var_os("DEJAVU_BUFFER_DIR") {
@@ -154,5 +168,32 @@ mod tests {
         assert_eq!(data_dir(), expected);
         assert!(data_dir().ends_with("DejaVu"));
         assert_eq!(config_path(), expected.join("config.json"));
+    }
+
+    #[test]
+    fn library_and_thumbs_follow_the_data_dir_override() {
+        let _env = lock(&ENV);
+        let _dir = DataDir::set(r"D:\Temp\dejavu data\x");
+        assert_eq!(
+            library_dir(),
+            PathBuf::from(r"D:\Temp\dejavu data\x\library")
+        );
+        assert_eq!(thumbs_dir(), PathBuf::from(r"D:\Temp\dejavu data\x\thumbs"));
+    }
+
+    #[test]
+    fn library_is_roaming_and_thumbs_are_local_by_default() {
+        let _env = lock(&ENV);
+        let _dir = DataDir::set("");
+        assert_eq!(
+            library_dir(),
+            known(&FOLDERID_RoamingAppData, &[NAME]).join("library")
+        );
+        assert_eq!(
+            thumbs_dir(),
+            known(&FOLDERID_LocalAppData, &[NAME, "thumbs"])
+        );
+        assert!(thumbs_dir().ends_with(r"DejaVu\thumbs"));
+        assert_ne!(thumbs_dir().parent(), library_dir().parent());
     }
 }
