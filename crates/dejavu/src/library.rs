@@ -10,6 +10,11 @@
 //! under the process-name key in their file name and backfills their thumbnails, as it
 //! does for 1.4 clips.
 //!
+//! Delete runs on the library worker too: it drops the clip's queued thumbnail, then
+//! hands the shell operation to the `DejaVu file ops` STA thread (`IFileOperation` needs
+//! an STA) and waits up to 30 s for its answer. Only a clip directly in the save root
+//! can be deleted.
+//!
 //! The worker is never joined. A thumbnail being written at exit dies with the process;
 //! its `*.jpg.part` is swept by the next scan.
 
@@ -20,7 +25,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,19 +38,26 @@ use dejavu_core::log;
 use dejavu_core::mp4::{self, Detail};
 use dejavu_core::naming;
 use dejavu_core::panic::payload_text;
-use dejavu_win::com::{lock, spawn_mta};
+use dejavu_win::com::{ComGuard, lock, spawn_mta};
 use dejavu_win::gameinfo::{self, GameInfo};
 use dejavu_win::imaging::{self, Rgba};
 use dejavu_win::paths;
+use dejavu_win::shellops::{self, RecycleError};
 use dejavu_win::thumbs::{self, ThumbPaths};
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::core::HSTRING;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    TranslateMessage, WM_APP,
+};
 
 /// How long one clip's thumbnails may take (Task 10's caller budget).
 const THUMB_DEADLINE: Duration = Duration::from_secs(20);
 /// How long finished thumbnails may go unrecorded in `library.json` during a backfill.
 /// A crash loses at most this much: those clips are made again on the next start.
 const THUMB_SAVE_EVERY: Duration = Duration::from_secs(5);
+/// How long the library worker waits for the shell to recycle or delete one clip.
+const FILE_OP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Where the index and the thumbnails live.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +132,8 @@ pub enum LibEvent {
 type Listener = Arc<dyn Fn(LibEvent) + Send + Sync>;
 type SaveRoot = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 type ThumbFn = Box<dyn Fn(&Path, &ThumbPaths) -> Result<(), String> + Send>;
+/// Recycles (`false`) or permanently deletes (`true`) one file, on the file ops STA.
+type FileOpFn = Arc<dyn Fn(&Path, bool) -> Result<(), RecycleError> + Send + Sync>;
 
 enum Job {
     Rescan,
@@ -131,6 +145,10 @@ enum Job {
     Star(String, bool),
     Title(String, Option<String>),
     RenameGame(String, Option<String>),
+    Delete {
+        path: PathBuf,
+        permanently: bool,
+    },
     /// Tests: the worker waits here until the sender is dropped or sends.
     #[cfg(test)]
     Stall(Receiver<()>),
@@ -148,6 +166,7 @@ pub struct Library {
 struct Hooks {
     thumbs: ThumbFn,
     game_info: Box<dyn Fn(&Path) -> GameInfo + Send>,
+    file_op: FileOpFn,
 }
 
 impl Hooks {
@@ -155,6 +174,13 @@ impl Hooks {
         Hooks {
             thumbs: Box::new(|clip, out| thumbs::generate(clip, out, THUMB_DEADLINE)),
             game_info: Box::new(gameinfo::read),
+            file_op: Arc::new(|path, permanently| {
+                if permanently {
+                    shellops::delete_permanently(path).map_err(RecycleError::Failed)
+                } else {
+                    shellops::recycle(path)
+                }
+            }),
         }
     }
 }
@@ -196,6 +222,7 @@ impl Library {
             retried_failed: false,
             last_save_error: None,
             thumbs_unsaved_since: None,
+            file_ops: None,
         };
         spawn_mta("DejaVu library", move || worker.run(rx));
         Library {
@@ -237,6 +264,15 @@ impl Library {
     /// `key` is a game id from `GameRow::key`; `None` goes back to the detected name.
     pub fn rename_game(&self, key: String, name: Option<String>) {
         self.send(Job::RenameGame(key, name));
+    }
+
+    /// Moves a clip to the Recycle Bin, or deletes it outright when `permanently` (only
+    /// after the user said yes to the "no Recycle Bin" question). A clip that is not
+    /// directly in the save root is refused. Success emits a `Snapshot` without it; a
+    /// volume without a Recycle Bin emits `Failed { action: "recycle" }` and anything
+    /// else `Failed { action: "delete" }`, with the clip left alone.
+    pub fn delete(&self, path: PathBuf, permanently: bool) {
+        self.send(Job::Delete { path, permanently });
     }
 
     /// Events go to `f` on the worker thread; `None` stops them.
@@ -282,6 +318,8 @@ struct Worker {
     /// Thumbnail states not yet in `library.json`. A backfill saves every few seconds,
     /// not after each clip: the index of 5,000 clips is a large file.
     thumbs_unsaved_since: Option<Instant>,
+    /// The `DejaVu file ops` STA, started by the first delete.
+    file_ops: Option<FileOps>,
 }
 
 impl Worker {
@@ -348,6 +386,7 @@ impl Worker {
                     self.index.rename_game(&id, name);
                     edited = true;
                 }
+                Job::Delete { path, permanently } => self.delete(&path, permanently),
                 #[cfg(test)]
                 Job::Stall(rx) => {
                     let _ = rx.recv();
@@ -372,6 +411,94 @@ impl Worker {
         for clips in saved {
             self.emit(LibEvent::Saved(clips));
         }
+    }
+
+    fn delete(&mut self, path: &Path, permanently: bool) {
+        let root = (self.save_root)();
+        let name = match deletable_name(path, &root) {
+            Ok(n) => n.to_owned(),
+            Err(why) => {
+                log::write(&format!("delete refused: {why}"));
+                self.emit(LibEvent::Failed {
+                    action: "delete",
+                    message: why,
+                });
+                return;
+            }
+        };
+        let key = clip_key(&name);
+        // Thumbnails run on this thread, so none is being made for it right now.
+        self.queue.retain(|j| j.key != key);
+        match self.run_file_op(path, permanently) {
+            Ok(()) => {
+                if let Some(m) = self.index.media.get(&key) {
+                    let thumbs = ThumbPaths::in_dir(
+                        &self.paths.thumbs_dir,
+                        &thumb_id(&name, m.size, m.modified_ms),
+                    );
+                    // Open in a viewer: the next scan's sweep gets it.
+                    let _ = fs::remove_file(&thumbs.poster);
+                    let _ = fs::remove_file(&thumbs.strip);
+                }
+                self.index.forget_clip(&name);
+                self.records.retain(|r| clip_key(&r.file_name) != key);
+                self.persist("save the library");
+                self.emit_snapshot();
+            }
+            Err(e) => {
+                let (action, message) = match e {
+                    RecycleError::NoRecycleBin(m) => ("recycle", m),
+                    RecycleError::Failed(m) => ("delete", m),
+                };
+                log::write(&format!("{action} failed for {name} ({message})"));
+                self.emit(LibEvent::Failed { action, message });
+            }
+        }
+    }
+
+    /// Runs the hook's file operation on the file ops STA and waits for its answer,
+    /// at most `FILE_OP_DEADLINE`. A dead or stuck worker is replaced on the next call.
+    fn run_file_op(&mut self, path: &Path, permanently: bool) -> Result<(), RecycleError> {
+        for _ in 0..2 {
+            if self.file_ops.is_none() {
+                self.file_ops = FileOps::start();
+            }
+            let Some(ops) = &self.file_ops else {
+                return Err(RecycleError::Failed(
+                    "the file operations thread did not start".into(),
+                ));
+            };
+            let (reply, answer) = mpsc::channel();
+            let job = FileJob {
+                path: path.to_owned(),
+                permanently,
+                op: self.hooks.file_op.clone(),
+                reply,
+            };
+            if !ops.post(job) {
+                // The thread is gone and the job with it: start a new one.
+                self.file_ops = None;
+                continue;
+            }
+            return match answer.recv_timeout(FILE_OP_DEADLINE) {
+                Ok(r) => r,
+                Err(RecvTimeoutError::Timeout) => {
+                    // Dropping the sender lets the stuck thread end once it returns.
+                    self.file_ops = None;
+                    Err(RecycleError::Failed(format!(
+                        "the file operation did not finish within {} s",
+                        FILE_OP_DEADLINE.as_secs()
+                    )))
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.file_ops = None;
+                    Err(RecycleError::Failed("the file operation stopped".into()))
+                }
+            };
+        }
+        Err(RecycleError::Failed(
+            "the file operations thread is not running".into(),
+        ))
     }
 
     fn apply_saved(&mut self, clips: &[PathBuf], game_key: &str, exe: Option<&Path>) {
@@ -632,13 +759,13 @@ impl Worker {
                 })
             })
             .collect();
-        let (free_bytes, total_bytes) = disk_space(&self.root);
+        let space = shellops::disk_space(&self.root);
         Snapshot {
             root: self.root.clone(),
             disk: DiskUse {
                 clip_bytes: clips.iter().map(|c| c.size).sum(),
-                free_bytes,
-                total_bytes,
+                free_bytes: space.as_ref().map(|d| d.free),
+                total_bytes: space.as_ref().map(|d| d.total),
             },
             clips,
             games,
@@ -786,26 +913,114 @@ impl<R: Seek> Seek for Counting<R> {
     }
 }
 
-/// Free and total bytes for this user on the volume of `dir`. Task 13's
-/// `shellops::disk_space` replaces this.
-fn disk_space(dir: &Path) -> (Option<u64>, Option<u64>) {
-    if dir.as_os_str().is_empty() {
-        return (None, None);
+/// The clip's file name when `path` names a clip directly in `root` (compared without
+/// regard to case, as Windows does); otherwise why it may not be deleted.
+fn deletable_name<'a>(path: &'a Path, root: &Path) -> Result<&'a str, String> {
+    use std::path::Component;
+    let refuse = || format!("{} is not a clip in {}", path.display(), root.display());
+    if root.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || !naming::is_clip(path)
+    {
+        return Err(refuse());
     }
-    let (mut free, mut total) = (0u64, 0u64);
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            &HSTRING::from(dir.as_os_str()),
-            Some(&mut free),
-            Some(&mut total),
-            None,
-        )
+    let (Some(parent), Some(name)) = (path.parent(), file_name(path)) else {
+        return Err(refuse());
+    };
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    if norm(parent) != norm(root) {
+        return Err(refuse());
     }
-    .is_ok();
-    if ok {
-        (Some(free), Some(total))
-    } else {
-        (None, None)
+    Ok(name)
+}
+
+/// One recycle or delete for the file ops thread.
+struct FileJob {
+    path: PathBuf,
+    permanently: bool,
+    op: FileOpFn,
+    reply: Sender<Result<(), RecycleError>>,
+}
+
+/// The `DejaVu file ops` thread: an STA with a message loop, as `IFileOperation`
+/// needs. Jobs come on a channel; a posted `WM_APP` wakes the loop.
+struct FileOps {
+    tx: Sender<FileJob>,
+    thread_id: u32,
+}
+
+impl FileOps {
+    /// Starts the thread and waits (briefly) for its message queue to exist.
+    fn start() -> Option<FileOps> {
+        let (tx, rx) = mpsc::channel::<FileJob>();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("DejaVu file ops".into())
+            .spawn(move || {
+                let _com = ComGuard::sta();
+                dejavu_core::panic::contained("DejaVu file ops", move || {
+                    file_ops_loop(&rx, &ready_tx)
+                });
+            });
+        if let Err(e) = spawned {
+            log::write(&format!("file ops thread not started ({e})"));
+            return None;
+        }
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(thread_id) => Some(FileOps { tx, thread_id }),
+            Err(_) => {
+                log::write("file ops thread did not get ready");
+                None
+            }
+        }
+    }
+
+    /// Queues `job` and wakes the thread; `false` when the thread is gone.
+    fn post(&self, job: FileJob) -> bool {
+        self.tx.send(job).is_ok()
+            && unsafe { PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0)) }.is_ok()
+    }
+}
+
+fn file_ops_loop(rx: &Receiver<FileJob>, ready: &Sender<u32>) {
+    let mut msg = MSG::default();
+    // Makes the thread's message queue before anyone posts to it.
+    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+    if ready.send(unsafe { GetCurrentThreadId() }).is_err() {
+        return;
+    }
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(job) => {
+                    let r = catch_unwind(AssertUnwindSafe(|| (job.op)(&job.path, job.permanently)))
+                        .unwrap_or_else(|p| {
+                            Err(RecycleError::Failed(format!(
+                                "the file operation failed: {}",
+                                payload_text(&*p)
+                            )))
+                        });
+                    let _ = job.reply.send(r);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        // 0 is WM_QUIT, -1 an error: either way the loop is over.
+        if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+            return;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
 
@@ -952,6 +1167,7 @@ mod tests {
                     icon: None,
                 }
             }),
+            file_op: Arc::new(|_, _| Err(RecycleError::Failed("no file ops here".into()))),
         };
         (hooks, rx)
     }
@@ -976,8 +1192,17 @@ mod tests {
     }
 
     fn rig_at(paths: LibraryPaths, root: PathBuf, thumbs_ok: bool) -> Rig {
-        let root = Arc::new(Mutex::new(root));
         let (hooks, thumbs) = fakes(thumbs_ok);
+        rig_hooks(paths, root, hooks, thumbs)
+    }
+
+    fn rig_hooks(
+        paths: LibraryPaths,
+        root: PathBuf,
+        hooks: Hooks,
+        thumbs: Receiver<String>,
+    ) -> Rig {
+        let root = Arc::new(Mutex::new(root));
         let (tx, events) = mpsc::channel();
         let tx = Mutex::new(tx);
         let r = root.clone();
@@ -1462,6 +1687,213 @@ mod tests {
         assert_eq!(names(&s), ["beta_2026-11-05_100000.mp4"]);
     }
 
+    /// What the fake file operation was asked to do.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct OpCall {
+        path: PathBuf,
+        permanently: bool,
+        sta: bool,
+    }
+
+    /// A rig whose file operations end with `result`, after removing the file when it
+    /// is `Ok`. Each call is reported with the apartment it ran in.
+    fn rig_ops(
+        tmp: &TempDir,
+        root: PathBuf,
+        result: Result<(), RecycleError>,
+    ) -> (Rig, Receiver<OpCall>) {
+        let (mut hooks, thumbs) = fakes(true);
+        let (tx, calls) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        hooks.file_op = Arc::new(move |path: &Path, permanently: bool| {
+            use windows::Win32::System::Com::{
+                APTTYPE, APTTYPE_STA, APTTYPEQUALIFIER, CoGetApartmentType,
+            };
+            let (mut kind, mut q) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+            let sta =
+                unsafe { CoGetApartmentType(&mut kind, &mut q) }.is_ok() && kind == APTTYPE_STA;
+            let _ = lock(&tx).send(OpCall {
+                path: path.to_owned(),
+                permanently,
+                sta,
+            });
+            if result.is_ok() {
+                fs::remove_file(path).map_err(|e| RecycleError::Failed(e.to_string()))?;
+            }
+            result.clone()
+        });
+        (rig_hooks(paths_in(tmp), root, hooks, thumbs), calls)
+    }
+
+    /// The next `Failed`, skipping other events.
+    fn failed(rx: &Receiver<LibEvent>) -> (&'static str, String) {
+        let end = Instant::now() + WAIT;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(LibEvent::Failed { action, message }) => return (action, message),
+                Ok(_) => {}
+                Err(e) => panic!("no Failed: {e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn delete_recycles_on_an_sta_and_forgets_the_clip() {
+        let tmp = TempDir::new("delete");
+        let root = tmp.sub("clips");
+        let thumbs = tmp.sub("thumbs");
+        let gone = "eldenring_2026-11-05_224512.mp4";
+        let kept = "valorant_2026-11-04_211903.mp4";
+        let clip = put_clip(&root, gone);
+        put_clip(&root, kept);
+        let (size, modified_ms) = stat(&clip);
+        let paths = ThumbPaths::in_dir(&thumbs, &thumb_id(gone, size, modified_ms));
+        fs::write(&paths.poster, b"x").unwrap();
+        fs::write(&paths.strip, b"x").unwrap();
+        let (r, calls) = rig_ops(&tmp, root.clone(), Ok(()));
+        snapshot(&r.events);
+        r.lib.set_star(gone.into(), true);
+        snapshot(&r.events);
+
+        r.lib.delete(clip.clone(), false);
+        let s = snapshot(&r.events);
+        assert_eq!(names(&s), [kept]);
+        let call = calls.recv_timeout(WAIT).unwrap();
+        assert_eq!(
+            call,
+            OpCall {
+                path: clip.clone(),
+                permanently: false,
+                sta: true
+            }
+        );
+        assert!(!clip.exists());
+        assert!(!paths.poster.exists() && !paths.strip.exists());
+        let idx = index_on_disk(&r.paths);
+        assert!(!idx.clips.contains_key(&clip_key(gone)));
+        assert!(!idx.media.contains_key(&clip_key(gone)));
+        assert!(idx.media.contains_key(&clip_key(kept)));
+    }
+
+    #[test]
+    fn permanent_delete_is_passed_through() {
+        let tmp = TempDir::new("permanent");
+        let root = tmp.sub("clips");
+        let clip = put_clip(&root, "eldenring_2026-11-05_224512.mp4");
+        let (r, calls) = rig_ops(&tmp, root, Ok(()));
+        snapshot(&r.events);
+        r.lib.delete(clip.clone(), true);
+        assert!(snapshot(&r.events).clips.is_empty());
+        assert!(calls.recv_timeout(WAIT).unwrap().permanently);
+    }
+
+    #[test]
+    fn no_recycle_bin_is_reported_as_recycle() {
+        let tmp = TempDir::new("nobin");
+        let root = tmp.sub("clips");
+        let name = "eldenring_2026-11-05_224512.mp4";
+        let clip = put_clip(&root, name);
+        let (r, _calls) = rig_ops(
+            &tmp,
+            root,
+            Err(RecycleError::NoRecycleBin("no bin on E:\\".into())),
+        );
+        snapshot(&r.events);
+        r.lib.delete(clip.clone(), false);
+        assert_eq!(failed(&r.events), ("recycle", "no bin on E:\\".to_owned()));
+        assert!(clip.exists());
+        r.lib.rescan();
+        assert_eq!(names(&snapshot(&r.events)), [name]);
+    }
+
+    #[test]
+    fn other_failures_are_reported_as_delete() {
+        let tmp = TempDir::new("locked");
+        let root = tmp.sub("clips");
+        let clip = put_clip(&root, "eldenring_2026-11-05_224512.mp4");
+        let (r, _calls) = rig_ops(&tmp, root, Err(RecycleError::Failed("in use".into())));
+        snapshot(&r.events);
+        r.lib.delete(clip.clone(), false);
+        assert_eq!(failed(&r.events), ("delete", "in use".to_owned()));
+        assert!(clip.exists());
+    }
+
+    #[test]
+    fn delete_outside_root_is_refused() {
+        let tmp = TempDir::new("outside");
+        let root = tmp.sub("clips");
+        let other = tmp.sub("other");
+        put_clip(&root, "eldenring_2026-11-05_224512.mp4");
+        let outside = put_clip(&other, "eldenring_2026-11-05_224512.mp4");
+        let nested = put_clip(&tmp.sub("clips/sub"), "valorant_2026-11-04_211903.mp4");
+        let not_clip = root.join("notes.txt");
+        fs::write(&not_clip, b"hi").unwrap();
+        let (r, calls) = rig_ops(&tmp, root.clone(), Ok(()));
+        snapshot(&r.events);
+        let dotted = root
+            .join("..")
+            .join("other")
+            .join("eldenring_2026-11-05_224512.mp4");
+        for p in [&outside, &nested, &not_clip, &dotted] {
+            r.lib.delete(p.clone(), true);
+            assert_eq!(failed(&r.events).0, "delete", "{}", p.display());
+        }
+        assert!(outside.exists() && nested.exists() && not_clip.exists());
+        assert!(calls.try_recv().is_err(), "no file operation ran");
+    }
+
+    #[test]
+    fn delete_matches_the_root_case_insensitively() {
+        let tmp = TempDir::new("case");
+        let root = tmp.sub("Clips");
+        let clip = put_clip(&root, "eldenring_2026-11-05_224512.mp4");
+        let (r, calls) = rig_ops(&tmp, root, Ok(()));
+        snapshot(&r.events);
+        let shouted = tmp.0.join("CLIPS").join("eldenring_2026-11-05_224512.mp4");
+        r.lib.delete(shouted, false);
+        assert!(snapshot(&r.events).clips.is_empty());
+        assert!(calls.recv_timeout(WAIT).is_ok());
+        assert!(!clip.exists());
+    }
+
+    #[test]
+    fn delete_drops_the_queued_thumbnail() {
+        let tmp = TempDir::new("dropthumb");
+        let root = tmp.sub("clips");
+        let newer = "eldenring_2026-11-05_224512.mp4";
+        let older = "eldenring_2026-11-04_224512.mp4";
+        put_clip(&root, newer);
+        let clip = put_clip(&root, older);
+        // The first thumbnail (the newer clip) holds until the delete of the older one
+        // is queued, so the older one's job is still waiting when the delete runs.
+        let (mut hooks, _) = fakes(true);
+        let (made_tx, made) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let (made_tx, release) = (Mutex::new(made_tx), Mutex::new(release));
+        hooks.thumbs = Box::new(move |clip, _| {
+            let _ = lock(&made_tx).send(file_name(clip).unwrap_or("").to_owned());
+            let _ = lock(&release).recv_timeout(WAIT);
+            Ok(())
+        });
+        hooks.file_op = Arc::new(|path: &Path, _| {
+            fs::remove_file(path).map_err(|e| RecycleError::Failed(e.to_string()))
+        });
+        let r = rig_hooks(paths_in(&tmp), root, hooks, mpsc::channel().1);
+        assert_eq!(made.recv_timeout(WAIT).unwrap(), newer);
+        r.lib.delete(clip.clone(), false);
+        drop(release_tx);
+        loop {
+            if names(&snapshot(&r.events)) == [newer] {
+                break;
+            }
+        }
+        r.lib.rescan();
+        snapshot(&r.events);
+        assert!(!clip.exists());
+        assert!(made.try_recv().is_err(), "no thumbnail for a deleted clip");
+    }
+
     #[test]
     #[ignore = "media"]
     fn five_thousand_clips_scan() {
@@ -1498,7 +1930,7 @@ mod tests {
     fn real_length_cold_scan() {
         use dejavu_win::testutil::{FixtureExtras, FixtureSpec, write_fixture_ex};
         let tmp = TempDir::new("reallength");
-        let (free, _) = disk_space(&tmp.0);
+        let free = shellops::disk_space(&tmp.0).map(|d| d.free);
         if free.is_none_or(|f| f < 5 << 30) {
             println!("SKIP: under 5 GB free in {}", tmp.0.display());
             return;

@@ -12,6 +12,7 @@ pub mod native;
 pub mod paths;
 pub mod recovery;
 pub mod remux;
+pub mod shellops;
 #[doc(hidden)]
 pub mod testutil;
 pub mod thumbs;

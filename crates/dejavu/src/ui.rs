@@ -7,7 +7,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -27,7 +26,7 @@ use dejavu_core::ui::{
 };
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::{ComGuard, lock, spawn_mta};
-use dejavu_win::{native, paths};
+use dejavu_win::{native, paths, shellops};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
@@ -35,7 +34,6 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
-use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThreadId, SetEvent, WaitForSingleObject,
 };
@@ -1317,21 +1315,7 @@ fn reveal_last_saved() {
     if !path.is_file() {
         return;
     }
-    // By full path: the exe may sit in a game folder, next to anything.
-    let mut buf = [0u16; 260];
-    let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
-    if n == 0 || n > buf.len() {
-        return;
-    }
-    let explorer = PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("explorer.exe");
-    // Verbatim, as 1.4 passed it: Rust's own argument quoting would wrap the whole
-    // `/select,"…"` in a second pair of quotes, which explorer does not parse.
-    let mut arg = OsString::from("/select,\"");
-    arg.push(path.as_os_str());
-    arg.push("\"");
-    if let Err(e) = std::process::Command::new(explorer).raw_arg(&arg).spawn() {
-        log::write(&format!("reveal failed: {e}"));
-    }
+    shellops::reveal(&path);
 }
 
 /// Opens the replays folder, creating it first.
