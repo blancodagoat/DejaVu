@@ -32,12 +32,10 @@ fn main() -> ExitCode {
         Some("shrinkstat") if args.len() > 2 => stat_cmd(StatKind::Shrink, &args[2..]),
         Some("exportstat") if args.len() > 2 => stat_cmd(StatKind::Export, &args[2..]),
         Some("sinkrec") if args.len() > 7 => sink_record(&args[2..8]),
-        Some("worker") => std::process::exit({
-            if std::env::var_os(FOREGROUND_ENV).is_some() {
-                worker::set_background_mode(false);
-            }
-            worker::serve(std::io::BufReader::new(std::io::stdin()), std::io::stdout())
-        }),
+        Some("worker") => std::process::exit(worker::serve(
+            std::io::BufReader::new(std::io::stdin()),
+            std::io::stdout(),
+        )),
         Some("parent") if args.len() > 4 => parent(&args[2], &args[3], &args[4]),
         Some("audiopid") if args.len() > 2 => match args[2].parse() {
             Ok(pid) => audio_pid(pid),
@@ -555,9 +553,6 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
 // ---------------------------------------------------------------------------------------
 // Stage 3 measurements: shrinkstat, exportstat, sinkrec
 // ---------------------------------------------------------------------------------------
-
-/// Set by `shrinkstat --foreground` for its `worker` children: no background mode.
-const FOREGROUND_ENV: &str = "DEJAVU_PROBE_FOREGROUND_WORKER";
 
 /// `shrinkstat` copies each passing output into this folder (for a cross-check with
 /// libvmaf) before deleting it.
@@ -1119,8 +1114,6 @@ fn source_of(name: &str, copy: &Path) -> Result<Source, String> {
 /// (never touching `<dir>`), runs the real worker job on the copy and prints one CSV row
 /// per clip, then `# ` summary lines. `shrinkstat --summary <out.csv>...` (and the same
 /// for `exportstat`) re-summarizes saved outputs, so runs made one clip at a time add up.
-/// `shrinkstat --foreground <dir>` runs the workers without background mode (idle priority
-/// still), to measure what that mode costs.
 fn stat_cmd(kind: StatKind, args: &[String]) -> ExitCode {
     use std::io::Write;
     if args[0] == "--summary" {
@@ -1150,14 +1143,6 @@ fn stat_cmd(kind: StatKind, args: &[String]) -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
-    }
-    let (foreground, args) = match args {
-        [flag, rest @ ..] if flag == "--foreground" && !rest.is_empty() => (true, rest),
-        _ => (false, args),
-    };
-    if foreground {
-        // SAFETY: set before any worker or other thread of this process starts.
-        unsafe { std::env::set_var(FOREGROUND_ENV, "1") };
     }
     let clips = match clips_in(Path::new(&args[0])) {
         Ok(c) => c,

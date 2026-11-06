@@ -257,7 +257,9 @@ fn audio_of(tracks: &[TrackTable]) -> Vec<&TrackTable> {
 }
 
 fn open(p: &Path) -> Result<File, String> {
-    File::open(p).map_err(|e| format!("open {}: {e}", p.display()))
+    let f = File::open(p).map_err(|e| format!("open {}: {e}", p.display()))?;
+    crate::io_priority::hint(&f);
+    Ok(f)
 }
 
 /// Requirement 4: every audio track, in order, unchanged and starting where it did

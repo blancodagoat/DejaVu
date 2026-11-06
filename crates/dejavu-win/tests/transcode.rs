@@ -734,8 +734,8 @@ impl Drop for Activity {
 /// Encoded frames and seconds spent encoding.
 type EncodeCount = Arc<Mutex<(u64, f64)>>;
 
-/// Real shrink workers (`dejavu-probe worker`: idle priority, background mode) on one
-/// source, one after another until finished. Counts encoded frames and encode time.
+/// Real shrink workers (`dejavu-probe worker`: idle priority, low memory and I/O priority)
+/// on one source, one after another until finished. Counts encoded frames and encode time.
 struct Shrinker {
     stop: Arc<AtomicBool>,
     stats: EncodeCount,

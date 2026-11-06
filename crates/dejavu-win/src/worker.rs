@@ -33,9 +33,9 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess,
     GetExitCodeProcess, GetPriorityClass, GetProcessInformation, GetProcessTimes,
-    IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, OpenThread, PROCESS_MODE_BACKGROUND_BEGIN,
-    ProcessMemoryPriority, ResumeThread, SetPriorityClass, SuspendThread, THREAD_SUSPEND_RESUME,
-    TerminateProcess, WaitForSingleObject,
+    IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, OpenThread, ProcessMemoryPriority,
+    ResumeThread, SetPriorityClass, SuspendThread, THREAD_SUSPEND_RESUME, TerminateProcess,
+    WaitForSingleObject,
 };
 
 use crate::com::{self, ComGuard};
@@ -50,17 +50,6 @@ const EXIT_CODE_WAIT: Duration = Duration::from_secs(2);
 /// handful is plenty.
 const MAX_SUSPEND_PASSES: usize = 32;
 const STILL_ACTIVE: u32 = 259;
-
-/// Whether a shrink enters `PROCESS_MODE_BACKGROUND_BEGIN`; on unless a measurement turns it off.
-static BACKGROUND_MODE: AtomicBool = AtomicBool::new(true);
-
-/// Measurement hook (`dejavu-probe worker` under `shrinkstat --foreground`): a shrink keeps
-/// idle priority but skips background mode, whose working-set cap (about 32 MB) makes SVT-AV1
-/// page-fault millions of times a second. Inert unless called; the app never calls it.
-#[doc(hidden)]
-pub fn set_background_mode(on: bool) {
-    BACKGROUND_MODE.store(on, Ordering::SeqCst);
-}
 
 impl From<&Verdict> for VerdictWire {
     fn from(v: &Verdict) -> VerdictWire {
@@ -133,17 +122,13 @@ pub fn serve(mut input: impl BufRead + Send + 'static, output: impl Write) -> i3
         }
     };
     if matches!(req, Request::Shrink { .. }) {
-        // Lower I/O and memory priority as well as CPU. An export stays in normal mode.
-        // SAFETY: the pseudo handle of this process is always valid.
-        if BACKGROUND_MODE.load(Ordering::SeqCst)
-            && let Err(e) =
-                unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN) }
-        {
-            out.log(format!("background mode: {e}"));
+        // Idle CPU priority plus low memory and I/O priority, set one by one: background
+        // mode would cap the working set at about 32 MB and starve SVT-AV1
+        // (`io_priority`). An export keeps normal memory and I/O priority.
+        if let Err(e) = crate::io_priority::lower_for_shrink() {
+            out.log(e);
         }
-        // Entering background mode reports the class as normal again; set idle back
-        // (background mode stays on until PROCESS_MODE_BACKGROUND_END).
-        // SAFETY: as above.
+        // SAFETY: the pseudo handle of this process is always valid.
         if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) } {
             out.log(format!("idle priority: {e}"));
         }
@@ -324,7 +309,7 @@ fn export_job<W: Write>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priority {
-    /// Shrink: idle priority, and the worker enters background mode.
+    /// Shrink: idle CPU priority, and the worker lowers its memory and I/O priority.
     Idle,
     /// Export: below normal, never paused.
     BelowNormal,
@@ -584,8 +569,8 @@ impl WorkerHandle {
         unsafe { GetPriorityClass(h(&self.process)) }
     }
 
-    /// The worker's memory priority (1 = very low, which background mode sets; 5 =
-    /// normal), for tests.
+    /// The worker's memory priority (1 = very low, which background mode would set; 2 =
+    /// low, which a shrink sets; 5 = normal), for tests.
     #[doc(hidden)]
     pub fn memory_priority(&self) -> Option<u32> {
         let mut info = MEMORY_PRIORITY_INFORMATION::default();

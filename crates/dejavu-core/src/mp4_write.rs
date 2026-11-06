@@ -276,6 +276,12 @@ impl Mp4Writer {
         self.offset_bias = bias;
     }
 
+    /// The file the media bytes go to (the temp mdat or the part file); `None` once
+    /// finished. The shrink worker sets a low I/O priority hint on it.
+    pub fn file(&self) -> Option<&File> {
+        self.out.as_ref().map(BufWriter::get_ref)
+    }
+
     /// Writes `moov` and closes the part file; returns its size in bytes.
     pub fn finish(mut self) -> io::Result<u64> {
         let r = self.finish_inner();
@@ -1178,5 +1184,19 @@ mod tests {
         assert_eq!(&c[4..], &TD_SH[2..]);
         assert_eq!(av1c_from_sequence_header(&TD_SH[..2]), None);
         assert_eq!(av1c_from_sequence_header(&[]), None);
+    }
+
+    #[test]
+    fn file_is_the_part_until_finished() {
+        let d = dir("file");
+        let part = d.join("a.mp4.part");
+        let w = Mp4Writer::create(&part, MdatMode::Reserved { moov_bytes: 4096 }).unwrap();
+        let f = w.file().expect("open writer has a file");
+        assert!(f.metadata().unwrap().is_file());
+        assert!(part.exists());
+        let t = Mp4Writer::create(&d.join("b.mp4.part"), MdatMode::Temp).unwrap();
+        assert!(t.file().is_some());
+        drop((w, t));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

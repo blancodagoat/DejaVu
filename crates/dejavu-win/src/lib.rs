@@ -11,6 +11,7 @@ pub mod frames;
 pub mod gameinfo;
 pub mod idle_sense;
 pub mod imaging;
+pub mod io_priority;
 pub mod mf;
 pub mod native;
 pub mod paths;

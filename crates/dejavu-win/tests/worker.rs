@@ -354,12 +354,17 @@ fn priority_is_idle() {
     let d = dir("prio");
     let (src, part) = fixture(&d);
     let (w, rx) = spawn(&shrink_req(&src, &part), Priority::Idle);
-    // Background mode is entered before Started.
+    // Priorities are lowered before Started. Memory priority 2 (low), not 1: 1 is what
+    // background mode sets, and background mode caps the working set at about 32 MB.
     until(&rx, |e| matches!(e, Event::Started { .. }));
     assert_eq!(w.priority_class(), IDLE_PRIORITY_CLASS.0);
     let mem = w.memory_priority();
     println!("shrink memory priority {mem:?}");
-    assert_eq!(mem, Some(1), "shrink worker is not in background mode");
+    assert_eq!(
+        mem,
+        Some(2),
+        "shrink worker memory priority is not MEMORY_PRIORITY_LOW"
+    );
     let pid = w.pid();
     drop(w);
     assert!(gone_within(pid, Duration::from_millis(200)));
@@ -374,7 +379,7 @@ fn priority_is_idle() {
     assert_eq!(w.priority_class(), BELOW_NORMAL_PRIORITY_CLASS.0);
     let mem = w.memory_priority();
     println!("export memory priority {mem:?}");
-    assert_eq!(mem, Some(5), "export worker is in background mode");
+    assert_eq!(mem, Some(5), "export worker has lowered memory priority");
     assert!(w.suspend().is_err(), "an export was paused");
     let (_, fin) = until_final(&rx);
     assert!(matches!(fin, Event::Failed { .. }), "{fin:?}");

@@ -349,6 +349,7 @@ fn encode(
     let info = mp4::read_info_path(src, Detail::Keyframes).map_err(mp4_err)?;
     let tracks = mp4::read_tracks_path(src).map_err(mp4_err)?;
     let mut file = File::open(src).map_err(|e| format!("open source: {e}"))?;
+    crate::io_priority::hint(&file);
     let src_bytes = file.metadata().map_err(|e| e.to_string())?.len();
     let movie_ts = movie_timescale(&mut file)?;
     let video = tracks
@@ -388,6 +389,9 @@ fn encode(
     let moov_bytes = moov_upper_bound(video_samples, &audio_samples, marker.len());
     let mut writer = Mp4Writer::create(part, MdatMode::Reserved { moov_bytes })
         .map_err(|e| format!("create part: {e}"))?;
+    if let Some(f) = writer.file() {
+        crate::io_priority::hint(f);
+    }
     let video_id = writer.add_video(VideoTrack {
         width,
         height,
