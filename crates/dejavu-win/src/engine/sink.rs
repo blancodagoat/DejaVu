@@ -1,16 +1,18 @@
 //! The GPU sink writer: ARGB32 input on a bounded sample pool, fragmented MP4 output,
-//! constant-quality rate control when the encoder takes it, and the AV1 → H.264
-//! fallback. Port of `CaptureEngine.cs` ctor steps 9a-b, `CreateWriter`,
-//! `CreateWriterFor`, `CreateVideoType`, `TrySetQualityMode` and `WriteFrame`.
+//! constant-quality rate control when the encoder takes it (read back, not assumed),
+//! BT.709 colour tags when the encoder takes them, and the AV1 → H.264 fallback.
+//! Port of `CaptureEngine.cs` ctor steps 9a-b, `CreateWriter`, `CreateWriterFor`,
+//! `CreateVideoType`, `TrySetQualityMode` and `WriteFrame`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use dejavu_core::capture_math::{
-    Codec, KeyClock, Pacer, SegmentClock, bitrate_for, fit_encoder, frame_ticks, gop_frames,
-    held_duration, pack_rate, pack_size,
+    Codec, KeyClock, Pacer, RateControl, SegmentClock, bitrate_for, fit_encoder, frame_ticks,
+    gop_frames, held_duration, pack_rate, pack_size, rate_control_from, rate_control_line,
 };
 use dejavu_core::log;
-use windows::Win32::Foundation::E_POINTER;
+use windows::Win32::Foundation::{E_FAIL, E_POINTER};
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VARIANT;
@@ -18,6 +20,55 @@ use windows::core::{GUID, HSTRING, Interface, Result};
 
 use super::device::GpuDevice;
 use crate::mf::{hr_text, sink_writer_attrs};
+
+/// Set once an encoder refused the BT.709 colour tags: later writers in this process
+/// go without them, so a tag refusal never costs a writer or AV1.
+static COLOUR_TAGS_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: the step at which a tagged writer attempt fails (0 is none).
+static FAIL_TAGGED_AT: AtomicU8 = AtomicU8::new(0);
+
+/// A step of a writer attempt that the test hook can fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    AddStream = 1,
+    SetInputMediaType = 2,
+    BeginWriting = 3,
+}
+
+/// Fails every tagged writer attempt at `step` (`None` turns the hook off). For
+/// `SetInputMediaType` both the call with encoding parameters and its retry fail.
+/// Inert unless a test calls it; `tests/encode.rs` does.
+#[doc(hidden)]
+pub fn fail_tagged_at(step: Option<Step>) {
+    FAIL_TAGGED_AT.store(step.map_or(0, |s| s as u8), Ordering::SeqCst);
+}
+
+/// Turns the colour tags back on for this process. Only tests call it.
+#[doc(hidden)]
+pub fn reset_colour_tags() {
+    COLOUR_TAGS_OFF.store(false, Ordering::SeqCst);
+}
+
+/// True until an encoder refused the colour tags in this process.
+pub fn colour_tags_on() -> bool {
+    !COLOUR_TAGS_OFF.load(Ordering::SeqCst)
+}
+
+/// Turns the colour tags off for the rest of the process; logs the first time.
+pub(crate) fn colour_tags_refused() {
+    if !COLOUR_TAGS_OFF.swap(true, Ordering::SeqCst) {
+        log::write("encoder refused colour tags");
+    }
+}
+
+/// The test hook's failure for a tagged attempt at `step`.
+fn injected(tags: bool, step: Step) -> Result<()> {
+    if tags && FAIL_TAGGED_AT.load(Ordering::SeqCst) == step as u8 {
+        return Err(E_FAIL.into());
+    }
+    Ok(())
+}
 
 pub struct Sink {
     context: ID3D11DeviceContext,
@@ -34,7 +85,12 @@ pub struct Sink {
     pacer: Pacer,
     clock: SegmentClock,
     frames: u32,
-    quality_mode: bool,
+    /// What the current writer's encoder reported after `BeginWriting`.
+    rate_control: RateControl,
+    /// The rate control line is logged on the sink's first writer only.
+    rate_logged: bool,
+    /// The current writer's output type carries the BT.709 colour tags.
+    tagged: bool,
     /// The current writer's encoder, for forced keyframes; `None` when it has none
     /// or refused one.
     codec_api: Option<ICodecAPI>,
@@ -110,7 +166,9 @@ impl Sink {
                 pacer: Pacer::new(frame_ticks(fps)),
                 clock: SegmentClock::default(),
                 frames: 0,
-                quality_mode: false,
+                rate_control: RateControl::Unknown,
+                rate_logged: false,
+                tagged: false,
                 codec_api: None,
                 keys: KeyClock::new(frame_ticks(fps)),
                 key_control: true,
@@ -126,23 +184,56 @@ impl Sink {
     /// if any, is untouched. An AV1 writer that fails falls back to H.264, sticky for
     /// this sink and the process, so every later segment matches.
     pub fn create_writer(&mut self, path: &Path) -> std::result::Result<(), String> {
-        let writer = match self.create_writer_for(path, self.codec) {
+        let writer = match self.create_writer_tagged(path, self.codec) {
             Ok(w) => w,
             Err(_) if self.codec == Codec::Av1 => {
                 // AV1 MFTs carry their own type limits (frame-size minimums among them).
                 log::write("AV1 encoder rejected the stream; falling back to H264");
                 super::reject_av1();
                 self.codec = Codec::H264;
-                self.create_writer_for(path, Codec::H264).map_err(hr_text)?
+                self.create_writer_tagged(path, Codec::H264)
+                    .map_err(hr_text)?
             }
             Err(e) => return Err(hr_text(e)),
         };
         self.codec_api = codec_api(&writer, self.stream);
         self.writer = Some(writer);
+        if !self.rate_logged {
+            self.rate_logged = true;
+            log::write(&rate_control_line(
+                self.codec,
+                self.rate_control,
+                bitrate_for(self.quality),
+                self.quality,
+            ));
+        }
         Ok(())
     }
 
-    fn create_writer_for(&mut self, path: &Path, codec: Codec) -> Result<IMFSinkWriter> {
+    /// `create_writer_for` with the colour tags, then once more without them when that
+    /// fails for any reason: a refused tag must never pass for a refused codec.
+    fn create_writer_tagged(&mut self, path: &Path, codec: Codec) -> Result<IMFSinkWriter> {
+        if colour_tags_on() {
+            if let Ok(w) = self.create_writer_for(path, codec, true) {
+                self.tagged = true;
+                return Ok(w);
+            }
+            let w = self.create_writer_for(path, codec, false)?;
+            colour_tags_refused();
+            self.tagged = false;
+            return Ok(w);
+        }
+        let w = self.create_writer_for(path, codec, false)?;
+        self.tagged = false;
+        Ok(w)
+    }
+
+    fn create_writer_for(
+        &mut self,
+        path: &Path,
+        codec: Codec,
+        tags: bool,
+    ) -> Result<IMFSinkWriter> {
         let attrs = sink_writer_attrs(true, Some(&self.manager), true);
         let writer = unsafe { MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)? };
         // Encode size is not capture size: encoders reject odd dimensions and have
@@ -153,8 +244,13 @@ impl Sink {
         // Encoders want a bitrate even in quality mode, and if quality mode is refused
         // this becomes the actual rate.
         let output = video_type(&subtype(codec), ew, eh, self.fps, |t| unsafe {
-            t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_for(quality))
+            t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_for(quality))?;
+            if tags {
+                try_set_colour_tags(t)?;
+            }
+            Ok(())
         })?;
+        injected(tags, Step::AddStream)?;
         let stream = unsafe { writer.AddStream(&output)? };
         // Encoder settings on the input type: NVENC reads its GOP only when the encoder
         // is created here; set through `ICodecAPI` afterwards it is accepted and ignored.
@@ -162,17 +258,26 @@ impl Sink {
         let params = encoder_params(self.key_control.then_some(gop))?;
         // An encoder that refuses a parameter fails the call; it still gets the GOP
         // through `ICodecAPI` below.
-        if unsafe { writer.SetInputMediaType(stream, &self.input_type, &params) }.is_err() {
+        if injected(tags, Step::SetInputMediaType)
+            .and_then(|()| unsafe { writer.SetInputMediaType(stream, &self.input_type, &params) })
+            .is_err()
+        {
+            injected(tags, Step::SetInputMediaType)?;
             unsafe { writer.SetInputMediaType(stream, &self.input_type, None)? };
         }
-        self.quality_mode = try_set_quality_mode(&writer, stream, quality);
+        // Whether the encoder took it is read back after `BeginWriting`.
+        let _ = try_set_quality_mode(&writer, stream, quality);
         if self.key_control && !try_set_gop(&writer, stream, gop) && !self.gop_refusal_logged {
             self.gop_refusal_logged = true;
             log::write(&format!(
                 "encoder refused GOP size {gop}; keyframes at the encoder's default"
             ));
         }
+        injected(tags, Step::BeginWriting)?;
         unsafe { writer.BeginWriting()? };
+        // What the encoder runs, not what it accepted: an encoder can take the quality
+        // switch and still encode CBR.
+        self.rate_control = rate_control_from(read_rate_control(&writer, stream));
         self.stream = stream;
         Ok(writer)
     }
@@ -303,9 +408,20 @@ impl Sink {
         self.codec
     }
 
-    /// True when the encoder accepted constant-quality rate control.
+    /// True only when the encoder reported constant-quality rate control after
+    /// `BeginWriting`.
     pub fn quality_mode_active(&self) -> bool {
-        self.quality_mode
+        self.rate_control == RateControl::Quality
+    }
+
+    /// The rate control the current writer's encoder reported after `BeginWriting`.
+    pub fn rate_control(&self) -> RateControl {
+        self.rate_control
+    }
+
+    /// True when the current writer's output type carries the BT.709 colour tags.
+    pub fn colour_tagged(&self) -> bool {
+        self.tagged
     }
 }
 
@@ -375,6 +491,24 @@ fn try_set_gop(writer: &IMFSinkWriter, stream: u32, frames: u32) -> bool {
         api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(frames))
             .is_ok()
     })
+}
+
+/// BT.709 limited-range tags on an encoder output type. The pixels already are BT.709
+/// limited; the tags tell players so.
+fn try_set_colour_tags(t: &IMFMediaType) -> Result<()> {
+    unsafe {
+        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+    }
+}
+
+/// The encoder's rate control mode after `BeginWriting`; `None` when it can't be read.
+fn read_rate_control(writer: &IMFSinkWriter, stream: u32) -> Option<u32> {
+    let api = codec_api(writer, stream)?;
+    let v = unsafe { api.GetValue(&CODECAPI_AVEncCommonRateControlMode) }.ok()?;
+    u32::try_from(&v).ok()
 }
 
 /// Best-effort constant-quality rate control on the encoder behind the writer.
