@@ -2,6 +2,10 @@
 // with the duration chip and, for clips saved since the window was last hidden, the
 // "New" chip; then the title and the meta line. Selection is the home screen's accent
 // moment: a 2px accent ring 2px clear of the poster.
+//
+// Hover preview: moving across the card scrubs the clip's saved thumbnail strip (12
+// tiles side by side, made at save time), so a hover decodes no video. Until the strip
+// is decoded, or when there is none, the poster stays.
 
 import { Theme } from "theme.slint";
 
@@ -14,6 +18,9 @@ export struct ClipCard {
     has-poster: bool,
     is-new: bool,
     starred: bool,
+    // The hover strip: `Strip.tiles` equal tiles side by side, once decoded.
+    strip: image,
+    has-strip: bool,
     // Reserved for the stage 3 background jobs; always "" in stage 2 and never drawn.
     job: string,
 }
@@ -23,16 +30,31 @@ export global CardMetrics {
     out property <length> text-block: 8px + 18px + 17px;
 }
 
+export global Strip {
+    out property <int> tiles: 12;
+}
+
 export component Card {
     in property <ClipCard> card;
     in property <bool> selected;
+    // The keyboard preview's tile (`,` and `.` on the selected card), or -1.
+    in property <int> key-tile: -1;
     callback clicked;
+    // The pointer came onto the card (true) or left it (false).
+    callback hovered(bool);
     property <length> poster-height: self.width * 9 / 16;
+    property <bool> scrubbing: touch.has-hover || root.key-tile >= 0;
+    property <int> tile: touch.has-hover
+        ? clamp(floor(touch.mouse-x / max(1px, root.width) * Strip.tiles), 0, Strip.tiles - 1)
+        : clamp(root.key-tile, 0, Strip.tiles - 1);
+    property <bool> previewing: root.scrubbing && root.card.has-strip;
+    // One tile of the strip in image pixels (320x180 for a real strip).
+    property <int> tile-px: floor(root.card.strip.width / Strip.tiles);
     height: self.poster-height + CardMetrics.text-block;
     accessible-role: list-item;
     accessible-label: root.card.title;
     accessible-description: root.card.meta + (root.card.duration == "" ? "" : ", " + root.card.duration)
-        + (root.card.is-new ? ", new" : "");
+        + (root.card.is-new ? ", new" : "") + ". Comma and period step through a preview.";
     accessible-item-selected: root.selected;
     accessible-action-default => {
         root.clicked();
@@ -50,6 +72,29 @@ export component Card {
             source: root.card.poster;
             image-fit: cover;
             accessible-role: none;
+        }
+        // Over the poster, never instead of it: a strip that is still loading leaves
+        // the poster showing.
+        Image {
+            visible: root.previewing;
+            width: parent.width;
+            height: parent.height;
+            source: root.card.strip;
+            source-clip-x: root.tile * root.tile-px;
+            source-clip-y: 0;
+            source-clip-width: root.tile-px;
+            source-clip-height: root.card.strip.height;
+            image-fit: fill;
+            accessible-role: none;
+        }
+        // The scrub mark: where in the clip the tile sits.
+        Rectangle {
+            visible: root.previewing;
+            x: parent.width * root.tile / Strip.tiles;
+            y: parent.height - 2px;
+            width: parent.width / Strip.tiles;
+            height: 2px;
+            background: Theme.text.with-alpha(0.6);
         }
         if root.card.is-new: Rectangle {
             x: 7px;
@@ -129,6 +174,9 @@ export component Card {
 
     touch := TouchArea {
         mouse-cursor: pointer;
+        changed has-hover => {
+            root.hovered(self.has-hover);
+        }
         clicked => {
             root.clicked();
         }

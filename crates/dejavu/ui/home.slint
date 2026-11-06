@@ -9,7 +9,7 @@
 
 import { Theme } from "theme.slint";
 import { Button, SearchField, ListView } from "widgets.slint";
-import { ClipCard, Card, CardMetrics } from "card.slint";
+import { ClipCard, Card, CardMetrics, Strip } from "card.slint";
 
 export { ClipCard }
 
@@ -58,6 +58,15 @@ export component Home {
     callback change-folder;
     // Arrow keys, Home and End in the grid: 0 left, 1 right, 2 up, 3 down, 4 first, 5 last.
     callback navigate(int);
+    // The pointer came onto a card or left it, or the keyboard preview began on one:
+    // its strip is wanted.
+    callback hovered(string, bool);
+
+    // The selected card's keyboard preview tile, or -1. A new selection ends it.
+    property <int> preview-tile: -1;
+    changed selected-key => {
+        root.preview-tile = -1;
+    }
 
     property <length> content-w: list.visible-width - HomeMetrics.pad;
     property <length> card-w: root.columns > 0
@@ -181,6 +190,23 @@ export component Home {
                         root.navigate(5);
                         return accept;
                     }
+                    // The hover preview for keyboard users: `,` and `.` step through the
+                    // selected card's tiles; Esc ends the preview first.
+                    if ((event.text == "," || event.text == ".") && root.selected-key != "") {
+                        if (root.preview-tile < 0) {
+                            root.hovered(root.selected-key, true);
+                            root.preview-tile = 0;
+                        } else if (event.text == ".") {
+                            root.preview-tile = min(Strip.tiles - 1, root.preview-tile + 1);
+                        } else {
+                            root.preview-tile = max(0, root.preview-tile - 1);
+                        }
+                        return accept;
+                    }
+                    if (event.text == Key.Escape && root.preview-tile >= 0) {
+                        root.preview-tile = -1;
+                        return accept;
+                    }
                     if (event.text == Key.Return && root.selected-key != "") {
                         root.open(root.selected-key);
                         return accept;
@@ -234,6 +260,10 @@ export component Home {
                                 width: root.card-w;
                                 card: card;
                                 selected: card.key == root.selected-key;
+                                key-tile: self.selected && grid.has-focus ? root.preview-tile : -1;
+                                hovered(on) => {
+                                    root.hovered(card.key, on);
+                                }
                                 clicked => {
                                     root.select(card.key);
                                     root.open(card.key);

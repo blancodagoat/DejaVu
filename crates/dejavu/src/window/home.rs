@@ -10,6 +10,11 @@
 //! falls out of it is cleared from its row too, so memory stays bounded however far the
 //! user scrolls.
 //!
+//! Hover preview: a card the pointer comes onto (or the keyboard preview starts on)
+//! asks for its thumbnail strip, decoded once on the images worker; the markup scrubs
+//! its tiles. Decoded strips live in an LRU of 24 and, like posters, leave their card
+//! when they fall out. No video is decoded for a hover.
+//!
 //! Borrow rule: nothing calls the loader or an action while `Inner` is borrowed, so a
 //! loader that answers at once (the tests' does) never re-enters a borrow.
 
@@ -22,6 +27,7 @@ use std::time::Duration;
 
 use chrono::NaiveDateTime;
 use dejavu_core::config::Config;
+use dejavu_core::image_math::{TILE, TILES};
 use dejavu_core::library::{self as lib, Filter};
 use dejavu_core::library_store::clip_key;
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
@@ -34,6 +40,10 @@ use crate::library::{LibEvent, Snapshot};
 const POSTER_CACHE: usize = 200;
 /// Posters are made at 480x270; a card is about 205 to 240 px wide, so this covers 2x.
 const POSTER_MAX: (u32, u32) = (480, 270);
+/// Decoded hover strips kept on the Slint side (one is 3840x180, about 2.6 MB).
+const STRIP_CACHE: usize = 24;
+/// The strip as it is saved: `TILES` tiles of `TILE`, decoded at full size.
+const STRIP_MAX: (u32, u32) = (TILES * TILE.0, TILE.1);
 /// Game icons are drawn at 16 px; 32 covers 2x.
 const ICON_MAX: (u32, u32) = (32, 32);
 /// Under this much free space the disk bar turns `warning`.
@@ -103,6 +113,7 @@ enum Row {
 /// A load to start once the borrow is released.
 enum Load {
     Poster(String, PathBuf),
+    Strip(String, PathBuf),
     Icon(PathBuf),
 }
 
@@ -130,6 +141,10 @@ struct Inner {
     tick: u64,
     /// Requested and not answered, or answered with nothing (until `ThumbsReady`).
     asked: HashSet<String>,
+    /// Hover strips by clip key, with their LRU tick.
+    strips: HashMap<String, (Image, u64)>,
+    /// Strips requested and not answered, or answered with nothing (until `ThumbsReady`).
+    strip_asked: HashSet<String>,
     icons: HashMap<PathBuf, Option<Image>>,
     hint: Option<(String, u32)>,
 }
@@ -206,6 +221,8 @@ impl HomeView {
             posters: HashMap::new(),
             tick: 0,
             asked: HashSet::new(),
+            strips: HashMap::new(),
+            strip_asked: HashSet::new(),
             icons: HashMap::new(),
             hint: None,
         }));
@@ -241,6 +258,8 @@ impl HomeView {
         vm.on_row_shown(move |row| me.with(|v| v.row_shown(row.max(0) as usize)));
         let me = self.handle();
         vm.on_navigate(move |d| me.with(|v| v.navigate(d)));
+        let me = self.handle();
+        vm.on_hovered(move |key, on| me.with(|v| v.hovered(&key, on)));
         let me = self.handle();
         vm.on_width_changed(move |w| me.with(|v| v.set_columns_for(w)));
         let me = self.handle();
@@ -385,6 +404,16 @@ impl HomeView {
         self.start(loads);
     }
 
+    /// A card's preview wants its strip (`on`). Leaving needs nothing: the markup puts
+    /// the poster back and the strip stays cached.
+    fn hovered(&mut self, key: &str, on: bool) {
+        if !on {
+            return;
+        }
+        let loads = self.inner.borrow_mut().strip_loads(key);
+        self.start(loads);
+    }
+
     /// Starts `loads`, outside the borrow.
     fn start(&self, loads: Vec<Load>) {
         start_loads(&self.inner, &self.loader, loads);
@@ -428,6 +457,15 @@ fn start_loads(inner: &Rc<RefCell<Inner>>, loader: &Loader, loads: Vec<Load>) {
                 Box::new(move |px| {
                     if let Some(inner) = weak.upgrade() {
                         inner.borrow_mut().poster_ready(&key, px);
+                    }
+                }),
+            ),
+            Load::Strip(key, path) => loader(
+                path,
+                STRIP_MAX,
+                Box::new(move |px| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.borrow_mut().strip_ready(&key, px);
                     }
                 }),
             ),
@@ -506,6 +544,8 @@ impl Inner {
                     .unwrap_or_default(),
                 poster: Image::default(),
                 has_poster: false,
+                strip: Image::default(),
+                has_strip: false,
                 is_new: false,
                 starred: c.starred,
                 job: SharedString::new(),
@@ -522,6 +562,8 @@ impl Inner {
         let present: HashSet<SharedString> = self.base.iter().map(|c| c.key.clone()).collect();
         self.posters.retain(|k, _| present.contains(k.as_str()));
         self.asked.retain(|k| present.contains(k.as_str()));
+        self.strips.retain(|k, _| present.contains(k.as_str()));
+        self.strip_asked.retain(|k| present.contains(k.as_str()));
         self.snap = Some(snap);
         let mut loads = self.rail();
         loads.extend(self.rebuild(false));
@@ -754,15 +796,7 @@ impl Inner {
             Row::Cards(start, end) => {
                 let cards: Vec<ClipCard> = self.order[*start..*end]
                     .iter()
-                    .map(|&c| {
-                        let mut card = self.base[c].clone();
-                        if let Some((img, _)) = self.posters.get(card.key.as_str()) {
-                            card.poster = img.clone();
-                            card.has_poster = true;
-                        }
-                        card.is_new = self.new_keys.contains(card.key.as_str());
-                        card
-                    })
+                    .map(|&c| self.card(c))
                     .collect();
                 HomeRow {
                     header: false,
@@ -770,6 +804,41 @@ impl Inner {
                     cards: ModelRc::new(VecModel::from(cards)),
                 }
             }
+        }
+    }
+
+    /// Clip `c`'s card with what is cached for it.
+    fn card(&self, c: usize) -> ClipCard {
+        let mut card = self.base[c].clone();
+        if let Some((img, _)) = self.posters.get(card.key.as_str()) {
+            card.poster = img.clone();
+            card.has_poster = true;
+        }
+        if let Some((img, _)) = self.strips.get(card.key.as_str()) {
+            card.strip = img.clone();
+            card.has_strip = true;
+        }
+        card.is_new = self.new_keys.contains(card.key.as_str());
+        card
+    }
+
+    /// Updates one card in place. Its row and the row's other cards keep their
+    /// instances, so the card under the pointer keeps its hover.
+    fn refresh_card(&self, key: &str) {
+        let Some(&(r, c)) = self.place.get(key) else {
+            return;
+        };
+        let Some(Row::Cards(start, _)) = self.rows.get(r) else {
+            return;
+        };
+        let Some(&clip) = self.order.get(start + c) else {
+            return;
+        };
+        let Some(row) = self.model.row_data(r) else {
+            return;
+        };
+        if c < row.cards.row_count() {
+            row.cards.set_row_data(c, self.card(clip));
         }
     }
 
@@ -910,9 +979,55 @@ impl Inner {
         loads
     }
 
+    /// The strip of `key`, unless it is cached or already asked for.
+    fn strip_loads(&mut self, key: &str) -> Vec<Load> {
+        if let Some((_, t)) = self.strips.get_mut(key) {
+            self.tick += 1;
+            *t = self.tick;
+            return Vec::new();
+        }
+        if self.strip_asked.contains(key) || !self.place.contains_key(key) {
+            return Vec::new();
+        }
+        let Some(t) = self.snap.as_ref().and_then(|s| s.thumbs.get(key)) else {
+            return Vec::new();
+        };
+        let path = t.strip.clone();
+        self.strip_asked.insert(key.to_string());
+        vec![Load::Strip(key.to_string(), path)]
+    }
+
+    fn strip_ready(&mut self, key: &str, px: Option<Pixels>) {
+        // Still asked on failure: no retry until the library says the files changed.
+        let Some(px) = px else { return };
+        if !self.strip_asked.remove(key) {
+            // The clip left the library, or its thumbnails were remade since.
+            return;
+        }
+        self.tick += 1;
+        self.strips
+            .insert(key.to_string(), (Image::from_rgba8(px), self.tick));
+        if self.strips.len() > STRIP_CACHE {
+            let oldest = self
+                .strips
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone());
+            if let Some(old) = oldest {
+                self.strips.remove(&old);
+                self.refresh_card(&old);
+            }
+        }
+        self.refresh_card(key);
+    }
+
     fn thumbs_ready(&mut self, key: &str) -> Vec<Load> {
         self.asked.remove(key);
         self.posters.remove(key);
+        self.strip_asked.remove(key);
+        if self.strips.remove(key).is_some() {
+            self.refresh_card(key);
+        }
         match self.place.get(key) {
             Some(&(r, _)) => self.row_loads(r),
             None => Vec::new(),
@@ -1033,7 +1148,7 @@ fn disk_line(snap: &Snapshot) -> (String, f32, bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testkit::{advance, init, key, px, render, save_png};
+    use super::super::testkit::{advance, hover, init, key, px, render, save_png};
     use super::*;
     use crate::library::{DiskUse, GameRow};
     use dejavu_core::library::ClipRecord;
@@ -1226,10 +1341,43 @@ mod tests {
         })
     }
 
+    /// Tile `i` of every synthetic hover strip: twelve solid colors, none a poster's.
+    fn tile_rgb(i: u32) -> u32 {
+        ((0x20 + i * 16) << 16) | (0x80 << 8) | (0xff - i * 16)
+    }
+
+    fn rgb(v: u32) -> [u8; 3] {
+        [(v >> 16) as u8, (v >> 8) as u8, v as u8]
+    }
+
+    /// Every image a test view asked for, with its size limit.
+    type Asked = Rc<RefCell<Vec<(PathBuf, (u32, u32))>>>;
+
+    /// Hover strips: twelve 32x18 tiles side by side, at once, for the paths in
+    /// `strips`; anything else goes to `posters`. Every request is recorded.
+    fn strip_loader(posters: Loader, strips: HashSet<PathBuf>, asked: Asked) -> Loader {
+        Rc::new(move |path, max, done| {
+            asked.borrow_mut().push((path.clone(), max));
+            if !strips.contains(&path) {
+                return posters(path, max, done);
+            }
+            let (tw, th) = (32u32, 18u32);
+            let mut buf = Pixels::new(TILES * tw, th);
+            for (i, p) in buf.make_mut_slice().iter_mut().enumerate() {
+                let x = i as u32 % (TILES * tw);
+                let [r, g, b] = rgb(tile_rgb(x / tw));
+                *p = slint::Rgba8Pixel { r, g, b, a: 255 };
+            }
+            done(Some(buf));
+        })
+    }
+
     struct Rig {
         ui: AppWindow,
         view: HomeView,
         opened: Rc<RefCell<Vec<PathBuf>>>,
+        /// Every image the view asked for, with its size limit.
+        asked: Asked,
     }
 
     fn now() -> NaiveDateTime {
@@ -1258,19 +1406,39 @@ mod tests {
                 )
             })
             .collect();
+        // Every clip has a strip but the second (valorant 21:19:03), which has none.
+        let strips: HashSet<PathBuf> = clips
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 1)
+            .map(|(_, (c, _))| {
+                let k = clip_key(&c.file_name);
+                ThumbPaths::in_dir(std::path::Path::new(r"C:\thumbs"), &k).strip
+            })
+            .collect();
+        let asked = Rc::new(RefCell::new(Vec::new()));
         let opened = Rc::new(RefCell::new(Vec::new()));
         let sink = opened.clone();
         let actions = Actions {
             open: Box::new(move |p| sink.borrow_mut().push(p)),
             ..Actions::none()
         };
-        let mut view =
-            HomeView::with_parts(&ui, fake_loader(colors, Rc::new(Cell::new(0))), actions);
+        let loader = strip_loader(
+            fake_loader(colors, Rc::new(Cell::new(0))),
+            strips,
+            asked.clone(),
+        );
+        let mut view = HomeView::with_parts(&ui, loader, actions);
         let _ = render(ui.window(), 1120, 680, 1.0);
         view.set_columns_for(1120.0);
         let snap = snapshot(clips.into_iter().map(|(c, _)| c).collect());
         view.apply(&snap, &game_name, now());
-        Rig { ui, view, opened }
+        Rig {
+            ui,
+            view,
+            opened,
+            asked,
+        }
     }
 
     fn rig() -> Rig {
@@ -1462,6 +1630,205 @@ mod tests {
         let _ = render(ui.window(), 1120, 680, 1.0);
         advance(200);
         render(ui.window(), 1120, 680, 1.0)
+    }
+
+    /// The first card's poster at fraction `fx` across it, half way down; and where
+    /// the second card starts.
+    struct Cards {
+        x0: f32,
+        y0: f32,
+        w: f32,
+        h: f32,
+    }
+
+    impl Cards {
+        fn of(r: &Rig) -> Cards {
+            let w = r.ui.global::<LibraryVm>().get_card_width();
+            // Rail 200 + main padding 26; title bar 40 + padding 22 + header 32 + gap
+            // 20 + the first day header row 27.
+            Cards {
+                x0: 226.0,
+                y0: 141.0,
+                w,
+                h: w * 9.0 / 16.0,
+            }
+        }
+        /// Card `n` (0-based, first row) at fraction `fx` across, half way down.
+        fn at(&self, n: usize, fx: f32) -> (f32, f32) {
+            (
+                self.x0 + n as f32 * (self.w + COLUMN_GAP) + self.w * fx,
+                self.y0 + self.h * 0.5,
+            )
+        }
+        fn probe(&self, img: &dejavu_win::imaging::Rgba, n: usize) -> [u8; 3] {
+            let (x, y) = self.at(n, 0.5);
+            px(img, x as u32, y as u32)
+        }
+    }
+
+    fn strip_requests(r: &Rig) -> Vec<(u32, u32)> {
+        r.asked
+            .borrow()
+            .iter()
+            .filter(|(p, _)| p.to_string_lossy().ends_with(".strip.jpg"))
+            .map(|(_, m)| *m)
+            .collect()
+    }
+
+    #[test]
+    fn hover_scrubs_tiles() {
+        let r = rig();
+        let _ = shot(&r);
+        let cards = Cards::of(&r);
+        let w = r.ui.window();
+        let poster = [0x6c, 0x5f, 0x3c];
+        assert_eq!(
+            cards.probe(&shot(&r), 0),
+            poster,
+            "the poster before a hover"
+        );
+        assert!(strip_requests(&r).is_empty(), "no strip until a hover");
+
+        let (x, y) = cards.at(0, 0.10);
+        hover(w, x, y);
+        let img = shot(&r);
+        save_png("home-hover", &img);
+        assert_eq!(cards.probe(&img, 0), rgb(tile_rgb(1)), "10 % shows tile 1");
+        // The strip is decoded once, whole, on the images worker: no video.
+        assert_eq!(strip_requests(&r), [STRIP_MAX]);
+        assert_eq!(STRIP_MAX, (3840, 180));
+        // The scrub mark: 2px of `text` at 60 % along the bottom edge, under tile 1.
+        let mx = (cards.x0 + cards.w * 1.5 / 12.0) as u32;
+        let bottom = (cards.y0 + cards.h) as u32;
+        let mark = px(&img, mx, bottom - 1);
+        let text = [0xf2u8, 0xec, 0xe2];
+        let tile = rgb(tile_rgb(1));
+        for ch in 0..3 {
+            let want = text[ch] as f32 * 0.6 + tile[ch] as f32 * 0.4;
+            assert!(
+                (mark[ch] as f32 - want).abs() <= 3.0,
+                "mark {mark:?} is not text at 60 % over {tile:?}"
+            );
+        }
+        assert_eq!(px(&img, mx, bottom - 4), tile, "the mark is 2px tall");
+        // Outside tile 1's slice the bottom edge is the tile itself.
+        let off = (cards.x0 + cards.w * 6.5 / 12.0) as u32;
+        assert_eq!(px(&img, off, bottom - 1), tile);
+
+        let (x, y) = cards.at(0, 0.95);
+        hover(w, x, y);
+        let img = shot(&r);
+        assert_eq!(
+            cards.probe(&img, 0),
+            rgb(tile_rgb(11)),
+            "95 % shows tile 11"
+        );
+
+        // Leaving shows the poster again; coming back asks for nothing new.
+        hover(w, 100.0, 400.0);
+        assert_eq!(
+            cards.probe(&shot(&r), 0),
+            poster,
+            "the poster after leaving"
+        );
+        let (x, y) = cards.at(0, 0.5);
+        hover(w, x, y);
+        assert_eq!(cards.probe(&shot(&r), 0), rgb(tile_rgb(6)));
+        assert_eq!(strip_requests(&r).len(), 1, "the strip is cached");
+
+        // A clip with no strip keeps its poster under the pointer.
+        let (x, y) = cards.at(1, 0.3);
+        hover(w, x, y);
+        let img = shot(&r);
+        assert_eq!(
+            cards.probe(&img, 1),
+            [0x4a, 0x55, 0x60],
+            "no strip, poster stays"
+        );
+        assert_eq!(cards.probe(&img, 0), poster, "the first card let go");
+    }
+
+    #[test]
+    fn keyboard_previews_with_comma_and_period() {
+        let r = rig();
+        let _ = shot(&r);
+        let cards = Cards::of(&r);
+        let w = r.ui.window();
+        assert!(r.ui.get_grid_focused());
+        let poster = [0x6c, 0x5f, 0x3c];
+        key(w, '.');
+        assert_eq!(
+            cards.probe(&shot(&r), 0),
+            rgb(tile_rgb(0)),
+            "preview starts"
+        );
+        key(w, '.');
+        key(w, '.');
+        assert_eq!(cards.probe(&shot(&r), 0), rgb(tile_rgb(2)));
+        key(w, ',');
+        assert_eq!(cards.probe(&shot(&r), 0), rgb(tile_rgb(1)));
+        for _ in 0..20 {
+            key(w, '.');
+        }
+        assert_eq!(
+            cards.probe(&shot(&r), 0),
+            rgb(tile_rgb(11)),
+            "stops at the end"
+        );
+        // Esc ends the preview and stays on the grid.
+        key(w, Key::Escape);
+        assert_eq!(cards.probe(&shot(&r), 0), poster);
+        assert!(r.ui.get_grid_focused());
+        assert_eq!(r.ui.get_view(), 0);
+        // A new selection ends it too.
+        key(w, ',');
+        assert_eq!(cards.probe(&shot(&r), 0), rgb(tile_rgb(0)));
+        key(w, Key::RightArrow);
+        assert_eq!(cards.probe(&shot(&r), 0), poster, "selection moved on");
+        assert_eq!(strip_requests(&r).len(), 1, "one decode for the first card");
+    }
+
+    #[test]
+    fn strips_are_asked_once_and_the_cache_is_bounded() {
+        let mut clips = Vec::new();
+        for i in 0..40 {
+            let mut c = mockup_clips()[0].0.clone();
+            c.file_name = format!("eldenring_2026-11-05_21{:04}.mp4", i);
+            c.when = at("2026-11-05 21:00:00") + chrono::Duration::seconds(i);
+            clips.push((c, 0x6c5f3c));
+        }
+        // Clip 1 has no strip in the rig; the other 39 do.
+        let r = rig_with(clips);
+        let vm = r.ui.global::<LibraryVm>();
+        let keys = r.view.shown_keys();
+        for k in &keys {
+            vm.invoke_hovered(k.as_str().into(), true);
+            vm.invoke_hovered(k.as_str().into(), false);
+        }
+        assert_eq!(strip_requests(&r).len(), 40, "one request per clip");
+        // The 24 newest are cached: hovering them again costs nothing, an older one
+        // is decoded again.
+        for k in &keys[keys.len() - STRIP_CACHE..] {
+            vm.invoke_hovered(k.as_str().into(), true);
+        }
+        assert_eq!(
+            strip_requests(&r).len(),
+            40,
+            "cached strips are not asked again"
+        );
+        vm.invoke_hovered(keys[0].as_str().into(), true);
+        assert_eq!(strip_requests(&r).len(), 41, "an evicted strip is");
+        let i = r.view.inner.borrow();
+        assert_eq!(i.strips.len(), STRIP_CACHE);
+        let drawn: usize = (0..i.model.row_count())
+            .map(|r| {
+                let row = i.model.row_data(r).unwrap();
+                (0..row.cards.row_count())
+                    .filter(|&j| row.cards.row_data(j).unwrap().has_strip)
+                    .count()
+            })
+            .sum();
+        assert_eq!(drawn, STRIP_CACHE, "cards hold only cached strips");
     }
 
     #[test]

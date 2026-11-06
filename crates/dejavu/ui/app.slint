@@ -45,6 +45,8 @@ export global LibraryVm {
     callback retry;
     callback change-folder;
     callback navigate(int);
+    // A card's hover preview wants its strip (on), or the pointer left it.
+    callback hovered(string, bool);
     // The window's logical width changed: the grid's columns follow it.
     callback width-changed(length);
 }
@@ -237,6 +239,9 @@ export component AppWindow inherits Window {
                 }
                 navigate(d) => {
                     LibraryVm.navigate(d);
+                }
+                hovered(key, on) => {
+                    LibraryVm.hovered(key, on);
                 }
             }
         }
