@@ -6,9 +6,14 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use dejavu_core::capture_math::sample_luma;
+use dejavu_core::log;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, ID3D11VideoDevice,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{GUID, HSTRING, Result};
+use windows::core::{GUID, HSTRING, Interface, Result};
 
 /// `MFStartup(MF_VERSION, MFSTARTUP_FULL)` once per process; never shut down.
 /// A failure is returned and the next call retries, as 1.4's `EnsureStarted` did.
@@ -52,8 +57,21 @@ pub(crate) fn hr_text(e: windows::core::Error) -> String {
 // HARDWARE | SYNCMFT | ASYNCMFT | SORTANDFILTER
 const ENUM_FLAGS: MFT_ENUM_FLAG = MFT_ENUM_FLAG(0x47);
 
+// HARDWARE | SORTANDFILTER: hardware MFTs only (a GPU vendor's decoder or encoder).
+const HARDWARE_ENUM_FLAGS: MFT_ENUM_FLAG =
+    MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+
 /// True when `MFTEnumEx` finds any MFT; releases each activate and the array.
 fn any_mft(
+    category: GUID,
+    input: Option<&MFT_REGISTER_TYPE_INFO>,
+    output: Option<&MFT_REGISTER_TYPE_INFO>,
+) -> bool {
+    any_mft_with(ENUM_FLAGS, category, input, output)
+}
+
+fn any_mft_with(
+    flags: MFT_ENUM_FLAG,
     category: GUID,
     input: Option<&MFT_REGISTER_TYPE_INFO>,
     output: Option<&MFT_REGISTER_TYPE_INFO>,
@@ -66,7 +84,7 @@ fn any_mft(
     let hr = unsafe {
         MFTEnumEx(
             category,
-            ENUM_FLAGS,
+            flags,
             input.map(|i| i as *const _),
             output.map(|o| o as *const _),
             &mut activates,
@@ -104,6 +122,71 @@ pub fn has_hardware_encoder(subtype: &GUID) -> bool {
 /// and Win10 ships no AV1 decoder even on AV1-encoding GPUs.
 pub fn has_decoder(subtype: &GUID) -> bool {
     any_mft(MFT_CATEGORY_VIDEO_DECODER, Some(&video_info(subtype)), None)
+}
+
+/// True when a hardware decoder MFT (`MFT_ENUM_FLAG_HARDWARE`) for the subtype is
+/// registered. Most GPUs decode through an in-box DXVA decoder that is not a hardware
+/// MFT, so this alone says little; `d3d11_decode_profile` is the real check.
+pub fn has_hardware_decoder_mft(subtype: &GUID) -> bool {
+    any_mft_with(
+        HARDWARE_ENUM_FLAGS,
+        MFT_CATEGORY_VIDEO_DECODER,
+        Some(&video_info(subtype)),
+        None,
+    )
+}
+
+/// True when the default adapter's video device offers the D3D11 decoder `profile`
+/// and can decode it to NV12. Uses a fresh `GpuDevice` of its own, dropped on return.
+pub fn d3d11_decode_profile(profile: &GUID) -> bool {
+    let Ok(gpu) = crate::engine::device::GpuDevice::create() else {
+        return false;
+    };
+    let Ok(video) = gpu.device.cast::<ID3D11VideoDevice>() else {
+        return false;
+    };
+    unsafe {
+        let listed = (0..video.GetVideoDecoderProfileCount())
+            .any(|i| video.GetVideoDecoderProfile(i).is_ok_and(|g| g == *profile));
+        listed
+            && video
+                .CheckVideoDecoderFormat(profile, DXGI_FORMAT_NV12)
+                .is_ok_and(|ok| ok.as_bool())
+    }
+}
+
+/// `(hardware, any)`, probed and logged once per process.
+fn av1_decode_probe() -> (bool, bool) {
+    static PROBE: OnceLock<(bool, bool)> = OnceLock::new();
+    *PROBE.get_or_init(|| {
+        let any = has_decoder(&MFVideoFormat_AV1);
+        let hardware = any && d3d11_decode_profile(&D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0);
+        log::write(&format!(
+            "AV1 hardware decode: {}",
+            if hardware { "yes" } else { "no" }
+        ));
+        log::write(&format!(
+            "AV1 decode: {}",
+            match (hardware, any) {
+                (true, _) => "hardware",
+                (false, true) => "software only",
+                (false, false) => "none",
+            }
+        ));
+        (hardware, any)
+    })
+}
+
+/// True when this PC decodes AV1 on the GPU: an AV1 decoder MFT is registered and the
+/// adapter has the D3D11 AV1 profile 0 decoder with NV12 output. Probed once.
+pub fn hardware_av1_decode() -> bool {
+    av1_decode_probe().0
+}
+
+/// True when any AV1 decoder MFT is registered, hardware or software (the Store AV1
+/// Video Extension, say). Probed once, with `hardware_av1_decode`.
+pub fn av1_decode_any() -> bool {
+    av1_decode_probe().1
 }
 
 /// An audio media type; pass 0 to skip an attribute.
