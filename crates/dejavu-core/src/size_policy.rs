@@ -6,7 +6,10 @@ use crate::library::parse_clip_name;
 
 /// The VMAF score a shrunk or exported copy must reach against its source.
 pub const VMAF_BAR: f64 = 95.0;
-/// The measured error of the VMAF port against libvmaf (Task 5 may raise it, never lower it).
+/// The allowed error of the VMAF port against libvmaf's default model, per clip mean. Never set
+/// below the measured error. Measured 2026-11-06 (gated `dejavu-win` test `vmaf`, libvmaf in
+/// ffmpeg 8.0.1, SVT-AV1 CRF 20/35/50 on testsrc2, mandelbrot and the spike's HUD scene, 120
+/// 1080p frames each): worst per-clip |d| 0.0154, worst per-frame |d| 0.050, so 0.1 stands.
 pub const VMAF_PORT_MARGIN: f64 = 0.1;
 
 pub const SHRINK_PRESET: u8 = 4;

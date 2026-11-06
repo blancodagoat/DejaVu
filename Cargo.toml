@@ -78,6 +78,14 @@ slint = { version = "=1.18.1", default-features = false, features = [
 slint-build = "=1.18.1"
 raw-window-handle = "0.6"
 
+# The VMAF port, the NV12 to I420 conversion and the encode loop are too slow unoptimised, so
+# debug tests and debug exe runs build these two crates optimised (stage 3, Task 4).
+[profile.dev.package.dejavu-core]
+opt-level = 3
+
+[profile.dev.package.dejavu-win]
+opt-level = 2
+
 [profile.release]
 lto = true
 codegen-units = 1

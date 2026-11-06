@@ -27,3 +27,4 @@ pub mod text;
 pub mod trim_plan;
 pub mod ui;
 pub mod version;
+pub mod vmaf;
