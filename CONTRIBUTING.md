@@ -31,7 +31,22 @@ The capture, encode and media tests need a real desktop and GPU, so they are ign
 cargo test -p dejavu-win --test <suite> --locked -- --ignored --test-threads=1
 ```
 
-where `<suite>` is one of `foundation`, `native`, `media`, `remux`, `encode`, `engine`, `buffer`, `recovery`, `audio`, `duplication`. A test that prints `SKIP:` did not exercise its path (no hardware AV1, no second GPU, no microphone); don't count it as covered.
+where `<suite>` is one of `foundation`, `native`, `media`, `remux`, `encode`, `engine`, `buffer`, `recovery`, `audio`, `duplication`, `mp4`, `trim`, `imaging`, `gameinfo`, `thumbs`, `shellops`, `player`. A test that prints `SKIP:` did not exercise its path (no hardware AV1, no second GPU, no microphone); don't count it as covered.
+
+The app crate has two more gated sets: its own desktop tests and the whole-exe tests, which run the debug `DejaVu.exe` against temp data dirs (`DEJAVU_DATA_DIR`, `DEJAVU_BUFFER_DIR`) with a pre-written config, so they never touch your real config or autostart:
+
+```
+cargo test -p dejavu --bin DejaVu --locked -- --ignored --test-threads=1
+cargo test -p dejavu --test exe --locked -- --ignored --test-threads=1
+```
+
+The exe suite includes a soak (`SOAK_MINUTES`, default 10) that saves every 70 s, so it shows a balloon per save; it is silent and never takes the foreground. Every exe test SKIPs while a real DejaVu is running, because they share its single-instance mutex. The `DEJAVU_TEST_*` hooks they use exist only in debug builds.
+
+### The window (Slint)
+
+The window is [Slint](https://slint.dev) markup in `crates/dejavu/ui/`, compiled by `crates/dejavu/build.rs` (`slint-build`); there is nothing extra to install. Colors, type, spacing and radii live in `ui/theme.slint`, the only `.slint` file with hex values. The widgets are built on Slint primitives, not the std-widgets kit. At run time the window uses femtovg when OpenGL works and falls back to Slint's software renderer.
+
+**Snapshots.** The UI tests render the window with the software renderer and write PNGs to `target/ui-snapshots/` (`home.png`, `player.png`, `settings.png`, the title bar states and more). `cargo test -p dejavu` regenerates them. Look at them next to the mockup (`.superpowers/brainstorm/908-1793888911/content/layout-v2.html`, also rendered as `mockup-*.png` by the gated comparison test) after any UI change. They are build output: never commit anything from `target/`.
 
 **Dev builds share state with an installed 1.4.** They read and write the same `%APPDATA%\DejaVu\config.json` and `log.txt`, the same `%LOCALAPPDATA%\DejaVu\buffer`, the same single-instance mutex and the same `HKCU\...\Run\DejaVu` autostart value (or, for an elevated install, its scheduled task). Quit 1.4 before running a dev build, back up `config.json` first, and afterwards check that no `DejaVu.exe` is left running and the Run value is back to what it was. Some gated tests write to the real log too.
 
