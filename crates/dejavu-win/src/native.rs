@@ -2,7 +2,10 @@
 //! `ReplayBuffer.ResolveAudioPid`/`FindExcludePid`). Window and monitor handles cross
 //! this API as `isize`.
 
+use std::ffi::OsString;
 use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 
 use dejavu_core::naming::{UNKNOWN, sanitise};
 use dejavu_core::procs::pick_exclude_pid;
@@ -17,13 +20,14 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible,
 };
-use windows::core::{BOOL, PCWSTR};
+use windows::core::{BOOL, Owned, PCWSTR, PWSTR};
 
 fn hwnd(h: isize) -> HWND {
     HWND(h as *mut _)
@@ -80,6 +84,26 @@ fn start_time(pid: u32) -> Option<u64> {
 /// Exe name without `.exe`; `None` if the pid is not running.
 pub fn process_name(pid: u32) -> Option<String> {
     snapshot().into_iter().find(|p| p.0 == pid).map(|p| p.1)
+}
+
+/// The full path of the process's exe, or `None` when it cannot be read.
+///
+/// This is the one query that opens a handle to a game (names come from a Toolhelp
+/// snapshot): `PROCESS_QUERY_LIMITED_INFORMATION` only, held for this call alone.
+/// Anti-cheat drivers often deny or strip that right; any failure is `None`, with no
+/// retry, and the caller falls back to the process-name key.
+pub fn process_image_path(pid: u32) -> Option<PathBuf> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // Closed on every path out of this function.
+    let h = unsafe { Owned::new(h) };
+    let mut buf = vec![0u16; 32 * 1024];
+    let mut len = buf.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(*h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    }
+    .ok()?;
+    let len = (len as usize).min(buf.len());
+    (len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
 /// Every process as `(pid, name without .exe, creation FILETIME)`.
