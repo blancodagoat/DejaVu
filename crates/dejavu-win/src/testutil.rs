@@ -169,6 +169,21 @@ impl Drop for Tone {
     }
 }
 
+/// The display the soak and smoke tests capture, shared by the test process and
+/// `dejavu-probe soakrecord`: the primary one, where the tests' activity window moves
+/// (it sits near 0,0). Not the first enumerated display: with two monitors that can be
+/// a static secondary one, and a static capture yields zero-frame segments.
+pub fn test_display() -> Option<String> {
+    use crate::native::{list_displays, monitor_from_device_name, primary_monitor};
+    let primary = primary_monitor();
+    let displays = list_displays();
+    displays
+        .iter()
+        .find(|(_, device)| monitor_from_device_name(device) == primary)
+        .or(displays.first())
+        .map(|(_, device)| device.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,19 +219,4 @@ mod tests {
         assert_eq!(next as i16, s[0]);
         assert!(s.len() as u32 <= 44100, "{} samples", s.len());
     }
-}
-
-/// The display the soak and smoke tests capture, shared by the test process and
-/// `dejavu-probe soakrecord`: the primary one, where the tests' activity window moves
-/// (it sits near 0,0). Not the first enumerated display: with two monitors that can be
-/// a static secondary one, and a static capture yields zero-frame segments.
-pub fn test_display() -> Option<String> {
-    use crate::native::{list_displays, monitor_from_device_name, primary_monitor};
-    let primary = primary_monitor();
-    let displays = list_displays();
-    displays
-        .iter()
-        .find(|(_, device)| monitor_from_device_name(device) == primary)
-        .or(displays.first())
-        .map(|(_, device)| device.clone())
 }
