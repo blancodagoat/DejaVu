@@ -1,7 +1,8 @@
 //! A Rust port of VMAF v0.6.1 (luma only, 8-bit), the quality gate for shrink.
 //!
 //! Ported from libvmaf at the pinned tag **v3.0.0** (github.com/Netflix/vmaf), the float feature
-//! extractors (`float_vif`, `float_motion`, and in Task 5 `float_adm`) and the nu-SVR predictor.
+//! extractors (`float_vif`, `float_motion`, `float_adm`) and the nu-SVR predictor. [`Scorer`]
+//! puts them together into libvmaf's per-frame score and [`mean`] pools a clip.
 //! libvmaf and `vmaf_v0.6.1.json` are licensed BSD-2-Clause-Patent, and so is this port; the
 //! notice and the model's SHA-256 are in `THIRD-PARTY-NOTICES.md`.
 //!
@@ -15,12 +16,101 @@
 //! never panics: VIF scores zeros and motion restarts, which fails a quality gate rather than
 //! passing it.
 
+pub mod adm;
 pub mod model;
 pub mod motion;
 pub mod vif;
 
+use model::{Features, Model};
+use motion::{Motion, motion2};
+
 #[cfg(test)]
 mod tests;
+
+/// One frame's VMAF v0.6.1 features and score.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scored {
+    pub features: Features,
+    pub vmaf: f64,
+}
+
+/// A frame whose features are known except `motion2`, which needs the next frame.
+struct Pending {
+    adm2: f64,
+    vif: [f64; 4],
+    /// libvmaf's `motion` of this frame (0 for the first one).
+    motion: f64,
+}
+
+/// libvmaf's per-frame VMAF over a sequence of (reference, distorted) luma pairs, with the
+/// v0.6.1 model and the default options. Motion is computed on the reference, as libvmaf does.
+pub struct Scorer {
+    motion: Motion,
+    pending: Option<Pending>,
+}
+
+impl Scorer {
+    pub fn new(w: u32, h: u32) -> Scorer {
+        Scorer {
+            motion: Motion::new(w, h),
+            pending: None,
+        }
+    }
+
+    /// Adds frame `n` and returns the VMAF of frame `n - 1` (`None` for the first frame):
+    /// `motion2[n - 1] = min(motion[n - 1], motion[n])`, with `motion[0] = 0`.
+    pub fn push(&mut self, r: &Plane, d: &Plane) -> Option<f64> {
+        self.push_scored(r, d).map(|s| s.vmaf)
+    }
+
+    /// Scores the last frame with libvmaf's flush rule (`motion2 = motion` of that frame; 0 for
+    /// a one-frame sequence) and resets the scorer for a new sequence.
+    pub fn finish(&mut self) -> Option<f64> {
+        self.finish_scored().map(|s| s.vmaf)
+    }
+
+    /// [`Scorer::push`] with the features.
+    pub fn push_scored(&mut self, r: &Plane, d: &Plane) -> Option<Scored> {
+        let motion = self.motion.push(r).unwrap_or(0.0);
+        let next = Pending {
+            adm2: adm::adm2(r, d),
+            vif: vif::vif_scales(r, d),
+            motion,
+        };
+        self.pending
+            .replace(next)
+            .map(|p| score(&p, motion2(p.motion, motion)))
+    }
+
+    /// [`Scorer::finish`] with the features.
+    pub fn finish_scored(&mut self) -> Option<Scored> {
+        let last = self.pending.take().map(|p| score(&p, p.motion));
+        let (w, h) = self.motion.size();
+        self.motion = Motion::new(w, h);
+        last
+    }
+}
+
+fn score(p: &Pending, motion2: f64) -> Scored {
+    let features = Features {
+        adm2: p.adm2,
+        motion2,
+        vif: p.vif,
+    };
+    Scored {
+        features,
+        vmaf: Model::v061().predict(&features),
+    }
+}
+
+/// The arithmetic mean of per-frame scores (libvmaf's default pooling). An empty clip scores 0,
+/// which fails any quality gate.
+pub fn mean(scores: &[f64]) -> f64 {
+    if scores.is_empty() {
+        return 0.0;
+    }
+    scores.iter().sum::<f64>() / scores.len() as f64
+}
 
 /// An 8-bit luma plane. `stride` is in bytes (≥ `width`); row `y` starts at `y * stride`.
 #[derive(Clone, Copy, Debug)]

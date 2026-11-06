@@ -1,10 +1,12 @@
-//! Synthetic-plane tests for the VMAF port. The whole-score cross-check against libvmaf (with ADM)
-//! is Task 5's; the per-feature check below pins VIF and motion to numbers libvmaf printed.
+//! Synthetic-plane tests for the VMAF port. The per-feature checks below pin VIF, motion and ADM
+//! to numbers libvmaf printed; the whole-clip cross-check against libvmaf is the gated
+//! `dejavu-win` test `vmaf::matches_libvmaf`.
 
-use super::Plane;
+use super::adm::adm2;
 use super::model::{FeatureName, Features, Model};
 use super::motion::{Motion, motion2};
 use super::vif::vif_scales;
+use super::{Plane, Scorer, mean};
 
 /// Deterministic textured luma, integer only so the same plane can be rebuilt outside Rust:
 /// a 16 px checkerboard, a 4 px checkerboard and a diagonal ramp. `shift` moves it left by
@@ -315,5 +317,203 @@ fn vmaf_perf_1080p_vif_and_motion() {
         println!("debug build: timing not asserted");
     } else {
         assert!(best.as_millis() < 60, "{best:?}");
+    }
+}
+
+/// A 3x3 box blur (integer, edges clamped): a mild, detail-losing distortion.
+fn box_blur(src: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let (w, h) = (w as i64, h as i64);
+    let at = |x: i64, y: i64| src[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize] as u32;
+    let mut out = Vec::with_capacity(src.len());
+    for y in 0..h {
+        for x in 0..w {
+            let mut s = 0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    s += at(x + dx, y + dy);
+                }
+            }
+            out.push(((s + 4) / 9) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn vmaf_adm_identical_planes_score_one() {
+    let (w, h) = (256, 192);
+    let a = texture(w, h, 0);
+    let s = adm2(&plane(&a, w, h), &plane(&a, w, h));
+    assert!((s - 1.0).abs() < 1e-6, "{s}");
+}
+
+#[test]
+fn vmaf_adm_noise_lowers_the_score() {
+    let (w, h) = (256, 192);
+    let a = texture(w, h, 0);
+    let b = gaussian_noise(&a, 8.0, 0x5eed);
+    let s = adm2(&plane(&a, w, h), &plane(&b, w, h));
+    assert!(s > 0.5 && s < 0.99, "{s}");
+}
+
+#[test]
+fn vmaf_adm_honours_the_stride_and_rejects_bad_input() {
+    let (w, h) = (128, 96);
+    let a = texture(w, h, 0);
+    let b = integer_noise(&a, w);
+    let pad = |src: &[u8]| -> Vec<u8> {
+        src.chunks(w as usize)
+            .flat_map(|r| r.iter().copied().chain([7u8; 5]))
+            .collect()
+    };
+    let (pa, pb) = (pad(&a), pad(&b));
+    let strided = |data| Plane {
+        data,
+        width: w,
+        height: h,
+        stride: w + 5,
+    };
+    let dense = adm2(&plane(&a, w, h), &plane(&b, w, h));
+    assert_eq!(dense, adm2(&strided(&pa), &strided(&pb)));
+    assert_eq!(adm2(&plane(&a[..100], w, h), &plane(&b, w, h)), 0.0);
+    assert_eq!(adm2(&plane(&a, w, h), &plane(&b, w, h - 1)), 0.0);
+    let tiny = texture(16, 16, 0);
+    assert_eq!(adm2(&plane(&tiny, 16, 16), &plane(&tiny, 16, 16)), 0.0);
+}
+
+/// Odd sizes exercise the DWT's border fold and the uneven halving at every scale.
+#[test]
+fn vmaf_adm_handles_odd_sizes() {
+    let (w, h) = (101, 67);
+    let a = texture(w, h, 0);
+    let b = integer_noise(&a, w);
+    assert!((adm2(&plane(&a, w, h), &plane(&a, w, h)) - 1.0).abs() < 1e-6);
+    let s = adm2(&plane(&a, w, h), &plane(&b, w, h));
+    assert!(s.is_finite() && s > 0.0 && s < 1.0, "{s}");
+}
+
+#[test]
+fn vmaf_scorer_scores_every_frame_of_an_identical_sequence() {
+    let (w, h) = (256, 192);
+    let frames: Vec<Vec<u8>> = (0..5).map(|k| texture(w, h, k)).collect();
+    let mut s = Scorer::new(w, h);
+    let mut scores = Vec::new();
+    for f in &frames {
+        scores.extend(s.push(&plane(f, w, h), &plane(f, w, h)));
+    }
+    assert_eq!(scores.len(), 4, "push scores the previous frame");
+    scores.extend(s.finish());
+    assert_eq!(scores.len(), 5);
+    for (i, v) in scores.iter().enumerate() {
+        assert!(*v >= 97.0, "frame {i}: {v}");
+    }
+    assert!(s.finish().is_none(), "finish resets");
+}
+
+#[test]
+fn vmaf_scorer_motion2_follows_libvmaf() {
+    let (w, h) = (128, 96);
+    let frames: Vec<Vec<u8>> = [0, 1, 4, 4].iter().map(|&k| texture(w, h, k)).collect();
+    let mut m = Motion::new(w, h);
+    let motion: Vec<f64> = frames
+        .iter()
+        .map(|f| m.push(&plane(f, w, h)).unwrap_or(0.0))
+        .collect();
+    let mut s = Scorer::new(w, h);
+    let mut got = Vec::new();
+    for f in &frames {
+        got.extend(s.push_scored(&plane(f, w, h), &plane(f, w, h)));
+    }
+    got.extend(s.finish_scored());
+    let m2: Vec<f64> = got.iter().map(|x| x.features.motion2).collect();
+    assert_eq!(
+        m2,
+        vec![
+            0.0,
+            motion2(motion[1], motion[2]),
+            motion2(motion[2], motion[3]),
+            motion[3]
+        ]
+    );
+    let mut one = Scorer::new(w, h);
+    assert!(
+        one.push(&plane(&frames[0], w, h), &plane(&frames[0], w, h))
+            .is_none()
+    );
+    assert_eq!(one.finish_scored().unwrap().features.motion2, 0.0);
+}
+
+#[test]
+fn vmaf_scorer_rates_a_blurred_copy_lower() {
+    let (w, h) = (256, 192);
+    let a = texture(w, h, 0);
+    let b = box_blur(&a, w, h);
+    let score = |d: &[u8]| {
+        let mut s = Scorer::new(w, h);
+        s.push(&plane(&a, w, h), &plane(d, w, h));
+        s.finish().unwrap()
+    };
+    let (same, blurred) = (score(&a), score(&b));
+    assert!(blurred < same - 1.0, "blurred {blurred} vs original {same}");
+}
+
+#[test]
+fn vmaf_mean_pools_and_an_empty_clip_scores_zero() {
+    assert_eq!(mean(&[90.0, 96.0, 99.0]), 95.0);
+    assert_eq!(mean(&[]), 0.0);
+}
+
+/// libvmaf's own float_adm on fixed pairs, measured 2026-11-06 with ffmpeg 8.0.1's `libvmaf`
+/// filter (`feature=name=float_adm`, `n_threads=1`, yuv420p with flat chroma, json log at
+/// 6 decimals) on this PC. Pair A as in `vmaf_features_match_libvmaf_on_fixed_pairs`; pair C is
+/// `texture(640, 360, 0)` against its `box_blur`.
+#[test]
+fn vmaf_adm_matches_libvmaf_on_fixed_pairs() {
+    let (w, h) = (640, 360);
+    let r = texture(w, h, 0);
+    for (name, d, want) in [
+        ("A", integer_noise(&r, w), ADM_A),
+        ("C", box_blur(&r, w, h), ADM_C),
+    ] {
+        let got = adm2(&plane(&r, w, h), &plane(&d, w, h));
+        assert!((got - want).abs() < 2e-5, "{name}: {got} vs libvmaf {want}");
+    }
+}
+
+const ADM_A: f64 = 0.824558;
+const ADM_C: f64 = 0.886564;
+
+/// Speed target: the whole per-frame score (VIF, ADM, motion, model) on a 1920x1080 pair,
+/// single-threaded, under 120 ms in release
+/// (`cargo test --release -p dejavu-core vmaf_perf -- --ignored --nocapture`).
+#[test]
+#[ignore = "perf"]
+fn vmaf_perf_1080p_scorer() {
+    let (w, h) = (1920, 1080);
+    let a = texture(w, h, 0);
+    let b = integer_noise(&a, w);
+    let mut adm_best = std::time::Duration::MAX;
+    for _ in 0..4 {
+        let t = std::time::Instant::now();
+        std::hint::black_box(adm2(&plane(&a, w, h), &plane(&b, w, h)));
+        adm_best = adm_best.min(t.elapsed());
+    }
+    let mut s = Scorer::new(w, h);
+    s.push(&plane(&a, w, h), &plane(&b, w, h));
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..6 {
+        let t = std::time::Instant::now();
+        std::hint::black_box(s.push(&plane(&a, w, h), &plane(&b, w, h)));
+        best = best.min(t.elapsed());
+    }
+    println!(
+        "adm 1080p: best {:.1} ms; whole score 1080p: best {:.1} ms",
+        adm_best.as_secs_f64() * 1e3,
+        best.as_secs_f64() * 1e3
+    );
+    if cfg!(debug_assertions) {
+        println!("debug build: timing not asserted");
+    } else {
+        assert!(best.as_millis() < 120, "{best:?}");
     }
 }

@@ -42,6 +42,11 @@ impl Motion {
         }
     }
 
+    /// The plane size this state was made for.
+    pub fn size(&self) -> (u32, u32) {
+        (self.w as u32, self.h as u32)
+    }
+
     /// Adds the next reference frame. Returns `None` for the first frame and otherwise the
     /// `motion` score between the previous frame and this one, which libvmaf files under this
     /// frame's index (`VMAF_feature_motion_score`). VMAF's `motion2` for frame `n` is

@@ -13,6 +13,9 @@ DejaVu includes code and data from the projects below.
     `motion.c`, `motion_tools.h`, `common/convolution.c`, `float_vif.c`, `vif.c`, `vif_tools.c`,
     `picture_copy.c`, `libvmaf/src/predict.c`, `read_json_model.c` and `svm.cpp`
     (`svm_predict` for nu-SVR, RBF kernel). Each function cites its source file.
+  - `adm.rs` is a Rust port of `libvmaf/src/feature/float_adm.c`, `adm.c`, `adm_tools.c`,
+    `adm_tools.h` and `adm_options.h`. `mod.rs` (`Scorer`) follows the per-frame bookkeeping
+    of `float_motion.c` and the default mean pooling.
 - License: BSD-2-Clause-Patent (BSD+Patent)
 
 The license text, verbatim from the tag's `LICENSE`:
