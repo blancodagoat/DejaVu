@@ -180,6 +180,9 @@ pub fn run_shell() -> i32 {
     let app = App::new();
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.start(shell.hwnd());
+    if test_panic_shell() {
+        panic!("DEJAVU_TEST_PANIC_SHELL");
+    }
     // No window at startup, except on the first run. The gate holds the open if the
     // Slint loop is not running yet.
     if app.first_run {
@@ -820,6 +823,12 @@ impl App {
 /// write HKCU Run with the test exe's path.
 fn test_no_autostart() -> bool {
     cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_NO_AUTOSTART").is_some_and(|v| v == "1")
+}
+
+/// `DEJAVU_TEST_PANIC_SHELL=1` (debug builds only): the shell thread panics right after
+/// `App::start`, outside the WndProc wrapper, so the exe test can check the process ends.
+fn test_panic_shell() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_PANIC_SHELL").is_some_and(|v| v == "1")
 }
 
 /// The shell thread's `App`, if it is built.

@@ -69,7 +69,7 @@ fn main() {
     // and a leftover thread must not keep the process alive with no tray icon left.
     let shell = std::thread::Builder::new()
         .name("DejaVu shell".into())
-        .spawn(|| std::process::exit(ui::run_shell()));
+        .spawn(|| std::process::exit(shell_exit_code(ui::run_shell)));
     let shell = match shell {
         Ok(shell) => shell,
         Err(e) => {
@@ -82,6 +82,17 @@ fn main() {
     window::run_main(shell)
 }
 
+/// Exit code when the shell thread panics, as an uncaught panic on the main thread had.
+const SHELL_PANIC_EXIT: i32 = 101;
+
+/// Runs the shell and always yields an exit code. A panic outside the WndProc wrapper
+/// (`Shell::new`, `App::start`, ...) unwinds only the shell thread: without this the
+/// main thread would sit in the Slint loop forever, holding the single-instance mutex
+/// with no tray icon left to quit it.
+fn shell_exit_code(run: impl FnOnce() -> i32) -> i32 {
+    dejavu_core::panic::contained("DejaVu shell", run).unwrap_or(SHELL_PANIC_EXIT)
+}
+
 /// Waits up to 15 s for `pid` to exit; a process that cannot be opened is already gone.
 fn wait_for_exit(pid: u32) {
     unsafe {
@@ -89,5 +100,24 @@ fn wait_for_exit(pid: u32) {
             WaitForSingleObject(h, TAKEOVER_WAIT_MS);
             let _ = CloseHandle(h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_exit_code_passes_the_shell_code_through() {
+        assert_eq!(shell_exit_code(|| 0), 0);
+        assert_eq!(shell_exit_code(|| 1), 1);
+    }
+
+    #[test]
+    fn shell_exit_code_turns_a_panic_into_an_exit() {
+        assert_eq!(
+            shell_exit_code(|| panic!("shell thread test panic")),
+            SHELL_PANIC_EXIT
+        );
     }
 }

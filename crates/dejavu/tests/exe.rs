@@ -520,3 +520,31 @@ fn end_session_on_the_slint_window_waits_for_the_save() {
 fn end_session_on_the_slint_window_alone_still_saves() {
     end_session_case("endsession-alone", false);
 }
+
+/// A panic on the shell thread outside the WndProc wrapper must end the process: a
+/// process left in the Slint loop holds the single-instance mutex with no tray icon.
+#[test]
+#[ignore = "desktop"]
+fn shell_thread_panic_ends_the_process() {
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    let mut home = TestHome::new("shell-panic");
+    home.spawn(&[("DEJAVU_TEST_PANIC_SHELL", "1")]);
+    let status = home.wait_exit(secs(15));
+    let log = home.log();
+    let Some(status) = status else {
+        panic!("still running after the shell panic:\n{log}");
+    };
+    assert_eq!(status.code(), Some(101), "{log}");
+    assert!(
+        log.contains("DejaVu shell panicked: DEJAVU_TEST_PANIC_SHELL"),
+        "{log}"
+    );
+    assert!(
+        !real_dejavu_running(),
+        "the single-instance mutex is still held"
+    );
+    home.assert_run_value_unchanged();
+}
