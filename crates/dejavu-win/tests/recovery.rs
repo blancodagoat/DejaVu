@@ -667,106 +667,168 @@ impl Rng {
     }
 }
 
+/// One soak cycle: its own buffer, save folder, soakrecord child and Activity window.
+struct Cycle {
+    index: usize,
+    kill_ms: u64,
+}
+
+/// Record in a child, hard-kill it after `kill_ms`, recover, full-decode the clip.
+/// `buffer` and `clips` belong to this worker alone; `root` is the child's log root.
+fn soak_cycle(c: &Cycle, buffer: &Path, clips: &Path, root: &Path) {
+    let (i, kill_ms) = (c.index, c.kill_ms);
+    {
+        // Each running cycle keeps its own window moving on the captured display.
+        let _activity = Activity::start();
+        let child = Command::new(env!("CARGO_BIN_EXE_dejavu-probe"))
+            .arg("soakrecord")
+            .env("DEJAVU_BUFFER_DIR", buffer)
+            .env("DEJAVU_SOAK_ROOT", root)
+            .spawn()
+            .expect("spawn soakrecord");
+        let _victim = Victim(child);
+        thread::sleep(ms(kill_ms));
+    }
+
+    let leftovers = names(buffer)
+        .into_iter()
+        .filter(|n| n.ends_with(".mp4"))
+        .count();
+    assert!(
+        leftovers > 0,
+        "cycle {} left files to recover: the child never wrote anything",
+        i + 1
+    );
+
+    let (recovery, _) = buffer_over(buffer, clips);
+    let (clip, timed_out) = recovery.recover_with_timeout(secs(90));
+    assert!(!timed_out, "cycle {}: recovery timed out", i + 1);
+    let clip = clip.unwrap_or_else(|| {
+        panic!(
+            "cycle {} recovered a clip (killed at {} s, {leftovers} files): no clip produced",
+            i + 1,
+            kill_ms / 1000
+        )
+    });
+    let clip = clip.newest().unwrap().to_path_buf();
+    assert!(clip.is_file());
+    assert_eq!(
+        segs(buffer),
+        Vec::<String>::new(),
+        "cycle {} buffer clean after recovery",
+        i + 1
+    );
+    recovery.shutdown();
+
+    // Full decode, head to tail: the truncated in-flight segment is stitched LAST,
+    // so a broken tail is the likeliest failure. Asserted on duration, not frame
+    // count: WGC delivers frames only when pixels change. The floor allows ~2 s of
+    // encoder cold start plus the unflushed tail of the in-flight fragment.
+    let probe = probe_video(&clip, 500_000).expect("probe recovered clip");
+    let duration = probe.duration_100ns as f64 / 1e7;
+    let floor = (kill_ms as f64 / 1000.0 - 6.0).max(0.5);
+    println!(
+        "      cycle {}: killed at {:.1}s, {leftovers} files -> {} KB, {duration:.1}s, {} frames, luma {:.1}",
+        i + 1,
+        kill_ms as f64 / 1000.0,
+        std::fs::metadata(&clip).map_or(0, |m| m.len()) / 1024,
+        probe.frames,
+        probe.luma
+    );
+    assert!(
+        duration >= floor,
+        "cycle {} clip covers the window to the tail: {duration:.1}s decoded of a {:.1}s buffer, floor {floor:.1}s",
+        i + 1,
+        kill_ms as f64 / 1000.0
+    );
+    let _ = std::fs::remove_file(&clip);
+}
+
 #[test]
 #[ignore = "desktop"]
 fn soak() {
     // Crash-kill soak: record in a child process, hard-kill it mid-write at a random
     // moment, recover, decode-probe the recovered clip. The automated version of
     // "killing the power mid-write still leaves playable files".
+    // `SOAK_PARALLEL` cycles run at once (default 4), each on its own worker with its
+    // own buffer, save folder, child log and Activity window; 1 runs them in order.
     let _com = ComGuard::mta();
     if !desktop_ok() {
         return;
     }
     let _activity = Activity::start();
-    let cycles: usize = std::env::var("SOAK_CYCLES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(12);
-    let (_, buffer, clips) = dirs("soak");
-    std::fs::create_dir_all(&clips).unwrap();
+    let env_num = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let cycles = env_num("SOAK_CYCLES", 12);
+    let parallel = env_num("SOAK_PARALLEL", 4).clamp(1, cycles.max(1));
     let seed = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64)
         | 1;
     let mut rand = Rng(seed);
     println!(
-        "soak: {cycles} cycles, seed {seed}, capturing {}",
+        "soak: {cycles} cycles, {parallel} at a time, seed {seed}, capturing {}",
         test_display().unwrap_or_default()
     );
 
-    for i in 0..cycles {
-        // First cycle kills a near-empty buffer; one late cycle runs long enough for
-        // many segment rotations; the rest land anywhere, including mid-rotation.
-        let kill_ms = if i == 0 {
-            3_000
-        } else if cycles >= 6 && i == cycles - 1 {
-            120_000
-        } else {
-            rand.next_in(6_000, 40_000)
-        };
+    // First cycle kills a near-empty buffer; one late cycle runs long enough for many
+    // segment rotations; the rest land anywhere, including mid-rotation.
+    let mut plan: Vec<Cycle> = (0..cycles)
+        .map(|i| Cycle {
+            index: i,
+            kill_ms: if i == 0 {
+                3_000
+            } else if cycles >= 6 && i == cycles - 1 {
+                120_000
+            } else {
+                rand.next_in(6_000, 40_000)
+            },
+        })
+        .collect();
+    if parallel > 1 {
+        // Longest first, so the 120 s cycle does not start last and set the wall time.
+        plan.sort_by_key(|c| std::cmp::Reverse(c.kill_ms));
+    }
+    let queue = Mutex::new(plan.into_iter());
+    let failed = AtomicBool::new(false);
+    let clock = Instant::now();
 
-        {
-            let child = Command::new(env!("CARGO_BIN_EXE_dejavu-probe"))
-                .arg("soakrecord")
-                .env("DEJAVU_BUFFER_DIR", &buffer)
-                .spawn()
-                .expect("spawn soakrecord");
-            let _victim = Victim(child);
-            thread::sleep(ms(kill_ms));
-        }
-
-        let leftovers = names(&buffer)
-            .into_iter()
-            .filter(|n| n.ends_with(".mp4"))
-            .count();
-        assert!(
-            leftovers > 0,
-            "cycle {} left files to recover: the child never wrote anything",
-            i + 1
-        );
-
-        let (recovery, _) = buffer_over(&buffer, &clips);
-        let (clip, timed_out) = recovery.recover_with_timeout(secs(90));
-        assert!(!timed_out, "cycle {}: recovery timed out", i + 1);
-        let clip = clip.unwrap_or_else(|| {
-            panic!(
-                "cycle {} recovered a clip (killed at {} s, {leftovers} files): no clip produced",
-                i + 1,
-                kill_ms / 1000
-            )
-        });
-        let clip = clip.newest().unwrap().to_path_buf();
-        assert!(clip.is_file());
-        assert_eq!(
-            segs(&buffer),
-            Vec::<String>::new(),
-            "cycle {} buffer clean after recovery",
-            i + 1
-        );
-        recovery.shutdown();
-
-        // Full decode, head to tail: the truncated in-flight segment is stitched LAST,
-        // so a broken tail is the likeliest failure. Asserted on duration, not frame
-        // count: WGC delivers frames only when pixels change. The floor allows ~2 s of
-        // encoder cold start plus the unflushed tail of the in-flight fragment.
-        let probe = probe_video(&clip, 500_000).expect("probe recovered clip");
-        let duration = probe.duration_100ns as f64 / 1e7;
-        let floor = (kill_ms as f64 / 1000.0 - 6.0).max(0.5);
-        println!(
-            "      cycle {}: killed at {:.1}s, {leftovers} files -> {} KB, {duration:.1}s, {} frames, luma {:.1}",
-            i + 1,
-            kill_ms as f64 / 1000.0,
-            std::fs::metadata(&clip).map_or(0, |m| m.len()) / 1024,
-            probe.frames,
-            probe.luma
-        );
-        assert!(
-            duration >= floor,
-            "cycle {} clip covers the window to the tail: {duration:.1}s decoded of a {:.1}s buffer, floor {floor:.1}s",
-            i + 1,
-            kill_ms as f64 / 1000.0
-        );
-        let _ = std::fs::remove_file(&clip);
+    let outcomes: Vec<thread::Result<()>> = thread::scope(|s| {
+        let workers: Vec<_> = (0..parallel)
+            .map(|slot| {
+                let (queue, failed) = (&queue, &failed);
+                s.spawn(move || {
+                    let _com = ComGuard::mta();
+                    let (d, buffer, clips) = dirs(&format!("soak-{slot}"));
+                    std::fs::create_dir_all(&clips).unwrap();
+                    let root = d.join("soakroot");
+                    loop {
+                        if failed.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let Some(c) = queue.lock().unwrap().next() else {
+                            return;
+                        };
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            soak_cycle(&c, &buffer, &clips, &root)
+                        }));
+                        if let Err(e) = r {
+                            failed.store(true, Ordering::SeqCst);
+                            std::panic::resume_unwind(e);
+                        }
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join()).collect()
+    });
+    println!("soak: wall {:.1}s", clock.elapsed().as_secs_f64());
+    if let Some(Err(e)) = outcomes.into_iter().find(|o| o.is_err()) {
+        std::panic::resume_unwind(e);
     }
 }
 

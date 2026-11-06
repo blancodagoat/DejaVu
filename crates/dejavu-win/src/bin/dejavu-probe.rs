@@ -99,10 +99,13 @@ fn probe_file(path: &Path) -> ExitCode {
 /// Buffers 4 s segments into `paths::buffer_dir()` (the soak test points it elsewhere
 /// with `DEJAVU_BUFFER_DIR`) until killed: the crash half of the soak test.
 /// As 1.4's soak config: clips and the log go under `%TEMP%\DejaVu.Soak`, never the
-/// user's folders. Capture is pinned to `testutil::test_display`, the display the
+/// user's folders; `DEJAVU_SOAK_ROOT` moves them, so concurrent soak cycles each get
+/// their own log. Capture is pinned to `testutil::test_display`, the display the
 /// soak test's Activity window moves on.
 fn soak_record() -> ExitCode {
-    let root = std::env::temp_dir().join("DejaVu.Soak");
+    let root = std::env::var_os("DEJAVU_SOAK_ROOT")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| std::env::temp_dir().join("DejaVu.Soak"), Into::into);
     let _ = std::fs::create_dir_all(&root);
     log::init(root.join("log.txt"));
     let mut config = Config::defaults(root.clone());
