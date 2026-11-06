@@ -935,6 +935,7 @@ version = "2.0.0-beta.1"
 dependencies = [
  "chrono",
  "dejavu-core",
+ "svt-av1-sys",
  "windows",
  "windows-core",
 ]

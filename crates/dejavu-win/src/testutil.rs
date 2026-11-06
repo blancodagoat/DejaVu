@@ -4,7 +4,7 @@
 use std::f64::consts::TAU;
 use std::path::Path;
 
-use dejavu_core::capture_math::{frame_ticks, pack_rate, pack_size};
+use dejavu_core::capture_math::{bitrate_for, frame_ticks, pack_rate, pack_size};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY};
 use windows::Win32::Media::MediaFoundation::*;
@@ -89,7 +89,169 @@ pub fn write_fixture_ex(
     if extras.codec == FixtureCodec::Av1 && !crate::engine::av1_available() {
         return Err("no AV1 encoder".into());
     }
-    write(path, spec, extras).map_err(hr_text)
+    write(path, spec, extras, None, 1_000_000).map_err(hr_text)
+}
+
+/// Paints the whole NV12 frame `i` (Y plane, then interleaved UV).
+type Painter<'a> = &'a dyn Fn(&mut [u8], u32);
+
+/// A moving, high-detail clip for the shrink and VMAF tests: a scrolling noise texture
+/// (coarse blobs plus fine grain, with some colour), a static HUD of thin text-like
+/// lines in two corners and one fast block. `fps * seconds` frames, a 1 s GOP as
+/// recordings have, encoded as AV1 where `engine::av1_available()`, else H.264, at the
+/// High preset's bitrate. `audio_tracks` AAC tracks carry `fixture_track_hz(n)`.
+pub fn write_detail_fixture(
+    path: &Path,
+    w: u32,
+    h: u32,
+    fps: u32,
+    seconds: u32,
+    audio_tracks: u32,
+) -> std::result::Result<(), String> {
+    if w < 128
+        || h < 128
+        || !w.is_multiple_of(2)
+        || !h.is_multiple_of(2)
+        || fps == 0
+        || seconds == 0
+    {
+        return Err(format!(
+            "bad detail fixture {w}x{h} at {fps} fps for {seconds} s"
+        ));
+    }
+    let spec = FixtureSpec {
+        width: w,
+        height: h,
+        frames: fps * seconds,
+        fps,
+        luma: 0,
+        fragmented: false,
+        audio: audio_tracks > 0,
+    };
+    let codec = if crate::engine::av1_available() {
+        FixtureCodec::Av1
+    } else {
+        FixtureCodec::H264
+    };
+    let extras = FixtureExtras {
+        gop: Some(fps),
+        codec,
+        audio_tracks,
+        ..Default::default()
+    };
+    let detail = Detail::new(w as usize, h as usize);
+    let paint = |frame: &mut [u8], i: u32| detail.paint(frame, i);
+    write(path, &spec, &extras, Some(&paint), bitrate_for(85)).map_err(hr_text)
+}
+
+fn hash(x: u32, y: u32, seed: u32) -> u32 {
+    let mut v = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B) ^ seed;
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x2C1B_3C6D);
+    v ^= v >> 12;
+    v
+}
+
+/// Bilinear value noise on a `cell`-pixel grid, 0..=255.
+fn value_noise(x: usize, y: usize, cell: usize, seed: u32) -> u32 {
+    let (gx, gy) = ((x / cell) as u32, (y / cell) as u32);
+    let (fx, fy) = ((x % cell) as u32, (y % cell) as u32);
+    let c = cell as u32;
+    let at = |a: u32, b: u32| hash(a, b, seed) & 0xff;
+    let top = at(gx, gy) * (c - fx) + at(gx + 1, gy) * fx;
+    let bottom = at(gx, gy + 1) * (c - fx) + at(gx + 1, gy + 1) * fx;
+    (top * (c - fy) + bottom * fy) / (c * c)
+}
+
+/// The detail fixture's pattern: textures twice the frame width, scrolled per frame.
+struct Detail {
+    w: usize,
+    h: usize,
+    luma: Vec<u8>,
+    chroma: Vec<u8>,
+    hud: Vec<(usize, usize, usize)>,
+}
+
+impl Detail {
+    /// Scroll speed in pixels per frame (even, so chroma stays aligned).
+    const SCROLL: usize = 4;
+    const BLOCK: usize = 64;
+
+    fn new(w: usize, h: usize) -> Detail {
+        let tw = w * 2;
+        let mut luma = vec![0u8; tw * h];
+        for y in 0..h {
+            for x in 0..tw {
+                let coarse = value_noise(x, y, 24, 1) as i32;
+                let grain = (hash(x as u32, y as u32, 7) % 41) as i32 - 20;
+                luma[y * tw + x] = (40 + coarse * 150 / 255 + grain).clamp(16, 235) as u8;
+            }
+        }
+        let (cw, ch) = (w / 2, h / 2);
+        let mut chroma = vec![128u8; cw * 2 * 2 * ch];
+        for y in 0..ch {
+            for x in 0..cw * 2 {
+                let at = (y * cw * 2 + x) * 2;
+                chroma[at] = (88 + value_noise(x, y, 32, 3) * 80 / 255) as u8;
+                chroma[at + 1] = (88 + value_noise(x, y, 32, 5) * 80 / 255) as u8;
+            }
+        }
+        // Text-like runs: (row, first column, length), one-pixel strokes.
+        let mut hud = Vec::new();
+        for (x0, y0) in [
+            (16usize, 16usize),
+            (w.saturating_sub(336), h.saturating_sub(112)),
+        ] {
+            for line in 0..6 {
+                let mut x = x0;
+                let mut k = 0u32;
+                while x < x0 + 320 && x < w {
+                    let len = (4 + hash(k, line, 11) % 18) as usize;
+                    for stroke in [0, 3, 6] {
+                        hud.push((y0 + line as usize * 14 + stroke, x, len.min(w - x)));
+                    }
+                    x += len + 3 + (hash(k, line, 13) % 6) as usize;
+                    k += 1;
+                }
+            }
+        }
+        hud.retain(|&(row, _, _)| row < h);
+        Detail {
+            w,
+            h,
+            luma,
+            chroma,
+            hud,
+        }
+    }
+
+    fn paint(&self, frame: &mut [u8], i: u32) {
+        let (w, h) = (self.w, self.h);
+        let off = (i as usize * Self::SCROLL) % w;
+        let (y_plane, uv) = frame.split_at_mut(w * h);
+        for (row, out) in y_plane.chunks_exact_mut(w).enumerate() {
+            let at = row * w * 2 + off;
+            out.copy_from_slice(&self.luma[at..at + w]);
+        }
+        for (row, out) in uv.chunks_exact_mut(w).take(h / 2).enumerate() {
+            let at = row * w * 2 + off;
+            out.copy_from_slice(&self.chroma[at..at + w]);
+        }
+        for &(row, x, len) in &self.hud {
+            y_plane[row * w + x..row * w + x + len].fill(235);
+            if row + 1 < h {
+                y_plane[(row + 1) * w + x..(row + 1) * w + x + len].fill(16);
+            }
+        }
+        // The fast block bounces across the middle at 24 px per frame.
+        let span = w - Self::BLOCK;
+        let t = (i as usize * 24) % (2 * span);
+        let bx = if t < span { t } else { 2 * span - t };
+        let by = (h - Self::BLOCK) / 2;
+        for row in by..by + Self::BLOCK {
+            y_plane[row * w + bx..row * w + bx + Self::BLOCK].fill(220);
+        }
+    }
 }
 
 /// Luma of frame `i`.
@@ -151,7 +313,13 @@ fn video_type(subtype: &GUID, spec: &FixtureSpec) -> Result<IMFMediaType> {
     }
 }
 
-fn write(path: &Path, spec: &FixtureSpec, extras: &FixtureExtras) -> Result<()> {
+fn write(
+    path: &Path,
+    spec: &FixtureSpec,
+    extras: &FixtureExtras,
+    paint: Option<Painter>,
+    bitrate: u32,
+) -> Result<()> {
     ensure_started()?;
     if extras.index_strip && spec.width < 1024 {
         return Err(windows::core::Error::new(
@@ -173,7 +341,7 @@ fn write(path: &Path, spec: &FixtureSpec, extras: &FixtureExtras) -> Result<()> 
             MFVideoFormat_H264
         };
         let out = video_type(&subtype, spec)?;
-        out.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000)?;
+        out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
         let vs = writer.AddStream(&out)?;
         let input = video_type(&MFVideoFormat_NV12, spec)?;
         if let Some(gop) = extras.gop {
@@ -203,11 +371,15 @@ fn write(path: &Path, spec: &FixtureSpec, extras: &FixtureExtras) -> Result<()> 
 
         let mut frame = vec![128u8; w * h * 3 / 2];
         let varies = extras.luma_ramp || extras.index_strip;
-        fill_luma(&mut frame[..w * h], w, spec, extras, 0);
+        if paint.is_none() {
+            fill_luma(&mut frame[..w * h], w, spec, extras, 0);
+        }
         let to_pcm = |t: i64| t * RATE / 10_000_000;
         let to_ticks = |n: i64| n * 10_000_000 / RATE;
         for i in 0..spec.frames as i64 {
-            if varies && i > 0 {
+            if let Some(paint) = paint {
+                paint(&mut frame, i as u32);
+            } else if varies && i > 0 {
                 fill_luma(&mut frame[..w * h], w, spec, extras, i as u32);
             }
             let buffer = MFCreateMemoryBuffer(frame.len() as u32)?;

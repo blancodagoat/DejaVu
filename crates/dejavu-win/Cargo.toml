@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 dejavu-core.workspace = true
+svt-av1-sys.workspace = true
 chrono.workspace = true
 windows.workspace = true
 windows-core.workspace = true

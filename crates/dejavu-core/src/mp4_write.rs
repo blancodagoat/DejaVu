@@ -51,6 +51,9 @@ pub struct AudioTrack {
     /// The `hdlr` name, kept from the source.
     pub handler: String,
     pub edits: Vec<Edit>,
+    /// The source's `tkhd` flags and `alternate_group`, kept by a shrink. `None` gives
+    /// flags 3 to the first audio track and 1 to the rest, all in group 1.
+    pub tkhd: Option<(u32, u16)>,
 }
 
 /// One sample as written: `offset` counts from the start of the `mdat` body.
@@ -521,7 +524,10 @@ fn trak(t: &Track, id: u32, base: u64, first_audio: bool) -> (Vec<u8>, u64) {
     // tracks are in the movie but not enabled, and all audio shares group 1.
     let (flags, group, volume, w, h) = match &t.kind {
         Kind::Video(v) => (3, 0, 0, v.width, v.height),
-        Kind::Audio(_) => (if first_audio { 3 } else { 1 }, 1, 0x0100, 0, 0),
+        Kind::Audio(a) => {
+            let (flags, group) = a.tkhd.unwrap_or((if first_audio { 3 } else { 1 }, 1));
+            (flags, group, 0x0100, 0, 0)
+        }
     };
     let mut b = Buf::new();
     let v = if duration > u32::MAX as u64 {
@@ -735,6 +741,7 @@ mod tests {
             max_bitrate: 192_000,
             handler: name.into(),
             edits: Vec::new(),
+            tkhd: None,
         }
     }
 
@@ -1054,6 +1061,36 @@ mod tests {
         let i = mp4::read_info_path(&p2, Detail::Keyframes).unwrap();
         // 500 ms empty, then media from 2048 ticks: (45 000 - 2048) / 90 kHz.
         assert_eq!(i.keyframes_100ns, vec![4_772_444]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn kept_tkhd_flags_and_groups() {
+        let d = dir("tkhd");
+        let p = d.join("k.mp4.part.mp4");
+        let mut w = Mp4Writer::create(&p, MdatMode::Temp).unwrap();
+        let v = w.add_video(video());
+        let a = w.add_audio(AudioTrack {
+            tkhd: Some((1, 0)),
+            ..audio("SoundHandler")
+        });
+        let b = w.add_audio(AudioTrack {
+            tkhd: Some((7, 2)),
+            ..audio("SoundHandler")
+        });
+        for i in 0..3 {
+            w.write(v, i * 1500, 1500, i == 0, &frame(i as usize).0)
+                .unwrap();
+            w.write(a, i * 1024, 1024, true, &aac(1, 0)).unwrap();
+            w.write(b, i * 1024, 1024, true, &aac(2, 0)).unwrap();
+        }
+        w.finish().unwrap();
+        let t = mp4::read_tracks_path(&p).unwrap();
+        let kept: Vec<_> = t
+            .iter()
+            .map(|t| (t.tkhd_flags, t.alternate_group))
+            .collect();
+        assert_eq!(kept, [(3, 0), (1, 0), (7, 2)]);
         let _ = std::fs::remove_dir_all(d);
     }
 
