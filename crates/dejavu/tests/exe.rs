@@ -1488,6 +1488,28 @@ fn idle_home_does_not_redraw() {
 /// WM_HOTKEY), the window closed and re-opened on Home every 2 min and a trim every
 /// 3 min (`DEJAVU_TEST_OPEN_EVERY_S=120` with the trim hook), never taking the
 /// foreground. Silent: `saveSound` is off. Shows one balloon per save.
+/// `(early, late, growth)` of the per-minute handle floors: the lowest of minutes 2-4
+/// against the lowest of the last three. Minute 1 is start-up. `None` under 6 minutes,
+/// where the two windows would overlap.
+fn handle_floor_growth(floors: &[u32]) -> Option<(u32, u32, i64)> {
+    if floors.len() < 6 {
+        return None;
+    }
+    let early = *floors[1..4].iter().min()?;
+    let late = *floors[floors.len() - 3..].iter().min()?;
+    Some((early, late, i64::from(late) - i64::from(early)))
+}
+
+#[test]
+fn handle_floor_growth_compares_troughs() {
+    assert_eq!(handle_floor_growth(&[900, 1143, 1150, 1145, 1300]), None);
+    // A late sample on a peak is not growth; a rising floor is.
+    let swings = [900, 1143, 1425, 1150, 1400, 1160, 1425, 1149];
+    assert_eq!(handle_floor_growth(&swings), Some((1143, 1149, 6)));
+    let leak = [900, 1100, 1150, 1200, 1300, 1400, 1500, 1600];
+    assert_eq!(handle_floor_growth(&leak), Some((1100, 1400, 300)));
+}
+
 #[test]
 #[ignore = "desktop"]
 fn soak() {
@@ -1518,6 +1540,12 @@ fn soak() {
     let mut saves = 0usize;
     // (minute, private bytes, handles)
     let mut samples: Vec<(u64, u64, u32)> = Vec::new();
+    // The fewest handles seen in each minute. The count swings by a few hundred with
+    // each save, trim and re-open (1143 to 1425 in one run), so one sample a minute
+    // can land on a peak; the troughs show whether the floor rises.
+    let mut floors: Vec<u32> = Vec::new();
+    let mut floor = u32::MAX;
+    let mut next_floor = begin + secs(60);
     let mut peak = 0u64;
     while begin.elapsed() < total {
         if home.children[0].try_wait().unwrap().is_some() {
@@ -1531,6 +1559,12 @@ fn soak() {
         }
         let private = private_bytes(&home.children[0]);
         peak = peak.max(private);
+        floor = floor.min(handle_count(&home.children[0]));
+        if now >= next_floor {
+            floors.push(floor);
+            floor = u32::MAX;
+            next_floor += secs(60);
+        }
         if now >= next_sample {
             let minute = samples.len() as u64 + 1;
             let handles = handle_count(&home.children[0]);
@@ -1562,17 +1596,16 @@ fn soak() {
     assert_eq!(saved, saves, "every save logged saved:\n{log}");
     assert!(trims >= 1, "no trim was written:\n{log}");
     assert!(peak < 3 * GB / 2, "private bytes peaked at {peak}");
-    if let (Some(second), Some(last)) = (samples.get(1), samples.last())
-        && last.0 > second.0
-    {
-        let growth = i64::from(last.2) - i64::from(second.2);
-        println!(
-            "handles: {} at minute 2, {} at minute {}",
-            second.2, last.2, last.0
-        );
-        assert!(growth <= 200, "handles grew by {growth}");
-    } else {
-        println!("SKIP handle growth: the soak was too short for a minute-2 sample");
+    println!("handle floor per minute: {floors:?}");
+    match handle_floor_growth(&floors) {
+        Some((early, late, growth)) => {
+            println!("handle floor: {early} early, {late} late, growth {growth}");
+            assert!(
+                growth <= 200,
+                "the handle floor grew by {growth}: {floors:?}"
+            );
+        }
+        None => println!("SKIP handle growth: the soak was too short (needs 6 minutes)"),
     }
     assert!(!real_dejavu_running(), "a DejaVu is still running");
     home.assert_run_value_unchanged();
