@@ -10,7 +10,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW,
     SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, PostMessageW};
 use windows::core::w;
 
 use crate::hotkeys::{WM_APP_QUIT, WM_APP_SHOW_SETTINGS};
@@ -101,9 +101,13 @@ fn watch(signal: isize, quit: isize, target: isize) {
     }
 }
 
-/// Wakes the running instance. Best-effort: a missing event just means no-op.
+/// Wakes the running instance, which opens its window. Best-effort: a missing event
+/// just means no-op.
 pub fn signal_existing() {
     unsafe {
+        // The launch the user just made may take the foreground; this lets the running
+        // instance take it instead, so its window comes forward rather than flashing.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         if let Ok(h) = OpenEventW(
             EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
             false,

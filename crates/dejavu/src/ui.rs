@@ -28,7 +28,7 @@ use dejavu_core::ui::{
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::{ComGuard, lock, spawn_mta};
 use dejavu_win::{native, paths};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{
@@ -36,6 +36,9 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThreadId, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
@@ -65,6 +68,7 @@ use crate::hotkeys::{HotkeyThread, Signal};
 use crate::indicator::Indicator;
 use crate::single_instance::Instance;
 use crate::update::Notifier;
+use crate::window::{self, OpenTarget};
 use crate::{autostart, chime, elevation, hotkey_dialog, issue, theme, update};
 
 /// A queued `post`: runs `f` on the shell thread.
@@ -107,6 +111,15 @@ static EXIT_REASON: Mutex<Option<ExitReason>> = Mutex::new(None);
 /// The exit sequence has run (or is running): the session end and the loop's end
 /// both lead to it.
 static TORN_DOWN: AtomicBool = AtomicBool::new(false);
+/// The thread running the exit sequence, so a re-entered session end on that same
+/// thread (a sent message during a wait inside it) never waits on itself.
+static TEARDOWN_THREAD: AtomicU32 = AtomicU32::new(0);
+/// The exit sequence has finished (after the emergency save).
+static TEARDOWN_FINISHED: AtomicBool = AtomicBool::new(false);
+/// `teardown_done`'s manual-reset event; 0 until first asked for, or if it failed.
+static TEARDOWN_DONE: OnceLock<isize> = OnceLock::new();
+/// Any-thread mirror of `LAST_GAME`'s name; empty when no game has been seen.
+static LAST_GAME_KEY: Mutex<String> = Mutex::new(String::new());
 /// The shutdown block reason Windows shows while an emergency save holds up a
 /// shutdown, restart or sign-out.
 const SAVING_REASON: PCWSTR = w!("Saving your replay");
@@ -167,6 +180,11 @@ pub fn run_shell() -> i32 {
     let app = App::new();
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.start(shell.hwnd());
+    // No window at startup, except on the first run. The gate holds the open if the
+    // Slint loop is not running yet.
+    if app.first_run {
+        window::request_open(OpenTarget::Home);
+    }
 
     let mut msg = MSG::default();
     // 0 is WM_QUIT, -1 an error: either ends the loop.
@@ -183,12 +201,34 @@ pub fn run_shell() -> i32 {
     0
 }
 
-/// The exit sequence, once per process: the end of the message loop and a Windows
-/// session end both run it, on the shell thread.
-fn teardown(hwnd: HWND) {
+/// How a `teardown` call went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Teardown {
+    /// This call did the work.
+    Ran,
+    /// Another call did it; this one waited for it to finish (bounded).
+    Waited,
+    /// Called again on the thread already running it (a message sent while the first
+    /// call waits): it returned at once, and the first call finishes the work.
+    Reentered,
+}
+
+/// The exit sequence, once per process: the end of the message loop, the shell
+/// window's `WM_ENDSESSION` and the Slint windows' posted end session all lead here,
+/// on the shell thread. Whichever comes first does the work; the others wait for it.
+fn teardown(hwnd: HWND) -> Teardown {
+    let me = unsafe { GetCurrentThreadId() };
     if TORN_DOWN.swap(true, Ordering::SeqCst) {
-        return;
+        if TEARDOWN_THREAD.load(Ordering::SeqCst) == me {
+            return Teardown::Reentered;
+        }
+        wait_teardown_done(WATCHDOG);
+        return Teardown::Waited;
     }
+    TEARDOWN_THREAD.store(me, Ordering::SeqCst);
+    // First, so the window does not sit live and clickable through an emergency save.
+    // Fire and forget: the player and the Slint loop are never waited on.
+    window::hide_for_exit();
     log::write("exiting");
 
     // Shutting down flushes the last segment through Media Foundation and the audio
@@ -220,6 +260,58 @@ fn teardown(hwnd: HWND) {
     }
     let indicator = INDICATOR.with(|i| i.try_borrow_mut().ok().and_then(|mut i| i.take()));
     drop(indicator);
+    finish_teardown();
+    Teardown::Ran
+}
+
+/// Marks the exit sequence done and wakes every waiter.
+fn finish_teardown() {
+    TEARDOWN_FINISHED.store(true, Ordering::SeqCst);
+    let h = teardown_done();
+    if !h.is_invalid() {
+        unsafe {
+            let _ = SetEvent(h);
+        }
+    }
+}
+
+/// A manual-reset event the shell thread sets when the exit sequence (and its
+/// emergency save) is done. Invalid only if the event could not be created; waiters
+/// then poll instead.
+pub fn teardown_done() -> HANDLE {
+    let h = *TEARDOWN_DONE.get_or_init(|| {
+        unsafe { CreateEventW(None, true, false, None) }.map_or(0, |h| h.0 as isize)
+    });
+    HANDLE(h as *mut _)
+}
+
+/// Waits until the exit sequence is done or `timeout` passes; true when it is done.
+/// Any thread.
+pub fn wait_teardown_done(timeout: Duration) -> bool {
+    let h = teardown_done();
+    if TEARDOWN_FINISHED.load(Ordering::SeqCst) {
+        return true;
+    }
+    if h.is_invalid() {
+        let end = std::time::Instant::now() + timeout;
+        while !TEARDOWN_FINISHED.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        unsafe { WaitForSingleObject(h, timeout.as_millis().min(u32::MAX as u128) as u32) };
+    }
+    TEARDOWN_FINISHED.load(Ordering::SeqCst)
+}
+
+/// A Slint window got `WM_ENDSESSION`: the shell starts the stage 1 end-session work on
+/// its own thread. Windows may deliver the message to those windows before the shell's,
+/// so the shell must not wait for its own copy.
+pub fn post_end_session() {
+    post(|| {
+        if let Some(hwnd) = shell_hwnd() {
+            end_session(hwnd);
+        }
+    });
 }
 
 /// Records why the loop is ending; an earlier reason is kept.
@@ -237,7 +329,11 @@ fn note_exit(reason: ExitReason) {
 fn end_session(hwnd: HWND) {
     note_exit(ExitReason::EndSession);
     let blocked = unsafe { ShutdownBlockReasonCreate(hwnd, SAVING_REASON) }.is_ok();
-    teardown(hwnd);
+    if teardown(hwnd) == Teardown::Reentered {
+        // The exit sequence further up this thread's stack finishes the save; the
+        // Slint windows' guards hold the session until it is done.
+        return;
+    }
     if blocked {
         unsafe {
             let _ = ShutdownBlockReasonDestroy(hwnd);
@@ -263,9 +359,42 @@ fn track_foreground() {
         g.0 = pid;
         let name = native::app_name(pid);
         if names_the_game(&name) {
+            set_last_game_key(&name);
             g.1 = name;
         }
     });
+}
+
+fn set_last_game_key(name: &str) {
+    let mut key = lock(&LAST_GAME_KEY);
+    key.clear();
+    key.push_str(name);
+}
+
+/// The last foreground app that names a game, from any thread; `None` before one was
+/// seen. DejaVu's own windows never count.
+pub fn last_game_key() -> Option<String> {
+    let key = lock(&LAST_GAME_KEY);
+    (!key.is_empty()).then(|| key.clone())
+}
+
+/// Where a save's name comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSource {
+    /// The foreground app's pid (0: no foreground window, named `unknown`).
+    Foreground(u32),
+    /// DejaVu itself is in front (its window, its tray menu): the last real game.
+    LastGame,
+}
+
+/// DejaVu is never the game: a save made with its own window in front is named after
+/// the last game instead.
+pub fn save_name_source(foreground_pid: u32, own_pid: u32) -> NameSource {
+    if foreground_pid != 0 && foreground_pid == own_pid {
+        NameSource::LastGame
+    } else {
+        NameSource::Foreground(foreground_pid)
+    }
 }
 
 /// The emergency clip's base name.
@@ -473,11 +602,14 @@ impl App {
             binding,
             Box::new(move || me.request_save()),
             Box::new(|signal| match signal {
-                Signal::ShowSettings => balloon(
+                // A second launch opens the window (queued while the loop starts).
+                // Without a window this session, 1.4's balloon is all there is.
+                Signal::ShowSettings if window::unavailable() => balloon(
                     "DejaVu is already running",
                     "Right-click the tray icon.",
                     Icon::Info,
                 ),
+                Signal::ShowSettings => window::request_open(OpenTarget::Home),
                 // Posted to the shell: a PostQuitMessage here would only end the
                 // hotkey thread's loop.
                 Signal::Quit => exit(ExitReason::QuitEvent),
@@ -513,7 +645,9 @@ impl App {
         let first_run = self.first_run;
         spawn_mta("DejaVu autostart", move || {
             if first_run {
-                autostart::try_set(true);
+                if !test_no_autostart() {
+                    autostart::try_set(true);
+                }
             } else {
                 autostart::repair();
             }
@@ -618,14 +752,19 @@ impl App {
         // Captured before anything else: once saving starts the foreground app is the
         // only trace of what the clip is about. Only the pid here; the name needs a
         // process snapshot, which the worker takes.
-        let pid = native::foreground_pid();
+        // DejaVu's own window in front (a title-bar save, Alt+F10 while browsing) names
+        // the clip after the last game instead.
+        let source = save_name_source(native::foreground_pid(), std::process::id());
         let app = self.clone();
         spawn_mta("DejaVu save", move || {
             let _reset = reset;
             // The gap between the press and this line is a stalled hotkey thread, the
             // gap between this line and "saved" the honest wall clock a user feels.
             log::write("save requested");
-            let name = native::app_name(pid);
+            let name = match source {
+                NameSource::Foreground(pid) => native::app_name(pid),
+                NameSource::LastGame => last_game_key().unwrap_or_else(|| UNKNOWN.to_string()),
+            };
             let result = catch_unwind(AssertUnwindSafe(|| app.buffer.save(&name)))
                 .unwrap_or_else(|payload| Err(payload_text(&*payload).to_string()));
             match result {
@@ -675,6 +814,12 @@ impl App {
             h.shutdown();
         }
     }
+}
+
+/// `DEJAVU_TEST_NO_AUTOSTART=1` (debug builds only): the first-run exe test must not
+/// write HKCU Run with the test exe's path.
+fn test_no_autostart() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_NO_AUTOSTART").is_some_and(|v| v == "1")
 }
 
 /// The shell thread's `App`, if it is built.
@@ -832,7 +977,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             // lParam.
             match lparam.0 as u32 {
                 WM_RBUTTONUP => show_menu(hwnd),
-                WM_LBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_RBUTTONDBLCLK => open_save_folder(hwnd),
+                WM_LBUTTONDBLCLK | WM_MBUTTONDBLCLK | WM_RBUTTONDBLCLK => open_window(hwnd),
                 NIN_BALLOONUSERCLICK => balloon_clicked(),
                 _ => {}
             }
@@ -878,6 +1023,16 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// The window, or the replays folder (1.4's double-click) when there is no window this
+/// session.
+fn open_window(hwnd: HWND) {
+    if window::unavailable() {
+        open_save_folder(hwnd);
+    } else {
+        window::request_open(OpenTarget::Home);
     }
 }
 
@@ -1177,7 +1332,8 @@ const ID_CHANGE_HOTKEY: u32 = 6;
 const ID_START_WITH_WINDOWS: u32 = 7;
 const ID_RESTART_ADMIN: u32 = 8;
 const ID_CHECK_UPDATES: u32 = 9;
-const ID_TOGGLE: u32 = 10;
+const ID_OPEN_WINDOW: u32 = 11;
+const ID_TOGGLE: u32 = 20;
 const ID_BUFFER: u32 = 100;
 const ID_QUALITY: u32 = 200;
 const ID_FPS: u32 = 300;
@@ -1279,6 +1435,7 @@ impl Toggle {
 /// One menu command; its id is what `TrackPopupMenuEx` returns.
 #[derive(Debug, Clone, PartialEq)]
 enum Command {
+    OpenWindow,
     Exit,
     Save,
     Pause,
@@ -1308,6 +1465,7 @@ impl Command {
     fn id(&self, fps: &[u32]) -> u32 {
         let at = |base: u32, i: Option<u32>| i.map_or(0, |i| base + i);
         match self {
+            Command::OpenWindow => ID_OPEN_WINDOW,
             Command::Exit => ID_EXIT,
             Command::Save => ID_SAVE,
             Command::Pause => ID_PAUSE,
@@ -1338,6 +1496,7 @@ impl Command {
                 .filter(|&i| i < len)
         };
         Some(match id {
+            ID_OPEN_WINDOW => Command::OpenWindow,
             ID_EXIT => Command::Exit,
             ID_SAVE => Command::Save,
             ID_PAUSE => Command::Pause,
@@ -1388,6 +1547,7 @@ fn menu_entries(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Vec<E
         "Resume buffering"
     };
     let mut entries = vec![
+        Entry::Item(Command::OpenWindow, "Open DejaVu".into()),
         Entry::Item(Command::Save, format!("Save replay\t{}", c.save_hotkey)),
         Entry::Item(Command::Pause, pause.to_string()),
         Entry::Sep,
@@ -1741,8 +1901,8 @@ fn build_menu(c: &Config, fps: &[u32], running: bool, elevated: bool) -> Option<
                 }
             }
         }
-        // The default item is drawn bold, as 1.4's was.
-        let _ = SetMenuDefaultItem(menu, ID_SAVE, 0);
+        // The default item is drawn bold: the window, which a double-click also opens.
+        let _ = SetMenuDefaultItem(menu, ID_OPEN_WINDOW, 0);
         Some((menu, capture))
     }
 }
@@ -1931,6 +2091,7 @@ fn show_menu(hwnd: HWND) {
         return;
     };
     match cmd {
+        Command::OpenWindow => open_window(hwnd),
         Command::Save => app.request_save(),
         Command::Pause => toggle_pause(),
         Command::Exit => {
@@ -2104,6 +2265,7 @@ mod tests {
         assert_eq!(
             labels(&entries),
             [
+                "Open DejaVu",
                 "Save replay\tAlt+F10",
                 "Pause buffering",
                 "-",
@@ -2129,8 +2291,10 @@ mod tests {
                 "Exit",
             ]
         );
+        assert_eq!(entries.len(), 24);
+        assert!(matches!(&entries[0], Entry::Item(Command::OpenWindow, _)));
         assert_eq!(
-            labels(&menu_entries(&c, &FPS, false, false))[1],
+            labels(&menu_entries(&c, &FPS, false, false))[2],
             "Resume buffering"
         );
         // Elevated already: no restart item, everything else in place.
@@ -2198,6 +2362,30 @@ mod tests {
         assert_eq!(Command::from_id(u32::MAX, &FPS), None);
         // An fps index past the choices is not a command.
         assert_eq!(Command::from_id(Command::Fps(30).id(&FPS) + 4, &FPS), None);
+    }
+
+    #[test]
+    fn open_window_is_command_11() {
+        assert_eq!(Command::OpenWindow.id(&FPS), 11);
+        assert_eq!(Command::from_id(11, &FPS), Some(Command::OpenWindow));
+    }
+
+    #[test]
+    fn our_own_foreground_window_never_names_the_clip() {
+        assert_eq!(save_name_source(1234, 99), NameSource::Foreground(1234));
+        assert_eq!(save_name_source(99, 99), NameSource::LastGame);
+        // No foreground window: app_name(0) is "unknown", as in stage 1.
+        assert_eq!(save_name_source(0, 99), NameSource::Foreground(0));
+    }
+
+    #[test]
+    fn last_game_key_mirrors_the_tracked_game() {
+        let _serial = lock(&SERIAL);
+        set_last_game_key("");
+        assert_eq!(last_game_key(), None);
+        set_last_game_key("overwatch");
+        assert_eq!(last_game_key().as_deref(), Some("overwatch"));
+        set_last_game_key("");
     }
 
     #[test]
@@ -2539,24 +2727,26 @@ mod tests {
         unsafe {
             // One native item per entry; the entry list itself is pinned by the label test.
             let entries = menu_entries(&cfg(), &FPS, true, false).len() as i32;
-            assert_eq!(entries, 23);
+            assert_eq!(entries, 24);
             assert_eq!(GetMenuItemCount(Some(menu)), entries);
+            // Open DejaVu is the bold default; Save replay is a plain item now.
             assert_eq!(
                 GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
-                ID_SAVE
+                ID_OPEN_WINDOW
             );
-            assert_eq!(item(menu, 0).1, "Save replay	Alt+F10");
-            assert_eq!(item(menu, 3).1, "Capture");
-            assert_eq!(GetSubMenu(menu, 3), capture);
+            assert_eq!(item(menu, 0).1, "Open DejaVu");
+            assert_eq!(item(menu, 1).1, "Save replay	Alt+F10");
+            assert_eq!(item(menu, 4).1, "Capture");
+            assert_eq!(GetSubMenu(menu, 4), capture);
             // Choice submenus are radio items; toggles are plain checks.
-            let quality = GetSubMenu(menu, 5);
+            let quality = GetSubMenu(menu, 6);
             let (id, label, radio) = item(quality, 2);
             assert_eq!((label.as_str(), radio), ("High", true));
             assert_eq!(
                 Command::from_id(id, &FPS),
                 Some(Command::Quality(Quality::High))
             );
-            let (id, label, radio) = item(menu, 8);
+            let (id, label, radio) = item(menu, 9);
             assert_eq!((label.as_str(), radio), ("System audio", false));
             assert_eq!(
                 Command::from_id(id, &FPS),

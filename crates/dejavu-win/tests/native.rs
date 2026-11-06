@@ -68,3 +68,46 @@ fn displays_and_primary() {
         assert!(is_window(h) && !title.is_empty());
     }
 }
+
+#[test]
+#[ignore = "desktop"]
+fn list_windows_skips_own_process() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindow,
+        WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
+
+    // A visible, titled top-level window: exactly what the capture picker lists. Far
+    // off-screen and never activated, so the desktop does not change under the user.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("dejavu own window"),
+            WS_OVERLAPPEDWINDOW,
+            -32000,
+            -32000,
+            200,
+            200,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    let listed = list_windows(4096);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    assert!(visible);
+    assert!(
+        listed.iter().all(|(h, _)| *h != hwnd.0 as isize),
+        "our own window was offered as a capture target"
+    );
+}

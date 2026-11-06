@@ -53,9 +53,13 @@ fn known(id: &GUID, leaf: &[&str]) -> PathBuf {
     known_or_exe_dir(&path, exe.parent().unwrap_or(Path::new("")), leaf)
 }
 
-/// `%APPDATA%\DejaVu`
+/// `DEJAVU_DATA_DIR` verbatim when set and non-empty, else `%APPDATA%\DejaVu`. Tests point
+/// it at a temp dir so `config.json` and `log.txt` (which follow it) stay untouched.
 pub fn data_dir() -> PathBuf {
-    known(&FOLDERID_RoamingAppData, &[NAME])
+    match std::env::var_os("DEJAVU_DATA_DIR") {
+        Some(custom) if !custom.is_empty() => PathBuf::from(custom),
+        _ => known(&FOLDERID_RoamingAppData, &[NAME]),
+    }
 }
 
 pub fn config_path() -> PathBuf {
@@ -88,4 +92,58 @@ pub fn quarantine_dir_of(buffer: &Path) -> PathBuf {
 /// `Videos\DejaVu`
 pub fn default_save_root() -> PathBuf {
     known(&FOLDERID_Videos, &[NAME])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Env changes are process-wide: these tests take turns.
+    static ENV: Mutex<()> = Mutex::new(());
+
+    /// Sets `DEJAVU_DATA_DIR` for the guard's life, then puts the old value back.
+    struct DataDir(Option<std::ffi::OsString>);
+
+    impl DataDir {
+        fn set(value: &str) -> DataDir {
+            let old = std::env::var_os("DEJAVU_DATA_DIR");
+            // SAFETY: every test that touches this variable holds `ENV`.
+            unsafe { std::env::set_var("DEJAVU_DATA_DIR", value) };
+            DataDir(old)
+        }
+    }
+
+    impl Drop for DataDir {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            unsafe {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("DEJAVU_DATA_DIR", v),
+                    None => std::env::remove_var("DEJAVU_DATA_DIR"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn data_dir_override_moves_config_and_log() {
+        let _env = lock(&ENV);
+        let _dir = DataDir::set(r"D:\Temp\dejavu data\x");
+        assert_eq!(data_dir(), PathBuf::from(r"D:\Temp\dejavu data\x"));
+        assert_eq!(
+            config_path(),
+            PathBuf::from(r"D:\Temp\dejavu data\x\config.json")
+        );
+        assert_eq!(log_path(), PathBuf::from(r"D:\Temp\dejavu data\x\log.txt"));
+    }
+
+    #[test]
+    fn empty_data_dir_override_is_the_appdata_default() {
+        let _env = lock(&ENV);
+        let _dir = DataDir::set("");
+        let expected = known(&FOLDERID_RoamingAppData, &[NAME]);
+        assert_eq!(data_dir(), expected);
+        assert!(data_dir().ends_with("DejaVu"));
+        assert_eq!(config_path(), expected.join("config.json"));
+    }
 }

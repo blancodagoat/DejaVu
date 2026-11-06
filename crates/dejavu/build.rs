@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // The window markup, before the resource step.
+    slint_build::compile("ui/app.slint").unwrap();
+
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let assets = manifest_dir.join("..").join("..").join("assets");
     let pkg = std::env::var("CARGO_PKG_VERSION").unwrap();
@@ -81,9 +84,28 @@ END
 
     // Same as dejavu-win's build script: graphics and MF DLLs are delay-loaded so none
     // resolves before main has pinned System32 (a game-folder dxgi.dll such as ReShade
-    // must never load). LNK4199 ("no imports found") is expected for DLLs this bin
-    // does not import.
-    for dll in ["d3d11", "dxgi", "mfplat", "mfreadwrite", "mf"] {
+    // must never load). The window adds more: every imported DLL that is not a KnownDLL
+    // (or ntdll/kernel32, or an api-ms-* set) could be shadowed by a file next to the
+    // exe, so it is delay-loaded too. ReShade also ships as opengl32.dll. Checked with
+    // `dumpbin /imports` on the release exe. LNK4199 ("no imports found") is expected
+    // for DLLs this bin does not import.
+    for dll in [
+        "d3d11",
+        "dxgi",
+        "mfplat",
+        "mfreadwrite",
+        "mf",
+        "opengl32",
+        "dwmapi",
+        "uxtheme",
+        "comctl32",
+        "dwrite",
+        "uiautomationcore",
+        "winmm",
+        "version",
+        "winhttp",
+        "bcryptprimitives",
+    ] {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}.dll");
     }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");

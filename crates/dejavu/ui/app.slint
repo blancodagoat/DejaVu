@@ -1,0 +1,21 @@
+// The DejaVu window. Task 1 only gives it a size, a title and a background; the look
+// (tokens, widgets, title bar) arrives with theme.slint and widgets.slint.
+export component AppWindow inherits Window {
+    title: "DejaVu";
+    preferred-width: 1120px;
+    preferred-height: 680px;
+    min-width: 960px;
+    min-height: 600px;
+    background: #12100e;
+    default-font-family: "Segoe UI Variable Text";
+
+    Text {
+        text: "DejaVu";
+        color: #f2ece2;
+        font-family: "Segoe UI Variable Display";
+        font-weight: 600;
+        font-size: 20px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

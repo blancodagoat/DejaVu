@@ -12,7 +12,14 @@ path = "src/main.rs"
 dejavu-core.workspace = true
 dejavu-win.workspace = true
 windows.workspace = true
+slint.workspace = true
+raw-window-handle.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+windows-registry.workspace = true
 
 [build-dependencies]
 dejavu-core.workspace = true
 embed-resource.workspace = true
+slint-build.workspace = true

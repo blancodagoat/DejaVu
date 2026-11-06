@@ -245,14 +245,18 @@ pub fn list_displays() -> Vec<(String, String)> {
 }
 
 /// Visible, titled, non-minimised top-level windows for the capture picker, first `max`.
+/// DejaVu's own windows are left out: DejaVu is never the game, so neither the capture
+/// picker nor app audio (which resolves its pid from the picked window) can pick it.
 pub fn list_windows(max: usize) -> Vec<(isize, String)> {
     let mut out = Vec::new();
     let mut buf = [0u16; 256];
+    let own = std::process::id();
     enum_windows(None, |h| {
         if out.len() >= max {
             return false;
         }
-        if unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } {
+        if unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && window_pid(h) != own
+        {
             let n = unsafe { GetWindowTextW(h, &mut buf) };
             if n > 0 {
                 out.push((h.0 as isize, String::from_utf16_lossy(&buf[..n as usize])));

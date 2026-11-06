@@ -821,3 +821,109 @@ fn a_paused_buffer_still_saves_on_exit() {
     is_emergency_clip(&out, &d.join("clips"), "pausedtest");
     assert_eq!(files(&buffer_dir), Vec::<String>::new());
 }
+
+/// Auto capture follows the foreground window across displays, but DejaVu's own
+/// window is never the game: browsing clips on the other display must not move the
+/// recording there.
+#[test]
+#[ignore = "desktop"]
+fn auto_ignores_our_own_foreground_window() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, SetForegroundWindow, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    };
+
+    // Config::defaults captures "auto".
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let displays = native::list_displays();
+    if displays.len() < 2 {
+        println!("SKIP: one display; the other-monitor case needs two");
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("auto-own");
+    let failures: Failures = Arc::default();
+    let sink = failures.clone();
+    let b = ReplayBuffer::new(
+        Arc::new(RwLock::new(Config::defaults(d.join("clips")))),
+        d.join("buffer"),
+        1,
+        Arc::new(move |m: String| sink.lock().unwrap().push(m)),
+    );
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    let monitor = b.engine_monitor();
+    assert!(monitor != 0);
+    let started = log_text().matches("buffering started:").count();
+
+    // The display the engine is not on, and a point inside it.
+    let other = displays
+        .iter()
+        .map(|(_, dev)| dev.clone())
+        .find(|dev| native::monitor_from_device_name(dev) != monitor)
+        .unwrap();
+    let (x, y) = unsafe {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let m = HMONITOR(native::monitor_from_device_name(&other) as *mut _);
+        assert!(GetMonitorInfoW(m, &mut info).as_bool(), "display bounds");
+        (info.rcMonitor.left, info.rcMonitor.top)
+    };
+
+    // A 200x200 window of this process on that display, in front for the test only.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let owner = thread::spawn(move || unsafe {
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            w!("STATIC"),
+            w!("dejavu own foreground"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            x + 100,
+            y + 100,
+            200,
+            200,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let _ = SetForegroundWindow(hwnd);
+        tx.send(hwnd.0 as isize).unwrap();
+        while !flag.load(Ordering::SeqCst) {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+            thread::sleep(ms(10));
+        }
+        // Destroying it hands the foreground back.
+        let _ = DestroyWindow(hwnd);
+    });
+    let hwnd = rx.recv().unwrap();
+    let in_front = unsafe { GetForegroundWindow() } == HWND(hwnd as *mut _);
+    if in_front {
+        // Two rotations of the 1 s segment, plus slack.
+        thread::sleep(ms(2600));
+    }
+    let after = b.engine_monitor();
+    stop.store(true, Ordering::SeqCst);
+    owner.join().unwrap();
+    let restarted = log_text().matches("buffering started:").count() > started;
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
+    if !in_front {
+        println!("SKIP: Windows did not let the test window take the foreground");
+        return;
+    }
+    assert_eq!(after, monitor, "the engine followed our own window");
+    assert!(!restarted, "the engine restarted for our own window");
+}

@@ -1,0 +1,493 @@
+//! The DejaVu window: Slint on the main thread (HANDOFF 3.2).
+//!
+//! The shell thread starts before the Slint loop does, so opens that arrive early wait
+//! in a readiness gate instead of being lost. Nothing here may hold up the recorder: a
+//! window that never starts, fails or hangs leaves the hotkey, the save and the exit
+//! exactly as they were.
+
+mod glprobe;
+
+use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use dejavu_core::log;
+use dejavu_core::panic::payload_text;
+use dejavu_win::com::{ComGuard, lock};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::ComponentHandle;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumThreadWindows, GetParent, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
+};
+use windows::core::BOOL;
+
+slint::include_modules!();
+
+/// How long a Slint window's `WM_ENDSESSION` holds the session for the shell's
+/// emergency save: the shutdown watchdog's bound.
+const END_SESSION_WAIT: Duration = Duration::from_secs(10);
+/// `SetWindowSubclass` id of the end-session guard.
+const GUARD_ID: usize = 0x444A_5645; // "DJVE"
+
+/// What an open shows. The views behind `Clip` and `Settings` come with later tasks;
+/// until then every target shows the window as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the player (Clip) and Settings opens arrive with their views"
+    )
+)]
+pub enum OpenTarget {
+    Home,
+    Clip(PathBuf),
+    Settings,
+}
+
+/// Where the Slint loop is in its life.
+#[derive(Debug)]
+enum Phase {
+    /// The loop has not run yet; at most one open waits (the latest wins).
+    Starting {
+        queue: Vec<OpenTarget>,
+    },
+    Running,
+    /// No backend could be selected: the loop never runs.
+    Unavailable,
+}
+
+/// The readiness gate plus the session-long failure flag.
+#[derive(Debug)]
+struct Gate {
+    phase: Phase,
+    /// The window failed after startup (creation, show, a panic, the loop ending). Never
+    /// cleared: the tray's full menu comes back instead.
+    failed: bool,
+}
+
+impl Gate {
+    const fn new() -> Gate {
+        Gate {
+            phase: Phase::Starting { queue: Vec::new() },
+            failed: false,
+        }
+    }
+
+    /// Queues `target` while starting; returns it for dispatch while running.
+    fn route(&mut self, target: OpenTarget) -> Option<OpenTarget> {
+        match &mut self.phase {
+            Phase::Starting { queue } => {
+                queue.clear();
+                queue.push(target);
+                None
+            }
+            Phase::Running if !self.failed => Some(target),
+            _ => None,
+        }
+    }
+
+    /// The loop runs: the queued open, if any, is handed back once.
+    fn run(&mut self) -> Option<OpenTarget> {
+        match std::mem::replace(&mut self.phase, Phase::Running) {
+            Phase::Starting { mut queue } => queue.pop(),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+
+    /// No backend: drops the queue. Returns how many opens were dropped.
+    fn give_up(&mut self) -> usize {
+        match std::mem::replace(&mut self.phase, Phase::Unavailable) {
+            Phase::Starting { queue } => queue.len(),
+            _ => 0,
+        }
+    }
+
+    fn available(&self) -> bool {
+        matches!(self.phase, Phase::Running) && !self.failed
+    }
+
+    /// No open will ever show a window this session.
+    fn dead(&self) -> bool {
+        matches!(self.phase, Phase::Unavailable) || self.failed
+    }
+
+    #[cfg(test)]
+    fn queue(&self) -> &[OpenTarget] {
+        match &self.phase {
+            Phase::Starting { queue } => queue,
+            _ => &[],
+        }
+    }
+}
+
+/// Never held across a Slint or window call: any thread may take it, briefly.
+static GATE: Mutex<Gate> = Mutex::new(Gate::new());
+/// "window unavailable: event loop not running" is logged once.
+static LOOP_GONE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    // Main thread only.
+    /// The window, created on the first open and kept for the life of the process.
+    static WINDOW: RefCell<Option<AppWindow>> = const { RefCell::new(None) };
+    /// The test stall hook has fired.
+    static STALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True only while the loop runs and the window has not failed. Read live, every time.
+pub fn available() -> bool {
+    lock(&GATE).available()
+}
+
+/// No open will show a window this session: no backend, or the window failed.
+pub fn unavailable() -> bool {
+    lock(&GATE).dead()
+}
+
+/// Shows the window from any thread: creates it on first use, restores it if
+/// minimized and brings it forward. Before the loop runs the open waits in the gate;
+/// once the window is unavailable it does nothing. Never blocks.
+pub fn request_open(target: OpenTarget) {
+    // Out of the lock before the hop: `invoke_from_event_loop` takes Slint's own locks.
+    let Some(target) = lock(&GATE).route(target) else {
+        return;
+    };
+    if slint::invoke_from_event_loop(move || open_now(target)).is_err() {
+        fail_quietly();
+    }
+}
+
+/// The exit's first step: the window goes away at once instead of sitting live and
+/// clickable through an emergency save. Fire and forget; nothing waits on the loop.
+pub fn hide_for_exit() {
+    if !available() {
+        return;
+    }
+    let _ = slint::invoke_from_event_loop(|| {
+        let window = WINDOW.with(|w| w.borrow().as_ref().map(ComponentHandle::clone_strong));
+        if let Some(w) = window {
+            let _ = w.hide();
+        }
+    });
+}
+
+/// The loop is gone under a running process: later opens fall back to the tray.
+fn fail_quietly() {
+    lock(&GATE).failed = true;
+    if !LOOP_GONE_LOGGED.swap(true, Ordering::SeqCst) {
+        log::write("window unavailable: event loop not running");
+    }
+}
+
+fn fail(message: &str) {
+    lock(&GATE).failed = true;
+    log::write(message);
+}
+
+/// The main thread's whole life after startup. The shell thread normally ends the
+/// process first; if the loop cannot start or ends, the recorder keeps running and
+/// this thread waits for the shell.
+pub fn run_main(shell: JoinHandle<()>) -> ! {
+    // Both the main thread and the shell thread are STA.
+    let _com = ComGuard::sta();
+
+    let reason = match select_backend() {
+        Err(e) => {
+            log::write(&format!("window unavailable: {e}"));
+            let dropped = lock(&GATE).give_up();
+            if dropped > 0 {
+                log::write("window open dropped: no window this session");
+            }
+            None
+        }
+        Ok(()) => {
+            // Runs as the loop's first callback: from here on, opens go straight in.
+            let queued = slint::invoke_from_event_loop(loop_started);
+            Some(match queued {
+                Err(e) => format!("{e}"),
+                Ok(()) => {
+                    let ran = dejavu_core::panic::contained("DejaVu window", || {
+                        slint::run_event_loop_until_quit()
+                    });
+                    match ran {
+                        Some(Ok(())) => "the loop returned".to_string(),
+                        Some(Err(e)) => format!("{e}"),
+                        None => "a panic".to_string(),
+                    }
+                }
+            })
+        }
+    };
+    if let Some(reason) = reason {
+        lock(&GATE).failed = true;
+        log::write(&format!("window loop ended: {reason}"));
+    }
+    let _ = shell.join();
+    std::process::exit(0)
+}
+
+/// winit with femtovg when OpenGL really works here, else the software renderer.
+fn select_backend() -> Result<(), String> {
+    let gl = match glprobe::probe() {
+        Ok(()) => true,
+        Err(e) => {
+            log::write(&format!(
+                "opengl probe failed: {e}; using the software renderer"
+            ));
+            false
+        }
+    };
+    let pick = |renderer: &str| {
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name(renderer.into())
+            .select()
+    };
+    if gl {
+        match pick("femtovg") {
+            Ok(()) => return Ok(()),
+            Err(e) => log::write(&format!(
+                "femtovg unavailable: {e}; using the software renderer"
+            )),
+        }
+    }
+    pick("software").map_err(|e| e.to_string())
+}
+
+/// The loop's first callback.
+fn loop_started() {
+    let queued = lock(&GATE).run();
+    // winit's hidden event-target window gets WM_ENDSESSION too.
+    guard_thread_windows();
+    if let Some(target) = queued {
+        open_now(target);
+    }
+}
+
+/// Main thread. A failure marks the window failed for the session; it never unwinds
+/// into the loop.
+fn open_now(target: OpenTarget) {
+    if lock(&GATE).failed {
+        return;
+    }
+    match catch_unwind(AssertUnwindSafe(|| show(target))) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => fail(&format!("window failed: {e}")),
+        Err(payload) => fail(&format!("window failed: {}", payload_text(&*payload))),
+    }
+}
+
+fn show(_target: OpenTarget) -> Result<(), String> {
+    let (window, created) = WINDOW.with(|w| -> Result<_, String> {
+        let mut w = w.borrow_mut();
+        if let Some(existing) = w.as_ref() {
+            return Ok((existing.clone_strong(), false));
+        }
+        let made = AppWindow::new().map_err(|e| e.to_string())?;
+        // Close and Alt+F4 hide; recording never stops.
+        made.window()
+            .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+        *w = Some(made.clone_strong());
+        Ok((made, true))
+    })?;
+    let no_activate = test_no_activate();
+    if created && no_activate {
+        // Tests: shown, but far off-screen so the desktop never changes under the user.
+        window
+            .window()
+            .set_position(slint::PhysicalPosition::new(-32000, -32000));
+    }
+    // Outside the borrow: show pumps messages.
+    window.show().map_err(|e| e.to_string())?;
+    if window.window().is_minimized() {
+        window.window().set_minimized(false);
+    }
+    after_shown(window, no_activate, 0);
+    stall_for_test();
+    Ok(())
+}
+
+/// How long `after_shown` keeps looking for the native window.
+const HWND_TRIES: u32 = 200;
+const HWND_RETRY: Duration = Duration::from_millis(10);
+
+/// winit creates the native window on a later turn of the loop, not inside `show`, so
+/// the end-session guard and the foreground switch wait for its HWND (about 2 s at most).
+fn after_shown(window: AppWindow, no_activate: bool, attempt: u32) {
+    match hwnd_of(&window) {
+        Some(hwnd) => {
+            guard_end_session(hwnd);
+            if !no_activate {
+                bring_forward(hwnd);
+            }
+        }
+        None if attempt < HWND_TRIES => {
+            slint::Timer::single_shot(HWND_RETRY, move || {
+                after_shown(window, no_activate, attempt + 1)
+            });
+        }
+        None => log::write("window has no HWND; the end-session guard is missing"),
+    }
+}
+
+/// The window's HWND, once it has one (after the first show).
+fn hwnd_of(window: &AppWindow) -> Option<HWND> {
+    let handle = window.window().window_handle();
+    let raw = handle.window_handle().ok()?.as_raw();
+    match raw {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+fn bring_forward(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
+    unsafe {
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Exe tests set `DEJAVU_TEST_NOACTIVATE=1` so the window never takes the foreground.
+/// Debug builds only: a release build has no test hooks.
+fn test_no_activate() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_NOACTIVATE").is_some_and(|v| v == "1")
+}
+
+/// `DEJAVU_TEST_STALL_UI_MS` (debug builds only): once the window is open, the Slint
+/// thread is kept busy that long, to prove a hung window never delays a save.
+fn stall_for_test() {
+    if !cfg!(debug_assertions) || STALLED.with(|s| s.replace(true)) {
+        return;
+    }
+    let Some(ms) = std::env::var("DEJAVU_TEST_STALL_UI_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let _ = slint::invoke_from_event_loop(move || {
+        log::write(&format!("test: stalling the window for {ms} ms"));
+        std::thread::sleep(Duration::from_millis(ms));
+    });
+}
+
+/// Subclasses every top-level window the calling (main) thread owns.
+fn guard_thread_windows() {
+    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
+        if unsafe { GetParent(hwnd) }.is_err() {
+            guard_end_session(hwnd);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(each), LPARAM(0));
+    }
+}
+
+/// Windows sends `WM_QUERYENDSESSION`/`WM_ENDSESSION` to every top-level window, so
+/// the Slint thread's windows get them too, and their default handling returns at
+/// once: the session could then end the process while the shell thread is still
+/// writing the emergency clip. The guard answers yes to the query, and on the end
+/// itself starts the shell's end-session work and holds the session until the
+/// shell's teardown is done (bounded). It never calls into the recorder.
+///
+/// Main thread only (the window's own thread). Guarding a window twice is harmless.
+pub fn guard_end_session(hwnd: HWND) {
+    if !unsafe { SetWindowSubclass(hwnd, Some(end_session_proc), GUARD_ID, 0) }.as_bool() {
+        log::write("end-session guard failed: a session end may not wait for the save");
+    }
+}
+
+unsafe extern "system" fn end_session_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION if wparam.0 != 0 => {
+            // Caught here: no panic may unwind into the system's dispatch.
+            let _ = catch_unwind(|| {
+                // Windows may reach this window before the shell's own, and waiting
+                // alone could hold that message back: start the work there first.
+                crate::ui::post_end_session();
+                crate::ui::wait_teardown_done(END_SESSION_WAIT);
+            });
+            LRESULT(0)
+        }
+        WM_NCDESTROY => unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(end_session_proc), GUARD_ID);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        },
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_opens_wait_and_the_latest_wins() {
+        let mut gate = Gate::new();
+        assert_eq!(gate.route(OpenTarget::Home), None);
+        assert_eq!(gate.route(OpenTarget::Settings), None);
+        assert_eq!(gate.queue(), [OpenTarget::Settings]);
+        assert!(!gate.available() && !gate.dead());
+    }
+
+    #[test]
+    fn running_drains_the_queue_once_then_dispatches() {
+        let mut gate = Gate::new();
+        gate.route(OpenTarget::Home);
+        assert_eq!(gate.run(), Some(OpenTarget::Home));
+        assert!(gate.queue().is_empty());
+        assert_eq!(gate.run(), None, "drained once");
+        assert!(gate.available());
+        assert_eq!(
+            gate.route(OpenTarget::Clip(PathBuf::from("a.mp4"))),
+            Some(OpenTarget::Clip(PathBuf::from("a.mp4")))
+        );
+    }
+
+    #[test]
+    fn running_with_nothing_queued_opens_nothing() {
+        let mut gate = Gate::new();
+        assert_eq!(gate.run(), None);
+        assert!(gate.available());
+    }
+
+    #[test]
+    fn unavailable_drops_the_queue_and_ignores_later_opens() {
+        let mut gate = Gate::new();
+        gate.route(OpenTarget::Home);
+        assert_eq!(gate.give_up(), 1);
+        assert!(gate.queue().is_empty());
+        assert_eq!(gate.route(OpenTarget::Home), None);
+        assert_eq!(gate.run(), None, "no backend never turns into running");
+        assert!(!gate.available() && gate.dead());
+    }
+
+    #[test]
+    fn a_failed_window_stays_failed_for_the_session() {
+        let mut gate = Gate::new();
+        gate.run();
+        gate.failed = true;
+        assert!(!gate.available() && gate.dead());
+        assert_eq!(gate.route(OpenTarget::Home), None);
+    }
+}

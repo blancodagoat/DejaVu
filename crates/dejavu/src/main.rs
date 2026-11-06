@@ -13,6 +13,7 @@ mod single_instance;
 mod theme;
 mod ui;
 mod update;
+mod window;
 
 use dejavu_core::{log, shell};
 use dejavu_win::{dll, paths};
@@ -62,9 +63,23 @@ fn main() {
     // The shell listens for later launches once its hotkey window exists.
     ui::adopt_instance(instance);
 
-    // 7-9. Nothing after this needs to outlive the shell: a leftover thread must not
-    // keep the process alive with no tray icon left to close it.
-    std::process::exit(ui::run_shell());
+    // 7. The shell (hidden window, tray, balloons, settings, the exit sequence) gets its
+    // own thread and the main thread goes to the window's event loop. The shell ends
+    // the process when it is done: the Slint loop never ends it and never delays it,
+    // and a leftover thread must not keep the process alive with no tray icon left.
+    let shell = std::thread::Builder::new()
+        .name("DejaVu shell".into())
+        .spawn(|| std::process::exit(ui::run_shell()));
+    let shell = match shell {
+        Ok(shell) => shell,
+        Err(e) => {
+            log::write(&format!("shell thread failed: {e}"));
+            std::process::exit(1);
+        }
+    };
+
+    // 8-9.
+    window::run_main(shell)
 }
 
 /// Waits up to 15 s for `pid` to exit; a process that cannot be opened is already gone.

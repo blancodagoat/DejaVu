@@ -215,6 +215,18 @@ impl ReplayBuffer {
         self.restart();
     }
 
+    /// The monitor the engine records now; 0 while none runs (or a window is the
+    /// target). For tests.
+    #[doc(hidden)]
+    pub fn engine_monitor(&self) -> isize {
+        let st = self.state();
+        if st.engine.is_some() {
+            st.engine_monitor
+        } else {
+            0
+        }
+    }
+
     pub fn window_target(&self) -> isize {
         self.inner.window_target.load(Ordering::SeqCst)
     }
@@ -785,6 +797,18 @@ impl ReplayBuffer {
             );
         }
         let target = self.config().capture_target.clone();
+        if target == "auto" && native::foreground_pid() == std::process::id() {
+            // DejaVu's own window is never the game: browsing clips on another display
+            // must not move the recording there (and split the next save into runs).
+            return (
+                if st.engine.is_some() && st.engine_monitor != 0 {
+                    st.engine_monitor
+                } else {
+                    native::primary_monitor()
+                },
+                0,
+            );
+        }
         let device = if target == "auto" {
             native::foreground_display_device()
         } else {
