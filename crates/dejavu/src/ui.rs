@@ -66,6 +66,7 @@ use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
 use crate::hotkeys::{HotkeyThread, Signal};
 use crate::indicator::Indicator;
+use crate::library::{self, Library, LibraryPaths};
 use crate::single_instance::Instance;
 use crate::update::Notifier;
 use crate::window::{self, OpenTarget};
@@ -600,6 +601,9 @@ impl App {
         }
         self.edit(|c| c.save_root = picked);
         self.settings.persist();
+        if let Some(lib) = library::global() {
+            lib.rescan();
+        }
     }
 
     /// The rest of the TrayContext ctor: hotkeys, signals, recovery, the pulse.
@@ -662,6 +666,14 @@ impl App {
         });
 
         self.spawn_startup();
+
+        // After the startup worker: the library's first scan reads the disk too, and
+        // recovery comes first.
+        let settings = self.settings.clone();
+        library::install(Library::start(
+            LibraryPaths::live(),
+            Arc::new(move || settings.read().save_root.clone()),
+        ));
 
         // Off by default and read live, so "the app never phones home" stays literally
         // true until the user flips the tray toggle.
@@ -799,6 +811,17 @@ impl App {
                         LAST_SAVED.with(|l| *l.borrow_mut() = newest);
                         show_balloon(title, &text, Icon::None);
                     });
+                    // Only now, with the clip written and the balloon posted, is the
+                    // game's process opened for its exe path; a game that exited in
+                    // between, or one whose anti-cheat denies the query, gives `None`.
+                    let exe = match source {
+                        NameSource::Foreground(pid) => native::process_image_path(pid),
+                        NameSource::LastGame => None,
+                    };
+                    if let Some(lib) = library::global() {
+                        let clips = saved.clips().into_iter().map(Path::to_path_buf).collect();
+                        lib.note_saved(clips, name, exe);
+                    }
                 }
                 Err(msg) => {
                     log::write(&format!("save failed: {msg}"));

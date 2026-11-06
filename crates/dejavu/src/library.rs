@@ -1,0 +1,1542 @@
+//! The library service: one MTA worker that scans the replays folder, keeps
+//! `library.json` (stars, titles, game identity, the media cache), makes the posters and
+//! hover strips, and tells the window what changed through `LibEvent`s.
+//!
+//! Every public method only sends on a channel, so nothing here can stall the hotkey, a
+//! save or the UI thread. The save worker calls `note_saved` after the clip is written
+//! and its balloon posted; that is the only recorder code that touches the library.
+//!
+//! Emergency and recovered clips are not hooked: the next scan finds them, groups them
+//! under the process-name key in their file name and backfills their thumbnails, as it
+//! does for 1.4 clips.
+//!
+//! The worker is never joined. A thumbnail being written at exit dies with the process;
+//! its `*.jpg.part` is swept by the next scan.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Local, NaiveDateTime};
+use dejavu_core::library::{ClipRecord, game_counts, parse_clip_name};
+use dejavu_core::library_store::{
+    self, Index, MediaEntry, ThumbState, clip_key, game_id, pick_game_name, thumb_id,
+};
+use dejavu_core::log;
+use dejavu_core::mp4::{self, Detail};
+use dejavu_core::naming;
+use dejavu_core::panic::payload_text;
+use dejavu_win::com::{lock, spawn_mta};
+use dejavu_win::gameinfo::{self, GameInfo};
+use dejavu_win::imaging::{self, Rgba};
+use dejavu_win::paths;
+use dejavu_win::thumbs::{self, ThumbPaths};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::core::HSTRING;
+
+/// How long one clip's thumbnails may take (Task 10's caller budget).
+const THUMB_DEADLINE: Duration = Duration::from_secs(20);
+/// How long finished thumbnails may go unrecorded in `library.json` during a backfill.
+/// A crash loses at most this much: those clips are made again on the next start.
+const THUMB_SAVE_EVERY: Duration = Duration::from_secs(5);
+
+/// Where the index and the thumbnails live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryPaths {
+    pub index_dir: PathBuf,
+    pub thumbs_dir: PathBuf,
+}
+
+impl LibraryPaths {
+    /// `%APPDATA%\DejaVu\library` and `%LOCALAPPDATA%\DejaVu\thumbs` (or both under
+    /// `DEJAVU_DATA_DIR`).
+    pub fn live() -> LibraryPaths {
+        LibraryPaths {
+            index_dir: paths::library_dir(),
+            thumbs_dir: paths::thumbs_dir(),
+        }
+    }
+}
+
+/// One game in the rail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameRow {
+    /// The game id (`Index::clip_game`), which `Filter::Game` matches.
+    pub key: String,
+    pub name: String,
+    pub count: usize,
+    pub icon: Option<PathBuf>,
+}
+
+/// The rail's disk line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiskUse {
+    pub clip_bytes: u64,
+    pub free_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+}
+
+/// Everything the window shows about the library, as of one scan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub root: PathBuf,
+    /// Newest `when` first.
+    pub clips: Vec<ClipRecord>,
+    /// Count descending, then key.
+    pub games: Vec<GameRow>,
+    pub disk: DiskUse,
+    /// `Can't read {root}: {e}` when the folder could not be listed; `clips` is empty.
+    pub error: Option<String>,
+    /// By clip key: where each clip's poster and strip are, or will be once its
+    /// `ThumbsReady` arrives. A poster on disk means both files are complete. Clips whose
+    /// thumbnails failed are absent.
+    pub thumbs: HashMap<String, ThumbPaths>,
+}
+
+/// What the worker tells the window. Delivered on the worker thread.
+// The window reads these from Task 14 on, and trim sends `Trimmed` from Task 19.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum LibEvent {
+    Snapshot(Arc<Snapshot>),
+    /// The clip key whose poster and strip were just written.
+    ThumbsReady(String),
+    /// The clips a save just wrote, after the snapshot that lists them.
+    Saved(Vec<PathBuf>),
+    Trimmed(PathBuf),
+    Failed {
+        action: &'static str,
+        message: String,
+    },
+}
+
+type Listener = Arc<dyn Fn(LibEvent) + Send + Sync>;
+type SaveRoot = Arc<dyn Fn() -> PathBuf + Send + Sync>;
+type ThumbFn = Box<dyn Fn(&Path, &ThumbPaths) -> Result<(), String> + Send>;
+
+enum Job {
+    Rescan,
+    Saved {
+        clips: Vec<PathBuf>,
+        game_key: String,
+        exe: Option<PathBuf>,
+    },
+    Star(String, bool),
+    Title(String, Option<String>),
+    RenameGame(String, Option<String>),
+    /// Tests: the worker waits here until the sender is dropped or sends.
+    #[cfg(test)]
+    Stall(Receiver<()>),
+}
+
+/// The library service. Every method only sends to the worker and returns at once.
+pub struct Library {
+    tx: Sender<Job>,
+    listener: Arc<Mutex<Option<Listener>>>,
+    /// Bytes the last full scan read from clip files.
+    scan_bytes: Arc<AtomicU64>,
+}
+
+/// What the worker calls for work that needs a GPU or an exe; tests swap in fakes.
+struct Hooks {
+    thumbs: ThumbFn,
+    game_info: Box<dyn Fn(&Path) -> GameInfo + Send>,
+}
+
+impl Hooks {
+    fn live() -> Hooks {
+        Hooks {
+            thumbs: Box::new(|clip, out| thumbs::generate(clip, out, THUMB_DEADLINE)),
+            game_info: Box::new(gameinfo::read),
+        }
+    }
+}
+
+static GLOBAL: OnceLock<Library> = OnceLock::new();
+
+/// The app's library, once `App::start` has started it.
+pub fn global() -> Option<&'static Library> {
+    GLOBAL.get()
+}
+
+/// Makes `lib` the app's library. Later calls are ignored.
+pub fn install(lib: Library) {
+    let _ = GLOBAL.set(lib);
+}
+
+impl Library {
+    /// Starts the worker, which loads the index and runs the first scan.
+    pub fn start(paths: LibraryPaths, save_root: SaveRoot) -> Library {
+        Self::start_with(paths, save_root, Hooks::live())
+    }
+
+    fn start_with(paths: LibraryPaths, save_root: SaveRoot, hooks: Hooks) -> Library {
+        let (tx, rx) = mpsc::channel();
+        let listener: Arc<Mutex<Option<Listener>>> = Arc::new(Mutex::new(None));
+        let scan_bytes = Arc::new(AtomicU64::new(0));
+        let _ = tx.send(Job::Rescan);
+        let worker = Worker {
+            paths,
+            save_root,
+            hooks,
+            listener: listener.clone(),
+            scan_bytes: scan_bytes.clone(),
+            index: Index::default(),
+            records: Vec::new(),
+            root: PathBuf::new(),
+            root_error: None,
+            queue: VecDeque::new(),
+            retried_failed: false,
+            last_save_error: None,
+            thumbs_unsaved_since: None,
+        };
+        spawn_mta("DejaVu library", move || worker.run(rx));
+        Library {
+            tx,
+            listener,
+            scan_bytes,
+        }
+    }
+
+    fn send(&self, job: Job) {
+        // A dead worker (it only ends by panicking past its guard) drops the job.
+        let _ = self.tx.send(job);
+    }
+
+    /// Lists the replays folder again and emits a `Snapshot`.
+    pub fn rescan(&self) {
+        self.send(Job::Rescan);
+    }
+
+    /// From the save worker, after the balloon: records the game the clips came from,
+    /// reads its name and icon from `exe` the first time that game is seen, and puts
+    /// the clips' thumbnails ahead of any backfill.
+    pub fn note_saved(&self, clips: Vec<PathBuf>, game_key: String, exe: Option<PathBuf>) {
+        self.send(Job::Saved {
+            clips,
+            game_key,
+            exe,
+        });
+    }
+
+    pub fn set_star(&self, file: String, on: bool) {
+        self.send(Job::Star(file, on));
+    }
+
+    pub fn set_title(&self, file: String, title: Option<String>) {
+        self.send(Job::Title(file, title));
+    }
+
+    /// `key` is a game id from `GameRow::key`; `None` goes back to the detected name.
+    pub fn rename_game(&self, key: String, name: Option<String>) {
+        self.send(Job::RenameGame(key, name));
+    }
+
+    /// Events go to `f` on the worker thread; `None` stops them.
+    pub fn set_listener(&self, f: Option<Arc<dyn Fn(LibEvent) + Send + Sync>>) {
+        *lock(&self.listener) = f;
+    }
+
+    #[cfg(test)]
+    fn stall(&self) -> Sender<()> {
+        let (tx, rx) = mpsc::channel();
+        self.send(Job::Stall(rx));
+        tx
+    }
+
+    #[cfg(test)]
+    fn last_scan_bytes(&self) -> u64 {
+        self.scan_bytes.load(Ordering::SeqCst)
+    }
+}
+
+/// A queued thumbnail: the clip key and where the file was found.
+struct ThumbJob {
+    key: String,
+    path: PathBuf,
+}
+
+struct Worker {
+    paths: LibraryPaths,
+    save_root: SaveRoot,
+    hooks: Hooks,
+    listener: Arc<Mutex<Option<Listener>>>,
+    scan_bytes: Arc<AtomicU64>,
+    index: Index,
+    /// The last scan's clips, before index fields are applied.
+    records: Vec<ClipRecord>,
+    root: PathBuf,
+    root_error: Option<String>,
+    /// Thumbnails to make, front first. One entry per clip key.
+    queue: VecDeque<ThumbJob>,
+    /// The first successful scan of this run re-reads and re-queues `Failed` clips.
+    retried_failed: bool,
+    last_save_error: Option<String>,
+    /// Thumbnail states not yet in `library.json`. A backfill saves every few seconds,
+    /// not after each clip: the index of 5,000 clips is a large file.
+    thumbs_unsaved_since: Option<Instant>,
+}
+
+impl Worker {
+    fn run(mut self, rx: Receiver<Job>) {
+        self.index = library_store::load(&self.paths.index_dir);
+        loop {
+            // Jobs first; thumbnails only when nothing else is waiting.
+            let first = if self.queue.is_empty() {
+                match rx.recv() {
+                    Ok(j) => Some(j),
+                    Err(_) => return,
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(j) => Some(j),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            };
+            let Some(first) = first else {
+                self.guarded("thumbnails", |w| w.next_thumb());
+                continue;
+            };
+            let mut jobs = vec![first];
+            while let Ok(j) = rx.try_recv() {
+                jobs.push(j);
+            }
+            self.guarded("library", |w| w.batch(jobs));
+        }
+    }
+
+    /// A panic in one job is logged and the worker lives on.
+    fn guarded(&mut self, what: &str, f: impl FnOnce(&mut Worker)) {
+        if let Err(p) = catch_unwind(AssertUnwindSafe(|| f(self))) {
+            log::write(&format!("{what} job failed: {}", payload_text(&*p)));
+        }
+    }
+
+    fn batch(&mut self, jobs: Vec<Job>) {
+        let mut scan = false;
+        let mut edited = false;
+        let mut saved: Vec<Vec<PathBuf>> = Vec::new();
+        for job in jobs {
+            match job {
+                Job::Rescan => scan = true,
+                Job::Saved {
+                    clips,
+                    game_key,
+                    exe,
+                } => {
+                    self.apply_saved(&clips, &game_key, exe.as_deref());
+                    saved.push(clips);
+                    scan = true;
+                }
+                Job::Star(file, on) => {
+                    self.index.set_star(&file, on);
+                    edited = true;
+                }
+                Job::Title(file, title) => {
+                    self.index.set_title(&file, title);
+                    edited = true;
+                }
+                Job::RenameGame(id, name) => {
+                    self.index.rename_game(&id, name);
+                    edited = true;
+                }
+                #[cfg(test)]
+                Job::Stall(rx) => {
+                    let _ = rx.recv();
+                }
+            }
+        }
+        if scan {
+            self.scan();
+        } else if edited {
+            self.persist("save the library");
+            self.emit_snapshot();
+        }
+        // The saves' clips go ahead of every backfill, oldest save last so the newest
+        // clip comes first.
+        for clips in &saved {
+            for path in clips.iter().rev() {
+                if let Some(name) = file_name(path) {
+                    self.queue_front(clip_key(name), path.clone());
+                }
+            }
+        }
+        for clips in saved {
+            self.emit(LibEvent::Saved(clips));
+        }
+    }
+
+    fn apply_saved(&mut self, clips: &[PathBuf], game_key: &str, exe: Option<&Path>) {
+        let exe_text = exe.map(|p| p.to_string_lossy().into_owned());
+        let id = game_id(game_key, exe_text.as_deref());
+        for name in clips.iter().filter_map(|p| file_name(p)) {
+            self.index.assign_game(name, &id);
+        }
+        if let Some(exe) = exe {
+            let entry = self.index.games.get(&id);
+            if entry.is_none_or(|g| g.detected.is_none()) {
+                let has_icon = entry.is_some_and(|g| g.icon.is_some());
+                let info = (self.hooks.game_info)(exe);
+                let name = pick_game_name(
+                    info.file_description.as_deref(),
+                    info.product_name.as_deref(),
+                    game_key,
+                );
+                let icon = match info.icon {
+                    Some(icon) if !has_icon => self.write_icon(&id, &icon),
+                    _ => None,
+                };
+                self.index.note_detected(&id, name, exe_text, icon);
+            }
+        }
+        self.persist("save the library");
+    }
+
+    /// Writes the game's icon as `icons\<16 hex>.png`; the path relative to the index dir.
+    fn write_icon(&self, id: &str, icon: &Rgba) -> Option<String> {
+        let rel = format!("icons/{:016x}.png", fnv1a64(id.as_bytes()));
+        let path = self.paths.index_dir.join(&rel);
+        let write = || -> Result<(), String> {
+            let png = imaging::encode_png(icon)?;
+            let dir = path.parent().ok_or("no icon folder")?;
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let part = path.with_extension("png.part");
+            fs::write(&part, &png).map_err(|e| e.to_string())?;
+            fs::rename(&part, &path).map_err(|e| {
+                let _ = fs::remove_file(&part);
+                e.to_string()
+            })
+        };
+        match write() {
+            Ok(()) => Some(rel),
+            Err(e) => {
+                log::write(&format!("game icon not saved ({e})"));
+                None
+            }
+        }
+    }
+
+    /// Saves the index, logging a failure once until it changes.
+    fn persist(&mut self, action: &'static str) {
+        match library_store::save(&self.paths.index_dir, &self.index) {
+            Ok(()) => {
+                self.last_save_error = None;
+                self.thumbs_unsaved_since = None;
+            }
+            Err(e) => {
+                if self.last_save_error.as_deref() != Some(e.as_str()) {
+                    log::write(&format!("library index not saved ({e})"));
+                    self.emit(LibEvent::Failed {
+                        action,
+                        message: e.clone(),
+                    });
+                    self.last_save_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn scan(&mut self) {
+        let before = self.index.clone();
+        let root = (self.save_root)();
+        self.root = root.clone();
+        let entries = match fs::read_dir(&root) {
+            Ok(e) => e,
+            Err(e) => {
+                self.records.clear();
+                self.root_error = Some(format!("Can't read {}: {e}", root.display()));
+                self.emit_snapshot();
+                return;
+            }
+        };
+        self.root_error = None;
+        let retry = !self.retried_failed;
+        self.retried_failed = true;
+
+        let mut bytes = 0u64;
+        let mut records = Vec::new();
+        let mut present = HashSet::new();
+        // (when, key, path): new clips, and on the first scan the retried failures.
+        let mut missing = Vec::new();
+        let mut retried = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !naming::is_clip(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = file_name(&path).map(str::to_owned) else {
+                continue;
+            };
+            let key = clip_key(&name);
+            let size = meta.len();
+            let mtime = meta.modified().ok();
+            let modified_ms = mtime.map_or(0, unix_ms);
+            let modified = mtime.map_or_else(|| local(UNIX_EPOCH), local);
+
+            let parsed = parse_clip_name(&name);
+            let when = parsed.stamp.unwrap_or(modified);
+
+            let cached = self
+                .index
+                .media
+                .get(&key)
+                .filter(|m| m.size == size && m.modified_ms == modified_ms)
+                .cloned();
+            let failed_before = cached
+                .as_ref()
+                .is_some_and(|m| m.thumbs == ThumbState::Failed);
+            let mut media = match cached {
+                // A failed media read is tried again once per start.
+                Some(m) if !(retry && failed_before && m.duration_100ns == 0) => m,
+                _ => {
+                    let (m, n) = read_media(&path, size, modified_ms);
+                    bytes += n;
+                    m
+                }
+            };
+            if retry && failed_before && media.duration_100ns > 0 {
+                media.thumbs = ThumbState::Missing;
+                retried.push((when, key.clone(), path.clone()));
+            } else if media.thumbs == ThumbState::Missing {
+                missing.push((when, key.clone(), path.clone()));
+            }
+            self.index.media.insert(key.clone(), media.clone());
+
+            records.push(ClipRecord {
+                file_name: name.clone(),
+                path,
+                size,
+                modified,
+                when,
+                game: String::new(),
+                duration_100ns: (media.duration_100ns > 0).then_some(media.duration_100ns),
+                width: media.width,
+                height: media.height,
+                fps_milli: media.fps_milli,
+                title: None,
+                starred: false,
+            });
+            present.insert(name);
+        }
+        self.scan_bytes.store(bytes, Ordering::SeqCst);
+        records.sort_by(|a, b| {
+            b.when
+                .cmp(&a.when)
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
+        self.records = records;
+
+        // Newest first; the retried failures after every new clip.
+        missing.sort_by_key(|m| Reverse(m.0));
+        retried.sort_by_key(|m| Reverse(m.0));
+        for (_, key, path) in missing.into_iter().chain(retried) {
+            self.queue_back(key, path);
+        }
+
+        let present_keys: HashSet<String> = present.iter().map(|n| clip_key(n)).collect();
+        self.index.media.retain(|k, _| present_keys.contains(k));
+        self.queue.retain(|j| present_keys.contains(&j.key));
+        self.index
+            .mark_present(&present, unix_ms(SystemTime::now()));
+        if self.index != before || self.thumbs_unsaved_since.is_some() {
+            self.persist("save the library");
+        }
+        self.sweep_thumbs();
+        self.emit_snapshot();
+    }
+
+    /// Deletes thumbnails no media entry names, and leftover part files. Only names
+    /// thumbs.rs writes are touched.
+    fn sweep_thumbs(&self) {
+        let live: HashSet<String> = self
+            .index
+            .media
+            .iter()
+            .map(|(k, m)| thumb_id(k, m.size, m.modified_ms))
+            .collect();
+        let Ok(entries) = fs::read_dir(&self.paths.thumbs_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let doomed = match thumb_name(&name) {
+                Some((_, true)) => true,
+                Some((id, false)) => !live.contains(id),
+                None => false,
+            };
+            if doomed && entry.file_type().is_ok_and(|t| t.is_file()) {
+                // Open in a viewer: the next scan gets it.
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    fn emit_snapshot(&mut self) {
+        let snap = self.snapshot();
+        self.emit(LibEvent::Snapshot(Arc::new(snap)));
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        let clips: Vec<ClipRecord> = self
+            .records
+            .iter()
+            .map(|r| {
+                let key = clip_key(&r.file_name);
+                let meta = self.index.clips.get(&key);
+                ClipRecord {
+                    game: self.index.clip_game(&r.file_name),
+                    title: meta.and_then(|m| m.title.clone()),
+                    starred: meta.is_some_and(|m| m.starred),
+                    ..r.clone()
+                }
+            })
+            .collect();
+        let games = game_counts(&clips)
+            .into_iter()
+            .map(|(key, count)| GameRow {
+                name: self.index.game_name(&key),
+                icon: self
+                    .index
+                    .games
+                    .get(&key)
+                    .and_then(|g| g.icon.as_ref())
+                    .map(|i| self.paths.index_dir.join(i)),
+                key,
+                count,
+            })
+            .collect();
+        let thumbs = clips
+            .iter()
+            .filter_map(|c| {
+                let key = clip_key(&c.file_name);
+                let m = self.index.media.get(&key)?;
+                (m.thumbs != ThumbState::Failed).then(|| {
+                    let id = thumb_id(&c.file_name, m.size, m.modified_ms);
+                    (key, ThumbPaths::in_dir(&self.paths.thumbs_dir, &id))
+                })
+            })
+            .collect();
+        let (free_bytes, total_bytes) = disk_space(&self.root);
+        Snapshot {
+            root: self.root.clone(),
+            disk: DiskUse {
+                clip_bytes: clips.iter().map(|c| c.size).sum(),
+                free_bytes,
+                total_bytes,
+            },
+            clips,
+            games,
+            error: self.root_error.clone(),
+            thumbs,
+        }
+    }
+
+    fn emit(&self, event: LibEvent) {
+        // Cloned out so the listener runs without the lock.
+        let listener = lock(&self.listener).clone();
+        if let Some(f) = listener {
+            f(event);
+        }
+    }
+
+    fn queue_back(&mut self, key: String, path: PathBuf) {
+        if !self.queue.iter().any(|j| j.key == key) {
+            self.queue.push_back(ThumbJob { key, path });
+        }
+    }
+
+    fn queue_front(&mut self, key: String, path: PathBuf) {
+        self.queue.retain(|j| j.key != key);
+        self.queue.push_front(ThumbJob { key, path });
+    }
+
+    /// Makes one clip's thumbnails, if the file is still the one the index describes.
+    fn next_thumb(&mut self) {
+        let Some(job) = self.queue.pop_front() else {
+            return;
+        };
+        let Some(media) = self.index.media.get(&job.key).cloned() else {
+            return;
+        };
+        if media.thumbs == ThumbState::Ready {
+            return;
+        }
+        let Ok(meta) = fs::metadata(&job.path) else {
+            return;
+        };
+        let modified_ms = meta.modified().ok().map_or(0, unix_ms);
+        if meta.len() != media.size || modified_ms != media.modified_ms {
+            // Changed since the scan: the next scan reads it again.
+            return;
+        }
+        let Some(name) = file_name(&job.path) else {
+            return;
+        };
+        let out = ThumbPaths::in_dir(
+            &self.paths.thumbs_dir,
+            &thumb_id(name, media.size, media.modified_ms),
+        );
+        let result = fs::create_dir_all(&self.paths.thumbs_dir)
+            .map_err(|e| format!("create {}: {e}", self.paths.thumbs_dir.display()))
+            .and_then(|_| (self.hooks.thumbs)(&job.path, &out));
+        let state = match &result {
+            Ok(()) => ThumbState::Ready,
+            Err(e) => {
+                log::write(&format!("thumbnails failed for {name} ({e})"));
+                ThumbState::Failed
+            }
+        };
+        if let Some(m) = self.index.media.get_mut(&job.key) {
+            m.thumbs = state;
+        }
+        let since = *self.thumbs_unsaved_since.get_or_insert_with(Instant::now);
+        if self.queue.is_empty() || since.elapsed() >= THUMB_SAVE_EVERY {
+            self.persist("save the library");
+        }
+        if result.is_ok() {
+            self.emit(LibEvent::ThumbsReady(job.key));
+        }
+    }
+}
+
+/// `(id, is_part)` for the names thumbs.rs writes: `<16 hex>.jpg`, `<16 hex>.strip.jpg`
+/// and either with `.part` after it.
+fn thumb_name(name: &str) -> Option<(&str, bool)> {
+    let lower = name.to_ascii_lowercase();
+    let (rest, part) = match lower.strip_suffix(".part") {
+        Some(r) => (r, true),
+        None => (lower.as_str(), false),
+    };
+    let stem_len = rest
+        .strip_suffix(".strip.jpg")
+        .or_else(|| rest.strip_suffix(".jpg"))?
+        .len();
+    let id = &name[..stem_len];
+    (stem_len == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some((id, part))
+}
+
+/// Media facts of `path` and the bytes read to get them. A file that is not a readable
+/// MP4 gets duration 0 and `Failed` thumbnails.
+fn read_media(path: &Path, size: u64, modified_ms: i64) -> (MediaEntry, u64) {
+    let failed = MediaEntry {
+        size,
+        modified_ms,
+        thumbs: ThumbState::Failed,
+        ..MediaEntry::default()
+    };
+    let Ok(file) = fs::File::open(path) else {
+        return (failed, 0);
+    };
+    let mut r = Counting {
+        inner: file,
+        read: 0,
+    };
+    let info = mp4::read_info(&mut r, Detail::Summary);
+    let entry = match info {
+        Ok(i) if i.duration_100ns > 0 => MediaEntry {
+            size,
+            modified_ms,
+            duration_100ns: i.duration_100ns,
+            width: i.width,
+            height: i.height,
+            fps_milli: i.fps_milli,
+            codec: String::from_utf8_lossy(&i.codec)
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_owned(),
+            thumbs: ThumbState::Missing,
+        },
+        _ => failed,
+    };
+    (entry, r.read)
+}
+
+/// A reader that counts the bytes it hands out, for the scan's read budget.
+struct Counting<R> {
+    inner: R,
+    read: u64,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Counting<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Free and total bytes for this user on the volume of `dir`. Task 13's
+/// `shellops::disk_space` replaces this.
+fn disk_space(dir: &Path) -> (Option<u64>, Option<u64>) {
+    if dir.as_os_str().is_empty() {
+        return (None, None);
+    }
+    let (mut free, mut total) = (0u64, 0u64);
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(dir.as_os_str()),
+            Some(&mut free),
+            Some(&mut total),
+            None,
+        )
+    }
+    .is_ok();
+    if ok {
+        (Some(free), Some(total))
+    } else {
+        (None, None)
+    }
+}
+
+fn file_name(p: &Path) -> Option<&str> {
+    p.file_name().and_then(|n| n.to_str())
+}
+
+fn unix_ms(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Local naive wall time, as everything else in DejaVu.
+fn local(t: SystemTime) -> NaiveDateTime {
+    DateTime::<Local>::from(t).naive_local()
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let dir = std::env::temp_dir().join(format!(
+                "dejavu-library-{tag}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn sub(&self, name: &str) -> PathBuf {
+            let p = self.0.join(name);
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn full(rest: &[u8]) -> Vec<u8> {
+        let mut v = vec![0u8; 4];
+        v.extend_from_slice(rest);
+        v
+    }
+
+    fn be32(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_be_bytes()).collect()
+    }
+
+    /// The smallest MP4 the summary reader accepts: one 1920x1080 avc1 track of
+    /// `seconds` at 30 fps, and a token `mdat`.
+    fn mini_mp4(seconds: u32) -> Vec<u8> {
+        let (w, h) = (1920u32, 1080u32);
+        let mut avc1 = vec![0u8; 24];
+        avc1.extend_from_slice(&(w as u16).to_be_bytes());
+        avc1.extend_from_slice(&(h as u16).to_be_bytes());
+        avc1.extend_from_slice(&[0; 50]);
+        let mut stsd = full(&be32(&[1]));
+        stsd.extend(bx(b"avc1", &avc1));
+        let mut stbl = bx(b"stsd", &stsd);
+        stbl.extend(bx(b"stsz", &full(&be32(&[0, seconds * 30]))));
+        let minf = bx(b"minf", &bx(b"stbl", &stbl));
+        let mut hdlr = full(&[0; 4]);
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend_from_slice(&[0; 13]);
+        let mut mdia = bx(b"mdhd", &full(&be32(&[0, 0, 90_000, seconds * 90_000, 0])));
+        mdia.extend(bx(b"hdlr", &hdlr));
+        mdia.extend(minf);
+        let mut tkhd = full(&[0; 72]);
+        tkhd.extend(be32(&[w << 16, h << 16]));
+        let mut trak = bx(b"tkhd", &tkhd);
+        trak.extend(bx(b"mdia", &mdia));
+        let mut mvhd = be32(&[0, 0, 1000, seconds * 1000]);
+        mvhd.extend_from_slice(&[0; 80]);
+        let mut moov = bx(b"mvhd", &full(&mvhd));
+        moov.extend(bx(b"trak", &trak));
+        let mut ftyp = b"isom".to_vec();
+        ftyp.extend_from_slice(&[0, 0, 2, 0]);
+        ftyp.extend_from_slice(b"isomavc1");
+        let mut file = bx(b"ftyp", &ftyp);
+        file.extend(bx(b"moov", &moov));
+        file.extend(bx(b"mdat", &[0; 64]));
+        file
+    }
+
+    fn put_clip(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, mini_mp4(10)).unwrap();
+        p
+    }
+
+    fn stat(p: &Path) -> (u64, i64) {
+        let m = fs::metadata(p).unwrap();
+        (m.len(), unix_ms(m.modified().unwrap()))
+    }
+
+    /// Thumbnails succeed or fail without touching a GPU, and report each clip they
+    /// were asked for; an exe under `Alpha` or `Beta` is that game.
+    fn fakes(thumbs_ok: bool) -> (Hooks, Receiver<String>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let hooks = Hooks {
+            thumbs: Box::new(move |clip, _| {
+                let _ = lock(&tx).send(file_name(clip).unwrap_or("").to_owned());
+                if thumbs_ok {
+                    Ok(())
+                } else {
+                    Err("no decoder".into())
+                }
+            }),
+            game_info: Box::new(|exe| {
+                let s = exe.to_string_lossy();
+                let name = ["Alpha", "Beta"].into_iter().find(|n| s.contains(n));
+                GameInfo {
+                    file_description: name.map(str::to_owned),
+                    product_name: None,
+                    icon: None,
+                }
+            }),
+        };
+        (hooks, rx)
+    }
+
+    struct Rig {
+        lib: Library,
+        events: Receiver<LibEvent>,
+        thumbs: Receiver<String>,
+        paths: LibraryPaths,
+        root: Arc<Mutex<PathBuf>>,
+    }
+
+    fn paths_in(tmp: &TempDir) -> LibraryPaths {
+        LibraryPaths {
+            index_dir: tmp.0.join("library"),
+            thumbs_dir: tmp.0.join("thumbs"),
+        }
+    }
+
+    fn rig(tmp: &TempDir, root: PathBuf, thumbs_ok: bool) -> Rig {
+        rig_at(paths_in(tmp), root, thumbs_ok)
+    }
+
+    fn rig_at(paths: LibraryPaths, root: PathBuf, thumbs_ok: bool) -> Rig {
+        let root = Arc::new(Mutex::new(root));
+        let (hooks, thumbs) = fakes(thumbs_ok);
+        let (tx, events) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let r = root.clone();
+        let lib = Library::start_with(paths.clone(), Arc::new(move || lock(&r).clone()), hooks);
+        lib.set_listener(Some(Arc::new(move |e| {
+            let _ = lock(&tx).send(e);
+        })));
+        Rig {
+            lib,
+            events,
+            thumbs,
+            paths,
+            root,
+        }
+    }
+
+    /// The next snapshot, skipping other events.
+    fn snapshot(rx: &Receiver<LibEvent>) -> Arc<Snapshot> {
+        let end = Instant::now() + WAIT;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(LibEvent::Snapshot(s)) => return s,
+                Ok(_) => {}
+                Err(e) => panic!("no snapshot: {e:?}"),
+            }
+        }
+    }
+
+    /// The last snapshot before the next `Saved`.
+    fn snapshot_at_saved(rx: &Receiver<LibEvent>) -> Arc<Snapshot> {
+        let end = Instant::now() + WAIT;
+        let mut last = None;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(LibEvent::Snapshot(s)) => last = Some(s),
+                Ok(LibEvent::Saved(_)) => return last.expect("a snapshot before Saved"),
+                Ok(_) => {}
+                Err(e) => panic!("no Saved: {e:?}"),
+            }
+        }
+    }
+
+    /// The index on disk, retried past a save in flight.
+    fn index_on_disk(p: &LibraryPaths) -> Index {
+        for _ in 0..50 {
+            let i = library_store::load(&p.index_dir);
+            if i.is_trusted() {
+                return i;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("library.json stayed unreadable");
+    }
+
+    fn names(s: &Snapshot) -> Vec<&str> {
+        s.clips.iter().map(|c| c.file_name.as_str()).collect()
+    }
+
+    #[test]
+    fn scan_lists_clips_newest_first_and_skips_junk() {
+        let tmp = TempDir::new("junk");
+        let root = tmp.sub("clips");
+        for n in [
+            "eldenring_2026-11-05_224512.mp4",
+            "valorant_2026-11-04_211903.mp4",
+            "deep_rock_2026-11-03_183310_emergency.mp4",
+            "recovered_2026-11-04_101010.mp4",
+            "é Ω.mp4",
+        ] {
+            put_clip(&root, n);
+        }
+        fs::write(
+            root.join("eldenring_2026-11-06_100000.mp4.part.mp4"),
+            mini_mp4(1),
+        )
+        .unwrap();
+        fs::write(root.join("x.mp4"), b"").unwrap();
+        fs::write(root.join("notes.txt"), b"hi").unwrap();
+        let r = rig(&tmp, root.clone(), true);
+
+        let s = snapshot(&r.events);
+        assert_eq!(s.error, None);
+        assert_eq!(s.root, root);
+        let mut got: Vec<&str> = names(&s);
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [
+                "deep_rock_2026-11-03_183310_emergency.mp4",
+                "eldenring_2026-11-05_224512.mp4",
+                "recovered_2026-11-04_101010.mp4",
+                "valorant_2026-11-04_211903.mp4",
+                "x.mp4",
+                "é Ω.mp4",
+            ]
+        );
+        assert!(s.clips.windows(2).all(|w| w[0].when >= w[1].when));
+        let stamped: Vec<&str> = names(&s)
+            .into_iter()
+            .filter(|n| n.contains("_2026-"))
+            .collect();
+        assert_eq!(
+            stamped,
+            [
+                "eldenring_2026-11-05_224512.mp4",
+                "valorant_2026-11-04_211903.mp4",
+                "recovered_2026-11-04_101010.mp4",
+                "deep_rock_2026-11-03_183310_emergency.mp4",
+            ]
+        );
+
+        let by = |n: &str| s.clips.iter().find(|c| c.file_name == n).unwrap();
+        assert_eq!(by("x.mp4").duration_100ns, None);
+        assert_eq!(by("é Ω.mp4").duration_100ns, Some(100_000_000));
+        assert_eq!((by("é Ω.mp4").width, by("é Ω.mp4").height), (1920, 1080));
+        assert_eq!(by("é Ω.mp4").fps_milli, 30_000);
+        assert_eq!(
+            by("deep_rock_2026-11-03_183310_emergency.mp4").game,
+            "deep_rock"
+        );
+        assert_eq!(by("recovered_2026-11-04_101010.mp4").game, "recovered");
+        assert!(!s.thumbs.contains_key("x.mp4"));
+        assert!(s.thumbs.contains_key("é ω.mp4"));
+        assert_eq!(
+            s.disk.clip_bytes,
+            s.clips.iter().map(|c| c.size).sum::<u64>()
+        );
+        assert!(s.disk.free_bytes.is_some() && s.disk.total_bytes.is_some());
+
+        let idx = index_on_disk(&r.paths);
+        assert_eq!(idx.media["x.mp4"].thumbs, ThumbState::Failed);
+        assert_eq!(idx.media["x.mp4"].duration_100ns, 0);
+        assert_eq!(idx.media["é ω.mp4"].codec, "avc1");
+        assert!(!idx.media.keys().any(|k| k.contains(".part")));
+    }
+
+    #[test]
+    fn stars_survive_a_rescan_and_a_missing_file_for_a_while() {
+        let tmp = TempDir::new("stars");
+        let root = tmp.sub("clips");
+        let away = tmp.sub("away");
+        let name = "eldenring_2026-11-05_224512.mp4";
+        put_clip(&root, name);
+        let r = rig(&tmp, root.clone(), true);
+        assert!(!snapshot(&r.events).clips[0].starred);
+
+        r.lib.set_star(name.into(), true);
+        assert!(snapshot(&r.events).clips[0].starred);
+        r.lib.set_title(name.into(), Some("  The jump  ".into()));
+        assert_eq!(
+            snapshot(&r.events).clips[0].title.as_deref(),
+            Some("The jump")
+        );
+        r.lib.rescan();
+        let s = snapshot(&r.events);
+        assert!(s.clips[0].starred);
+        assert_eq!(s.clips[0].title.as_deref(), Some("The jump"));
+
+        fs::rename(root.join(name), away.join(name)).unwrap();
+        r.lib.rescan();
+        assert!(snapshot(&r.events).clips.is_empty());
+        let idx = index_on_disk(&r.paths);
+        let meta = &idx.clips[&clip_key(name)];
+        assert!(meta.starred);
+        assert!(meta.missing_since.is_some());
+
+        fs::rename(away.join(name), root.join(name)).unwrap();
+        r.lib.rescan();
+        let s = snapshot(&r.events);
+        assert!(s.clips[0].starred);
+        assert_eq!(s.clips[0].title.as_deref(), Some("The jump"));
+        let idx = index_on_disk(&r.paths);
+        assert_eq!(idx.clips[&clip_key(name)].missing_since, None);
+    }
+
+    #[test]
+    fn missing_root_reports_an_error() {
+        let tmp = TempDir::new("noroot");
+        let root = tmp.0.join("not-there");
+        let r = rig(&tmp, root.clone(), true);
+        let s = snapshot(&r.events);
+        assert!(s.clips.is_empty() && s.games.is_empty());
+        let e = s.error.as_deref().unwrap();
+        assert!(
+            e.starts_with(&format!("Can't read {}: ", root.display())),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn missing_root_keeps_the_index() {
+        let tmp = TempDir::new("unplugged");
+        let root = tmp.sub("clips");
+        let name = "eldenring_2026-11-05_224512.mp4";
+        put_clip(&root, name);
+        let r = rig(&tmp, root.clone(), true);
+        snapshot(&r.events);
+        r.lib.set_star(name.into(), true);
+        snapshot(&r.events);
+        // The drive goes away: no media drop, no missing_since, no sweep.
+        *lock(&r.root) = tmp.0.join("gone");
+        r.lib.rescan();
+        assert!(snapshot(&r.events).error.is_some());
+        let idx = index_on_disk(&r.paths);
+        assert!(idx.media.contains_key(&clip_key(name)));
+        assert!(idx.clips[&clip_key(name)].starred);
+        assert_eq!(idx.clips[&clip_key(name)].missing_since, None);
+    }
+
+    #[test]
+    fn note_saved_never_blocks() {
+        let tmp = TempDir::new("block");
+        let root = tmp.sub("clips");
+        let clip = put_clip(&root, "eldenring_2026-11-05_224512.mp4");
+        let r = rig(&tmp, root, true);
+        snapshot(&r.events);
+        let release = r.lib.stall();
+        // Give the worker time to park on the stall.
+        std::thread::sleep(Duration::from_millis(50));
+        let t = Instant::now();
+        r.lib.note_saved(vec![clip], "eldenring".into(), None);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(1), "note_saved took {took:?}");
+        drop(release);
+        let s = snapshot_at_saved(&r.events);
+        assert_eq!(s.clips[0].game, "eldenring");
+    }
+
+    #[test]
+    fn saved_clips_get_thumbnails_before_the_backfill() {
+        let tmp = TempDir::new("order");
+        let root = tmp.sub("clips");
+        for d in 1..=4 {
+            put_clip(&root, &format!("old_2026-10-0{d}_100000.mp4"));
+        }
+        // Held from the start: the first scan and the save arrive as one batch.
+        let paths = paths_in(&tmp);
+        let r = rig_at(paths, root.clone(), true);
+        let release = r.lib.stall();
+        let fresh = put_clip(&root, "eldenring_2026-09-01_224512.mp4");
+        r.lib.note_saved(vec![fresh], "eldenring".into(), None);
+        drop(release);
+        let mut seen = Vec::new();
+        while let Ok(n) = r.thumbs.recv_timeout(Duration::from_secs(2)) {
+            seen.push(n);
+        }
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        // Older than every backfill clip, so only the queue front puts it first. At most
+        // one backfill thumbnail can be made before the save arrives.
+        let at = seen
+            .iter()
+            .position(|n| n == "eldenring_2026-09-01_224512.mp4")
+            .expect("the saved clip got thumbnails");
+        assert!(at <= 1, "{seen:?}");
+        // The backfill runs newest first.
+        let olds: Vec<&String> = seen.iter().filter(|n| n.starts_with("old_")).collect();
+        let mut sorted = olds.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(olds, sorted);
+    }
+
+    fn seed_media(paths: &LibraryPaths, name: &str, clip: &Path, entry: MediaEntry) {
+        let (size, modified_ms) = stat(clip);
+        let mut idx = Index::default();
+        idx.media.insert(
+            clip_key(name),
+            MediaEntry {
+                size,
+                modified_ms,
+                ..entry
+            },
+        );
+        library_store::save(&paths.index_dir, &idx).unwrap();
+    }
+
+    #[test]
+    fn failed_thumbs_retry_once_per_start() {
+        let tmp = TempDir::new("retry");
+        let root = tmp.sub("clips");
+        let name = "eldenring_2026-11-05_224512.mp4";
+        let clip = put_clip(&root, name);
+        let paths = paths_in(&tmp);
+        seed_media(
+            &paths,
+            name,
+            &clip,
+            MediaEntry {
+                duration_100ns: 100_000_000,
+                width: 1920,
+                height: 1080,
+                fps_milli: 30_000,
+                codec: "av01".into(),
+                thumbs: ThumbState::Failed,
+                ..MediaEntry::default()
+            },
+        );
+
+        let r = rig_at(paths.clone(), root.clone(), false);
+        snapshot(&r.events);
+        assert_eq!(r.thumbs.recv_timeout(WAIT).unwrap(), name);
+        r.lib.rescan();
+        snapshot(&r.events);
+        assert_eq!(
+            r.thumbs.recv_timeout(Duration::from_millis(500)),
+            Err(RecvTimeoutError::Timeout),
+            "retried twice in one run"
+        );
+        assert_eq!(
+            index_on_disk(&paths).media[&clip_key(name)].thumbs,
+            ThumbState::Failed
+        );
+        drop(r);
+
+        // The next start tries again.
+        let r = rig_at(paths, root, false);
+        snapshot(&r.events);
+        assert_eq!(r.thumbs.recv_timeout(WAIT).unwrap(), name);
+    }
+
+    #[test]
+    fn failed_media_is_read_again_on_the_next_start() {
+        let tmp = TempDir::new("remedia");
+        let root = tmp.sub("clips");
+        let name = "eldenring_2026-11-05_224512.mp4";
+        let clip = put_clip(&root, name);
+        let paths = paths_in(&tmp);
+        seed_media(
+            &paths,
+            name,
+            &clip,
+            MediaEntry {
+                thumbs: ThumbState::Failed,
+                ..MediaEntry::default()
+            },
+        );
+        let r = rig_at(paths, root, true);
+        assert_eq!(
+            snapshot(&r.events).clips[0].duration_100ns,
+            Some(100_000_000)
+        );
+        assert_eq!(r.thumbs.recv_timeout(WAIT).unwrap(), name);
+    }
+
+    #[test]
+    fn sweep_removes_orphan_thumbs_only() {
+        let tmp = TempDir::new("sweep");
+        let root = tmp.sub("clips");
+        let thumbs = tmp.sub("thumbs");
+        let name = "eldenring_2026-11-05_224512.mp4";
+        let clip = put_clip(&root, name);
+        let (size, modified_ms) = stat(&clip);
+        let id = thumb_id(name, size, modified_ms);
+        let gone = thumb_id("deleted_2026-11-01_100000.mp4", 5, 6);
+        for f in [
+            format!("{id}.jpg"),
+            format!("{id}.strip.jpg"),
+            format!("{gone}.jpg"),
+            format!("{gone}.strip.jpg"),
+            format!("{gone}.jpg.part"),
+            format!("{id}.strip.jpg.part"),
+            "notes.txt".to_owned(),
+            "cover.jpg".to_owned(),
+        ] {
+            fs::write(thumbs.join(f), b"x").unwrap();
+        }
+        let r = rig(&tmp, root, true);
+        snapshot(&r.events);
+        let mut left: Vec<String> = fs::read_dir(&thumbs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want = vec![
+            format!("{id}.jpg"),
+            format!("{id}.strip.jpg"),
+            "cover.jpg".to_owned(),
+            "notes.txt".to_owned(),
+        ];
+        want.sort();
+        assert_eq!(left, want);
+    }
+
+    #[test]
+    fn thumb_names_are_recognised_strictly() {
+        let id = "0123456789abcdef";
+        assert_eq!(thumb_name(&format!("{id}.jpg")), Some((id, false)));
+        assert_eq!(
+            thumb_name("0123456789ABCDEF.strip.jpg"),
+            Some(("0123456789ABCDEF", false))
+        );
+        assert_eq!(
+            thumb_name(&format!("{id}.strip.jpg.part")),
+            Some((id, true))
+        );
+        assert_eq!(thumb_name(&format!("{id}.jpg.part")), Some((id, true)));
+        assert_eq!(thumb_name("0123456789abcde.jpg"), None);
+        assert_eq!(thumb_name("0123456789abcdeg.jpg"), None);
+        assert_eq!(thumb_name(&format!("{id}.png")), None);
+        assert_eq!(thumb_name("x.part"), None);
+        assert_eq!(thumb_name("é123456789abcde.jpg"), None);
+    }
+
+    #[test]
+    fn two_games_one_exe_name() {
+        let tmp = TempDir::new("games");
+        let root = tmp.sub("clips");
+        let first = put_clip(&root, "game_2026-11-05_100000.mp4");
+        let second = put_clip(&root, "game_2026-11-06_100000.mp4");
+        let r = rig(&tmp, root, true);
+        snapshot(&r.events);
+
+        let alpha = r"C:\Games\Alpha\game.exe";
+        let beta = r"D:\Beta\Game.exe";
+        r.lib
+            .note_saved(vec![first.clone()], "game".into(), Some(alpha.into()));
+        let s = snapshot_at_saved(&r.events);
+        let a = game_id("game", Some(alpha));
+        assert_eq!(s.clips.iter().find(|c| c.path == first).unwrap().game, a);
+
+        r.lib
+            .note_saved(vec![second.clone()], "game".into(), Some(beta.into()));
+        let s = snapshot_at_saved(&r.events);
+        let mut rows: Vec<(String, usize)> =
+            s.games.iter().map(|g| (g.name.clone(), g.count)).collect();
+        rows.sort();
+        assert_eq!(rows, [("Alpha".to_owned(), 1), ("Beta".to_owned(), 1)]);
+        let row_of = |p: &Path| {
+            let c = s.clips.iter().find(|c| c.path == p).unwrap();
+            s.games
+                .iter()
+                .find(|g| g.key == c.game)
+                .unwrap()
+                .name
+                .clone()
+        };
+        assert_eq!(row_of(&first), "Alpha");
+        assert_eq!(row_of(&second), "Beta");
+
+        // A rename touches one game only.
+        let b = game_id("game", Some(beta));
+        r.lib.rename_game(b.clone(), Some("Beta Strike".into()));
+        let s = snapshot(&r.events);
+        let name = |k: &str| s.games.iter().find(|g| g.key == k).unwrap().name.clone();
+        assert_eq!(name(&a), "Alpha");
+        assert_eq!(name(&b), "Beta Strike");
+        let idx = index_on_disk(&r.paths);
+        assert_eq!(idx.games[&a].exe.as_deref(), Some(alpha));
+    }
+
+    #[test]
+    fn a_save_without_an_exe_groups_under_the_key() {
+        let tmp = TempDir::new("noexe");
+        let root = tmp.sub("clips");
+        let clip = put_clip(&root, "valorant_2026-11-05_211903.mp4");
+        let r = rig(&tmp, root, true);
+        snapshot(&r.events);
+        r.lib.note_saved(vec![clip], "valorant".into(), None);
+        let s = snapshot_at_saved(&r.events);
+        assert_eq!(s.games.len(), 1);
+        assert_eq!(s.games[0].key, "valorant");
+        assert_eq!(s.games[0].name, "Valorant");
+        assert_eq!(s.games[0].icon, None);
+    }
+
+    #[test]
+    fn rescan_on_root_change() {
+        let tmp = TempDir::new("reroot");
+        let a = tmp.sub("a");
+        let b = tmp.sub("b");
+        put_clip(&a, "alpha_2026-11-05_100000.mp4");
+        put_clip(&b, "beta_2026-11-05_100000.mp4");
+        let r = rig(&tmp, a.clone(), true);
+        let s = snapshot(&r.events);
+        assert_eq!(s.root, a);
+        assert_eq!(names(&s), ["alpha_2026-11-05_100000.mp4"]);
+        *lock(&r.root) = b.clone();
+        r.lib.rescan();
+        let s = snapshot(&r.events);
+        assert_eq!(s.root, b);
+        assert_eq!(names(&s), ["beta_2026-11-05_100000.mp4"]);
+    }
+
+    #[test]
+    #[ignore = "media"]
+    fn five_thousand_clips_scan() {
+        let tmp = TempDir::new("5000");
+        let root = tmp.sub("clips");
+        let bytes = mini_mp4(30);
+        for i in 0..5000u32 {
+            let name = format!(
+                "game{}_2026-{:02}-{:02}_{:06}.mp4",
+                i % 7,
+                1 + i % 12,
+                1 + i % 28,
+                i
+            );
+            fs::write(root.join(name), &bytes).unwrap();
+        }
+        let t = Instant::now();
+        let r = rig(&tmp, root, true);
+        let s = snapshot(&r.events);
+        let cold = t.elapsed();
+        assert_eq!(s.clips.len(), 5000);
+        let t = Instant::now();
+        r.lib.rescan();
+        let s = snapshot(&r.events);
+        let warm = t.elapsed();
+        assert_eq!(s.clips.len(), 5000);
+        println!("5000 clips: cold {cold:?}, warm {warm:?}");
+        assert!(cold < Duration::from_secs(3), "cold scan {cold:?}");
+        assert!(warm < Duration::from_secs(1), "warm scan {warm:?}");
+    }
+
+    #[test]
+    #[ignore = "media"]
+    fn real_length_cold_scan() {
+        use dejavu_win::testutil::{FixtureExtras, FixtureSpec, write_fixture_ex};
+        let tmp = TempDir::new("reallength");
+        let (free, _) = disk_space(&tmp.0);
+        if free.is_none_or(|f| f < 5 << 30) {
+            println!("SKIP: under 5 GB free in {}", tmp.0.display());
+            return;
+        }
+        let root = tmp.sub("clips");
+        let master = tmp.0.join("master.mp4");
+        let _com = dejavu_win::com::ComGuard::mta();
+        dejavu_win::mf::ensure_started().unwrap();
+        write_fixture_ex(
+            &master,
+            &FixtureSpec {
+                width: 2560,
+                height: 1440,
+                frames: 120 * 600,
+                fps: 120,
+                luma: 120,
+                fragmented: false,
+                audio: false,
+            },
+            &FixtureExtras::default(),
+        )
+        .unwrap();
+        for i in 0..20 {
+            fs::copy(
+                &master,
+                root.join(format!("game_2026-11-05_1000{i:02}.mp4")),
+            )
+            .unwrap();
+        }
+        let t = Instant::now();
+        let r = rig(&tmp, root, true);
+        let s = snapshot(&r.events);
+        let took = t.elapsed();
+        let read = r.lib.last_scan_bytes();
+        println!("20 real-length clips: cold scan {took:?}, {read} bytes read");
+        assert_eq!(s.clips.len(), 20);
+        assert!(s.clips.iter().all(|c| c.duration_100ns.is_some()));
+        assert!(took < Duration::from_secs(1), "cold scan {took:?}");
+        assert!(read < 20 << 20, "{read} bytes read");
+    }
+}

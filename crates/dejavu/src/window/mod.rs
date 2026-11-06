@@ -339,6 +339,10 @@ fn show(_target: OpenTarget) -> Result<(), String> {
         window.window().set_minimized(false);
     }
     after_shown(window, no_activate, 0);
+    // Clips added or removed in Explorer since the last look; cheap with a warm cache.
+    if let Some(lib) = crate::library::global() {
+        lib.rescan();
+    }
     stall_for_test();
     Ok(())
 }

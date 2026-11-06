@@ -9,6 +9,7 @@ name = "DejaVu"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 dejavu-core.workspace = true
 dejavu-win.workspace = true
 windows.workspace = true
