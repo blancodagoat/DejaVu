@@ -1,0 +1,2 @@
+# Embedded byte for byte (SHA-256 in THIRD-PARTY-NOTICES.md): never convert line endings.
+vmaf_v0.6.1.json -text
