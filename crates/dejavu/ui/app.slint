@@ -4,8 +4,50 @@
 // drag the window and which are controls.
 import { Theme } from "theme.slint";
 import { TitleBar, StatusState } from "titlebar.slint";
+import { Rail, GameItem } from "rail.slint";
+import { Home, HomeRow, ClipCard } from "home.slint";
 
-export { Theme, StatusState }
+export { Theme, StatusState, GameItem, HomeRow, ClipCard }
+
+// What the rail and the home grid show, and what they ask for. Only window/home.rs
+// writes it, on the Slint thread.
+export global LibraryVm {
+    // Rail.
+    in-out property <int> filter-kind;
+    in-out property <string> filter-game;
+    in-out property <string> clips-count;
+    in-out property <string> starred-count;
+    in-out property <[GameItem]> games;
+    in-out property <string> disk-line;
+    in-out property <float> disk-fraction;
+    in-out property <bool> disk-low;
+    callback pick(int, string);
+    // Home.
+    in-out property <string> title: "Clips";
+    in-out property <string> summary;
+    in-out property <[HomeRow]> rows;
+    in-out property <int> columns: 4;
+    in-out property <string> selected-key;
+    in-out property <string> query;
+    in-out property <int> state;
+    in-out property <string> empty-title;
+    in-out property <string> empty-body;
+    in-out property <string> error-text;
+    in-out property <bool> empty-action;
+    in-out property <length> viewport-y;
+    // Read back by Rust: the list's visible height and one card's width.
+    in-out property <length> list-height;
+    in-out property <length> card-width;
+    callback open(string);
+    callback select(string);
+    callback query-edited(string);
+    callback row-shown(int);
+    callback retry;
+    callback change-folder;
+    callback navigate(int);
+    // The window's logical width changed: the grid's columns follow it.
+    callback width-changed(length);
+}
 
 // The title bar's hit-test geometry in logical px, window coordinates. Every rect
 // spans the bar's full height; a width of 0 means the control is absent.
@@ -40,8 +82,14 @@ export component AppWindow inherits Window {
     in property <string> codec-text;
     in property <string> save-label: "Save replay";
     in property <[string]> keys;
-    in property <bool> show-back;
+    in property <bool> show-back: root.view != 0;
     in property <string> crumb;
+    // 0 home, 1 player, 2 settings. Home is only hidden, never destroyed, so its scroll
+    // position survives a trip to the player and back.
+    in-out property <int> view;
+    out property <bool> search-focused: home.search-focused;
+    out property <bool> grid-focused: home.grid-focused;
+    out property <length> home-viewport-y: home.viewport-y;
 
     callback minimize-clicked;
     callback maximize-clicked;
@@ -66,7 +114,40 @@ export component AppWindow inherits Window {
     changed caption-geom => {
         root.caption-geom-changed();
     }
+    changed width => {
+        LibraryVm.width-changed(self.width);
+    }
+    forward-focus: home;
+    // A hidden home cannot hold focus: the window-wide keys take it, so Esc still works.
+    changed view => {
+        if (root.view != 0) {
+            keys.focus();
+        }
+    }
 
+    public function go-home() {
+        root.view = 0;
+        home.focus-grid();
+    }
+
+    // Window-wide keys: Ctrl+F finds, Esc goes back to the grid. Never a tab stop; keys
+    // reach it only when the focused control passes them up.
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.modifiers.control && (event.text == "f" || event.text == "F")) {
+                if (root.view == 0) {
+                    home.focus-search();
+                    return accept;
+                }
+            }
+            if (event.text == Key.Escape && root.view != 0) {
+                root.go-home();
+                return accept;
+            }
+            reject
+        }
     VerticalLayout {
         spacing: 0;
         bar := TitleBar {
@@ -94,12 +175,71 @@ export component AppWindow inherits Window {
                 root.save-clicked();
             }
             back-clicked => {
+                root.go-home();
                 root.back-clicked();
             }
         }
-        // The library and the player move in here (later tasks).
-        Rectangle {
+        HorizontalLayout {
             vertical-stretch: 1;
+            spacing: 0;
+            Rail {
+                visible: root.view == 0;
+                filter-kind: LibraryVm.filter-kind;
+                filter-game: LibraryVm.filter-game;
+                clips-count: LibraryVm.clips-count;
+                starred-count: LibraryVm.starred-count;
+                games: LibraryVm.games;
+                disk-line: LibraryVm.disk-line;
+                disk-fraction: LibraryVm.disk-fraction;
+                disk-low: LibraryVm.disk-low;
+                pick(kind, game) => {
+                    LibraryVm.pick(kind, game);
+                }
+            }
+            home := Home {
+                visible: root.view == 0;
+                horizontal-stretch: 1;
+                title: LibraryVm.title;
+                summary: LibraryVm.summary;
+                rows: LibraryVm.rows;
+                columns: LibraryVm.columns;
+                selected-key: LibraryVm.selected-key;
+                query <=> LibraryVm.query;
+                state: LibraryVm.state;
+                empty-title: LibraryVm.empty-title;
+                empty-body: LibraryVm.empty-body;
+                error-text: LibraryVm.error-text;
+                empty-action: LibraryVm.empty-action;
+                viewport-y <=> LibraryVm.viewport-y;
+                changed list-height => {
+                    LibraryVm.list-height = self.list-height;
+                }
+                changed card-width => {
+                    LibraryVm.card-width = self.card-width;
+                }
+                open(key) => {
+                    LibraryVm.open(key);
+                }
+                select(key) => {
+                    LibraryVm.select(key);
+                }
+                query-edited(q) => {
+                    LibraryVm.query-edited(q);
+                }
+                row-shown(i) => {
+                    LibraryVm.row-shown(i);
+                }
+                retry => {
+                    LibraryVm.retry();
+                }
+                change-folder => {
+                    LibraryVm.change-folder();
+                }
+                navigate(d) => {
+                    LibraryVm.navigate(d);
+                }
+            }
         }
+    }
     }
 }

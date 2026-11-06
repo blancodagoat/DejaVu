@@ -477,3 +477,46 @@ export component ScrollArea {
         }
     }
 }
+
+// A virtualized list: a `for` placed directly inside creates only the rows in view.
+// The Slint compiler recognises any component named ListView that has these five
+// length properties; this one keeps the ScrollArea's thin bar instead of a stock look.
+export component ListView {
+    in-out property <length> content-y <=> flick.content-y;
+    in-out property <length> content-height <=> flick.content-height;
+    in-out property <length> content-width <=> flick.content-width;
+    out property <length> visible-height: flick.height;
+    out property <length> visible-width: flick.width;
+    property <length> range: max(0px, flick.content-height - flick.height);
+    property <length> bar-length: flick.content-height > 0 ? max(24px, flick.height * flick.height / flick.content-height) : 0;
+    accessible-role: list;
+    flick := Flickable {
+        width: 100%;
+        height: 100%;
+        @children
+    }
+    bar := Rectangle {
+        visible: root.range > 0;
+        x: root.width - 8px;
+        width: 6px;
+        height: root.bar-length;
+        y: root.range > 0 ? (-flick.content-y / root.range) * (root.height - self.height) : 0;
+        border-radius: 3px;
+        background: bar-touch.has-hover || bar-touch.pressed ? Theme.dim : Theme.border;
+        animate background { duration: Theme.quick; }
+        bar-touch := TouchArea {
+            property <length> start-y;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    self.start-y = flick.content-y;
+                }
+            }
+            moved => {
+                if (self.pressed && root.height > bar.height) {
+                    flick.content-y = max(-root.range, min(0px,
+                        self.start-y - (self.mouse-y - self.pressed-y) * root.range / (root.height - bar.height)));
+                }
+            }
+        }
+    }
+}

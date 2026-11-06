@@ -7,6 +7,8 @@
 
 mod chrome;
 mod glprobe;
+mod home;
+mod images;
 mod placement;
 #[cfg(test)]
 mod testkit;
@@ -153,6 +155,8 @@ thread_local! {
     static CAPTION: RefCell<Option<Arc<CaptionRects>>> = const { RefCell::new(None) };
     /// The HWND the chrome is installed on, 0 before the first show.
     static CHROME_HWND: Cell<isize> = const { Cell::new(0) };
+    /// The library home, made with the window.
+    static HOME: RefCell<Option<home::HomeView>> = const { RefCell::new(None) };
 }
 
 /// True only while the loop runs and the window has not failed. Read live, every time.
@@ -312,9 +316,12 @@ fn show(_target: OpenTarget) -> Result<(), String> {
                 .set_font_icon("Segoe MDL2 Assets".into());
         }
         // Close and Alt+F4 hide; recording never stops.
-        made.window()
-            .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+        made.window().on_close_requested(|| {
+            home_hidden();
+            slint::CloseRequestResponse::HideWindow
+        });
         wire_title_bar(&made);
+        start_home(&made);
         *w = Some(made.clone_strong());
         Ok((made, true))
     })?;
@@ -408,6 +415,7 @@ fn wire_title_bar(ui: &AppWindow) {
     ui.on_close_clicked(move || {
         if let Some(ui) = weak.upgrade() {
             let _ = ui.hide();
+            home_hidden();
         }
     });
     ui.on_save_clicked(crate::ui::request_save_from_window);
@@ -417,6 +425,34 @@ fn wire_title_bar(ui: &AppWindow) {
             update_caption(&ui);
         }
     });
+}
+
+/// The home view and the library's events. Events arrive on the library thread and hop
+/// to the loop; a loop that is gone drops them.
+fn start_home(ui: &AppWindow) {
+    let view = home::HomeView::new(ui);
+    HOME.with(|h| *h.borrow_mut() = Some(view));
+    if let Some(lib) = crate::library::global() {
+        lib.set_listener(Some(Arc::new(|ev| {
+            let _ = slint::invoke_from_event_loop(move || with_home(|h| h.on_event(ev)));
+        })));
+    }
+}
+
+/// Main thread. Skipped when the view is busy (a re-entrant call from inside it).
+fn with_home(f: impl FnOnce(&mut home::HomeView)) {
+    HOME.with(|h| {
+        if let Ok(mut h) = h.try_borrow_mut()
+            && let Some(view) = h.as_mut()
+        {
+            f(view);
+        }
+    });
+}
+
+/// The window was hidden by the user: "New" chips are spent.
+fn home_hidden() {
+    with_home(home::HomeView::window_hidden);
 }
 
 fn toggle_maximized(hwnd: HWND) {

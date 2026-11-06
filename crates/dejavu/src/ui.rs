@@ -178,6 +178,9 @@ pub fn run_shell() -> i32 {
 
     let app = App::new();
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
+    let _ = LINK.set(AppLink {
+        settings: app.settings.clone(),
+    });
     app.start(shell.hwnd());
     if test_panic_shell() {
         panic!("DEJAVU_TEST_PANIC_SHELL");
@@ -566,11 +569,9 @@ impl App {
     /// A Choice or Toggle pick (1.4 order: set, restart where marked, then save). The
     /// restart is synchronous and bounded by two engine ops.
     fn apply_setting(&self, cmd: &Command) {
-        let restart = self.edit(|c| apply(cmd, c));
-        if restart {
+        if setting_change(&self.settings, &self.keys(), cmd) {
             self.buffer.restart();
         }
-        self.settings.persist();
     }
 
     /// `SetCaptureTarget`: save, then leave a pinned window or restart. Picking the
@@ -877,6 +878,32 @@ pub fn request_save_from_window() {
             app.request_save();
         }
     });
+}
+
+static LINK: OnceLock<AppLink> = OnceLock::new();
+
+/// The window's one door to the shell. Any thread; nothing here blocks for more than a
+/// read lock on the config.
+#[derive(Clone)]
+pub(crate) struct AppLink {
+    settings: Settings,
+}
+
+impl AppLink {
+    /// The live config, copied.
+    pub(crate) fn config(&self) -> Config {
+        self.settings.read().clone()
+    }
+
+    /// Runs `cmd` on the shell thread, as the tray menu would (`run_command`).
+    pub(crate) fn run(&self, cmd: Command, owner: Option<isize>) {
+        post(move || run_command(cmd, owner));
+    }
+}
+
+/// The link, once the shell has built the app.
+pub(crate) fn link() -> Option<AppLink> {
+    LINK.get().cloned()
 }
 
 /// The shell thread's `App`, if it is built.
@@ -1410,7 +1437,7 @@ fn quality_label(q: Quality) -> String {
 
 /// The on/off settings, each bound to one config value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Toggle {
+pub(crate) enum Toggle {
     SystemAudio,
     Microphone,
     KeepDiscordOut,
@@ -1484,7 +1511,7 @@ impl Toggle {
 
 /// One menu command; its id is what `TrackPopupMenuEx` returns.
 #[derive(Debug, Clone, PartialEq)]
-enum Command {
+pub(crate) enum Command {
     OpenWindow,
     Exit,
     Save,
@@ -1826,6 +1853,14 @@ fn rebind(settings: &Settings, keys: &dyn Registrar, candidate: HotkeyBinding) -
     false
 }
 
+/// A Choice or Toggle pick on the settings: applied (after a re-read if untrusted) and
+/// saved. True when the buffer must restart for it; the caller restarts.
+fn setting_change(settings: &Settings, keys: &dyn Registrar, cmd: &Command) -> bool {
+    let restart = edit(settings, keys, |c| apply(cmd, c));
+    settings.persist();
+    restart
+}
+
 /// The live config and where it is saved. Cheap to clone; clones share it.
 ///
 /// Untrusted means the file existed but could not be read at startup, so memory holds
@@ -1897,6 +1932,8 @@ struct OpenMenu {
 
 thread_local! {
     static OPEN_MENU: RefCell<Option<OpenMenu>> = const { RefCell::new(None) };
+    /// The capture entries of the menu last picked from: `Capture(i)` indexes them.
+    static CAPTURE_PICKED: RefCell<Vec<CaptureEntry>> = const { RefCell::new(Vec::new()) };
 }
 
 fn wide(s: &str) -> HSTRING {
@@ -2140,6 +2177,22 @@ fn show_menu(hwnd: HWND) {
     let Some(cmd) = Command::from_id(cmd, &app.fps_choices) else {
         return;
     };
+    // The capture submenu's entries, for a `Capture(i)` pick.
+    CAPTURE_PICKED.with(|c| *c.borrow_mut() = open.map(|o| o.entries).unwrap_or_default());
+    run_command(cmd, Some(hwnd.0 as isize));
+}
+
+/// One tray command, from the tray menu or the window (through `AppLink::run`). Shell
+/// thread only. `owner` is the window a dialog opens over; `None` is the shell's own.
+pub(crate) fn run_command(cmd: Command, owner: Option<isize>) {
+    let Some(app) = app() else { return };
+    let hwnd = match owner {
+        Some(h) if h != 0 => HWND(h as *mut _),
+        _ => match shell_hwnd() {
+            Some(h) => h,
+            None => return,
+        },
+    };
     match cmd {
         Command::OpenWindow => open_window(hwnd),
         Command::Save => app.request_save(),
@@ -2160,7 +2213,7 @@ fn show_menu(hwnd: HWND) {
             }
         }
         Command::CaptureAuto => app.set_capture_target("auto"),
-        Command::Capture(i) => match open.and_then(|o| o.entries.into_iter().nth(i)) {
+        Command::Capture(i) => match CAPTURE_PICKED.with(|c| c.borrow().get(i).cloned()) {
             Some(CaptureEntry::Display(device, _)) => app.set_capture_target(&device),
             // Not saved: a handle means nothing after a restart. The dot belongs on the
             // display being recorded: a game on the second monitor left it on the
@@ -2710,6 +2763,36 @@ mod tests {
         assert!(rebind(&store, &keys, binding("Ctrl+Shift+S")));
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("Ctrl+Shift+S"), "{saved}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `run_command` sends every Choice and Toggle through `App::apply_setting`, which
+    /// is `setting_change` plus the restart it asks for: the tray's own path.
+    #[test]
+    fn run_command_is_the_tray_path() {
+        let path = temp_config("run-command");
+        let mut user = cfg();
+        user.save_sound = true;
+        config::save(&user, &path);
+        let keys = FakeKeys::default();
+        let store = Settings::new(cfg(), path.clone(), true);
+
+        let restart = setting_change(&store, &keys, &Command::Toggle(Toggle::SaveSound));
+        assert!(!restart, "save sound needs no restart");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let (on_disk, _) = config::parse(&saved, &|s| s.to_string(), Path::new(r"C:\V"));
+        assert!(!on_disk.save_sound, "{saved}");
+
+        assert!(setting_change(
+            &store,
+            &keys,
+            &Command::Quality(Quality::Low)
+        ));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let (on_disk, _) = config::parse(&saved, &|s| s.to_string(), Path::new(r"C:\V"));
+        assert_eq!(on_disk.quality, Quality::Low);
+        // No hotkey traffic for a settings pick on a trusted config.
+        assert!(lock(&keys.calls).is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

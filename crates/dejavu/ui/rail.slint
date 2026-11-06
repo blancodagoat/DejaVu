@@ -1,0 +1,242 @@
+// The home screen's left rail: the mockup's .rail. Clips, Starred and Settings, the
+// per-game list under the one tracked uppercase label the owner approved, and the clip
+// folder's disk line pinned to the bottom. There is no folder cap, so the line says how
+// much the clips take and how much the drive has left.
+
+import { Theme } from "theme.slint";
+import { FocusRing, ScrollArea } from "widgets.slint";
+
+export struct GameItem {
+    key: string,
+    name: string,
+    count: string,
+    icon: image,
+    has-icon: bool,
+}
+
+// One rail row. Dim text turns `text` on hover and when current: dim on hover is
+// below AA (4.28:1).
+component NavItem {
+    in property <string> label;
+    in property <string> count;
+    in property <bool> current;
+    in property <bool> game;
+    in property <image> icon;
+    in property <bool> has-icon;
+    callback clicked;
+    property <bool> keyboard-focus;
+    property <bool> lit: root.current || touch.has-hover;
+    height: 33px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: root.count == "" ? "" : root.count + " clips";
+    accessible-checkable: true;
+    accessible-checked: root.current;
+    accessible-action-default => {
+        root.clicked();
+    }
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            border-radius: Theme.r-control;
+            background: root.current ? Theme.field : touch.has-hover ? Theme.hover : transparent;
+            animate background { duration: Theme.quick; }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 0;
+                if root.game && root.has-icon: Image {
+                    width: 16px;
+                    height: 16px;
+                    y: (parent.height - self.height) / 2;
+                    source: root.icon;
+                    image-fit: contain;
+                    accessible-role: none;
+                }
+                if root.game && !root.has-icon: Rectangle {
+                    width: 16px;
+                    Rectangle {
+                        x: 0;
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: Theme.dim;
+                    }
+                }
+                if root.game: Rectangle {
+                    width: 9px;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.label;
+                    font-family: Theme.font-text;
+                    font-size: Theme.ui;
+                    color: root.lit ? Theme.text : Theme.dim;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    animate color { duration: Theme.quick; }
+                }
+                if root.count != "": Text {
+                    text: root.count;
+                    font-family: Theme.font-figures;
+                    font-size: Theme.caption;
+                    color: touch.has-hover && !root.current ? Theme.text : Theme.dim;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: Theme.r-control;
+    }
+}
+
+export component Rail {
+    // 0 clips, 1 starred, 2 game, 3 settings.
+    in property <int> filter-kind;
+    in property <string> filter-game;
+    in property <string> clips-count;
+    in property <string> starred-count;
+    in property <[GameItem]> games;
+    in property <string> disk-line;
+    in property <float> disk-fraction;
+    in property <bool> disk-low;
+    callback pick(int, string);
+    width: 200px;
+
+    // The 1px right border: the last column of the 200px rail, as in the mockup.
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.border;
+    }
+
+    VerticalLayout {
+        width: root.width - 1px;
+        x: 0;
+        padding-top: 14px;
+        padding-bottom: 14px;
+        padding-left: 10px;
+        padding-right: 9px;
+        spacing: 2px;
+        NavItem {
+            label: "Clips";
+            count: root.clips-count;
+            current: root.filter-kind == 0;
+            clicked => {
+                root.pick(0, "");
+            }
+        }
+        NavItem {
+            label: "Starred";
+            count: root.starred-count;
+            current: root.filter-kind == 1;
+            clicked => {
+                root.pick(1, "");
+            }
+        }
+        NavItem {
+            label: "Settings";
+            current: root.filter-kind == 3;
+            clicked => {
+                root.pick(3, "");
+            }
+        }
+        // The mockup's h6: 18px above (from the Settings row), 6px below.
+        if root.games.length > 0: Rectangle {
+            height: 35px;
+            Text {
+                x: 10px;
+                y: 16px;
+                height: 15px;
+                text: "GAMES";
+                font-family: Theme.font-text;
+                font-size: 10.5px;
+                font-weight: Theme.semibold;
+                letter-spacing: 0.95px;
+                color: Theme.dim;
+                vertical-alignment: center;
+                accessible-label: "Games";
+            }
+        }
+        ScrollArea {
+            vertical-stretch: 1;
+            VerticalLayout {
+                alignment: start;
+                spacing: 2px;
+                for game in root.games: NavItem {
+                    label: game.name;
+                    count: game.count;
+                    game: true;
+                    icon: game.icon;
+                    has-icon: game.has-icon;
+                    current: root.filter-kind == 2 && root.filter-game == game.key;
+                    clicked => {
+                        root.pick(2, game.key);
+                    }
+                }
+            }
+        }
+        // The disk block: "Clip folder", a 3px bar, then the line.
+        VerticalLayout {
+            padding: 10px;
+            spacing: 0;
+            Text {
+                height: 17px;
+                text: "Clip folder";
+                font-family: Theme.font-text;
+                font-size: Theme.small;
+                color: Theme.dim;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                height: 8px + 3px + 6px;
+                Rectangle {
+                    y: 8px;
+                    height: 3px;
+                    border-radius: 2px;
+                    background: Theme.field;
+                    clip: true;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * max(0, min(1, root.disk-fraction));
+                        background: root.disk-low ? Theme.warning : Theme.dim;
+                    }
+                }
+            }
+            Text {
+                height: 17px;
+                text: root.disk-line;
+                font-family: Theme.font-figures;
+                font-size: Theme.small;
+                // Low disk: the bar warns; the words stay `text`, never red.
+                color: root.disk-low ? Theme.text : Theme.dim;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}

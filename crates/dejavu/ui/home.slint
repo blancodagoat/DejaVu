@@ -1,0 +1,310 @@
+// The library home: the mockup's .main. A header (title, summary, search), then the
+// clips grouped by day in a virtualized list of rows: a day header row, then rows of up
+// to `columns` cards. Only the rows in view exist; each new one asks for its posters
+// with `row-shown`. Rust (window/home.rs) builds the rows, so the selection, the
+// keyboard moves and the filter all have one owner.
+//
+// The component is never destroyed: leaving for the player or settings hides it, so the
+// list keeps its scroll position for the way back.
+
+import { Theme } from "theme.slint";
+import { Button, SearchField, ListView } from "widgets.slint";
+import { ClipCard, Card, CardMetrics } from "card.slint";
+
+export { ClipCard }
+
+export struct HomeRow {
+    header: bool,
+    label: string,
+    cards: [ClipCard],
+}
+
+// Day header: a 17px label row and 10px below it; 22px above every header but the first.
+export global HomeMetrics {
+    out property <length> header: 17px + 10px;
+    out property <length> group-gap: 22px;
+    out property <length> row-gap: 18px;
+    out property <length> column-gap: 16px;
+    // The main area's side padding; the list runs into the right one so its bar sits
+    // clear of the last column.
+    out property <length> pad: 26px;
+}
+
+export component Home {
+    in property <string> title;
+    in property <string> summary;
+    in property <[HomeRow]> rows;
+    in property <int> columns: 4;
+    in property <string> selected-key;
+    in-out property <string> query;
+    // 0 ready, 1 loading, 2 empty, 3 no match, 4 error.
+    in property <int> state;
+    in property <string> empty-title;
+    in property <string> empty-body;
+    in property <string> error-text;
+    // The empty library offers "Change replays folder…"; an empty Starred view does not.
+    in property <bool> empty-action;
+    in-out property <length> viewport-y <=> list.content-y;
+    out property <length> list-height: list.visible-height;
+    out property <length> card-width: root.card-w;
+    out property <bool> search-focused: search.has-focus;
+    out property <bool> grid-focused: grid.has-focus;
+
+    callback open(string);
+    callback select(string);
+    callback query-edited(string);
+    callback row-shown(int);
+    callback retry;
+    callback change-folder;
+    // Arrow keys, Home and End in the grid: 0 left, 1 right, 2 up, 3 down, 4 first, 5 last.
+    callback navigate(int);
+
+    property <length> content-w: list.visible-width - HomeMetrics.pad;
+    property <length> card-w: root.columns > 0
+        ? (root.content-w - (root.columns - 1) * HomeMetrics.column-gap) / root.columns : 0;
+    property <length> poster-h: root.card-w * 9 / 16;
+
+    forward-focus: grid;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+
+    public function focus-search() {
+        search.focus-input();
+    }
+    public function focus-grid() {
+        grid.focus();
+    }
+
+    VerticalLayout {
+        padding-top: 22px;
+        padding-left: HomeMetrics.pad;
+        padding-right: 0;
+        padding-bottom: 0;
+        spacing: 0;
+
+        HorizontalLayout {
+            height: 32px;
+            padding-right: HomeMetrics.pad;
+            spacing: 14px;
+            // The mockup aligns title, summary and search on one baseline; these
+            // offsets put them where its render does.
+            Rectangle {
+                width: title-text.preferred-width;
+                horizontal-stretch: 0;
+                title-text := Text {
+                    y: -2px;
+                    height: parent.height;
+                    text: root.title;
+                    font-family: Theme.font-display;
+                    font-size: Theme.heading;
+                    font-weight: Theme.semibold;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+            // Nudged down so its baseline sits on the 20px title's.
+            Rectangle {
+                width: summary-text.preferred-width;
+                horizontal-stretch: 0;
+                summary-text := Text {
+                    y: 2px;
+                    height: parent.height;
+                    text: root.summary;
+                    font-family: Theme.font-text;
+                    font-size: Theme.ui;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            VerticalLayout {
+                alignment: center;
+                padding-top: 4px;
+                search := SearchField {
+                    width: 220px;
+                    placeholder: "Search clips";
+                    text <=> root.query;
+                    edited(text) => {
+                        root.query-edited(text);
+                    }
+                    accepted => {
+                        grid.focus();
+                    }
+                    escaped => {
+                        // Esc clears first, then leaves the box.
+                        if (root.query != "") {
+                            root.query = "";
+                            root.query-edited("");
+                        } else {
+                            grid.focus();
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {
+            height: 20px;
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            grid := FocusScope {
+                key-pressed(event) => {
+                    if (root.state != 0) {
+                        return reject;
+                    }
+                    if (event.text == Key.LeftArrow) {
+                        root.navigate(0);
+                        return accept;
+                    }
+                    if (event.text == Key.RightArrow) {
+                        root.navigate(1);
+                        return accept;
+                    }
+                    if (event.text == Key.UpArrow) {
+                        root.navigate(2);
+                        return accept;
+                    }
+                    if (event.text == Key.DownArrow) {
+                        root.navigate(3);
+                        return accept;
+                    }
+                    if (event.text == Key.Home) {
+                        root.navigate(4);
+                        return accept;
+                    }
+                    if (event.text == Key.End) {
+                        root.navigate(5);
+                        return accept;
+                    }
+                    if (event.text == Key.Return && root.selected-key != "") {
+                        root.open(root.selected-key);
+                        return accept;
+                    }
+                    reject
+                }
+
+                list := ListView {
+                    visible: root.state == 0;
+                    width: parent.width;
+                    height: parent.height;
+                    for row[i] in root.rows: Rectangle {
+                        property <length> top: row.header && i > 0 ? HomeMetrics.group-gap : 0;
+                        // 18px under a card row followed by more cards; a header brings its own gap.
+                        property <length> below: !row.header && !root.rows[i + 1].header ? HomeMetrics.row-gap : 0;
+                        width: list.visible-width;
+                        height: row.header ? self.top + HomeMetrics.header
+                            : root.poster-h + CardMetrics.text-block + self.below;
+                        init => {
+                            root.row-shown(i);
+                        }
+                        if row.header: Rectangle {
+                            y: parent.top;
+                            height: 17px;
+                            width: root.content-w;
+                            x: 0;
+                            day := Text {
+                                x: 0;
+                                height: parent.height;
+                                text: row.label;
+                                font-family: Theme.font-text;
+                                font-size: Theme.small;
+                                color: Theme.dim;
+                                vertical-alignment: center;
+                                accessible-role: text;
+                            }
+                            Rectangle {
+                                x: day.preferred-width + 10px;
+                                width: max(0px, parent.width - self.x);
+                                y: (parent.height - 1px) / 2;
+                                height: 1px;
+                                background: Theme.border;
+                            }
+                        }
+                        if !row.header: Rectangle {
+                            y: 0;
+                            height: root.poster-h + CardMetrics.text-block;
+                            for card[j] in row.cards: Card {
+                                x: j * (root.card-w + HomeMetrics.column-gap);
+                                y: 0;
+                                width: root.card-w;
+                                card: card;
+                                selected: card.key == root.selected-key;
+                                clicked => {
+                                    root.select(card.key);
+                                    root.open(card.key);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.state == 1: Text {
+                    x: 0;
+                    y: 0;
+                    height: 17px;
+                    text: "Reading clips…";
+                    font-family: Theme.font-text;
+                    font-size: Theme.ui;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                }
+
+                if root.state >= 2: VerticalLayout {
+                    x: 0;
+                    y: 0;
+                    width: min(parent.width - HomeMetrics.pad, 520px);
+                    height: self.preferred-height;
+                    alignment: start;
+                    spacing: 6px;
+                    Text {
+                        text: root.empty-title;
+                        font-family: Theme.font-display;
+                        font-size: Theme.title;
+                        font-weight: Theme.semibold;
+                        color: Theme.text;
+                        overflow: elide;
+                        accessible-role: text;
+                    }
+                    Text {
+                        text: root.state == 4 ? root.error-text : root.empty-body;
+                        visible: self.text != "";
+                        font-family: Theme.font-text;
+                        font-size: Theme.body;
+                        color: Theme.dim;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        padding-top: 10px;
+                        spacing: 8px;
+                        alignment: start;
+                        if root.state == 3: Button {
+                            text: "Clear search";
+                            clicked => {
+                                root.query = "";
+                                root.query-edited("");
+                                grid.focus();
+                            }
+                        }
+                        if root.state == 4: Button {
+                            text: "Try again";
+                            clicked => {
+                                root.retry();
+                            }
+                        }
+                        if root.state == 4 || (root.state == 2 && root.empty-action): Button {
+                            text: "Change replays folder…";
+                            clicked => {
+                                root.change-folder();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
