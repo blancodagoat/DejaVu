@@ -7,6 +7,7 @@ pub mod chime;
 pub mod config;
 pub mod exit;
 pub mod hotkey;
+pub mod idle;
 pub mod image_math;
 pub mod issue;
 pub mod library;
