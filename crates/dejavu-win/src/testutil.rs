@@ -5,9 +5,11 @@ use std::f64::consts::TAU;
 use std::path::Path;
 
 use dejavu_core::capture_math::{frame_ticks, pack_rate, pack_size};
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::core::{GUID, HSTRING, PCWSTR, Result};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result};
 
 use crate::mf::{create_audio_type, ensure_started, hr_text, sink_writer_attrs, write_pcm};
 
@@ -23,11 +25,68 @@ pub struct FixtureSpec {
 
 const RATE: i64 = 48_000;
 
+/// Optional fixture features for the keyframe, trim and thumbnail tests.
+#[derive(Debug, Clone, Default)]
+pub struct FixtureExtras {
+    /// Keyframe interval in frames, set on the encoder with `CODECAPI_AVEncMPVGOPSize`.
+    pub gop: Option<u32>,
+    /// Frame `i` gets luma `16 + i * 200 / frames` instead of `spec.luma`.
+    pub luma_ramp: bool,
+    /// The frame index as 16 blocks of 64x32 px along the top-left, bit 0 first: luma 235
+    /// for a 1, 16 for a 0 (the spike's strip). Needs a width of at least 1024.
+    pub index_strip: bool,
+}
+
 /// Writes `spec.frames` constant-luma NV12 frames (UV 128) through the in-box H.264
 /// encoder, plus, with `audio`, a 440 Hz AAC 48 kHz stereo tone of the same length.
+/// The tone is only written to the file, never played.
 /// `fragmented` writes FMPEG4, shaped like 1.4 engine segments.
 pub fn write_fixture(path: &Path, spec: &FixtureSpec) -> std::result::Result<(), String> {
-    write(path, spec).map_err(hr_text)
+    write_fixture_ex(path, spec, &FixtureExtras::default())
+}
+
+/// `write_fixture` with a GOP size, a luma ramp or a frame-index strip.
+pub fn write_fixture_ex(
+    path: &Path,
+    spec: &FixtureSpec,
+    extras: &FixtureExtras,
+) -> std::result::Result<(), String> {
+    write(path, spec, extras).map_err(hr_text)
+}
+
+/// Luma of frame `i`.
+fn frame_luma(spec: &FixtureSpec, extras: &FixtureExtras, i: u32) -> u8 {
+    if extras.luma_ramp {
+        (16 + i as u64 * 200 / spec.frames.max(1) as u64) as u8
+    } else {
+        spec.luma
+    }
+}
+
+/// Fills the Y plane of an NV12 frame for frame `i`.
+fn fill_luma(y: &mut [u8], width: usize, spec: &FixtureSpec, extras: &FixtureExtras, i: u32) {
+    y.fill(frame_luma(spec, extras, i));
+    if extras.index_strip {
+        for bit in 0..16 {
+            let v = if i & (1 << bit) != 0 { 235 } else { 16 };
+            for row in y.chunks_exact_mut(width).take(32) {
+                row[bit * 64..bit * 64 + 64].fill(v);
+            }
+        }
+    }
+}
+
+/// Sets the encoder's GOP size through `ICodecAPI`.
+fn set_gop(writer: &IMFSinkWriter, stream: u32, frames: u32) -> Result<()> {
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        writer.GetServiceForStream(stream, &GUID::zeroed(), &ICodecAPI::IID, &mut raw)?;
+        if raw.is_null() {
+            return Err(windows::core::Error::new(E_INVALIDARG, "no ICodecAPI"));
+        }
+        let api = ICodecAPI::from_raw(raw);
+        api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(frames))
+    }
 }
 
 fn video_type(subtype: &GUID, spec: &FixtureSpec) -> Result<IMFMediaType> {
@@ -42,8 +101,14 @@ fn video_type(subtype: &GUID, spec: &FixtureSpec) -> Result<IMFMediaType> {
     }
 }
 
-fn write(path: &Path, spec: &FixtureSpec) -> Result<()> {
+fn write(path: &Path, spec: &FixtureSpec, extras: &FixtureExtras) -> Result<()> {
     ensure_started()?;
+    if extras.index_strip && spec.width < 1024 {
+        return Err(windows::core::Error::new(
+            E_INVALIDARG,
+            "the frame-index strip needs a width of at least 1024",
+        ));
+    }
     let (w, h) = (spec.width as usize, spec.height as usize);
     let ft = frame_ticks(spec.fps);
     unsafe {
@@ -54,6 +119,9 @@ fn write(path: &Path, spec: &FixtureSpec) -> Result<()> {
         out.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000)?;
         let vs = writer.AddStream(&out)?;
         writer.SetInputMediaType(vs, &video_type(&MFVideoFormat_NV12, spec)?, None)?;
+        if let Some(gop) = extras.gop {
+            set_gop(&writer, vs, gop)?;
+        }
 
         let audio = if spec.audio {
             let aac = create_audio_type(&MFAudioFormat_AAC, RATE as u32, 2, 16, 24_000, 0)?;
@@ -68,10 +136,14 @@ fn write(path: &Path, spec: &FixtureSpec) -> Result<()> {
         writer.BeginWriting()?;
 
         let mut frame = vec![128u8; w * h * 3 / 2];
-        frame[..w * h].fill(spec.luma);
+        let varies = extras.luma_ramp || extras.index_strip;
+        fill_luma(&mut frame[..w * h], w, spec, extras, 0);
         let to_pcm = |t: i64| t * RATE / 10_000_000;
         let to_ticks = |n: i64| n * 10_000_000 / RATE;
         for i in 0..spec.frames as i64 {
+            if varies && i > 0 {
+                fill_luma(&mut frame[..w * h], w, spec, extras, i as u32);
+            }
             let buffer = MFCreateMemoryBuffer(frame.len() as u32)?;
             let mut dest = std::ptr::null_mut();
             buffer.Lock(&mut dest, None, None)?;
@@ -187,6 +259,54 @@ pub fn test_display() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec(width: u32, frames: u32) -> FixtureSpec {
+        FixtureSpec {
+            width,
+            height: 64,
+            frames,
+            fps: 30,
+            luma: 100,
+            fragmented: false,
+            audio: false,
+        }
+    }
+
+    #[test]
+    fn luma_ramp_runs_from_16_toward_216() {
+        let s = spec(320, 150);
+        let ramp = FixtureExtras {
+            luma_ramp: true,
+            ..FixtureExtras::default()
+        };
+        assert_eq!(frame_luma(&s, &ramp, 0), 16);
+        assert_eq!(frame_luma(&s, &ramp, 75), 116);
+        assert_eq!(frame_luma(&s, &ramp, 149), 214);
+        assert_eq!(frame_luma(&s, &FixtureExtras::default(), 75), 100);
+    }
+
+    #[test]
+    fn index_strip_encodes_the_frame_number() {
+        let s = spec(1024, 10);
+        let strip = FixtureExtras {
+            index_strip: true,
+            ..FixtureExtras::default()
+        };
+        let mut y = vec![0u8; 1024 * 64];
+        fill_luma(&mut y, 1024, &s, &strip, 0b1000_0000_0000_0101);
+        let px = |x: usize, row: usize| y[row * 1024 + x];
+        // The spike's decoder samples each cell at its centre column, row 16.
+        let mut n = 0u32;
+        for bit in 0..16 {
+            if px(bit * 64 + 32, 16) > 128 {
+                n |= 1 << bit;
+            }
+        }
+        assert_eq!(n, 0b1000_0000_0000_0101);
+        assert_eq!((px(0, 0), px(63, 31), px(64, 0)), (235, 235, 16));
+        // Below the strip the frame keeps its luma.
+        assert_eq!(px(0, 32), 100);
+    }
 
     fn samples(wav: &[u8]) -> Vec<i16> {
         assert_eq!(&wav[36..40], b"data");

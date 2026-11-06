@@ -419,6 +419,28 @@ fn tone_amplitude(samples: &[i16], channels: usize, rate: u32, hz: f64) -> f64 {
     levels[levels.len() / 2]
 }
 
+/// The fallback keyframe scan for files `mp4::read_info` can't index (fragmented
+/// engine segments): reads the first video stream's compressed samples, never
+/// decoding, and returns its end (the max of sample time + duration) and the times of
+/// the samples flagged `MFSampleExtension_CleanPoint`, ascending.
+pub fn scan_keyframes(path: &Path) -> std::result::Result<(i64, Vec<i64>), String> {
+    let run = || -> Result<(i64, Vec<i64>)> {
+        let reader = open_reader(path, FIRST_VIDEO, None)?;
+        let (mut end, mut keys) = (0i64, Vec::new());
+        read_samples(&reader, FIRST_VIDEO, |s, ts| {
+            end = end.max(ts + unsafe { s.GetSampleDuration() }.unwrap_or(0));
+            if unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0 {
+                keys.push(ts);
+            }
+            Ok(true)
+        })?;
+        keys.sort_unstable();
+        keys.dedup();
+        Ok((end, keys))
+    };
+    run().map_err(hr_text)
+}
+
 /// End of the first audio stream in 100 ns: the max of sample time + duration over
 /// its native (undecoded) samples. A missing duration counts as 0. For tests and
 /// diagnostics.
