@@ -9,10 +9,12 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use dejavu_core::shell::{
     self, SCHTASKS_DELETE, SCHTASKS_QUERY, SCHTASKS_QUERY_VERBOSE, run_value, schtasks_create,
 };
+use dejavu_win::com::lock;
 use dejavu_win::paths;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::Globalization::{CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
@@ -27,15 +29,52 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "DejaVu";
 const SCHTASKS_WAIT_MS: u32 = 10_000;
 
+/// Every autostart read and write in the process, one at a time. A toggle reads the
+/// state, flips it and reads it back; two of those interleaved would both read "off"
+/// and both turn it on, and the menu would end up showing whichever finished last.
+static GATE: Gate = Gate::new();
+
+/// What Windows held after an autostart operation. `seq` grows in the order the
+/// operations ran, so a reading that reaches the shell late can be told from a newer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reading {
+    pub seq: u64,
+    pub enabled: bool,
+}
+
+/// The shell's copy of the state: keeps the newest reading and drops older ones.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Shown(Reading);
+
+impl Shown {
+    /// Takes `r` unless a newer reading was already applied.
+    pub fn apply(&mut self, r: Reading) {
+        if r.seq > self.0.seq {
+            self.0 = r;
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.0.enabled
+    }
+}
+
 /// Whether DejaVu starts with Windows: a non-empty Run value, else the task exists.
-/// Can take up to 10 s (schtasks); never call it on the UI thread.
-pub fn is_enabled() -> bool {
-    is_enabled_on(&System::new())
+/// Can take up to 10 s (schtasks), more while another operation runs; never call it
+/// on the UI thread.
+pub fn read() -> Reading {
+    read_on(&GATE, &System::new())
+}
+
+/// Flips autostart, then reads back what Windows now holds. Toggles run one at a time,
+/// so n clicks flip it n times whatever their timing.
+pub fn toggle() -> Reading {
+    toggle_on(&GATE, &System::new())
 }
 
 /// Turns autostart on or off; true when the result is what was asked for.
 pub fn try_set(enable: bool) -> bool {
-    try_set_on(&System::new(), enable)
+    GATE.alone(|| try_set_on(&System::new(), enable))
 }
 
 /// Call once at launch. The Run entry stores an absolute path, so moving, renaming or
@@ -44,7 +83,45 @@ pub fn try_set(enable: bool) -> bool {
 /// keeps it working from any location, and migrates the mechanism when the elevation
 /// state has changed.
 pub fn repair() {
-    repair_on(&System::new());
+    GATE.alone(|| repair_on(&System::new()));
+}
+
+/// Serializes autostart operations and stamps their readings.
+struct Gate(Mutex<u64>);
+
+impl Gate {
+    const fn new() -> Gate {
+        Gate(Mutex::new(0))
+    }
+
+    /// Runs `f` with no other operation in flight.
+    fn alone<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _held = lock(&self.0);
+        f()
+    }
+}
+
+/// Stamps `enabled` with the next sequence number; `last` is the gate's counter.
+fn stamp(last: &mut u64, enabled: bool) -> Reading {
+    *last += 1;
+    Reading {
+        seq: *last,
+        enabled,
+    }
+}
+
+fn read_on(gate: &Gate, h: &dyn Host) -> Reading {
+    let mut last = lock(&gate.0);
+    stamp(&mut last, is_enabled_on(h))
+}
+
+/// Read, flip and read back under one hold of the gate: nothing else can change the
+/// state between the read and the write.
+fn toggle_on(gate: &Gate, h: &dyn Host) -> Reading {
+    let mut last = lock(&gate.0);
+    let enable = !is_enabled_on(h);
+    try_set_on(h, enable);
+    stamp(&mut last, is_enabled_on(h))
 }
 
 /// What the autostart rules act on: the real registry and schtasks, or a fake in tests.
@@ -463,6 +540,137 @@ mod tests {
         repair_on(&h);
         assert!(h.run.borrow().is_none());
         assert!(h.task.borrow().is_some());
+    }
+
+    /// A host several threads can share. Each state read is slow, so two toggles left to
+    /// run together both read the old state before either writes.
+    #[derive(Default)]
+    struct Shared {
+        run: Mutex<Option<String>>,
+        writes: Mutex<u32>,
+        reads: std::sync::atomic::AtomicU32,
+    }
+
+    impl Host for Shared {
+        fn exe(&self) -> &Path {
+            Path::new(EXE)
+        }
+        fn elevated(&self) -> bool {
+            false
+        }
+        fn has_run_value(&self) -> bool {
+            let v = lock(&self.run).clone();
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            v.is_some_and(|v| !v.is_empty())
+        }
+        fn write_run_value(&self, data: &str) -> bool {
+            *lock(&self.writes) += 1;
+            *lock(&self.run) = Some(data.to_string());
+            true
+        }
+        fn delete_run_value(&self) {
+            *lock(&self.run) = None;
+        }
+        fn schtasks(&self, _args: &str) -> Option<String> {
+            // No task, none can be made: not elevated.
+            None
+        }
+    }
+
+    /// `n` toggles released at once; their readings, oldest first.
+    fn toggle_together(h: &Shared, n: usize) -> Vec<Reading> {
+        let gate = Gate::new();
+        let start = std::sync::Barrier::new(n);
+        let mut got: Vec<Reading> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..n)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        toggle_on(&gate, h)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        got.sort_by_key(|r| r.seq);
+        got
+    }
+
+    #[test]
+    fn two_quick_toggles_flip_twice_and_end_where_they_started() {
+        let h = Shared::default();
+        let got = toggle_together(&h, 2);
+        assert!(lock(&h.run).is_none(), "on, then off again");
+        assert_eq!(*lock(&h.writes), 1, "only one of them turned it on");
+        assert_eq!(
+            got.iter().map(|r| r.enabled).collect::<Vec<_>>(),
+            [true, false]
+        );
+        // The newest reading, the one the menu keeps, is what Windows holds.
+        assert!(!got.last().unwrap().enabled);
+    }
+
+    #[test]
+    fn three_quick_toggles_end_flipped() {
+        let h = Shared::default();
+        let got = toggle_together(&h, 3);
+        assert!(lock(&h.run).is_some());
+        assert_eq!(
+            got.iter().map(|r| r.enabled).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        assert_eq!(got.iter().map(|r| r.seq).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_read_waits_for_a_toggle_in_flight() {
+        let h = Shared::default();
+        let gate = Gate::new();
+        let (toggled, read) = std::thread::scope(|s| {
+            let t = s.spawn(|| toggle_on(&gate, &h));
+            // Once the toggle is reading the state it holds the gate; read meanwhile.
+            while h.reads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            let r = s.spawn(|| read_on(&gate, &h));
+            (t.join().unwrap(), r.join().unwrap())
+        });
+        assert_eq!(
+            toggled,
+            Reading {
+                seq: 1,
+                enabled: true
+            }
+        );
+        assert_eq!(
+            read,
+            Reading {
+                seq: 2,
+                enabled: true
+            }
+        );
+    }
+
+    #[test]
+    fn the_shell_keeps_the_newest_reading() {
+        let mut shown = Shown::default();
+        assert!(!shown.enabled());
+        shown.apply(Reading {
+            seq: 2,
+            enabled: true,
+        });
+        // A read that started before the toggle but reached the shell after it.
+        shown.apply(Reading {
+            seq: 1,
+            enabled: false,
+        });
+        assert!(shown.enabled());
+        shown.apply(Reading {
+            seq: 3,
+            enabled: false,
+        });
+        assert!(!shown.enabled());
     }
 
     /// Removes the test value however the test ends.

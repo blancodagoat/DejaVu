@@ -123,7 +123,7 @@ thread_local! {
     static LAST_SAVED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     /// "Start with Windows" as last read off the UI thread. Unchecked until the first
     /// read lands, as 1.4's item was.
-    static STARTUP_CHECKED: Cell<bool> = const { Cell::new(false) };
+    static STARTUP_CHECKED: Cell<autostart::Shown> = Cell::new(autostart::Shown::default());
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// The corner indicator. Borrowed shared while in use: its calls can pump messages
     /// back into the shell's WndProc.
@@ -1781,7 +1781,7 @@ fn init_popup(menu: HMENU) {
         rebuild_capture(menu);
     }
     if is_root {
-        refresh_startup_check(menu.0 as isize);
+        refresh_startup_check();
         let state = if CHECKING.load(Ordering::SeqCst) {
             MF_GRAYED
         } else {
@@ -1811,7 +1811,7 @@ fn init_popup(menu: HMENU) {
                     .and_then(|o| o.entries.get(*i))
                     .map(|e| capture_checked(e, &c.capture_target, window))
             }),
-            Command::StartWithWindows => Some(STARTUP_CHECKED.with(Cell::get)),
+            Command::StartWithWindows => Some(STARTUP_CHECKED.with(Cell::get).enabled()),
             other => setting_checked(other, &c),
         };
         if let Some(on) = checked {
@@ -1823,40 +1823,46 @@ fn init_popup(menu: HMENU) {
     }
 }
 
-/// Reads "Start with Windows" off the UI thread: with no Run value, `is_enabled` asks
+/// Reads "Start with Windows" off the UI thread: with no Run value, the read asks
 /// schtasks.exe and can wait 10 s, which used to freeze the menu on every open. The
-/// answer is kept for the next open, and checks the item if this menu is still up.
-fn refresh_startup_check(root: isize) {
-    spawn_mta("DejaVu autostart read", move || {
-        let enabled = autostart::is_enabled();
-        post(move || set_startup_check(root, enabled));
+/// answer is kept for the next open, and checks the item if a menu is still up.
+fn refresh_startup_check() {
+    spawn_mta("DejaVu autostart read", || {
+        let r = autostart::read();
+        post(move || set_startup_check(r));
     });
 }
 
 /// A click flips the setting on a worker, then re-reads what Windows now holds.
+/// autostart runs toggles one at a time (1.4 let two quick clicks race), so the newest
+/// reading is the state the clicks left behind.
 fn toggle_startup() {
     spawn_mta("DejaVu autostart toggle", || {
-        let enable = !autostart::is_enabled();
-        autostart::try_set(enable);
-        let enabled = autostart::is_enabled();
-        post(move || set_startup_check(0, enabled));
+        let r = autostart::toggle();
+        post(move || set_startup_check(r));
     });
 }
 
-/// Shell thread: records the state, and checks the item in `root` if that menu is the
-/// one still open (a closed menu's handle is destroyed and may be reused).
-fn set_startup_check(root: isize, enabled: bool) {
-    STARTUP_CHECKED.with(|s| s.set(enabled));
-    let open = OPEN_MENU.with(|m| m.borrow().as_ref().is_some_and(|o| o.root == root));
-    if root != 0 && open {
-        let state = if enabled { MF_CHECKED } else { MF_UNCHECKED };
-        unsafe {
-            CheckMenuItem(
-                HMENU(root as *mut _),
-                ID_START_WITH_WINDOWS,
-                (MF_BYCOMMAND | state).0,
-            );
-        }
+/// Shell thread: keeps `r` unless a newer reading already arrived, and checks the item
+/// in the menu that is open now, if any (a closed menu's handle is destroyed and may be
+/// reused, so only the open one is touched).
+fn set_startup_check(r: autostart::Reading) {
+    let enabled = STARTUP_CHECKED.with(|s| {
+        let mut shown = s.get();
+        shown.apply(r);
+        s.set(shown);
+        shown.enabled()
+    });
+    let Some(root) = OPEN_MENU.with(|m| m.borrow().as_ref().map(|o| o.root)) else {
+        return;
+    };
+    let state = if enabled { MF_CHECKED } else { MF_UNCHECKED };
+    unsafe {
+        CheckMenuItem(
+            HMENU(root as *mut _),
+            ID_START_WITH_WINDOWS,
+            (MF_BYCOMMAND | state).0,
+        );
     }
 }
 
