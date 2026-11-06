@@ -51,6 +51,52 @@ pub trait Host {
     fn report_problem(&self);
     /// A game icon already decoded for the rail.
     fn icon(&self, path: &Path) -> Option<Image>;
+    /// The shrink service: `(enabled, clips shrunk, bytes saved, any cloud-only skip)`,
+    /// or `None` when no `JobService` runs.
+    fn shrink(&self) -> Option<(bool, u32, u64, bool)>;
+    /// The shrink switch: `JobService::set_enabled`.
+    fn set_shrink(&self, on: bool);
+    /// This PC decodes AV1 in hardware; `true` until the service has probed it.
+    fn shrink_available(&self) -> bool;
+}
+
+/// The note on a PC without hardware AV1 decode.
+pub const NO_HW_AV1: &str =
+    "This PC can't decode AV1 in hardware, so only clips that are already AV1 get shrunk.";
+/// The note once a clip was left alone because it is only in the cloud.
+pub const CLOUD_NOTE: &str = "Clips that are only in the cloud (OneDrive and similar) are left alone. Clips stored on this PC are shrunk, and your sync app uploads the smaller file.";
+
+/// THIRD-PARTY-NOTICES.md, for About's Licenses panel.
+pub const NOTICES: &str = include_str!("../../../../THIRD-PARTY-NOTICES.md");
+
+/// About's credit line for the encoder and the quality check.
+pub fn credits() -> String {
+    format!(
+        "Video re-encoding uses SVT-AV1 {} (BSD-3-Clause-Clear, AOMedia Patent License 1.0). Quality checks use a port of VMAF (BSD-2-Clause-Patent).",
+        dejavu_win::svt::SVT_TAG
+    )
+}
+
+/// The dim lines under the shrink row's description: the no-hardware note, the
+/// cloud-only line, then the stats once a clip was shrunk. One per line.
+pub fn shrink_note(shrink: Option<(bool, u32, u64, bool)>, available: bool) -> String {
+    let mut lines = Vec::new();
+    if !available {
+        lines.push(NO_HW_AV1.to_string());
+    }
+    if let Some((_, n, saved, cloud)) = shrink {
+        if cloud {
+            lines.push(CLOUD_NOTE.to_string());
+        }
+        if n > 0 {
+            let noun = if n == 1 { "clip" } else { "clips" };
+            lines.push(format!(
+                "{n} {noun} shrunk, {} saved on this PC",
+                dejavu_core::library::fmt_size(saved)
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 /// The live host: `AppLink`, the library and the issue report.
@@ -133,6 +179,25 @@ impl Host for Live {
 
     fn report_problem(&self) {
         crate::issue::open("Report from Settings");
+    }
+
+    fn shrink(&self) -> Option<(bool, u32, u64, bool)> {
+        crate::jobs::global().map(|j| {
+            let (n, saved) = j.stats();
+            (j.enabled(), n, saved, j.cloud_skipped())
+        })
+    }
+
+    fn set_shrink(&self, on: bool) {
+        if let Some(j) = crate::jobs::global() {
+            j.set_enabled(on);
+        }
+    }
+
+    fn shrink_available(&self) -> bool {
+        crate::jobs::global()
+            .and_then(|j| j.hw_av1_decode())
+            .unwrap_or(true)
     }
 
     fn icon(&self, path: &Path) -> Option<Image> {
@@ -262,6 +327,9 @@ struct Inner {
     startup_wait: Option<(u64, bool)>,
     checking: bool,
     games: Vec<GameRow>,
+    /// `Host::shrink`, with a click shown at once.
+    shrink: Option<(bool, u32, u64, bool)>,
+    shrink_available: bool,
 }
 
 /// The settings page's Rust side; the window keeps one for its life.
@@ -293,12 +361,15 @@ impl SettingsView {
             startup_wait: None,
             checking: false,
             games: Vec::new(),
+            shrink: None,
+            shrink_available: true,
         }));
         let view = SettingsView { inner };
         view.wire(&window.global::<SettingsVm>());
-        window
-            .global::<SettingsVm>()
-            .set_version(env!("CARGO_PKG_VERSION").into());
+        let vm = window.global::<SettingsVm>();
+        vm.set_version(env!("CARGO_PKG_VERSION").into());
+        vm.set_credits(credits().into());
+        vm.set_licenses_text(NOTICES.into());
         view.inner.borrow_mut().reread();
         view.render();
         view
@@ -366,6 +437,20 @@ impl SettingsView {
             }
         });
         let w = Rc::downgrade(&self.inner);
+        vm.on_toggle_shrink(move || {
+            let Some(inner) = w.upgrade() else { return };
+            let (host, on) = {
+                let mut i = inner.borrow_mut();
+                let on = !i.shrink.is_some_and(|s| s.0);
+                if let Some(s) = &mut i.shrink {
+                    s.0 = on;
+                }
+                i.render();
+                (i.host.clone(), on)
+            };
+            host.set_shrink(on);
+        });
+        let w = Rc::downgrade(&self.inner);
         vm.on_report_problem(move || {
             let host = w.upgrade().map(|i| i.borrow().host.clone());
             if let Some(host) = host {
@@ -380,6 +465,9 @@ impl SettingsView {
             let mut i = self.inner.borrow_mut();
             i.reread();
             i.windows_loading = true;
+            if let Some(ui) = i.ui.upgrade() {
+                ui.global::<SettingsVm>().set_licenses_open(false);
+            }
             i.host.clone()
         };
         self.render();
@@ -468,6 +556,8 @@ impl Inner {
         self.config = self.host.config();
         self.window = self.host.window_target();
         self.checking = self.host.checking_updates();
+        self.shrink = self.host.shrink();
+        self.shrink_available = self.host.shrink_available();
         let reading = self.host.startup();
         if let Some(r) = reading {
             self.startup = Some(r);
@@ -581,6 +671,9 @@ impl Inner {
         // Hotkeys are not delivered while an elevated window has focus; running elevated
         // ourselves is the only bypass Windows allows, and an elevated app needs no row.
         vm.set_admin_visible(!self.elevated);
+        vm.set_shrink_on(self.shrink.is_some_and(|s| s.0));
+        vm.set_shrink_available(self.shrink_available);
+        vm.set_shrink_note(ss(shrink_note(self.shrink, self.shrink_available)));
         let games: Vec<GameSetting> = self
             .games
             .iter()
@@ -623,6 +716,9 @@ mod tests {
         listed: Cell<u32>,
         startup_reads: Cell<u32>,
         reports: Cell<u32>,
+        shrink: Cell<Option<(bool, u32, u64, bool)>>,
+        shrink_set: RefCell<Vec<bool>>,
+        no_hw_av1: bool,
     }
 
     impl Fake {
@@ -671,6 +767,19 @@ mod tests {
         }
         fn icon(&self, _: &Path) -> Option<Image> {
             None
+        }
+        fn shrink(&self) -> Option<(bool, u32, u64, bool)> {
+            self.shrink.get()
+        }
+        fn set_shrink(&self, on: bool) {
+            self.shrink_set.borrow_mut().push(on);
+            if let Some(mut s) = self.shrink.get() {
+                s.0 = on;
+                self.shrink.set(Some(s));
+            }
+        }
+        fn shrink_available(&self) -> bool {
+            !self.no_hw_av1
         }
     }
 
@@ -984,7 +1093,7 @@ mod tests {
         // Tab order: every control in visual order, the games in between.
         let mut order = Vec::new();
         let mut games = Vec::new();
-        for _ in 0..24 {
+        for _ in 0..30 {
             key(w, Key::Tab);
             let id = r.ui.get_settings_focus_id();
             if id != 0 {
@@ -1002,7 +1111,11 @@ mod tests {
         }
         assert_eq!(
             order,
-            (1..=18).chain([20]).collect::<Vec<_>>(),
+            (1..=14)
+                .chain([21])
+                .chain(15..=18)
+                .chain([20])
+                .collect::<Vec<_>>(),
             "games {games:?}"
         );
         assert_eq!(
@@ -1050,5 +1163,160 @@ mod tests {
         // Esc leaves for the grid.
         key(w, Key::Escape);
         assert_eq!(r.ui.get_view(), 0);
+    }
+
+    /// The page scrolled so the shrink row sits near the top, as the jobs link does.
+    fn shot_shrink(r: &Rig) -> dejavu_win::imaging::Rgba {
+        let _ = shot(r);
+        let y = (r.ui.get_settings_shrink_y() - 24.0).max(0.0);
+        r.ui.global::<SettingsVm>().set_viewport_y(-y);
+        shot(r)
+    }
+
+    #[test]
+    fn shrink_note_lines() {
+        assert_eq!(shrink_note(None, true), "");
+        assert_eq!(shrink_note(None, false), NO_HW_AV1);
+        assert_eq!(shrink_note(Some((true, 0, 0, false)), true), "");
+        assert_eq!(
+            shrink_note(Some((true, 1, 300 * 1024 * 1024, false)), true),
+            "1 clip shrunk, 300 MB saved on this PC"
+        );
+        assert_eq!(
+            shrink_note(Some((false, 12, 3 * 1024 * 1024 * 1024, true)), false),
+            format!("{NO_HW_AV1}\n{CLOUD_NOTE}\n12 clips shrunk, 3.0 GB saved on this PC")
+        );
+        // No percentage promise anywhere in the row's copy.
+        for line in [NO_HW_AV1, CLOUD_NOTE] {
+            assert!(!line.contains('%') && !line.contains('\u{2014}'), "{line}");
+        }
+    }
+
+    #[test]
+    fn settings_shrink_renders() {
+        let gib = 1024 * 1024 * 1024;
+        let on = rig_with(Fake {
+            shrink: Cell::new(Some((true, 14, 6 * gib + gib / 2, true))),
+            ..Fake::default()
+        });
+        let vm = on.ui.global::<SettingsVm>();
+        assert!(vm.get_shrink_on());
+        assert!(vm.get_shrink_available());
+        assert_eq!(
+            vm.get_shrink_note(),
+            format!("{CLOUD_NOTE}\n14 clips shrunk, 6.5 GB saved on this PC")
+        );
+        let img = shot_shrink(&on);
+        save_png("settings-shrink-on", &img);
+        // The switch is on: the one accent moment shows in the shrink row.
+        let accent = (200..1120)
+            .flat_map(|x| (40..680).map(move |y| (x, y)))
+            .filter(|&(x, y)| px(&img, x, y) == ACCENT)
+            .count();
+        assert!(accent > 20, "accent pixels {accent}");
+
+        let off = rig_with(Fake {
+            shrink: Cell::new(Some((false, 0, 0, false))),
+            ..Fake::default()
+        });
+        assert!(!off.ui.global::<SettingsVm>().get_shrink_on());
+        assert_eq!(off.ui.global::<SettingsVm>().get_shrink_note(), "");
+        save_png("settings-shrink-off", &shot_shrink(&off));
+
+        let no_hw = rig_with(Fake {
+            shrink: Cell::new(Some((true, 0, 0, false))),
+            no_hw_av1: true,
+            ..Fake::default()
+        });
+        let vm = no_hw.ui.global::<SettingsVm>();
+        assert!(!vm.get_shrink_available());
+        assert_eq!(vm.get_shrink_note(), NO_HW_AV1);
+        save_png("settings-shrink-no-av1", &shot_shrink(&no_hw));
+    }
+
+    #[test]
+    fn shrink_switch_uses_host() {
+        let r = rig_with(Fake {
+            shrink: Cell::new(Some((true, 3, 900 * 1024 * 1024, false))),
+            ..Fake::default()
+        });
+        let vm = r.ui.global::<SettingsVm>();
+        assert!(vm.get_shrink_on());
+        assert_eq!(
+            vm.get_shrink_note(),
+            "3 clips shrunk, 900 MB saved on this PC"
+        );
+        vm.invoke_toggle_shrink();
+        assert_eq!(r.host.shrink_set.borrow().as_slice(), [false]);
+        assert!(!vm.get_shrink_on(), "the click shows at once");
+        r.view.refresh();
+        assert!(!vm.get_shrink_on(), "and the host agrees");
+        vm.invoke_toggle_shrink();
+        assert_eq!(r.host.shrink_set.borrow().as_slice(), [false, true]);
+        assert!(vm.get_shrink_on());
+
+        // Keyboard: the switch is a tab stop right after the folder buttons.
+        let _ = shot(&r);
+        let w = r.ui.window();
+        let mut id = 0;
+        for _ in 0..30 {
+            key(w, Key::Tab);
+            id = r.ui.get_settings_focus_id();
+            if id == 21 {
+                break;
+            }
+        }
+        assert_eq!(id, 21);
+        key(w, Key::Space);
+        assert_eq!(r.host.shrink_set.borrow().as_slice(), [false, true, false]);
+
+        // No service: the row stays, its stats line does not.
+        let none = rig();
+        let vm = none.ui.global::<SettingsVm>();
+        assert_eq!(vm.get_shrink_note(), "");
+        assert!(!vm.get_shrink_on());
+    }
+
+    #[test]
+    fn licenses_panel_shows_svt() {
+        let r = rig();
+        let vm = r.ui.global::<SettingsVm>();
+        assert!(
+            vm.get_credits()
+                .contains(&format!("SVT-AV1 {}", dejavu_win::svt::SVT_TAG))
+        );
+        assert!(vm.get_credits().contains("BSD-2-Clause-Patent"));
+        let text = vm.get_licenses_text();
+        assert!(text.contains("SVT-AV1"), "the notices name SVT-AV1");
+        assert!(text.contains("BSD-2-Clause-Patent"), "and VMAF's license");
+        assert!(!vm.get_licenses_open());
+
+        // Tab to Licenses and press it: the panel replaces the page, focus on Back.
+        let _ = shot(&r);
+        let w = r.ui.window();
+        let mut id = 0;
+        for _ in 0..40 {
+            key(w, Key::Tab);
+            id = r.ui.get_settings_focus_id();
+            if id == 22 {
+                break;
+            }
+        }
+        assert_eq!(id, 22, "Licenses is a tab stop after Report a problem");
+        key(w, Key::Return);
+        assert!(vm.get_licenses_open());
+        assert_eq!(r.ui.get_settings_focus_id(), 23, "Back has focus");
+        let img = shot(&r);
+        save_png("settings-licenses", &img);
+        assert_eq!(px(&img, 1000, 70), BG);
+        // Escape closes the panel, not the page.
+        key(w, Key::Escape);
+        assert!(!vm.get_licenses_open());
+        assert_eq!(r.ui.get_view(), 2);
+        assert_eq!(r.ui.get_settings_focus_id(), 22);
+        // Opening the page again starts on the page, not the panel.
+        vm.set_licenses_open(true);
+        r.view.opened();
+        assert!(!vm.get_licenses_open());
     }
 }

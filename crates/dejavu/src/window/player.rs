@@ -40,6 +40,7 @@ use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use super::images::{Loader, Pixels};
 use super::trim::{self, TrimState};
 use super::{AppWindow, ListRow, PlayerVm};
+use crate::jobs::{EXPORT_CANCELLED, ExportEvent};
 use crate::library::{LibEvent, Snapshot};
 
 /// How long a delete waits for the engine to let go of the file.
@@ -86,6 +87,99 @@ pub trait Backend {
     /// The clip the player has open, or `None` once it let go: the job service never
     /// swaps the open clip.
     fn set_open_clip(&mut self, path: Option<&Path>);
+    /// Starts a Discord export of `src` (`JobService::export`); `ExportEvent`s follow.
+    fn export(&mut self, src: &Path);
+    /// Stops the running export.
+    fn cancel_export(&mut self);
+}
+
+/// One clip's Discord export as the player shows it.
+#[derive(Debug, Clone, PartialEq)]
+struct ExportUi {
+    /// player.slint's `export-state`: 1 running, 2 done, 3 refused, 4 failed.
+    state: i32,
+    pct: f32,
+    /// The notice row's words (states 2 to 4).
+    text: String,
+    /// The exported file, once done.
+    out: Option<PathBuf>,
+}
+
+const EXPORT_RUNNING: i32 = 1;
+const EXPORT_DONE: i32 = 2;
+const EXPORT_REFUSED: i32 = 3;
+const EXPORT_FAILED: i32 = 4;
+
+/// `m:ss`, for the Refused notice.
+fn mss(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// The words of an export's notice row, and its state.
+fn export_ui(ev: &ExportEvent) -> Option<ExportUi> {
+    let ui = |state, pct, text: String, out| {
+        Some(ExportUi {
+            state,
+            pct,
+            text,
+            out,
+        })
+    };
+    match ev {
+        ExportEvent::Started { .. } => ui(EXPORT_RUNNING, 0.0, String::new(), None),
+        ExportEvent::Progress { pct, .. } => ui(
+            EXPORT_RUNNING,
+            f32::from(*pct).min(100.0) / 100.0,
+            String::new(),
+            None,
+        ),
+        ExportEvent::Done {
+            out, bytes, rough, ..
+        } => {
+            let name = out
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut text = format!("Saved {name} ({}).", lib::fmt_size(*bytes));
+            if *rough {
+                text.push_str(" It fits, but it looks rough. Trim it shorter for a sharper copy.");
+            }
+            ui(EXPORT_DONE, 1.0, text, Some(out.clone()))
+        }
+        ExportEvent::Refused { max_secs, .. } => ui(
+            EXPORT_REFUSED,
+            0.0,
+            format!(
+                "This clip is too long to fit 10 MB and still look good. Trim it to about {} first.",
+                mss(*max_secs)
+            ),
+            None,
+        ),
+        // Cancel asked for it: nothing to say.
+        ExportEvent::Failed { message, .. } if message == EXPORT_CANCELLED => None,
+        ExportEvent::Failed { message, .. } => ui(
+            EXPORT_FAILED,
+            0.0,
+            format!("Couldn't export: {message}"),
+            None,
+        ),
+    }
+}
+
+fn export_src(ev: &ExportEvent) -> &Path {
+    match ev {
+        ExportEvent::Started { src }
+        | ExportEvent::Progress { src, .. }
+        | ExportEvent::Done { src, .. }
+        | ExportEvent::Refused { src, .. }
+        | ExportEvent::Failed { src, .. } => src,
+    }
+}
+
+fn key_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| clip_key(&n.to_string_lossy()))
+        .unwrap_or_default()
 }
 
 /// The link after the notice.
@@ -180,6 +274,9 @@ struct Inner {
     strip_asked: bool,
     /// Background job states by clip key; a queued clip has none.
     jobs: HashMap<String, JobState>,
+    /// Discord exports by source clip key: the running one, and finished ones until
+    /// the player lets go.
+    exports: HashMap<String, ExportUi>,
 }
 
 /// The player's Rust side. The window keeps one for its life.
@@ -254,6 +351,7 @@ impl PlayerController {
             strip: None,
             strip_asked: false,
             jobs: HashMap::new(),
+            exports: HashMap::new(),
         }));
         let c = PlayerController { inner, loader };
         c.wire(&vm);
@@ -335,6 +433,19 @@ impl PlayerController {
         vm.on_save_trim(move || h.with(|i| i.save_trim()));
         let h = self.handle();
         vm.on_notice_act(move || h.run(|c| c.notice_act()));
+        let h = self.handle();
+        vm.on_export(move || h.with(|i| i.start_export()));
+        let h = self.handle();
+        vm.on_cancel_export(move || h.with(|i| i.cancel_export()));
+        let h = self.handle();
+        vm.on_show_export(move || h.with(|i| i.reveal_export()));
+        let h = self.handle();
+        vm.on_copy_export(move || h.run(|c| c.copy_export()));
+    }
+
+    /// One `ExportEvent` from the job service, on the Slint thread.
+    pub fn export_event(&mut self, ev: &ExportEvent) {
+        self.inner.borrow_mut().export_event(ev);
     }
 
     /// Opens clip `key` of `snap` in the player and shows the player view.
@@ -507,6 +618,17 @@ impl PlayerController {
 
     fn copy(&mut self) {
         let attempt = self.inner.borrow_mut().copy();
+        self.clear_later(attempt);
+    }
+
+    /// Done's Copy: the exported file, not the source, on the clipboard.
+    fn copy_export(&mut self) {
+        let attempt = self.inner.borrow_mut().copy_export();
+        self.clear_later(attempt);
+    }
+
+    /// The info notice `attempt` leaves after `NOTICE_FOR`.
+    fn clear_later(&self, attempt: Option<u64>) {
         if let Some(attempt) = attempt {
             let weak = Rc::downgrade(&self.inner);
             slint::Timer::single_shot(NOTICE_FOR, move || {
@@ -967,6 +1089,109 @@ impl Inner {
         });
     }
 
+    /// The open clip's export: the button's progress and the notice row.
+    fn show_export(&self) {
+        let e = if self.open {
+            self.exports.get(&self.key).cloned()
+        } else {
+            None
+        };
+        let (state, pct, text) = e.map_or((0, 0.0, String::new()), |e| (e.state, e.pct, e.text));
+        self.vm(|vm| {
+            vm.set_export_state(state);
+            vm.set_export_pct(pct);
+            vm.set_export_text(ss(&text));
+        });
+    }
+
+    /// Export for Discord, or its Try again. A click while this clip exports does
+    /// nothing; one while another clip exports gets the service's busy answer.
+    fn start_export(&mut self) {
+        if !self.open {
+            return;
+        }
+        let Some(path) = self.clip.as_ref().map(|c| c.path.clone()) else {
+            return;
+        };
+        if self
+            .exports
+            .get(&self.key)
+            .is_some_and(|e| e.state == EXPORT_RUNNING)
+        {
+            return;
+        }
+        self.exports.insert(
+            self.key.clone(),
+            ExportUi {
+                state: EXPORT_RUNNING,
+                pct: 0.0,
+                text: String::new(),
+                out: None,
+            },
+        );
+        self.show_export();
+        self.backend.export(&path);
+    }
+
+    fn cancel_export(&mut self) {
+        if self
+            .exports
+            .get(&self.key)
+            .is_some_and(|e| e.state == EXPORT_RUNNING)
+        {
+            self.exports.remove(&self.key);
+            self.show_export();
+            self.backend.cancel_export();
+        }
+    }
+
+    fn export_event(&mut self, ev: &ExportEvent) {
+        let key = key_of(export_src(ev));
+        match export_ui(ev) {
+            // A progress after Cancel (already dropped here) is not brought back.
+            Some(ui) if ui.state == EXPORT_RUNNING && !self.exports.contains_key(&key) => {
+                if matches!(ev, ExportEvent::Started { .. }) {
+                    self.exports.insert(key.clone(), ui);
+                }
+            }
+            Some(ui) => {
+                self.exports.insert(key.clone(), ui);
+            }
+            None => {
+                self.exports.remove(&key);
+            }
+        }
+        if self.open && self.key == key {
+            self.show_export();
+        }
+    }
+
+    fn export_out(&self) -> Option<PathBuf> {
+        self.exports
+            .get(&self.key)
+            .filter(|e| e.state == EXPORT_DONE)
+            .and_then(|e| e.out.clone())
+    }
+
+    fn reveal_export(&mut self) {
+        if let Some(out) = self.export_out() {
+            self.backend.reveal(&out);
+        }
+    }
+
+    /// The info notice's generation, for its 3 s timer.
+    fn copy_export(&mut self) -> Option<u64> {
+        let out = self.export_out()?;
+        match self.backend.copy(&out) {
+            Ok(()) => Some(self.notice("Copied to the clipboard", 1)),
+            Err(e) => {
+                log::write(&format!("copy failed: {e}"));
+                self.notice(&format!("Couldn't copy the clip: {e}"), 2);
+                None
+            }
+        }
+    }
+
     /// Title, meta, star, times and the error from the current state.
     fn show_clip(&self) {
         let Some(clip) = &self.clip else { return };
@@ -982,6 +1207,7 @@ impl Inner {
         let delete = self.delete.confirm_kind();
         let starred = clip.starred;
         self.show_job();
+        self.show_export();
         self.vm(|vm| {
             vm.set_title(ss(&title));
             vm.set_meta(ss(&meta));
@@ -1154,6 +1380,9 @@ impl Inner {
         self.backend.close();
         self.backend.set_open_clip(None);
         self.show_job();
+        // Finished exports' notices end with the visit; a running one stays.
+        self.exports.retain(|_, e| e.state == EXPORT_RUNNING);
+        self.show_export();
         self.notice_gen += 1;
         self.notice_action = NoticeAction::None;
         self.vm(|vm| {
@@ -1740,6 +1969,25 @@ impl Backend for LiveBackend {
             j.set_open_clip(path.map(Path::to_path_buf));
         }
     }
+    fn export(&mut self, src: &Path) {
+        if let Some(j) = crate::jobs::global() {
+            j.export(src.to_path_buf());
+            return;
+        }
+        // No service: say so rather than spin.
+        let ev = ExportEvent::Failed {
+            src: src.to_path_buf(),
+            message: "the background job service isn't running.".into(),
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            super::with_player(|c| c.export_event(&ev));
+        });
+    }
+    fn cancel_export(&mut self) {
+        if let Some(j) = crate::jobs::global() {
+            j.cancel_export();
+        }
+    }
     fn open(&mut self, path: &Path) {
         self.send(Pending::Open(path.to_path_buf()));
     }
@@ -1999,8 +2247,10 @@ mod tests {
         Delete(PathBuf, bool),
         Star(String, bool),
         Title(String, Option<String>),
-        Reveal,
-        Copy,
+        Reveal(PathBuf),
+        Copy(PathBuf),
+        Export(PathBuf),
+        CancelExport,
         Audio,
         LoadKeys(PathBuf),
         Trim(PathBuf, i64, i64),
@@ -2063,12 +2313,18 @@ mod tests {
         fn set_title(&mut self, file: &str, title: Option<String>) {
             self.0.borrow_mut().push(Call::Title(file.into(), title));
         }
-        fn reveal(&mut self, _: &Path) {
-            self.0.borrow_mut().push(Call::Reveal);
+        fn reveal(&mut self, path: &Path) {
+            self.0.borrow_mut().push(Call::Reveal(path.to_path_buf()));
         }
-        fn copy(&mut self, _: &Path) -> Result<(), String> {
-            self.0.borrow_mut().push(Call::Copy);
+        fn copy(&mut self, path: &Path) -> Result<(), String> {
+            self.0.borrow_mut().push(Call::Copy(path.to_path_buf()));
             Ok(())
+        }
+        fn export(&mut self, src: &Path) {
+            self.0.borrow_mut().push(Call::Export(src.to_path_buf()));
+        }
+        fn cancel_export(&mut self) {
+            self.0.borrow_mut().push(Call::CancelExport);
         }
         fn audio_changed(&mut self, _: f64, _: bool) {
             self.0.borrow_mut().push(Call::Audio);
@@ -3091,5 +3347,149 @@ mod tests {
         assert_eq!(vm.get_job(), "", "nothing once the player let go");
         c.open("valorant_2026-11-05_211903.mp4", &r.snap);
         assert_eq!(vm.get_job(), "Re-encoding 9%", "a later open shows its job");
+    }
+
+    const EXPORTED: &str = r"C:\V\DejaVu\eldenring_2026-11-05_224500_discord.mp4";
+
+    fn export_shot(r: &Rig, name: &str) -> dejavu_win::imaging::Rgba {
+        let img = shot(r);
+        save_png(name, &img);
+        img
+    }
+
+    #[test]
+    fn export_click_calls_service() {
+        let mut r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        assert_eq!(vm.get_export_state(), 0);
+        r.calls.borrow_mut().clear();
+        vm.invoke_export();
+        assert_eq!(r.calls.borrow().as_slice(), [Call::Export(CURRENT.into())]);
+        assert_eq!(vm.get_export_state(), 1, "running at once");
+        // A second click while it runs does not start another.
+        vm.invoke_export();
+        assert_eq!(r.calls.borrow().len(), 1);
+
+        r.c.export_event(&ExportEvent::Started {
+            src: CURRENT.into(),
+        });
+        r.c.export_event(&ExportEvent::Progress {
+            src: CURRENT.into(),
+            pct: 37,
+        });
+        assert_eq!(vm.get_export_state(), 1);
+        assert!((vm.get_export_pct() - 0.37).abs() < 1e-6);
+        export_shot(&r, "player-export-running");
+    }
+
+    #[test]
+    fn export_done_has_both_actions() {
+        let mut r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        vm.invoke_export();
+        r.c.export_event(&ExportEvent::Done {
+            src: CURRENT.into(),
+            out: EXPORTED.into(),
+            bytes: 9 * MIB + MIB / 2,
+            rough: true,
+        });
+        assert_eq!(vm.get_export_state(), 2);
+        assert_eq!(
+            vm.get_export_text(),
+            "Saved eldenring_2026-11-05_224500_discord.mp4 (9 MB). It fits, but it looks rough. Trim it shorter for a sharper copy."
+        );
+        r.calls.borrow_mut().clear();
+        vm.invoke_copy_export();
+        vm.invoke_show_export();
+        assert_eq!(
+            r.calls.borrow().as_slice(),
+            [Call::Copy(EXPORTED.into()), Call::Reveal(EXPORTED.into())],
+            "the exported file, not the source"
+        );
+        assert_eq!(vm.get_notice(), "Copied to the clipboard");
+        let img = export_shot(&r, "player-export-done");
+        // The notice sits in the meta area, under the actions and above the trim bar:
+        // never over the video.
+        let well_end = (60..680u32).find(|&y| px(&img, 400, y) != WELL).unwrap();
+        assert!(well_end > 300, "the well ends at {well_end}");
+        assert_eq!(
+            bright(&img, 20, 60, 800, well_end),
+            0,
+            "nothing on the well"
+        );
+        let band = bright(&img, 20, well_end + 50, 600, well_end + 90);
+        assert!(band > 20, "the notice's words under the actions ({band})");
+        // Not rough: the plain sentence.
+        r.c.export_event(&ExportEvent::Done {
+            src: CURRENT.into(),
+            out: EXPORTED.into(),
+            bytes: 9 * MIB,
+            rough: false,
+        });
+        assert_eq!(
+            vm.get_export_text(),
+            "Saved eldenring_2026-11-05_224500_discord.mp4 (9 MB)."
+        );
+        // Leaving ends the finished notice.
+        r.c.leave();
+        assert_eq!(vm.get_export_state(), 0);
+        r.c.open("eldenring_2026-11-05_224500.mp4", &r.snap);
+        assert_eq!(vm.get_export_state(), 0);
+    }
+
+    #[test]
+    fn export_refused_failed_and_cancel() {
+        let mut r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        vm.invoke_export();
+        r.c.export_event(&ExportEvent::Refused {
+            src: CURRENT.into(),
+            max_secs: 74,
+        });
+        assert_eq!(vm.get_export_state(), 3);
+        assert_eq!(
+            vm.get_export_text(),
+            "This clip is too long to fit 10 MB and still look good. Trim it to about 1:14 first."
+        );
+        export_shot(&r, "player-export-refused");
+
+        // Failed: Try again sends the export again.
+        r.c.export_event(&ExportEvent::Failed {
+            src: CURRENT.into(),
+            message: "There isn't enough free disk space to export this clip.".into(),
+        });
+        assert_eq!(vm.get_export_state(), 4);
+        assert_eq!(
+            vm.get_export_text(),
+            "Couldn't export: There isn't enough free disk space to export this clip."
+        );
+        r.calls.borrow_mut().clear();
+        vm.invoke_export();
+        assert_eq!(r.calls.borrow().as_slice(), [Call::Export(CURRENT.into())]);
+        assert_eq!(vm.get_export_state(), 1);
+
+        // Cancel: back to idle at once, and the service's "cancelled" says nothing;
+        // a late progress does not bring the button back.
+        vm.invoke_cancel_export();
+        assert_eq!(r.calls.borrow().last(), Some(&Call::CancelExport));
+        assert_eq!(vm.get_export_state(), 0);
+        r.c.export_event(&ExportEvent::Progress {
+            src: CURRENT.into(),
+            pct: 50,
+        });
+        r.c.export_event(&ExportEvent::Failed {
+            src: CURRENT.into(),
+            message: EXPORT_CANCELLED.into(),
+        });
+        assert_eq!(vm.get_export_state(), 0);
+        assert_eq!(vm.get_export_text(), "");
+
+        // Another clip's export is not shown on this one.
+        r.c.export_event(&ExportEvent::Started {
+            src: r"C:\V\DejaVu\valorant_2026-11-05_211903.mp4".into(),
+        });
+        assert_eq!(vm.get_export_state(), 0);
+        r.c.open("valorant_2026-11-05_211903.mp4", &r.snap);
+        assert_eq!(vm.get_export_state(), 1, "it shows on its own clip");
     }
 }

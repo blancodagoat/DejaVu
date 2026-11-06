@@ -562,7 +562,15 @@ fn job_event(ev: crate::jobs::JobEvent) {
         JobEvent::Overall { queued, state, .. } => {
             (OVERALL.to_owned(), JobUpdate::Overall(queued, state))
         }
-        JobEvent::Replaced { .. } | JobEvent::Export(_) => return,
+        // The Settings stats line counts it.
+        JobEvent::Replaced { .. } => {
+            with_settings(settings::SettingsView::refresh);
+            return;
+        }
+        JobEvent::Export(e) => {
+            with_player(|p| p.export_event(&e));
+            return;
+        }
     };
     let ready = JOB_FEED.with(|f| f.borrow_mut().offer(&key, update, Instant::now()));
     if let Some(u) = ready {

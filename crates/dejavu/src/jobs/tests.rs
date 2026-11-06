@@ -281,6 +281,8 @@ fn rig_with(test: &str, on: bool) -> Rig {
         states: Mutex::new(HashMap::new()),
         stats: Mutex::new((0, 0)),
         listener: Mutex::new(None),
+        cloud_skipped: AtomicBool::new(false),
+        hw_av1: AtomicU8::new(HW_UNKNOWN),
     });
     let (prefs, trusted) = prefs::load(&prefs_path);
     let root = dir.clone();
@@ -430,11 +432,15 @@ fn cloud_file_never_opened() {
         *b"avc1",
         None,
     );
+    assert!(!r.core.shared.cloud_skipped.load(Ordering::SeqCst));
     r.offer(&[&p]);
     r.ticks(3);
     assert_eq!(r.fake.s().media_calls.get(&p), None);
     assert!(r.fake.spawned().is_empty());
     assert!(r.queued().is_empty());
+    // Settings says so, and the probe ran.
+    assert!(r.core.shared.cloud_skipped.load(Ordering::SeqCst));
+    assert_eq!(r.core.shared.hw_av1.load(Ordering::SeqCst), HW_YES);
 }
 
 #[test]

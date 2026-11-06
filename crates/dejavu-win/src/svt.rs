@@ -9,6 +9,9 @@ use std::ptr;
 
 use svt_av1_sys::*;
 
+/// The SVT-AV1 release linked in, for About.
+pub use svt_av1_sys::SVT_TAG;
+
 pub use dejavu_core::mp4::Colour;
 
 use crate::frames::Frame;

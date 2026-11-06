@@ -6,8 +6,10 @@
 // Sections, in order: Recording, Audio, Saving, Startup and updates, Administrator
 // (hidden when elevated), Games, About.
 //
-// Reserved, no UI in Stage 2: the Stage 3 "Re-encoding" switch goes at the end of
-// Saving; the Stage 4 per-game profiles go in each Games row, after the name.
+// Saving ends with the shrink switch, the only shrink control. About's Licenses button
+// shows THIRD-PARTY-NOTICES.md in place of the page.
+//
+// Reserved: the Stage 4 per-game profiles go in each Games row, after the name.
 
 import { Theme } from "theme.slint";
 import { Button, ButtonKind, Switch, Segmented, Kbd, Divider, FocusRing, ScrollArea } from "widgets.slint";
@@ -98,6 +100,8 @@ component Row inherits Rectangle {
     in property <string> description;
     // What a screen reader says for the description, when it differs from the text.
     in property <string> description-label: self.description;
+    // Dim lines under the description, one per line break; "" for none.
+    in property <string> note;
     in property <bool> rule: true;
     // A tall control (the capture list) sits at the top instead of centered.
     in property <bool> top-aligned;
@@ -123,6 +127,13 @@ component Row inherits Rectangle {
                 if root.description != "": Text {
                     text: root.description;
                     accessible-label: root.description-label;
+                    font-family: Theme.font-text;
+                    font-size: Theme.meta;
+                    color: Theme.dim;
+                    wrap: word-wrap;
+                }
+                if root.note != "": Text {
+                    text: root.note;
                     font-family: Theme.font-text;
                     font-size: Theme.meta;
                     color: Theme.dim;
@@ -356,12 +367,21 @@ export component SettingsPage {
     in property <bool> admin-visible: true;
     in property <[GameSetting]> games;
     in property <string> version;
+    // Shrink: the switch, whether this PC decodes AV1 in hardware, and the dim lines
+    // under the description (cloud-only, the stats, or the no-hardware note).
+    in property <bool> shrink-on;
+    in property <bool> shrink-available: true;
+    in property <string> shrink-note;
+    // About: the encoder and VMAF credit line, and the notices file for Licenses.
+    in property <string> credits;
+    in property <string> licenses-text;
+    // The Licenses panel shows in place of the page.
+    in-out property <bool> licenses-open;
     in-out property <length> viewport-y <=> scroll.content-y;
     out property <length> content-height: scroll.content-height;
     out property <length> visible-height: scroll.visible-height;
-    // Where the title bar's jobs link scrolls to: the end of Saving, where the shrink
-    // switch goes.
-    out property <length> shrink-y: folder-row.y;
+    // Where the title bar's jobs link scrolls to: the shrink row, at the end of Saving.
+    out property <length> shrink-y: shrink-row.y;
 
     callback pick-capture(int);
     callback pick-buffer(int);
@@ -381,6 +401,7 @@ export component SettingsPage {
     callback rename-game(string, string);
     callback reset-game(string);
     callback report-problem;
+    callback toggle-shrink;
     callback back;
 
     // Which control has focus, in tab order (0 none), for the keyboard test. Games
@@ -389,9 +410,10 @@ export component SettingsPage {
         : fps.has-focus ? 4 : backend.has-focus ? 5 : system-audio.has-focus ? 6
         : microphone.has-focus ? 7 : discord.has-focus ? 8 : app-only.has-focus ? 9
         : hotkey.has-focus ? 10 : save-sound.has-focus ? 11 : indicator.has-focus ? 12
-        : open-folder.has-focus ? 13 : change-folder.has-focus ? 14
+        : open-folder.has-focus ? 13 : change-folder.has-focus ? 14 : shrink.has-focus ? 21
         : startup-switch.has-focus ? 15 : notify.has-focus ? 16 : updates.has-focus ? 17
-        : admin.has-focus ? 18 : report.has-focus ? 20 : 0;
+        : admin.has-focus ? 18 : report.has-focus ? 20 : licenses.has-focus ? 22
+        : licenses-back.has-focus ? 23 : 0;
     out property <string> game-focus;
     out property <bool> start-focused: entry.has-focus;
 
@@ -440,7 +462,10 @@ export component SettingsPage {
         }
 
         scroll := ScrollArea {
-            vertical-stretch: 1;
+            // Out of the layout while the Licenses panel shows.
+            vertical-stretch: root.licenses-open ? 0 : 1;
+            max-height: root.licenses-open ? 0px : 100000px;
+            visible: !root.licenses-open;
             HorizontalLayout {
                 // The bar sits in the right padding; the column stays a readable width.
                 padding-right: 26px;
@@ -589,6 +614,17 @@ export component SettingsPage {
                             clicked => { root.change-folder(); }
                         }
                     }
+                    shrink-row := Row {
+                        label: "Shrink clips when the PC is idle";
+                        description: "Re-encodes saved clips to AV1 in the background and swaps each one in only after checking it plays, runs the same length and scores VMAF 95 or better. The original goes to the Recycle Bin. Pauses while you play.";
+                        note: root.shrink-note;
+                        shrink := Switch {
+                            label: "Shrink clips when the PC is idle";
+                            controlled: true;
+                            on: root.shrink-on;
+                            toggled => { root.toggle-shrink(); }
+                        }
+                    }
 
                     SectionTitle { text: "Startup and updates"; }
                     Row {
@@ -728,11 +764,81 @@ export component SettingsPage {
                         }
                     }
                     Row {
+                        label: "Video re-encoding and quality checks";
+                        description: root.credits;
+                        licenses := Button {
+                            text: "Licenses";
+                            clicked => {
+                                root.licenses-open = true;
+                                licenses-back.focus();
+                            }
+                        }
+                    }
+                    Row {
                         label: "Built with Slint";
                         description: "The window is made with the Slint toolkit, under its royalty-free desktop license.";
                         AboutSlint {
                             preferred-width: 160px;
                             max-width: 160px;
+                        }
+                    }
+                }
+            }
+        }
+
+        // The notices, in place of the page. Escape or Back returns to About.
+        licenses-panel := FocusScope {
+            visible: root.licenses-open;
+            vertical-stretch: root.licenses-open ? 1 : 0;
+            max-height: root.licenses-open ? 100000px : 0px;
+            enabled: root.licenses-open;
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.licenses-open = false;
+                    licenses.focus();
+                    return accept;
+                }
+                reject
+            }
+            VerticalLayout {
+                padding-right: 26px;
+                padding-bottom: 20px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    licenses-back := Button {
+                        text: "Back";
+                        enabled: root.licenses-open;
+                        clicked => {
+                            root.licenses-open = false;
+                            licenses.focus();
+                        }
+                    }
+                    Text {
+                        text: "Third-party licenses";
+                        font-family: Theme.font-display;
+                        font-size: Theme.title;
+                        font-weight: Theme.semibold;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                }
+                ScrollArea {
+                    vertical-stretch: 1;
+                    HorizontalLayout {
+                        padding-right: 26px;
+                        alignment: start;
+                        Text {
+                            width: min(720px, root.width - 78px);
+                            text: root.licenses-open ? root.licenses-text : "";
+                            font-family: Theme.font-text;
+                            font-size: Theme.meta;
+                            color: Theme.dim;
+                            wrap: word-wrap;
+                            accessible-role: text;
                         }
                     }
                 }

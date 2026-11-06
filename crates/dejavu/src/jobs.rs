@@ -21,7 +21,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -72,7 +72,8 @@ pub const PAUSE_EXPORT: &str = "exporting";
 /// `ExportEvent::Failed` for a second export while one runs.
 pub const EXPORT_BUSY: &str = "An export is already running.";
 const EXPORT_NO_ROOM: &str = "There isn't enough free disk space to export this clip.";
-const EXPORT_CANCELLED: &str = "Export cancelled.";
+/// `ExportEvent::Failed` after `cancel_export`: the window says nothing.
+pub const EXPORT_CANCELLED: &str = "Export cancelled.";
 const EXPORT_DELETED: &str = "The clip was deleted.";
 
 /// What the window hears about the Discord export.
@@ -237,7 +238,15 @@ struct Shared {
     states: Mutex<HashMap<String, JobState>>,
     stats: Mutex<(u32, u64)>,
     listener: Mutex<Option<Listener>>,
+    /// A clip was left alone this run because it is only in the cloud (Settings).
+    cloud_skipped: AtomicBool,
+    /// Hardware AV1 decode once probed: `HW_UNKNOWN`, `HW_NO` or `HW_YES`.
+    hw_av1: AtomicU8,
 }
+
+const HW_UNKNOWN: u8 = 0;
+const HW_NO: u8 = 1;
+const HW_YES: u8 = 2;
 
 impl Shared {
     fn emit(&self, ev: JobEvent) {
@@ -304,6 +313,8 @@ impl JobService {
             states: Mutex::new(HashMap::new()),
             stats: Mutex::new((0, 0)),
             listener: Mutex::new(None),
+            cloud_skipped: AtomicBool::new(false),
+            hw_av1: AtomicU8::new(HW_UNKNOWN),
         });
         let core_shared = shared.clone();
         let core_tx = tx.clone();
@@ -375,6 +386,20 @@ impl JobService {
     /// Clips shrunk and the bytes that saved.
     pub fn stats(&self) -> (u32, u64) {
         *lock(&self.shared.stats)
+    }
+
+    /// A clip was skipped this run because it is only in the cloud.
+    pub fn cloud_skipped(&self) -> bool {
+        self.shared.cloud_skipped.load(Ordering::SeqCst)
+    }
+
+    /// Whether this PC decodes AV1 in hardware; `None` until the first offer probed it.
+    pub fn hw_av1_decode(&self) -> Option<bool> {
+        match self.shared.hw_av1.load(Ordering::SeqCst) {
+            HW_YES => Some(true),
+            HW_NO => Some(false),
+            _ => None,
+        }
     }
 
     /// The state of the clip with key `key` (`library_store::clip_key`).
@@ -822,6 +847,10 @@ impl Core {
             audio_tracks: 0,
         };
         let caps = self.env.caps();
+        self.shared.hw_av1.store(
+            if caps.hw_av1_decode { HW_YES } else { HW_NO },
+            Ordering::SeqCst,
+        );
         // The checks that need no file contents come first in `decide`; a skip there
         // never opens the file.
         if let Decision::Skip(s) = decide(&c, &caps) {
@@ -872,7 +901,7 @@ impl Core {
         match s {
             // Changes by itself: looked at again later.
             Skip::TooYoung => self.young.push((job.path, job.size, job.mtime_ms)),
-            Skip::CloudOnly => {}
+            Skip::CloudOnly => self.shared.cloud_skipped.store(true, Ordering::SeqCst),
             // Depends on this PC, not the file: kept for this run only.
             Skip::NoHardwareAv1Decode | Skip::NoAv1Decoder | Skip::GaveUp => {
                 self.seen.insert(job.key, (job.size, job.mtime_ms));
