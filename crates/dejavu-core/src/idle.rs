@@ -34,6 +34,20 @@ pub const REASON_BATTERY: &str = "on battery";
 /// Pause reason: other work loads the CPU or the GPU.
 pub const REASON_BUSY: &str = "PC busy";
 
+/// A paused shrink worker still holds its memory (SVT-AV1 about 4.4 GB at 1080p). When
+/// less physical memory than this is available, a pause cancels the job instead of
+/// suspending it; the original is untouched and the job runs again later.
+pub const PAUSE_MIN_AVAIL_BYTES: u64 = 4 << 30;
+/// ...or this share of the PC's RAM, when that is more.
+pub const PAUSE_MIN_AVAIL_PERCENT: u64 = 25;
+
+/// True when `avail` bytes of `total` physical memory are too few to keep a paused
+/// worker: under `max(PAUSE_MIN_AVAIL_BYTES, PAUSE_MIN_AVAIL_PERCENT % of total)`.
+pub fn too_little_memory_to_pause(avail: u64, total: u64) -> bool {
+    let share = (u128::from(total) * u128::from(PAUSE_MIN_AVAIL_PERCENT) / 100) as u64;
+    avail < PAUSE_MIN_AVAIL_BYTES.max(share)
+}
+
 /// One reading of the sensors. Loads are percent (0..100) of work that is not ours;
 /// `None` means the sensor is unavailable.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -163,6 +177,18 @@ impl IdleGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_memory_floor_is_the_larger_of_4_gib_and_a_quarter() {
+        const GIB: u64 = 1 << 30;
+        // 32 GB: a quarter (8 GiB) is the floor.
+        assert!(too_little_memory_to_pause(8 * GIB - 1, 32 * GIB));
+        assert!(!too_little_memory_to_pause(8 * GIB, 32 * GIB));
+        // 8 GB: 4 GiB beats a quarter (2 GiB).
+        assert!(too_little_memory_to_pause(3 * GIB, 8 * GIB));
+        assert!(!too_little_memory_to_pause(4 * GIB, 8 * GIB));
+        assert!(too_little_memory_to_pause(0, 0));
+    }
 
     fn clear() -> Sample {
         Sample {

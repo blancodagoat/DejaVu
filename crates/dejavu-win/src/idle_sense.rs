@@ -118,6 +118,19 @@ pub fn fullscreen_now() -> bool {
 }
 
 /// `ACLineStatus == 0` is battery; 255 (unknown) counts as AC.
+/// `(available, total)` physical memory in bytes (`GlobalMemoryStatusEx`); `None` when
+/// the call fails.
+pub fn physical_memory() -> Option<(u64, u64)> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: an out-param of the struct's own type with `dwLength` set as required.
+    unsafe { GlobalMemoryStatusEx(&mut m) }.ok()?;
+    Some((m.ullAvailPhys, m.ullTotalPhys))
+}
+
 fn on_battery() -> bool {
     let mut s = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.ACLineStatus == 0

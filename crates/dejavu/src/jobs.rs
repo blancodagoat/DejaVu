@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, NaiveDateTime};
-use dejavu_core::idle::{Gate, IdleGate, Sample};
+use dejavu_core::idle::{Gate, IdleGate, Sample, too_little_memory_to_pause};
 use dejavu_core::job_proto::{Event, Request, percent};
 use dejavu_core::library_store::clip_key;
 use dejavu_core::log;
@@ -145,6 +145,8 @@ pub(crate) trait Env: Send {
     /// `DEJAVU_TEST_IDLE=always`: the gate always says Run.
     fn idle_forced(&self) -> bool;
     fn sample(&mut self) -> Sample;
+    /// `(available, total)` physical memory in bytes; `None` when unknown.
+    fn memory(&self) -> Option<(u64, u64)>;
     fn set_known_games(&mut self, games: HashSet<String>);
     fn set_worker_pid(&mut self, pid: Option<u32>);
     fn spawn(
@@ -854,7 +856,9 @@ impl Core {
             let s = self.env.sample();
             self.gate.tick(&s)
         };
-        if let Some(r) = &mut self.run {
+        if matches!(gate, Gate::Pause(_)) && self.run.is_some() && self.memory_short() {
+            self.cancel_for_memory();
+        } else if let Some(r) = &mut self.run {
             let key = r.job.key.clone();
             match gate {
                 Gate::Pause(reason) if r.paused.is_none() => {
@@ -884,6 +888,31 @@ impl Core {
             self.set_state(&key, Some(JobState::Waiting(WAIT_IDLE)));
         }
         self.publish();
+    }
+
+    /// True when physical memory is too short to keep a paused worker (`idle`
+    /// `too_little_memory_to_pause`). Unknown memory never cancels.
+    fn memory_short(&self) -> bool {
+        self.env
+            .memory()
+            .is_some_and(|(avail, total)| too_little_memory_to_pause(avail, total))
+    }
+
+    /// A pause, or a pause that is still on, while memory is short: the worker is
+    /// killed instead of kept suspended with its working memory, its part deleted, and
+    /// the job queued again from the start. Not an attempt; the original is untouched.
+    fn cancel_for_memory(&mut self) {
+        let Some(r) = self.end_run(true) else { return };
+        self.env.remove(&r.part);
+        let (avail, total) = self.env.memory().unwrap_or_default();
+        log::write(&format!(
+            "shrink: stopped {} to free memory while paused ({} MB of {} MB available);              it runs again later",
+            r.job.name,
+            avail >> 20,
+            total >> 20
+        ));
+        self.set_state(&r.job.key, Some(JobState::Queued));
+        self.queue.push(r.job);
     }
 
     fn check_young(&mut self) {
@@ -1420,6 +1449,10 @@ impl Env for LiveEnv {
         self.sensors
             .get_or_insert_with(|| IdleSensors::new(exclude, games))
             .sample()
+    }
+
+    fn memory(&self) -> Option<(u64, u64)> {
+        dejavu_win::idle_sense::physical_memory()
     }
 
     fn set_known_games(&mut self, games: HashSet<String>) {

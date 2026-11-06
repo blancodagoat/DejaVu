@@ -54,6 +54,8 @@ struct State {
     media_calls: HashMap<PathBuf, u32>,
     free: u64,
     sample: Sample,
+    /// `(available, total)` physical memory; `None` reads as unknown.
+    memory: Option<(u64, u64)>,
     forced: bool,
     spawned: Vec<Request>,
     workers: Vec<Arc<FakeWorker>>,
@@ -159,6 +161,9 @@ impl Env for Fake {
     }
     fn sample(&mut self) -> Sample {
         self.s().sample.clone()
+    }
+    fn memory(&self) -> Option<(u64, u64)> {
+        self.s().memory
     }
     fn set_known_games(&mut self, _games: HashSet<String>) {}
     fn set_worker_pid(&mut self, _pid: Option<u32>) {}
@@ -453,6 +458,76 @@ fn long_pause_never_kills() {
     assert!(!w.suspended.load(Ordering::SeqCst));
     assert!(!w.killed.load(Ordering::SeqCst));
     assert_eq!(r.fake.spawned().len(), 1);
+}
+
+#[test]
+fn low_memory_cancels_instead_of_suspending() {
+    let mut r = rig("low-mem-pause");
+    r.fake.s().forced = true;
+    let p = r.clip("game_2026-11-06_110000.mp4", 45);
+    r.offer(&[&p]);
+    r.ticks(1);
+    let w = r.fake.worker(0);
+    let part = shrink_part_path(&p);
+    // 32 GB PC, 6 GiB available: under a quarter of RAM.
+    r.fake.s().memory = Some((6 * GIB, 32 * GIB));
+    r.fake.s().forced = false;
+    r.fake.s().sample.game_foreground = true;
+    r.ticks(1);
+    assert!(w.killed.load(Ordering::SeqCst), "cancelled");
+    assert!(!w.suspended.load(Ordering::SeqCst), "never suspended");
+    assert!(r.core.run.is_none());
+    assert!(r.fake.s().removed.contains(&part), "part deleted");
+    assert_eq!(r.queued(), vec![p.clone()], "queued again");
+    assert!(
+        r.entry(&p).is_none_or(|e| e.attempts == 0),
+        "not an attempt"
+    );
+    // Quiet again: it runs from the start.
+    r.fake.s().sample.game_foreground = false;
+    r.fake.s().memory = Some((20 * GIB, 32 * GIB));
+    r.ticks(START_HOLD_S);
+    assert_eq!(r.fake.spawned(), vec![p.clone(), p.clone()]);
+}
+
+#[test]
+fn enough_memory_suspends_then_low_memory_cancels() {
+    let mut r = rig("mem-while-paused");
+    r.fake.s().forced = true;
+    let p = r.clip("game_2026-11-06_110000.mp4", 45);
+    r.offer(&[&p]);
+    r.ticks(1);
+    let w = r.fake.worker(0);
+    r.fake.s().memory = Some((8 * GIB, 32 * GIB));
+    r.fake.s().forced = false;
+    r.fake.s().sample.game_foreground = true;
+    r.ticks(5);
+    assert!(w.suspended.load(Ordering::SeqCst), "8 GiB of 32: suspended");
+    assert!(!w.killed.load(Ordering::SeqCst));
+    // The game loads and memory runs short while the worker sits paused.
+    r.fake.s().memory = Some((3 * GIB, 32 * GIB));
+    r.ticks(1);
+    assert!(w.killed.load(Ordering::SeqCst), "cancelled while paused");
+    assert!(r.core.run.is_none());
+    assert_eq!(r.queued(), vec![p.clone()]);
+    assert_eq!(r.fake.spawned().len(), 1, "no restart while the game runs");
+    r.ticks(60);
+    assert_eq!(r.fake.spawned().len(), 1);
+}
+
+#[test]
+fn unknown_memory_suspends() {
+    let mut r = rig("mem-unknown");
+    r.fake.s().forced = true;
+    let p = r.clip("game_2026-11-06_110000.mp4", 45);
+    r.offer(&[&p]);
+    r.ticks(1);
+    let w = r.fake.worker(0);
+    r.fake.s().forced = false;
+    r.fake.s().sample.fullscreen = true;
+    r.ticks(3);
+    assert!(w.suspended.load(Ordering::SeqCst));
+    assert!(!w.killed.load(Ordering::SeqCst));
 }
 
 #[test]
