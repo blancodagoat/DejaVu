@@ -108,6 +108,28 @@ pub fn write_detail_fixture(
     seconds: u32,
     audio_tracks: u32,
 ) -> std::result::Result<(), String> {
+    let codec = if crate::engine::av1_available() {
+        FixtureCodec::Av1
+    } else {
+        FixtureCodec::H264
+    };
+    write_detail_fixture_as(path, w, h, fps, seconds, audio_tracks, codec)
+}
+
+/// `write_detail_fixture` in a chosen codec (an H.264 source on a PC with AV1, say).
+/// `FixtureCodec::Av1` is refused with `Err("no AV1 encoder")` where there is none.
+pub fn write_detail_fixture_as(
+    path: &Path,
+    w: u32,
+    h: u32,
+    fps: u32,
+    seconds: u32,
+    audio_tracks: u32,
+    codec: FixtureCodec,
+) -> std::result::Result<(), String> {
+    if codec == FixtureCodec::Av1 && !crate::engine::av1_available() {
+        return Err("no AV1 encoder".into());
+    }
     if w < 128
         || h < 128
         || !w.is_multiple_of(2)
@@ -127,11 +149,6 @@ pub fn write_detail_fixture(
         luma: 0,
         fragmented: false,
         audio: audio_tracks > 0,
-    };
-    let codec = if crate::engine::av1_available() {
-        FixtureCodec::Av1
-    } else {
-        FixtureCodec::H264
     };
     let extras = FixtureExtras {
         gop: Some(fps),

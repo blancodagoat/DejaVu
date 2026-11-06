@@ -151,6 +151,11 @@ pub fn read_info_path(p: &Path, detail: Detail) -> Res<MediaInfo> {
 /// Parses an MP4. The first box must be `ftyp`, and a `moov` must follow; top-level
 /// boxes are skipped by size (`mdat` is never read).
 pub fn read_info<R: Read + Seek>(r: &mut R, detail: Detail) -> Res<MediaInfo> {
+    summarize(&movie(r, detail)?, detail)
+}
+
+/// The parsed `moov`, read whole into memory in `Keyframes` mode.
+fn movie<R: Read + Seek>(r: &mut R, detail: Detail) -> Res<Movie> {
     let len = r.seek(SeekFrom::End(0)).map_err(io_err)?;
     let mut pos = match header(r, 0, len) {
         Ok(Some(h)) if &h.kind == b"ftyp" => h.end,
@@ -360,7 +365,7 @@ struct Movie {
     tracks: Vec<Track>,
 }
 
-fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64, detail: Detail) -> Res<MediaInfo> {
+fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64, detail: Detail) -> Res<Movie> {
     let mut m = Movie::default();
     children(r, start, end, |r, h| {
         match &h.kind {
@@ -375,7 +380,7 @@ fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64, detail: Detail) -
         }
         Ok(())
     })?;
-    summarize(&m, detail)
+    Ok(m)
 }
 
 fn parse_trak<R: Read + Seek>(r: &mut R, trak: &BoxHdr, detail: Detail, t: &mut Track) -> Res<()> {
@@ -650,7 +655,15 @@ fn keyframes(t: &Track, movie_scale: u32) -> Vec<i64> {
         None => (0..total.min(t.samples as u64).min(MAX_SAMPLES)).collect(),
     };
     keys.truncate(MAX_SAMPLES as usize);
+    let mut out = presentation_times(t, movie_scale, keys);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
 
+/// `pts = dts + ctts - elst_media_time + empty_edit_offset` of the samples `keys`
+/// (0-based, ascending), in 100 ns, in the order given.
+fn presentation_times(t: &Track, movie_scale: u32, keys: Vec<u64>) -> Vec<i64> {
     // Empty edits before the first media edit delay the track; the media edit's
     // media_time removes the composition (B-frame) delay.
     let (mut empty, mut media_time) = (0i128, 0i128);
@@ -690,9 +703,31 @@ fn keyframes(t: &Track, movie_scale: u32) -> Vec<i64> {
         let ct = t.ctts.get(ci).map_or(0, |&(_, o)| o as i128);
         out.push(to_100ns(dts + ct + shift, t.timescale));
     }
-    out.sort_unstable();
-    out.dedup();
     out
+}
+
+/// Reads `p` with `read_frame_times`.
+pub fn read_frame_times_path(p: &Path) -> Res<Vec<i64>> {
+    let mut f = std::fs::File::open(p).map_err(|e| Mp4Error::Io(e.to_string()))?;
+    read_frame_times(&mut f)
+}
+
+/// The presentation time of every video sample (as for the keyframes), ascending, in
+/// 100 ns: the times a decoder emits the frames at, in order. What verify compares a
+/// shrunk clip's decoded frames against without decoding the source.
+pub fn read_frame_times<R: Read + Seek>(r: &mut R) -> Res<Vec<i64>> {
+    let m = movie(r, Detail::Keyframes)?;
+    let v = m
+        .tracks
+        .iter()
+        .find(|t| &t.handler == b"vide")
+        .filter(|t| t.timescale > 0)
+        .ok_or(Mp4Error::NoVideo)?;
+    let total: u64 = v.stts.iter().map(|&(c, _)| c as u64).sum();
+    let n = total.min(v.samples as u64).min(MAX_SAMPLES);
+    let mut out = presentation_times(v, m.timescale, (0..n).collect());
+    out.sort_unstable();
+    Ok(out)
 }
 
 /// The video sync samples of a fragmented MP4 (an engine segment), read from its
@@ -1573,6 +1608,28 @@ mod tests {
         assert_eq!(k[0], 0);
         // Sample 3: dts 4500 + 0 - 3000.
         assert_eq!(k, vec![0, 166_667]);
+    }
+
+    #[test]
+    fn frame_times_cover_every_sample_in_presentation_order() {
+        let s = Spec {
+            ctts: Some((0, vec![(1, 3000), (2, 6000), (3, 0)])),
+            edits: vec![(500, -1), (100, 3000)],
+            ..Spec::default()
+        };
+        let t = read_frame_times(&mut Cursor::new(file(&s))).unwrap();
+        // Presentation ticks 3000, 7500, 9000, 4500, 6000, 7500 less 3000, sorted, plus
+        // the 0.5 s empty edit.
+        assert_eq!(
+            t,
+            vec![
+                5_000_000, 5_166_667, 5_333_333, 5_500_000, 5_500_000, 5_666_667
+            ]
+        );
+        assert_eq!(
+            read_frame_times(&mut Cursor::new(b"not an mp4".to_vec())),
+            Err(Mp4Error::NotMp4)
+        );
     }
 
     #[test]

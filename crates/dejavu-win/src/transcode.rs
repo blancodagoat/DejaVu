@@ -100,7 +100,7 @@ fn mp4_err(e: Mp4Error) -> String {
 }
 
 /// The `mvhd` timescale, which the source's `elst` segment durations count in.
-fn movie_timescale<R: Read + Seek>(r: &mut R) -> Result<u32, String> {
+pub(crate) fn movie_timescale<R: Read + Seek>(r: &mut R) -> Result<u32, String> {
     let io = |e: std::io::Error| e.to_string();
     let end = r.seek(SeekFrom::End(0)).map_err(io)?;
     let header = |r: &mut R, at: u64| -> Result<(u64, [u8; 4], u64), String> {

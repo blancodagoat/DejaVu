@@ -21,3 +21,4 @@ pub mod svt;
 pub mod testutil;
 pub mod thumbs;
 pub mod transcode;
+pub mod verify;
