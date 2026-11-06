@@ -324,6 +324,52 @@ fn step_forward_and_back() {
     p.step(-1);
     seeked(&rx);
     assert_eq!(shown_frame(&p), 299);
+    // Two steps forward, then a click back into the frame the last step left.
+    p.step(1);
+    seeked(&rx);
+    p.step(1);
+    seeked(&rx);
+    assert_eq!(shown_frame(&p), 301);
+    p.seek(t100(300.2 / FPS));
+    seeked(&rx);
+    assert_eq!(shown_frame(&p), 300);
+    // Steps from a position off the frame's middle, across a key (frame 300) and past
+    // the clip's start.
+    for (n, want) in [
+        (-1, 299),
+        (1, 300),
+        (1, 301),
+        (-2, 299),
+        (-400, 0),
+        (-1, 0),
+        (1, 1),
+    ] {
+        p.step(n);
+        seeked(&rx);
+        assert_eq!(shown_frame(&p), want, "step({n})");
+    }
+    // Clicks less than a frame away, into the next or the previous frame (the engine
+    // skips those unless they hop).
+    for (from, to) in [
+        (300.2, 299.5),
+        (300.2, 301.1),
+        (300.9, 301.5),
+        (300.1, 299.95),
+    ] {
+        p.seek(t100(from / FPS));
+        seeked(&rx);
+        p.seek(t100(to / FPS));
+        seeked(&rx);
+        assert_eq!(shown_frame(&p), to as u32, "{from} -> {to}");
+    }
+    // The clip's end.
+    p.seek(t100(598.5 / FPS));
+    seeked(&rx);
+    for (n, want) in [(1, 599), (1, 599), (-1, 598)] {
+        p.step(n);
+        seeked(&rx);
+        assert_eq!(shown_frame(&p), want, "step({n}) at the end");
+    }
 }
 
 #[test]

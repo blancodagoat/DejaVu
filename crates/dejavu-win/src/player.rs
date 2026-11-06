@@ -65,6 +65,8 @@ struct InFlight {
     issued: Instant,
     done: Option<Instant>,
     frame: bool,
+    /// A hop on the way to the queued seek: its frame is not presented.
+    hidden: bool,
 }
 
 /// What `Seeker::poll` found.
@@ -106,7 +108,28 @@ impl Seeker {
             issued: now,
             done: None,
             frame: false,
+            hidden: false,
         });
+    }
+
+    /// The request in flight is a hop: hold presentation until it is done.
+    pub(crate) fn hide(&mut self) {
+        if let Some(f) = self.inflight.as_mut() {
+            f.hidden = true;
+        }
+    }
+
+    /// A hop is in flight.
+    pub(crate) fn hidden(&self) -> bool {
+        self.inflight.is_some_and(|f| f.hidden)
+    }
+
+    /// Issues `r` once the request in flight finishes, unless something newer is
+    /// already queued (latest wins).
+    pub(crate) fn then(&mut self, r: Request) {
+        if self.pending.is_none() {
+            self.pending = Some(r);
+        }
     }
 
     /// The engine's own completion event (`SEEKED`, `FRAMESTEPCOMPLETED`) for `op`.
@@ -209,6 +232,40 @@ pub(crate) fn step_target(current_100ns: i64, n: i32, fps_milli: u32, frames: u3
         f = f.min(frames as i64 - 1);
     }
     frame_middle(f, fps_milli)
+}
+
+/// Where to seek first on the way to `target_100ns`, if anywhere. The engine skips an
+/// accurate seek that lands less than a frame from its current position, as if it
+/// were the frame already shown, even when it is the next or the previous frame
+/// (measured: 0.95 frames is skipped, 0.99 is not). A click a fraction of a frame
+/// over, or a step back after `FrameStep`, kept the old frame. The hop goes two frames
+/// past the target, away from the position, so both moves are at least a frame long.
+pub(crate) fn hop_before(
+    target_100ns: i64,
+    position_100ns: i64,
+    fps_milli: u32,
+    duration_100ns: i64,
+) -> Option<i64> {
+    if fps_milli == 0 {
+        return None;
+    }
+    let frame = 10_000_000_000 / fps_milli as i64;
+    let near = (target_100ns - position_100ns).abs() < frame;
+    if !near || frame_at(target_100ns, fps_milli) == frame_at(position_100ns, fps_milli) {
+        return None;
+    }
+    let back = target_100ns - 2 * frame;
+    let ahead = target_100ns + 2 * frame;
+    let fits_ahead = duration_100ns <= 0 || ahead < duration_100ns;
+    // Before the target, unless that runs off the start; after it, unless that runs off
+    // the end. A clip of under three frames has nowhere to hop.
+    if back >= 0 {
+        Some(back)
+    } else if fits_ahead {
+        Some(ahead)
+    } else {
+        None
+    }
 }
 
 /// `MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED`.
@@ -577,7 +634,6 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 /// The open clip: its engine, the byte stream it reads and what the `moov` said.
 struct Clip {
     engine: IMFMediaEngine,
-    ex: IMFMediaEngineEx,
     stream: IMFByteStream,
     queue: Queue,
     info: Option<MediaInfo>,
@@ -952,7 +1008,7 @@ impl Video {
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             // No PLAYBACK_HWND: frame-server mode.
             let engine = factory.CreateInstance(0, &attrs)?;
-            let set_up = || -> WinResult<(IMFMediaEngineEx, IMFByteStream)> {
+            let set_up = || -> WinResult<IMFByteStream> {
                 engine.SetAutoPlay(false)?;
                 engine.SetLoop(false)?;
                 engine.SetMuted(self.opts.muted)?;
@@ -969,12 +1025,11 @@ impl Video {
                     let _ = stream.Close();
                     return Err(e);
                 }
-                Ok((ex, stream))
+                Ok(stream)
             };
             match set_up() {
-                Ok((ex, stream)) => Ok(Clip {
+                Ok(stream) => Ok(Clip {
                     engine,
-                    ex,
                     stream,
                     queue,
                     info,
@@ -1052,25 +1107,32 @@ impl Video {
         let Some(clip) = &self.clip else {
             return;
         };
-        let (op, ok) = unsafe {
-            match r {
-                Request::Seek(t) => (Op::Seek, clip.engine.SetCurrentTime(t as f64 / 1e7).is_ok()),
-                Request::Step(n) => {
-                    if clip.playing() {
-                        let _ = clip.engine.Pause();
-                    }
-                    if n == 1 {
-                        // Exact, under 1 ms. FrameStep(false) is not (it skips 2-3 frames).
-                        (Op::Step, clip.ex.FrameStep(true).is_ok())
-                    } else {
-                        let frames = clip.info.as_ref().map_or(0, |i| i.frames);
-                        let t = step_target(clip.position(), n, clip.fps_milli(), frames);
-                        (Op::Seek, clip.engine.SetCurrentTime(t as f64 / 1e7).is_ok())
-                    }
+        let target = match r {
+            Request::Seek(t) => t,
+            Request::Step(n) => {
+                if clip.playing() {
+                    let _ = unsafe { clip.engine.Pause() };
                 }
+                // Every step is an accurate seek, forward too. FrameStep(true) reports
+                // the start of the new frame, so the frame it left sits within a frame
+                // of the position and a step back was skipped (see `hop_before`); a
+                // position on a frame boundary also makes the frame index fragile.
+                // FrameStep(false) skips 2-3 frames.
+                let frames = clip.info.as_ref().map_or(0, |i| i.frames);
+                step_target(clip.position(), n, clip.fps_milli(), frames)
             }
         };
+        let fps = clip.fps_milli();
+        let hop = hop_before(target, clip.position(), fps, clip.duration_100ns);
+        let first = hop.unwrap_or(target);
+        let ok = unsafe { clip.engine.SetCurrentTime(first as f64 / 1e7) }.is_ok();
+        let op = Op::Seek;
         self.seeker.started(op, now);
+        if ok && hop.is_some() {
+            // The hop's frame is never presented; the real seek follows it.
+            self.seeker.hide();
+            self.seeker.then(Request::Seek(target));
+        }
         if !ok {
             // Settles on the frame already shown.
             self.seeker.engine_done(op, now);
@@ -1162,7 +1224,12 @@ impl Video {
         }
 
         let retry = self.occluded && now >= self.occluded_retry;
-        if self.presenting && (new_frame || (self.dirty && !self.occluded) || retry) {
+        let hop = self.seeker.hidden();
+        if new_frame && hop {
+            // Shown once the real seek lands; a failure there still shows it.
+            self.dirty = true;
+        }
+        if self.presenting && !hop && (new_frame || (self.dirty && !self.occluded) || retry) {
             self.present();
             if self.lost {
                 return;
@@ -1527,6 +1594,69 @@ mod tests {
         assert_eq!(step_target(at(0), -1, FPS60, 600), at(0));
         assert_eq!(step_target(at(598), 4, FPS60, 600), at(599));
         assert_eq!(step_target(at(598), 4, FPS60, 0), at(602));
+    }
+
+    #[test]
+    fn a_seek_under_a_frame_away_hops_first() {
+        let at = |f: i64| frame_middle(f, FPS60);
+        let ft = 166_666;
+        let end = 600 * 166_667;
+        // Middles one frame apart: a frame away, straight there.
+        assert_eq!(hop_before(at(299), at(300), FPS60, end), None);
+        assert_eq!(hop_before(at(301), at(300), FPS60, end), None);
+        // The same frame: nothing to hop over.
+        assert_eq!(hop_before(50_033_333, at(300), FPS60, end), None);
+        // A click 0.7 frames back into the previous frame, or 0.9 forward into the
+        // next: two frames past the target, away from the position.
+        let pos = 50_033_333; // frame 300 + 0.2
+        let back = 49_916_667; // frame 299 + 0.5
+        assert_eq!(hop_before(back, pos, FPS60, end), Some(back - 2 * ft));
+        let fwd = 50_183_333; // frame 301 + 0.1
+        assert_eq!(hop_before(fwd, pos, FPS60, end), Some(fwd - 2 * ft));
+        // GetCurrentTime after FrameStep reads the new frame's start a little low.
+        assert!(hop_before(at(300), 50_166_500, FPS60, end).is_some());
+        // Both moves are at least a frame long.
+        for (t, p) in [(back, pos), (fwd, pos), (at(300), 50_166_500)] {
+            let h = hop_before(t, p, FPS60, end).unwrap();
+            assert!((h - p).abs() >= ft && (t - h).abs() >= ft, "{t} {p} {h}");
+        }
+        // Near the start the hop goes ahead; near the end it stays behind.
+        assert_eq!(
+            hop_before(at(0), at(1) - 60_000, FPS60, end),
+            Some(at(0) + 2 * ft)
+        );
+        assert_eq!(
+            hop_before(at(599), at(598) + 40_000, FPS60, end),
+            Some(at(599) - 2 * ft)
+        );
+        // A two-frame clip has nowhere to go; an unknown rate never hops.
+        assert_eq!(hop_before(at(0), at(1) - 60_000, FPS60, 2 * ft), None);
+        assert_eq!(hop_before(back, pos, 0, end), None);
+    }
+
+    #[test]
+    fn a_hop_is_hidden_and_its_follow_up_queued() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        assert_eq!(s.request(Request::Seek(10)), Some(Request::Seek(10)));
+        s.started(Op::Seek, t0);
+        s.hide();
+        s.then(Request::Seek(20));
+        assert!(s.hidden());
+        s.engine_done(Op::Seek, t0);
+        s.frame();
+        assert_eq!(s.poll(t0), Settled::Next(Request::Seek(20)));
+        s.started(Op::Seek, t0);
+        assert!(!s.hidden());
+        // A newer request replaces the follow-up; a follow-up never replaces it.
+        let mut s = Seeker::default();
+        s.started(Op::Seek, t0);
+        s.then(Request::Seek(20));
+        assert_eq!(s.request(Request::Step(-1)), None);
+        s.then(Request::Seek(30));
+        s.engine_done(Op::Seek, t0);
+        s.frame();
+        assert_eq!(s.poll(t0), Settled::Next(Request::Step(-1)));
     }
 
     #[test]
