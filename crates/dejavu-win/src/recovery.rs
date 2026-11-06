@@ -10,16 +10,19 @@ use std::time::Duration;
 
 use chrono::Local;
 use dejavu_core::log;
-use dejavu_core::naming::{is_part_file, owned_key, recovery_plan, unique_clip_path};
+use dejavu_core::naming::{is_part_file, owned_key, recovery_plan, unique_clip_paths};
 
 use crate::buffer::{join_segment, list_segments};
 use crate::com::spawn_mta;
+use crate::remux::Saved;
 use crate::{mf, remux};
 
-/// Recovers the crashed session in `buffer_dir` into a clip under `save_root`. A
-/// result is accepted only when it decodes. The newest segment may be truncated
-/// mid-write; if the stitch fails it is retried without it.
-pub fn recover(buffer_dir: &Path, save_root: &Path) -> Option<PathBuf> {
+/// Recovers the crashed session in `buffer_dir` into clips under `save_root`, one per
+/// run of one capture format (`recovered_<stamp>.mp4`, or `_1` .. `_N` when the format
+/// changed mid-buffer). A clip is accepted only when it decodes. The newest segment may
+/// be truncated mid-write; if the newest clip fails it is retried without it. `None`
+/// when no clip was accepted.
+pub fn recover(buffer_dir: &Path, save_root: &Path) -> Option<Saved> {
     recover_with(buffer_dir, save_root, &|p| {
         mf::probe_video(p, 3).is_ok_and(|r| r.frames > 0)
     })
@@ -31,7 +34,7 @@ pub fn recover_with(
     buffer_dir: &Path,
     save_root: &Path,
     accept: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
+) -> Option<Saved> {
     // Snapshot first: cleanup below is scoped to what existed at entry, so a recovery
     // that outlives its timeout can never delete the segments of the live session that
     // started without it.
@@ -56,33 +59,49 @@ pub fn recover_with(
         return None;
     }
 
-    let output = match fs::create_dir_all(save_root) {
-        Ok(()) => unique_clip_path(save_root, "recovered", Local::now().naive_local(), &|p| {
-            p.exists()
-        }),
-        Err(e) => {
-            // Unwritable save root (unplugged drive, protected folder): leave the
-            // buffer for the next launch instead of destroying the only copy.
-            log::write(&format!("recovery could not reach the save folder: {e}"));
-            return None;
-        }
-    };
+    if let Err(e) = fs::create_dir_all(save_root) {
+        // Unwritable save root (unplugged drive, protected folder): leave the buffer
+        // for the next launch instead of destroying the only copy.
+        log::write(&format!("recovery could not reach the save folder: {e}"));
+        return None;
+    }
+    let stamp = Local::now().naive_local();
+    let names =
+        |runs: usize| unique_clip_paths(save_root, "recovered", stamp, runs, &|p| p.exists());
 
     // C# `finally`: runs on unwind too.
     let _cleanup = Cleanup(&snapshot, &leftovers);
-    let mut dropped = 0;
-    while dropped <= 1 && leftovers.len() > dropped {
+    // Nothing probed at all (the truncated newest segment can fail the probe): once
+    // more without it.
+    let mut saved = match remux::concat_runs(&leftovers, &names) {
+        Ok(s) => s,
+        Err(_) if leftovers.len() > 1 => {
+            remux::concat_runs(&leftovers[..leftovers.len() - 1], &names).ok()?
+        }
+        Err(_) => return None,
+    };
+    let last = saved.runs.len().saturating_sub(1);
+    for (i, run) in saved.runs.iter_mut().enumerate() {
         // Concat can "succeed" over truncated inputs yet write a file no player opens.
         // A recovered clip that does not decode is garbage: never hand it to the user.
-        if remux::concat(&leftovers[..leftovers.len() - dropped], &output).is_ok()
-            && accept(&output)
-        {
-            return Some(output);
+        if run.error.is_none() && accept(&run.path) {
+            continue;
         }
-        try_delete(&output);
-        dropped += 1;
+        try_delete(&run.path);
+        // Only the newest run can end in the segment the crash cut off.
+        if i == last && run.segments.len() > 1 {
+            let kept = &run.segments[..run.segments.len() - 1];
+            if remux::concat(kept, &run.path).is_ok() && accept(&run.path) {
+                run.segments.truncate(kept.len());
+                run.error = None;
+                continue;
+            }
+            try_delete(&run.path);
+        }
+        run.error
+            .get_or_insert_with(|| "the recovered clip does not decode".to_string());
     }
-    None
+    saved.newest().is_some().then_some(saved)
 }
 
 struct Cleanup<'a>(&'a [PathBuf], &'a [PathBuf]);
@@ -100,12 +119,12 @@ impl Drop for Cleanup<'_> {
 /// timeout every file in `buffer_dir` is moved into `quarantine_dir` (locked ones stay
 /// behind for the next launch) so the app starts buffering instead of sitting dead, and
 /// nothing is deleted unseen. The hung thread is never joined.
-pub fn with_timeout(
+pub fn with_timeout<T: Send + 'static>(
     buffer_dir: &Path,
     quarantine_dir: &Path,
     t: Duration,
-    f: impl FnOnce() -> Option<PathBuf> + Send + 'static,
-) -> (Option<PathBuf>, bool) {
+    f: impl FnOnce() -> Option<T> + Send + 'static,
+) -> (Option<T>, bool) {
     let (tx, rx) = mpsc::channel();
     spawn_mta("DejaVu recovery", move || {
         let _ = tx.send(f());

@@ -130,7 +130,11 @@ fn recovers_segments_and_inflight_pair() {
     fixture(&buffer, &format!("vid_{C}.mp4"), &spec(30, false));
     fixture(&buffer, &format!("aud_{C}.mp4"), &spec(30, true));
 
-    let out = recover(&buffer, &clips).expect("recovered clip");
+    let out = recover(&buffer, &clips)
+        .expect("recovered clip")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     is_recovered_clip(&out, &clips);
     assert!(
         frames(&out) > want,
@@ -145,6 +149,37 @@ fn recovers_segments_and_inflight_pair() {
 
 #[test]
 #[ignore = "media"]
+fn recovery_keeps_every_format_run() {
+    // A crashed session that changed capture size mid-buffer: both runs come back, as
+    // recovered_<stamp>_1 and _2, oldest first.
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("runs");
+    fixture(&buffer, A, &spec(30, true));
+    let big = FixtureSpec {
+        width: 640,
+        height: 480,
+        ..spec(45, false)
+    };
+    fixture(&buffer, B, &big);
+
+    let saved = recover(&buffer, &clips).expect("recovered clips");
+    let got = saved.clips();
+    assert_eq!(got.len(), 2, "{saved:?}");
+    for (i, clip) in got.iter().enumerate() {
+        is_recovered_clip(clip, &clips);
+        let name = clip.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with(&format!("_{}.mp4", i + 1)), "{name}");
+    }
+    assert_eq!(
+        got.iter().map(|p| frames(p)).collect::<Vec<_>>(),
+        vec![30, 45]
+    );
+    assert_eq!(saved.newest(), Some(got[1]));
+    assert_eq!(names(&buffer), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "media"]
 fn recovers_csharp_style_leftovers() {
     // Review Focus 3: a 1.4 crash leaves only the in-flight halves, H.264 + AAC FMPEG4.
     let _g = ComGuard::mta();
@@ -153,7 +188,11 @@ fn recovers_csharp_style_leftovers() {
     fixture(&buffer, &format!("vid_{stamp}.mp4"), &spec(60, false));
     fixture(&buffer, &format!("aud_{stamp}.mp4"), &spec(60, true));
 
-    let out = recover(&buffer, &clips).expect("recovered clip");
+    let out = recover(&buffer, &clips)
+        .expect("recovered clip")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     is_recovered_clip(&out, &clips);
     assert_eq!(frames(&out), 60);
     assert!(measure_audio_level(&out).unwrap() > 0.005);
@@ -170,7 +209,11 @@ fn truncated_newest_is_dropped() {
     let bytes = std::fs::read(&whole).unwrap();
     std::fs::write(buffer.join(B), &bytes[..bytes.len() / 2]).unwrap();
 
-    let out = recover(&buffer, &clips).expect("recovered clip");
+    let out = recover(&buffer, &clips)
+        .expect("recovered clip")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     is_recovered_clip(&out, &clips);
     assert_eq!(names(&buffer), Vec::<String>::new());
 }
@@ -189,7 +232,11 @@ fn drop_one_retry() {
         calls.borrow_mut().push(p.to_path_buf());
         calls.borrow().len() > 1
     };
-    let out = recover_with(&buffer, &clips, &accept).expect("second attempt accepted");
+    let out = recover_with(&buffer, &clips, &accept)
+        .expect("second attempt accepted")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     let calls = calls.into_inner();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert_eq!(calls[0], calls[1], "both attempts write the same output");
@@ -247,7 +294,11 @@ fn live_session_files_survive() {
         }
         probe_video(p, 3).is_ok_and(|r| r.frames > 0)
     };
-    let out = recover_with(&buffer, &clips, &accept).expect("recovered clip");
+    let out = recover_with(&buffer, &clips, &accept)
+        .expect("recovered clip")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     assert!(out.is_file());
     assert_eq!(
         names(&buffer),
@@ -310,7 +361,7 @@ fn timeout_quarantines() {
     std::fs::create_dir_all(buffer.join("sub")).unwrap();
 
     let t = Instant::now();
-    let r = with_timeout(&buffer, &q, ms(100), || {
+    let r = with_timeout::<PathBuf>(&buffer, &q, ms(100), || {
         thread::sleep(secs(2));
         None
     });
@@ -331,7 +382,7 @@ fn timeout_creates_the_quarantine_dir() {
     let (d, buffer, _) = dirs("timeout-mkdir");
     let q = d.join("q");
     std::fs::write(buffer.join(A), b"x").unwrap();
-    let r = with_timeout(&buffer, &q, ms(50), || {
+    let r = with_timeout::<PathBuf>(&buffer, &q, ms(50), || {
         thread::sleep(secs(1));
         None
     });
@@ -350,7 +401,10 @@ fn finished_work_returns_its_result() {
         with_timeout(&buffer, &q, secs(5), move || Some(clip)),
         (Some(want), false)
     );
-    assert_eq!(with_timeout(&buffer, &q, secs(5), || None), (None, false));
+    assert_eq!(
+        with_timeout::<PathBuf>(&buffer, &q, secs(5), || None),
+        (None, false)
+    );
     assert!(!q.exists(), "no quarantine without a timeout");
     assert_eq!(names(&buffer), vec![A.to_string()]);
 }
@@ -360,7 +414,7 @@ fn panicking_work_is_not_a_timeout() {
     let (d, buffer, _) = dirs("panic");
     let q = d.join("q");
     std::fs::write(buffer.join(A), b"x").unwrap();
-    let r = with_timeout(&buffer, &q, secs(5), || panic!("recovery blew up"));
+    let r = with_timeout::<PathBuf>(&buffer, &q, secs(5), || panic!("recovery blew up"));
     assert_eq!(r, (None, false));
     assert_eq!(names(&buffer), vec![A.to_string()]);
 }
@@ -419,7 +473,7 @@ fn recover_with_timeout_uses_the_configured_save_root() {
     let (b, failures) = buffer_over(&buffer, &clips);
     let (clip, timed_out) = b.recover_with_timeout(secs(60));
     assert!(!timed_out);
-    is_recovered_clip(&clip.expect("clip"), &clips);
+    is_recovered_clip(clip.expect("clip").newest().unwrap(), &clips);
     assert_eq!(names(&buffer), Vec::<String>::new());
     assert!(failures.lock().unwrap().is_empty());
     b.shutdown();
@@ -576,7 +630,11 @@ fn smoke_crash_and_recover() {
     let (next, failures) = buffer_over(&buffer, &clips);
     let (clip, timed_out) = next.recover_with_timeout(secs(60));
     assert!(!timed_out, "recovery timed out");
-    let clip = clip.expect("crashed session recovered");
+    let clip = clip
+        .expect("crashed session recovered")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     is_recovered_clip(&clip, &clips);
     assert_eq!(
         segs(&buffer),
@@ -677,6 +735,7 @@ fn soak() {
                 kill_ms / 1000
             )
         });
+        let clip = clip.newest().unwrap().to_path_buf();
         assert!(clip.is_file());
         assert_eq!(
             segs(&buffer),

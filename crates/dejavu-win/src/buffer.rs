@@ -21,8 +21,9 @@ use dejavu_core::config::Config;
 use dejavu_core::exit::{ExitReason, emergency_save_wanted};
 use dejavu_core::log;
 use dejavu_core::naming::{
-    SegmentPaths, emergency_clip_path, enough_space, parse_segment_start, path_too_long,
-    prune_keep, prune_victims, segment_paths, select_segments, unique_clip_path,
+    SegmentPaths, emergency_clip_path, emergency_clip_paths, enough_space, parse_segment_start,
+    path_too_long, prune_keep, prune_victims, segment_paths, select_segments, unique_clip_path,
+    unique_clip_paths,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
@@ -30,6 +31,7 @@ use windows::core::HSTRING;
 use crate::audio::AudioLoopback;
 use crate::com::{MtaSend, lock, spawn_mta};
 use crate::engine::{CaptureEngine, Target};
+use crate::remux::Saved;
 use crate::{mf, native, paths, recovery, remux};
 
 /// How long an engine start or teardown may block before it is abandoned. Sized
@@ -352,10 +354,12 @@ impl ReplayBuffer {
         log::write("audio: gave up after restart churn");
     }
 
-    /// Finalizes the in-flight segment, stitches everything inside the window into one
-    /// MP4 under the save root, and resumes buffering. Blocking: call it on an MTA
-    /// worker, never the UI thread. The clip is named after `app_name`.
-    pub fn save(&self, app_name: &str) -> Result<PathBuf, String> {
+    /// Finalizes the in-flight segment, stitches everything inside the window into MP4s
+    /// under the save root, and resumes buffering. One clip per run of one capture
+    /// format, oldest first (a format change mid-buffer never drops footage); one run is
+    /// one clip, as in 1.4. Blocking: call it on an MTA worker, never the UI thread. The
+    /// clips are named after `app_name`. `Ok` holds at least one written clip.
+    pub fn save(&self, app_name: &str) -> Result<Saved, String> {
         let Some(_save) = self.hold_save() else {
             return Err("DejaVu is shutting down.".into());
         };
@@ -376,7 +380,7 @@ impl ReplayBuffer {
         emergency: bool,
         clock: &Instant,
         finalize_ms: u128,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<Saved, String> {
         let save_root = self.config().save_root.clone();
         let segments = self.window_segments();
         if segments.is_empty() {
@@ -401,10 +405,11 @@ impl ReplayBuffer {
         }
 
         let exists = |p: &Path| p.exists();
+        let stamp = now();
         let output = if emergency {
-            emergency_clip_path(&save_root, app_name, now(), &exists)
+            emergency_clip_path(&save_root, app_name, stamp, &exists)
         } else {
-            unique_clip_path(&save_root, app_name, now(), &exists)
+            unique_clip_path(&save_root, app_name, stamp, &exists)
         };
 
         // System.IO handles long paths; the Media Foundation URL APIs do not, and fail
@@ -416,26 +421,36 @@ impl ReplayBuffer {
         // Always through the remuxer, even for a single segment: the buffer files are
         // fragmented MP4, and this pass is what turns the save into a standard one.
         let remux_start = clock.elapsed().as_millis();
-        if let Err(e) = remux::concat(&segments, &output) {
-            // A partial MP4 is unplayable.
-            try_delete(&output);
-            return Err(e);
-        }
+        let names = |runs: usize| {
+            if emergency {
+                emergency_clip_paths(&save_root, app_name, stamp, runs, &exists)
+            } else {
+                unique_clip_paths(&save_root, app_name, stamp, runs, &exists)
+            }
+        };
+        let saved = remux::concat_runs(&segments, &names)?;
         // A field report of a slow save is unreadable without this split: a slow
         // finalize is the encoder draining, a slow remux is disk.
         log::write(&format!(
-            "save: {} segments, finalize {finalize_ms} ms, remux {} ms",
+            "save: {} segments, {} clip(s), finalize {finalize_ms} ms, remux {} ms",
             segments.len(),
+            saved.runs.len(),
             clock.elapsed().as_millis() - remux_start
         ));
-        Ok(output)
+        if saved.newest().is_none() {
+            return Err(saved
+                .first_error()
+                .unwrap_or("No clip could be written.")
+                .to_string());
+        }
+        Ok(saved)
     }
 
     /// Call once at startup, before `start`: segments on disk mean the previous session
     /// ended without a clean exit, and whatever survived is stitched into a
     /// `recovered_*.mp4` clip. Never trusted to return: on timeout the leftovers are
     /// parked in the quarantine folder and `(None, true)` comes back.
-    pub fn recover_with_timeout(&self, t: Duration) -> (Option<PathBuf>, bool) {
+    pub fn recover_with_timeout(&self, t: Duration) -> (Option<Saved>, bool) {
         let buffer_dir = self.inner.buffer_dir.clone();
         let quarantine = paths::quarantine_dir_of(&buffer_dir);
         let save_root = self.config().save_root.clone();
@@ -481,8 +496,8 @@ impl ReplayBuffer {
     /// A paused buffer saves too. The whole exit, finalize and remux included, stays
     /// within [`SHUTDOWN_BUDGET`]; a save that does not finish by then keeps the buffer
     /// for startup recovery, and the part file it was writing is deleted at the next
-    /// start. Returns the clip.
-    pub fn shutdown_saving(&self, reason: Option<ExitReason>, app_name: &str) -> Option<PathBuf> {
+    /// start. Returns the clips; a format change mid-buffer splits it like any save.
+    pub fn shutdown_saving(&self, reason: Option<ExitReason>, app_name: &str) -> Option<Saved> {
         self.shutdown_core(reason, app_name, SHUTDOWN_BUDGET)
     }
 
@@ -491,7 +506,7 @@ impl ReplayBuffer {
         reason: Option<ExitReason>,
         app_name: &str,
         budget: Duration,
-    ) -> Option<PathBuf> {
+    ) -> Option<Saved> {
         let deadline = Instant::now() + budget;
         let (in_flight, own) = {
             // Under the save count's lock: no save registers after this. The emergency
@@ -566,15 +581,28 @@ impl ReplayBuffer {
             return None;
         }
 
+        // The segments of a run that could not be written stay for startup recovery.
+        let mut keep: Vec<PathBuf> = Vec::new();
         let clip = match emergency.map(|rx| rx.try_recv()) {
-            Some(Ok(Ok(path))) => {
-                let mb = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) / 1024 / 1024;
-                let file = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                log::write(&format!("emergency save: saved {file} ({mb} MB)"));
-                Some(path)
+            Some(Ok(Ok(saved))) => {
+                for path in saved.clips() {
+                    let mb = fs::metadata(path).map(|m| m.len()).unwrap_or(0) / 1024 / 1024;
+                    let file = path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    log::write(&format!("emergency save: saved {file} ({mb} MB)"));
+                }
+                for run in saved.runs.iter().filter(|r| r.error.is_some()) {
+                    keep.extend(run.segments.iter().cloned());
+                }
+                if !keep.is_empty() {
+                    log::write(&format!(
+                        "shutdown: leaving {} segment(s) of an unsaved run for recovery",
+                        keep.len()
+                    ));
+                }
+                Some(saved)
             }
             Some(Ok(Err(msg))) => {
                 log::write(&format!("emergency save failed: {msg}"));
@@ -590,7 +618,7 @@ impl ReplayBuffer {
         };
         if let Ok(entries) = fs::read_dir(&self.inner.buffer_dir) {
             for e in entries.flatten() {
-                if e.file_type().is_ok_and(|t| t.is_file()) {
+                if e.file_type().is_ok_and(|t| t.is_file()) && !keep.contains(&e.path()) {
                     try_delete(&e.path());
                 }
             }

@@ -124,6 +124,31 @@ pub fn emergency_clip_path(
     tagged_clip_path(root, base, &format!("_{EMERGENCY_TAG}"), now, exists)
 }
 
+/// The clips of a save that split into `runs` format runs, oldest first. One run keeps
+/// [`unique_clip_path`]'s name; more are `<name>_1.mp4` .. `<name>_N.mp4`, where
+/// `<name>` is the first collision-free single-clip name whose numbered names are all
+/// free too, so no clip of an earlier save is ever written over.
+pub fn unique_clip_paths(
+    root: &Path,
+    base: &str,
+    now: NaiveDateTime,
+    runs: usize,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    tagged_clip_paths(root, base, "", now, runs, exists)
+}
+
+/// [`unique_clip_paths`] for an emergency save: `<base>_<stamp>_emergency_1.mp4`, ...
+pub fn emergency_clip_paths(
+    root: &Path,
+    base: &str,
+    now: NaiveDateTime,
+    runs: usize,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    tagged_clip_paths(root, base, &format!("_{EMERGENCY_TAG}"), now, runs, exists)
+}
+
 fn tagged_clip_path(
     root: &Path,
     base: &str,
@@ -131,14 +156,38 @@ fn tagged_clip_path(
     now: NaiveDateTime,
     exists: &dyn Fn(&Path) -> bool,
 ) -> PathBuf {
+    tagged_clip_paths(root, base, tag, now, 1, exists).remove(0)
+}
+
+fn tagged_clip_paths(
+    root: &Path,
+    base: &str,
+    tag: &str,
+    now: NaiveDateTime,
+    runs: usize,
+    exists: &dyn Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    if runs == 0 {
+        return Vec::new();
+    }
     let stamp = now.format("%Y-%m-%d_%H%M%S");
-    let mut path = root.join(format!("{base}_{stamp}{tag}.mp4"));
+    let mut stem = format!("{base}_{stamp}{tag}");
     let mut n = 2;
-    while exists(&path) {
-        path = root.join(format!("{base}_{stamp}{tag}_{n}.mp4"));
+    loop {
+        let single = root.join(format!("{stem}.mp4"));
+        let paths = if runs == 1 {
+            vec![single.clone()]
+        } else {
+            (1..=runs)
+                .map(|i| root.join(format!("{stem}_{i}.mp4")))
+                .collect()
+        };
+        if !exists(&single) && !paths.iter().any(|p| exists(p)) {
+            return paths;
+        }
+        stem = format!("{base}_{stamp}{tag}_{n}");
         n += 1;
     }
-    path
 }
 
 /// What the remuxer appends to a clip name while it writes; the file is renamed to the
@@ -398,6 +447,75 @@ mod tests {
         assert_eq!(
             emergency_clip_path(&root, &sanitise(Some("Overwatch 2.exe")), t, &|_| false),
             p(r"C:\V\overwatch-2_2026-11-06_230405_emergency.mp4")
+        );
+    }
+
+    #[test]
+    fn run_clips_are_numbered_oldest_first() {
+        let t = dt(2026, 11, 6, 12, 0, 0, 0);
+        let root = p(r"C:\V");
+        // One run keeps today's name.
+        assert_eq!(
+            unique_clip_paths(&root, "game", t, 1, &|_| false),
+            vec![p(r"C:\V\game_2026-11-06_120000.mp4")]
+        );
+        assert_eq!(
+            unique_clip_paths(&root, "game", t, 3, &|_| false),
+            vec![
+                p(r"C:\V\game_2026-11-06_120000_1.mp4"),
+                p(r"C:\V\game_2026-11-06_120000_2.mp4"),
+                p(r"C:\V\game_2026-11-06_120000_3.mp4"),
+            ]
+        );
+        assert_eq!(
+            emergency_clip_paths(&root, "game", t, 2, &|_| false),
+            vec![
+                p(r"C:\V\game_2026-11-06_120000_emergency_1.mp4"),
+                p(r"C:\V\game_2026-11-06_120000_emergency_2.mp4"),
+            ]
+        );
+        assert_eq!(
+            unique_clip_paths(&root, "recovered", t, 2, &|_| false),
+            vec![
+                p(r"C:\V\recovered_2026-11-06_120000_1.mp4"),
+                p(r"C:\V\recovered_2026-11-06_120000_2.mp4"),
+            ]
+        );
+        assert!(unique_clip_paths(&root, "game", t, 0, &|_| false).is_empty());
+    }
+
+    #[test]
+    fn run_clips_never_overwrite() {
+        let t = dt(2026, 11, 6, 12, 0, 0, 0);
+        let root = p(r"C:\V");
+        // The second save of a second already holds `_2`: a two-run save must not
+        // write over it, so the whole set moves to the next free base.
+        let taken = [
+            p(r"C:\V\game_2026-11-06_120000.mp4"),
+            p(r"C:\V\game_2026-11-06_120000_2.mp4"),
+        ];
+        let exists = |x: &Path| taken.iter().any(|y| y == x);
+        assert_eq!(
+            unique_clip_paths(&root, "game", t, 2, &exists),
+            vec![
+                p(r"C:\V\game_2026-11-06_120000_3_1.mp4"),
+                p(r"C:\V\game_2026-11-06_120000_3_2.mp4"),
+            ]
+        );
+        // A free base whose numbered names are taken is skipped too.
+        let taken = [p(r"C:\V\game_2026-11-06_120000_1.mp4")];
+        let exists = |x: &Path| taken.iter().any(|y| y == x);
+        assert_eq!(
+            unique_clip_paths(&root, "game", t, 2, &exists),
+            vec![
+                p(r"C:\V\game_2026-11-06_120000_2_1.mp4"),
+                p(r"C:\V\game_2026-11-06_120000_2_2.mp4"),
+            ]
+        );
+        // The single-run name is still today's rule.
+        assert_eq!(
+            unique_clip_paths(&root, "game", t, 1, &exists),
+            vec![unique_clip_path(&root, "game", t, &exists)]
         );
     }
 

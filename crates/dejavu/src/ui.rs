@@ -577,15 +577,21 @@ impl App {
 
             buffer.start();
             post(sync_pause_ui);
-            if let Some(path) = recovered {
-                let file = file_name(&path);
-                post(move || {
-                    LAST_SAVED.with(|l| *l.borrow_mut() = Some(path));
-                    show_balloon(
+            if let Some(saved) = recovered {
+                // A split recovery says how many clips and why; a click selects the
+                // newest.
+                let (title, text) = if saved.runs.len() == 1 {
+                    (
                         "Replay recovered",
-                        &format!("Saved what the last session buffered: {file}"),
-                        Icon::Info,
-                    );
+                        format!("Saved what the last session buffered: {}", saved.text()),
+                    )
+                } else {
+                    ("Replays recovered", saved.text())
+                };
+                let newest = saved.newest().map(Path::to_path_buf);
+                post(move || {
+                    LAST_SAVED.with(|l| *l.borrow_mut() = newest);
+                    show_balloon(title, &text, Icon::Info);
                 });
             } else if timed_out {
                 failure_balloon(
@@ -623,18 +629,28 @@ impl App {
             let result = catch_unwind(AssertUnwindSafe(|| app.buffer.save(&name)))
                 .unwrap_or_else(|payload| Err(payload_text(&*payload).to_string()));
             match result {
-                Ok(path) => {
-                    let mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) / 1024 / 1024;
-                    let file = file_name(&path);
-                    log::write(&format!("saved {file} ({mb} MB)"));
+                Ok(saved) => {
+                    for path in saved.clips() {
+                        let mb =
+                            std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) / 1024 / 1024;
+                        log::write(&format!("saved {} ({mb} MB)", file_name(path)));
+                    }
                     // The chime before the balloon: it is the one signal a fullscreen
                     // game does not suppress.
                     if app.cfg().save_sound {
                         chime::success();
                     }
+                    // A split save says how many clips and why; a click selects the
+                    // newest, as for one clip.
+                    let (title, text) = if saved.runs.len() == 1 {
+                        ("Replay saved", saved.text())
+                    } else {
+                        ("Replays saved", saved.text())
+                    };
+                    let newest = saved.newest().map(Path::to_path_buf);
                     post(move || {
-                        LAST_SAVED.with(|l| *l.borrow_mut() = Some(path));
-                        show_balloon("Replay saved", &file, Icon::None);
+                        LAST_SAVED.with(|l| *l.borrow_mut() = newest);
+                        show_balloon(title, &text, Icon::None);
                     });
                 }
                 Err(msg) => {

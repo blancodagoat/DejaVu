@@ -8,14 +8,16 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dejavu_core::capture_math::frame_ticks;
 use dejavu_core::config::Config;
 use dejavu_core::exit::ExitReason;
 use dejavu_core::log;
+use dejavu_core::naming::segment_paths;
 use dejavu_win::buffer::{ENGINE_OP_TIMEOUT, ReplayBuffer, SHUTDOWN_BUDGET, on_mta};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
 use dejavu_win::native;
-use dejavu_win::testutil::{TONE_HZ, Tone};
+use dejavu_win::testutil::{FixtureSpec, TONE_HZ, Tone, write_fixture};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE,
@@ -451,7 +453,8 @@ fn smoke_save() {
     assert!(segs.len() >= 2, "got {} segments", segs.len());
     let largest = segs.iter().map(|p| len(p)).max().unwrap_or(0);
 
-    let out = b.save("smoketest").expect("save");
+    let saved = b.save("smoketest").expect("save");
+    let out = saved.newest().expect("a clip").to_path_buf();
     let name = out.file_name().unwrap().to_string_lossy().into_owned();
     assert!(out.exists());
     assert!(name.starts_with("smoketest_"), "{name}");
@@ -521,7 +524,12 @@ fn paused_buffer_saves_and_stays_paused() {
         !segments(&buffer_dir).is_empty(),
         "pause joins the in-flight segment"
     );
-    let out = b.save("paused").expect("save");
+    let out = b
+        .save("paused")
+        .expect("save")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     assert!(out.exists());
     assert!(!b.running(), "a paused buffer stays paused after a save");
     assert!(
@@ -587,7 +595,8 @@ fn exit_during_a_save_keeps_the_clip() {
     let clock = Instant::now();
     b.shutdown();
     let took = clock.elapsed();
-    let out = save.join().unwrap().expect("the save survives the exit");
+    let saved = save.join().unwrap().expect("the save survives the exit");
+    let out = saved.newest().expect("a clip").to_path_buf();
     assert!(took < SHUTDOWN_BUDGET + secs(1), "{took:?}");
     assert!(!b.running(), "a save never restarts a shut-down buffer");
     let probe = dejavu_win::mf::probe_video(&out, 3).expect("probe");
@@ -615,7 +624,12 @@ fn smoke_save_has_audio() {
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     let tone = Tone::play();
     thread::sleep(secs(6));
-    let out = b.save("audiotest").expect("save");
+    let out = b
+        .save("audiotest")
+        .expect("save")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     drop(tone);
     let level = dejavu_win::mf::measure_tone_level(&out, TONE_HZ).expect("clip has audio");
     let tail = log::tail_of(log_file(), 64 * 1024);
@@ -633,6 +647,98 @@ fn smoke_save_has_audio() {
         failures.lock().unwrap()
     );
     b.shutdown();
+}
+
+/// Two buffered segments of different sizes, as a fallback from one display to another
+/// leaves them: `(older, newer)`, both inside the save window.
+fn two_size_buffer(buffer_dir: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(buffer_dir).unwrap();
+    let now = chrono::Local::now().naive_local();
+    let older = segment_paths(buffer_dir, now - chrono::Duration::seconds(20)).segment;
+    let newer = segment_paths(buffer_dir, now - chrono::Duration::seconds(10)).segment;
+    for (path, (width, height), audio) in [(&older, (320, 240), true), (&newer, (640, 480), false)]
+    {
+        let spec = FixtureSpec {
+            width,
+            height,
+            frames: 30,
+            fps: 30,
+            luma: 200,
+            fragmented: true,
+            audio,
+        };
+        write_fixture(path, &spec).unwrap();
+    }
+    (older, newer)
+}
+
+/// Length as a player shows it: the last frame's time plus one frame.
+fn length(p: &Path) -> i64 {
+    dejavu_win::mf::probe_video(p, 1000)
+        .expect("probe")
+        .duration_100ns
+        + frame_ticks(30)
+}
+
+#[test]
+#[ignore = "media"]
+fn a_size_change_saves_every_run() {
+    // The owner's rule: a format change mid-buffer never drops the older footage. Two
+    // sizes are two playable clips, oldest first, that together hold the whole input.
+    let _com = ComGuard::mta();
+    let d = dir("runs");
+    let (b, _, buffer_dir) = buffer(&d, 60);
+    let (older, newer) = two_size_buffer(&buffer_dir);
+    let want = length(&older) + length(&newer);
+
+    let saved = b.save("runtest").expect("save");
+    let clips = saved.clips();
+    assert_eq!(clips.len(), 2, "{saved:?}");
+    let names: Vec<String> = clips
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names[0].starts_with("runtest_") && names[0].ends_with("_1.mp4"),
+        "{names:?}"
+    );
+    assert_eq!(names[1], names[0].replace("_1.mp4", "_2.mp4"));
+    assert_eq!(
+        saved.newest(),
+        Some(clips[1]),
+        "the newest is the one to select"
+    );
+    assert_eq!(saved.text(), "Saved 2 clips: the capture size changed.");
+    let got: i64 = clips.iter().map(|p| length(p)).sum();
+    assert!(
+        (got - want).abs() <= frame_ticks(30),
+        "clips {got} vs input {want}"
+    );
+    let level = dejavu_win::mf::measure_audio_level(clips[0]).expect("audio");
+    assert!(level > 0.005, "the older run keeps its audio: {level}");
+    assert!(
+        files(&d.join("clips"))
+            .iter()
+            .all(|n| !n.ends_with(".part.mp4")),
+        "{:?}",
+        files(&d.join("clips"))
+    );
+
+    // The emergency save splits the same way, under the emergency name.
+    let saved = b
+        .shutdown_saving(Some(ExitReason::TrayExit), "runtest")
+        .expect("emergency save");
+    let clips = saved.clips();
+    assert_eq!(clips.len(), 2, "{saved:?}");
+    for (i, clip) in clips.iter().enumerate() {
+        let name = clip.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.ends_with(&format!("_emergency_{}.mp4", i + 1)),
+            "{name}"
+        );
+        assert!(dejavu_win::mf::probe_video(clip, 3).unwrap().frames > 0);
+    }
+    assert_eq!(files(&buffer_dir), Vec::<String>::new());
 }
 
 fn is_emergency_clip(out: &Path, clips: &Path, base: &str) {
@@ -669,7 +775,10 @@ fn exit_saves_the_buffer_as_an_emergency_clip() {
     let clock = Instant::now();
     let out = b
         .shutdown_saving(Some(ExitReason::TrayExit), "emergencytest")
-        .expect("an exit with a buffer saves it");
+        .expect("an exit with a buffer saves it")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     let took = clock.elapsed();
     println!("emergency save took {took:?}");
     assert!(took < SHUTDOWN_BUDGET, "{took:?}");
@@ -705,7 +814,10 @@ fn a_paused_buffer_still_saves_on_exit() {
     assert!(!b.running());
     let out = b
         .shutdown_saving(Some(ExitReason::EndSession), "pausedtest")
-        .expect("a paused buffer saves on exit");
+        .expect("a paused buffer saves on exit")
+        .newest()
+        .unwrap()
+        .to_path_buf();
     is_emergency_clip(&out, &d.join("clips"), "pausedtest");
     assert_eq!(files(&buffer_dir), Vec::<String>::new());
 }

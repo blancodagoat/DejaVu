@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use dejavu_core::capture_math::frame_ticks;
+use dejavu_core::remux_plan::RunSplit;
 use dejavu_win::com::ComGuard;
 use dejavu_win::mf::{measure_audio_level, probe_video};
-use dejavu_win::remux::{concat, mux_parallel};
+use dejavu_win::remux::{concat, concat_runs, mux_parallel};
 use dejavu_win::testutil::{FixtureSpec, write_fixture};
 
 fn dir(test: &str) -> PathBuf {
@@ -112,6 +113,107 @@ fn concat_drops_older_mismatch() {
     assert_eq!(frames(&out), frames(&b));
     let tail = dejavu_core::log::tail_of(&log, 10_000);
     assert!(tail.contains("dropped 1 older segment(s)"), "{tail}");
+}
+
+/// Length as a player shows it: the last frame's time plus one frame.
+fn length(p: &Path) -> i64 {
+    probe_video(p, 1000).unwrap().duration_100ns + frame_ticks(30)
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_runs_keeps_every_format() {
+    // A-B-A: a fallback to another display and back. Every run is its own clip, oldest
+    // first, and none of the footage is dropped.
+    let _g = ComGuard::mta();
+    let d = dir("runs");
+    let a1 = fixture(&d, "a1.mp4", &spec(320, 240, true));
+    let b = fixture(&d, "b.mp4", &spec(640, 480, false));
+    let a2 = fixture(&d, "a2.mp4", &spec(320, 240, true));
+    let a3 = fixture(&d, "a3.mp4", &spec(320, 240, false));
+    let g = garbage(&d);
+    let inputs = [a1.clone(), b.clone(), g, a2.clone(), a3.clone()];
+    let saved = concat_runs(&inputs, &|n| {
+        (1..=n).map(|i| d.join(format!("clip_{i}.mp4"))).collect()
+    })
+    .unwrap();
+    assert_eq!(saved.split, Some(RunSplit::Size));
+    let paths: Vec<_> = saved.runs.iter().map(|r| r.path.clone()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            d.join("clip_1.mp4"),
+            d.join("clip_2.mp4"),
+            d.join("clip_3.mp4")
+        ]
+    );
+    let segments: Vec<_> = saved.runs.iter().map(|r| r.segments.clone()).collect();
+    assert_eq!(segments, vec![vec![a1], vec![b], vec![a2, a3]]);
+    assert!(saved.runs.iter().all(|r| r.error.is_none()), "{saved:?}");
+    assert_eq!(saved.newest(), Some(d.join("clip_3.mp4").as_path()));
+    assert_eq!(
+        saved
+            .runs
+            .iter()
+            .map(|r| frames(&r.path))
+            .collect::<Vec<_>>(),
+        vec![30, 30, 60]
+    );
+    let level = measure_audio_level(&saved.runs[0].path).unwrap();
+    assert!(level > 0.005, "the first run keeps its audio: {level}");
+    assert!(
+        std::fs::read_dir(&d).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".part.mp4")),
+        "no part file left"
+    );
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_runs_reports_a_failed_run_and_writes_the_rest() {
+    let _g = ComGuard::mta();
+    let d = dir("runs-fail");
+    let a = fixture(&d, "a.mp4", &spec(320, 240, false));
+    let b = fixture(&d, "b.mp4", &spec(640, 480, false));
+    // The first run's clip cannot be created: its folder does not exist.
+    let saved = concat_runs(&[a, b], &|n| {
+        assert_eq!(n, 2);
+        vec![d.join("missing").join("clip_1.mp4"), d.join("clip_2.mp4")]
+    })
+    .unwrap();
+    assert!(saved.runs[0].error.is_some(), "{saved:?}");
+    assert!(saved.runs[1].error.is_none(), "{saved:?}");
+    assert_eq!(frames(&d.join("clip_2.mp4")), 30);
+    assert_eq!(saved.clips(), vec![d.join("clip_2.mp4").as_path()]);
+}
+
+#[test]
+#[ignore = "media"]
+fn concat_runs_of_one_format_is_one_clip() {
+    let _g = ComGuard::mta();
+    let d = dir("runs-one");
+    let a = fixture(&d, "a.mp4", &spec(320, 240, false));
+    let b = fixture(&d, "b.mp4", &spec(320, 240, false));
+    let saved = concat_runs(&[a.clone(), b.clone()], &|n| {
+        assert_eq!(n, 1);
+        vec![d.join("clip.mp4")]
+    })
+    .unwrap();
+    assert_eq!(saved.split, None);
+    assert_eq!(saved.runs.len(), 1);
+    assert_eq!(saved.runs[0].segments, vec![a.clone(), b.clone()]);
+    let (got, want) = (length(&d.join("clip.mp4")), length(&a) + length(&b));
+    assert!(
+        (got - want).abs() <= frame_ticks(30),
+        "one clip holds both: {got} vs {want}"
+    );
+    assert_eq!(
+        concat_runs(&[d.join("nope.mp4")], &|_| unreachable!()),
+        Err("None of the buffered segments are readable.".to_string())
+    );
 }
 
 #[test]

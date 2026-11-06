@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use dejavu_core::remux_plan::{ConcatPlan, Retimer, StreamInfo, mux_take_video, plan_concat};
+use dejavu_core::remux_plan::{
+    ConcatPlan, Retimer, RunSplit, StreamInfo, mux_take_video, plan_concat, runs_text,
+    split_reason, split_runs,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{GUID, HSTRING, Result};
 
@@ -41,30 +44,150 @@ fn native_types(reader: &IMFSourceReader) -> impl Iterator<Item = (u32, IMFMedia
     })
 }
 
+/// One output clip; `concat` drops older segments of a different video format (1.4's
+/// rule). Saves and recovery use [`concat_runs`], which keeps them.
 pub fn concat(inputs: &[PathBuf], output: &Path) -> std::result::Result<(), String> {
     ensure_started().map_err(hr_text)?;
-
-    // Every readable input is opened before the sink writer exists, and unreadable
-    // ones (still locked by a dying recorder, truncated by a crash) are skipped
-    // rather than fatal. A writer is only created once there is something to write,
-    // so no failed attempt ever leaves a half-open output file behind.
-    let readers: Vec<IMFSourceReader> = inputs.iter().filter_map(|p| open(p).ok()).collect();
+    let readers: Vec<IMFSourceReader> = open_all(inputs).into_iter().map(|(_, r)| r).collect();
     if readers.is_empty() {
-        return Err("None of the buffered segments are readable.".to_string());
+        return Err(NONE_READABLE.to_string());
     }
+    write_clip(&readers, output)
+}
 
+const NONE_READABLE: &str = "None of the buffered segments are readable.";
+
+/// Every readable input with its reader. They are all opened before any sink writer
+/// exists, and unreadable ones (still locked by a dying recorder, truncated by a crash)
+/// are skipped rather than fatal. A writer is only created once there is something to
+/// write, so no failed attempt ever leaves a half-open output file behind.
+fn open_all(inputs: &[PathBuf]) -> Vec<(&PathBuf, IMFSourceReader)> {
+    inputs
+        .iter()
+        .filter_map(|p| open(p).ok().map(|r| (p, r)))
+        .collect()
+}
+
+/// Writes one clip from `readers` through a part file, renamed into place only when
+/// whole. On failure neither the part file nor the clip is left behind.
+fn write_clip(readers: &[IMFSourceReader], output: &Path) -> std::result::Result<(), String> {
     // Write aside, move once: the save root can be a OneDrive-synced folder, and the
     // sync engine grabs a growing MP4 that has no moov box yet — uploading garbage
     // and sometimes holding the handle mid-write.
     let mut temp = OsString::from(output.as_os_str());
     temp.push(dejavu_core::naming::PART_SUFFIX);
     let temp = PathBuf::from(temp);
-    let result = write_all(&readers, &temp)
+    let result = write_all(readers, &temp)
         .and_then(|()| std::fs::rename(&temp, output).map_err(|e| e.to_string()));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
+        // A partial MP4 is unplayable.
+        let _ = std::fs::remove_file(output);
     }
     result
+}
+
+/// One clip of a save: a contiguous run of one video format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunClip {
+    pub path: PathBuf,
+    /// The segments it holds, oldest first.
+    pub segments: Vec<PathBuf>,
+    /// `None` once the clip is written.
+    pub error: Option<String>,
+}
+
+/// What a save wrote: one clip per format run, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub runs: Vec<RunClip>,
+    /// Why there is more than one run.
+    pub split: Option<RunSplit>,
+}
+
+impl Saved {
+    /// The clips that were written, oldest first.
+    pub fn clips(&self) -> Vec<&Path> {
+        self.runs
+            .iter()
+            .filter(|r| r.error.is_none())
+            .map(|r| r.path.as_path())
+            .collect()
+    }
+
+    /// The newest written clip: the one a balloon click selects.
+    pub fn newest(&self) -> Option<&Path> {
+        self.clips().pop()
+    }
+
+    /// The first failed run's error.
+    pub fn first_error(&self) -> Option<&str> {
+        self.runs.iter().find_map(|r| r.error.as_deref())
+    }
+
+    /// The balloon text of a save that split ("Saved 2 clips: the capture size
+    /// changed."); for one clip, its file name.
+    pub fn text(&self) -> String {
+        match (self.runs.len(), self.newest()) {
+            (1, Some(p)) => p
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            _ => runs_text(self.clips().len(), self.runs.len(), self.split),
+        }
+    }
+}
+
+/// Writes the inputs as one pass-through clip per contiguous run of one video format
+/// (the owner's rule: a format change mid-buffer never drops the footage before it).
+/// `names(n)` gives the `n` output paths, oldest first. A run that fails is reported in
+/// its [`RunClip`] and the others are still written. `Err` only when nothing could be
+/// read or probed.
+pub fn concat_runs(
+    inputs: &[PathBuf],
+    names: &dyn Fn(usize) -> Vec<PathBuf>,
+) -> std::result::Result<Saved, String> {
+    ensure_started().map_err(hr_text)?;
+    let opened = open_all(inputs);
+    if opened.is_empty() {
+        return Err(NONE_READABLE.to_string());
+    }
+    let meta = opened
+        .iter()
+        .map(|(_, r)| scan(r))
+        .collect::<Result<Vec<_>>>()
+        .map_err(hr_text)?;
+    let runs = split_runs(&meta);
+    let split = split_reason(&meta, &runs);
+    let paths = names(runs.len());
+    if paths.len() != runs.len() {
+        return Err(format!(
+            "{} clip names for {} runs",
+            paths.len(),
+            runs.len()
+        ));
+    }
+    if runs.len() > 1 {
+        dejavu_core::log::write(&format!(
+            "save: the video format changed mid-buffer; writing {} clips",
+            runs.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(runs.len());
+    for (run, path) in runs.into_iter().zip(paths) {
+        let readers: Vec<IMFSourceReader> =
+            opened[run.clone()].iter().map(|(_, r)| r.clone()).collect();
+        let error = write_clip(&readers, &path).err();
+        if let Some(e) = &error {
+            dejavu_core::log::write(&format!("save: could not write {}: {e}", path.display()));
+        }
+        out.push(RunClip {
+            path,
+            segments: opened[run].iter().map(|(p, _)| (*p).clone()).collect(),
+            error,
+        });
+    }
+    Ok(Saved { runs: out, split })
 }
 
 /// Pre-scans one reader: the last video stream wins, any audio stream counts.
@@ -97,7 +220,8 @@ fn write_all(readers: &[IMFSourceReader], output: &Path) -> std::result::Result<
     // the save fails), and a resolution change mid-buffer (auto mode crossing
     // mixed-resolution monitors → the clip decodes as garbage past the seam). Video is
     // declared from the NEWEST segment's type; older segments with a different video
-    // format are dropped — recent footage wins.
+    // format are dropped — recent footage wins. A run from `concat_runs` holds one
+    // format, so nothing drops there.
     let meta = readers
         .iter()
         .map(scan)
