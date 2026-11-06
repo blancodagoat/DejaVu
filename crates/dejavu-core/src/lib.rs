@@ -20,6 +20,7 @@ pub mod procs;
 pub mod remux_plan;
 pub mod selftidy;
 pub mod shell;
+pub mod size_policy;
 pub mod text;
 pub mod trim_plan;
 pub mod ui;
