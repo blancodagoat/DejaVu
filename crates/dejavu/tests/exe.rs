@@ -77,13 +77,20 @@ struct TestHome {
     clips: PathBuf,
     run_before: Option<String>,
     children: Vec<Child>,
+    /// Off by default: the exe never takes the foreground (`DEJAVU_TEST_NOACTIVATE=1`).
+    activate: bool,
 }
 
 impl TestHome {
     /// With a pre-written config: the exe never sees a first run.
     fn new(test: &str) -> TestHome {
+        TestHome::with_config(test, serde_json::json!({}))
+    }
+
+    /// `new` with `patch`'s keys written over the test config.
+    fn with_config(test: &str, patch: serde_json::Value) -> TestHome {
         let home = TestHome::bare(test);
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "bufferMinutes": 5,
             "quality": "High",
             "fps": 60,
@@ -100,6 +107,11 @@ impl TestHome {
             "saveSound": false,
             "updateNotify": false,
         });
+        if let (Some(c), Some(p)) = (config.as_object_mut(), patch.as_object()) {
+            for (k, v) in p {
+                c.insert(k.clone(), v.clone());
+            }
+        }
         std::fs::write(
             home.data.join("config.json"),
             serde_json::to_string_pretty(&config).unwrap(),
@@ -130,6 +142,7 @@ impl TestHome {
             clips,
             run_before: run_value(),
             children: Vec::new(),
+            activate: false,
         }
     }
 
@@ -137,8 +150,10 @@ impl TestHome {
         let mut c = Command::new(env!("CARGO_BIN_EXE_DejaVu"));
         c.env("DEJAVU_DATA_DIR", &self.data)
             .env("DEJAVU_BUFFER_DIR", &self.buffer)
-            .env("DEJAVU_TEST_NOACTIVATE", "1")
             .creation_flags(CREATE_NO_WINDOW);
+        if !self.activate {
+            c.env("DEJAVU_TEST_NOACTIVATE", "1");
+        }
         c
     }
 
@@ -459,14 +474,53 @@ fn stalled_ui_never_delays_a_save() {
 
 /// WM_ENDSESSION reaches every top-level window. The Slint thread's windows must hold
 /// the session until the shell has written the emergency clip.
-fn end_session_case(test: &str, shell_too: bool) {
+///
+/// With `playing`, the window opens on a clip (`DEJAVU_TEST_OPEN`) that plays muted
+/// while the trim hook writes its trim, instead of opening on Home by a second launch.
+fn end_session_case(test: &str, shell_too: bool, playing: bool) {
     let mut home = TestHome::new(test);
-    let Some(pid) = start(&mut home, &[]) else {
-        return;
+    let app = if playing {
+        let clip = player_fixture(&home);
+        let open = clip.to_string_lossy().to_string();
+        let Some(pid) = start(
+            &mut home,
+            &[
+                ("DEJAVU_TEST_OPEN", open.as_str()),
+                ("DEJAVU_TEST_TRIM", "1"),
+            ],
+        ) else {
+            return;
+        };
+        let app = wait_app_window(pid, secs(5)).unwrap_or_else(|| {
+            panic!(
+                "no window:
+{}",
+                home.log()
+            )
+        });
+        assert!(
+            wait_visible_rect(&home, None, secs(5)).is_some(),
+            "the clip never showed:
+{}",
+            home.log()
+        );
+        assert!(
+            home.wait_log("test: trimming the open clip", secs(10)),
+            "the trim never started:
+{}",
+            home.log()
+        );
+        (pid, app)
+    } else {
+        let Some(pid) = start(&mut home, &[]) else {
+            return;
+        };
+        assert!(home.second_launch().success());
+        let app = wait_app_window(pid, secs(3)).expect("the window");
+        std::thread::sleep(secs(5));
+        (pid, app)
     };
-    assert!(home.second_launch().success());
-    let app = wait_app_window(pid, secs(3)).expect("the window");
-    std::thread::sleep(secs(5));
+    let (pid, app) = app;
 
     let all = windows_of(pid);
     for w in &all {
@@ -512,13 +566,21 @@ fn end_session_case(test: &str, shell_too: bool) {
 #[test]
 #[ignore = "desktop"]
 fn end_session_on_the_slint_window_waits_for_the_save() {
-    end_session_case("endsession", true);
+    end_session_case("endsession", true, false);
 }
 
 #[test]
 #[ignore = "desktop"]
 fn end_session_on_the_slint_window_alone_still_saves() {
-    end_session_case("endsession-alone", false);
+    end_session_case("endsession-alone", false, false);
+}
+
+/// Plan stage 2 Task 22: the Task 1 end-session case with a clip playing and a trim
+/// writing.
+#[test]
+#[ignore = "desktop"]
+fn end_session_with_player_playing() {
+    end_session_case("endsession-playing", true, true);
 }
 
 /// A panic on the shell thread outside the WndProc wrapper must end the process: a
@@ -1170,5 +1232,346 @@ fn player_live_capture() {
         home.wait_exit(secs(10)).is_some(),
         "still running after quit"
     );
+    home.assert_run_value_unchanged();
+}
+
+// ---------------------------------------------------------------------------------
+// Stage 2 acceptance (plan Task 22): the second launch, exit and shutdown with the
+// player busy, idle cost, and the soak.
+
+/// The child's process handle (std keeps it open with full access).
+fn process(child: &Child) -> windows::Win32::Foundation::HANDLE {
+    use std::os::windows::io::AsRawHandle;
+    windows::Win32::Foundation::HANDLE(child.as_raw_handle())
+}
+
+/// User plus kernel CPU time the process has used so far.
+fn cpu_time(child: &Child) -> Duration {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    unsafe {
+        GetProcessTimes(
+            process(child),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+        .expect("GetProcessTimes");
+    }
+    let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
+/// Private bytes (the commit charge) of the process.
+fn private_bytes(child: &Child) -> u64 {
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    let mut c = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        GetProcessMemoryInfo(
+            process(child),
+            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        )
+        .expect("GetProcessMemoryInfo");
+    }
+    c.PrivateUsage as u64
+}
+
+fn handle_count(child: &Child) -> u32 {
+    use windows::Win32::System::Threading::GetProcessHandleCount;
+    let mut n = 0;
+    unsafe { GetProcessHandleCount(process(child), &mut n) }.expect("GetProcessHandleCount");
+    n
+}
+
+/// The last `test: frames <n>` the frame counter logged (0 before the first).
+fn last_frames(log: &str) -> u64 {
+    log.lines()
+        .rev()
+        .find_map(|l| l.split("test: frames ").nth(1))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Lines of a finished hotkey save (`saved <name> (<n> MB)`), not the emergency save's.
+fn saved_lines(log: &str) -> usize {
+    log.lines()
+        .filter(|l| l.contains("saved ") && l.ends_with(" MB)") && !l.contains("emergency"))
+        .count()
+}
+
+fn trim_clips(home: &TestHome) -> Vec<PathBuf> {
+    home.clips()
+        .into_iter()
+        .filter(|p| p.to_string_lossy().contains("_trim"))
+        .collect()
+}
+
+fn quit_and_wait(home: &mut TestHome) {
+    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(
+        home.wait_exit(secs(10)).is_some(),
+        "still running 10 s after the quit event:\n{}",
+        home.log()
+    );
+}
+
+/// A second launch shows the window and brings it to the foreground, titled DejaVu.
+/// The one test that takes the foreground: it quits as soon as the check is done.
+#[test]
+#[ignore = "desktop"]
+fn second_launch_opens_the_window() {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let mut home = TestHome::new("second-launch");
+    home.activate = true;
+    let Some(pid) = start(&mut home, &[]) else {
+        return;
+    };
+    assert!(home.second_launch().success());
+    let app = wait_app_window(pid, secs(3));
+    let end = Instant::now() + secs(3);
+    let mut foreground = false;
+    while let Some(w) = &app {
+        foreground = unsafe { GetForegroundWindow() }.0 as isize == w.hwnd;
+        if foreground || Instant::now() > end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Give the foreground back before any assert can fail.
+    let quit = set_named_event(w!("Local\\DejaVu.Quit"));
+    let log = home.log();
+    let app = app.unwrap_or_else(|| panic!("no window after a second launch:\n{log}"));
+    assert_eq!(app.title, "DejaVu");
+    assert!(
+        foreground,
+        "the window is not the foreground window: {app:?}"
+    );
+    assert!(quit);
+    assert!(
+        home.wait_exit(secs(10)).is_some(),
+        "still running 10 s after the quit event"
+    );
+    home.assert_run_value_unchanged();
+}
+
+/// Quit while a clip plays (muted) and its trim writes: the exit stays within 10 s and
+/// still writes the emergency clip.
+#[test]
+#[ignore = "desktop"]
+fn exit_with_player_playing_and_trim_running() {
+    let mut home = TestHome::new("exit-playing");
+    let clip = player_fixture(&home);
+    let open = clip.to_string_lossy().to_string();
+    let Some(pid) = start(
+        &mut home,
+        &[
+            ("DEJAVU_TEST_OPEN", open.as_str()),
+            ("DEJAVU_TEST_TRIM", "1"),
+        ],
+    ) else {
+        return;
+    };
+    assert!(
+        wait_app_window(pid, secs(5)).is_some(),
+        "no window:\n{}",
+        home.log()
+    );
+    assert!(
+        wait_visible_rect(&home, None, secs(5)).is_some(),
+        "the clip never showed:\n{}",
+        home.log()
+    );
+    assert!(
+        home.wait_log("test: trimming the open clip", secs(10)),
+        "the trim never started:\n{}",
+        home.log()
+    );
+    let trim_done_first = !trim_clips(&home).is_empty();
+    let asked = Instant::now();
+    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    let status = home.wait_exit(secs(10));
+    let took = asked.elapsed();
+    let log = home.log();
+    assert!(
+        status.is_some(),
+        "still running 10 s after the quit:\n{log}"
+    );
+    println!(
+        "exit took {took:?}; the trim file {} before the quit",
+        if trim_done_first {
+            "existed"
+        } else {
+            "did not exist yet"
+        }
+    );
+    assert!(log.contains("exiting"), "{log}");
+    assert!(log.contains("emergency save: saved"), "{log}");
+    let clips = home.emergency_clips();
+    assert_eq!(clips.len(), 1, "{clips:?}\n{log}");
+    assert!(decodes(&clips[0]) > 0);
+    assert!(!log.contains("panicked"), "{log}");
+    home.assert_run_value_unchanged();
+}
+
+/// With the window hidden, the whole process (the recorder included) averages under
+/// 1 % of one core over 30 s.
+#[test]
+#[ignore = "desktop"]
+fn idle_cpu_with_the_window_hidden() {
+    let mut home = TestHome::new("idle-cpu");
+    let Some(_pid) = start(&mut home, &[]) else {
+        return;
+    };
+    // Past the start's own work (first segments, the library's first scan).
+    std::thread::sleep(secs(10));
+    let child = &home.children[0];
+    let (cpu0, t0) = (cpu_time(child), Instant::now());
+    std::thread::sleep(secs(30));
+    let (cpu1, wall) = (cpu_time(child), t0.elapsed());
+    let percent = (cpu1 - cpu0).as_secs_f64() / wall.as_secs_f64() * 100.0;
+    println!(
+        "idle CPU, window hidden: {percent:.2} % of one core ({:?} over {wall:?})",
+        cpu1 - cpu0
+    );
+    quit_and_wait(&mut home);
+    assert!(percent < 1.0, "{percent:.2} % of one core");
+    home.assert_run_value_unchanged();
+}
+
+/// Idle on Home, the Slint thread draws nothing. The title bar's fill counts up once a
+/// second until the buffer is full, so the count starts once a 1-minute buffer is full.
+#[test]
+#[ignore = "desktop"]
+fn idle_home_does_not_redraw() {
+    let mut home = TestHome::with_config("idle-home", serde_json::json!({ "bufferMinutes": 1 }));
+    let Some(pid) = start(&mut home, &[("DEJAVU_TEST_OPEN", "home")]) else {
+        return;
+    };
+    assert!(
+        wait_app_window(pid, secs(5)).is_some(),
+        "no window:\n{}",
+        home.log()
+    );
+    // The buffer fills (60 s) and the last tick's frame is drawn.
+    std::thread::sleep(secs(70));
+    let log = home.log();
+    assert!(!log.contains("test: frames not counted"), "{log}");
+    let before = last_frames(&log);
+    assert!(before > 0, "no frame counted:\n{log}");
+    std::thread::sleep(secs(10));
+    let after = last_frames(&home.log());
+    println!(
+        "idle on Home: {} frames in 10 s ({before} before)",
+        after - before
+    );
+    quit_and_wait(&mut home);
+    assert_eq!(after, before, "the idle Home window redrew");
+    home.assert_run_value_unchanged();
+}
+
+/// `SOAK_MINUTES` (default 10) of the exe with a save every 70 s (the hotkey's
+/// WM_HOTKEY), the window closed and re-opened on Home every 2 min and a trim every
+/// 3 min (`DEJAVU_TEST_OPEN_EVERY_S=120` with the trim hook), never taking the
+/// foreground. Silent: `saveSound` is off. Shows one balloon per save.
+#[test]
+#[ignore = "desktop"]
+fn soak() {
+    const GB: u64 = 1024 * 1024 * 1024;
+    let minutes: u64 = std::env::var("SOAK_MINUTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|m| *m > 0)
+        .unwrap_or(10);
+    let mut home = TestHome::new("soak");
+    let clip = player_fixture(&home);
+    let open = clip.to_string_lossy().to_string();
+    let Some(pid) = start(
+        &mut home,
+        &[
+            ("DEJAVU_TEST_OPEN", open.as_str()),
+            ("DEJAVU_TEST_TRIM", "1"),
+            ("DEJAVU_TEST_OPEN_EVERY_S", "120"),
+        ],
+    ) else {
+        return;
+    };
+    let hotkey = hotkey_window(pid).expect("the hotkey window");
+    let begin = Instant::now();
+    let total = secs(minutes * 60);
+    let mut next_save = begin + secs(70);
+    let mut next_sample = begin + secs(60);
+    let mut saves = 0usize;
+    // (minute, private bytes, handles)
+    let mut samples: Vec<(u64, u64, u32)> = Vec::new();
+    let mut peak = 0u64;
+    while begin.elapsed() < total {
+        if home.children[0].try_wait().unwrap().is_some() {
+            panic!("the exe ended during the soak:\n{}", home.log());
+        }
+        let now = Instant::now();
+        if now >= next_save {
+            unsafe { PostMessageW(Some(hotkey), WM_HOTKEY, WPARAM(1), LPARAM(0)) }.unwrap();
+            saves += 1;
+            next_save += secs(70);
+        }
+        let private = private_bytes(&home.children[0]);
+        peak = peak.max(private);
+        if now >= next_sample {
+            let minute = samples.len() as u64 + 1;
+            let handles = handle_count(&home.children[0]);
+            println!(
+                "soak minute {minute}: {} MB private, {handles} handles",
+                private / (1024 * 1024)
+            );
+            samples.push((minute, private, handles));
+            next_sample += secs(60);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // The last save finishes.
+    let end = Instant::now() + secs(20);
+    while saved_lines(&home.log()) < saves && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    quit_and_wait(&mut home);
+    let log = home.log();
+    let saved = saved_lines(&log);
+    let trims = trim_clips(&home).len();
+    let reopens = log.matches("test: re-opening home").count();
+    println!(
+        "soak {minutes} min: {saves} saves posted, {saved} saved (about {saved} balloons), \
+         {trims} trims, {reopens} re-opens of Home, peak {} MB private",
+        peak / (1024 * 1024)
+    );
+    assert!(!log.contains("panicked"), "{log}");
+    assert_eq!(saved, saves, "every save logged saved:\n{log}");
+    assert!(trims >= 1, "no trim was written:\n{log}");
+    assert!(peak < 3 * GB / 2, "private bytes peaked at {peak}");
+    if let (Some(second), Some(last)) = (samples.get(1), samples.last())
+        && last.0 > second.0
+    {
+        let growth = i64::from(last.2) - i64::from(second.2);
+        println!(
+            "handles: {} at minute 2, {} at minute {}",
+            second.2, last.2, last.0
+        );
+        assert!(growth <= 200, "handles grew by {growth}");
+    } else {
+        println!("SKIP handle growth: the soak was too short for a minute-2 sample");
+    }
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
     home.assert_run_value_unchanged();
 }

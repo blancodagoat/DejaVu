@@ -171,6 +171,8 @@ thread_local! {
     static LAST_SNAP: RefCell<Option<Arc<crate::library::Snapshot>>> = const { RefCell::new(None) };
     /// A clip key asked for before the snapshot that lists it arrived.
     static PENDING_CLIP: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The soak's re-open timers (`DEJAVU_TEST_OPEN_EVERY_S`), kept for the session.
+    static TEST_TIMERS: RefCell<Vec<slint::Timer>> = const { RefCell::new(Vec::new()) };
 }
 
 /// True only while the loop runs and the window has not failed. Read live, every time.
@@ -350,6 +352,7 @@ fn loop_started() {
     if let Some(target) = queued {
         open_now(target);
     }
+    start_test_reopen();
 }
 
 /// Main thread. A failure marks the window failed for the session; it never unwinds
@@ -376,6 +379,7 @@ fn show(target: OpenTarget) -> Result<(), String> {
             made.global::<Theme>()
                 .set_font_icon("Segoe MDL2 Assets".into());
         }
+        count_frames_for_test(&made);
         // Close and Alt+F4 hide; recording never stops.
         made.window().on_close_requested(|| {
             home_hidden();
@@ -491,9 +495,7 @@ fn wire_title_bar(ui: &AppWindow) {
     let weak = ui.as_weak();
     ui.on_close_clicked(move || {
         if let Some(ui) = weak.upgrade() {
-            let _ = ui.hide();
-            home_hidden();
-            status_active(false);
+            hide_as_user(&ui);
         }
     });
     // Back, Esc and Alt+Left all end here (app.slint `leave-view`).
@@ -658,6 +660,13 @@ fn with_home(f: impl FnOnce(&mut home::HomeView)) {
     });
 }
 
+/// The title bar's close button: hidden, as the user hides it.
+fn hide_as_user(ui: &AppWindow) {
+    let _ = ui.hide();
+    home_hidden();
+    status_active(false);
+}
+
 /// The window was hidden by the user: "New" chips are spent.
 fn home_hidden() {
     with_home(home::HomeView::window_hidden);
@@ -740,6 +749,91 @@ pub fn test_open() -> Option<OpenTarget> {
     } else {
         Some(OpenTarget::Clip(PathBuf::from(v)))
     }
+}
+
+/// A positive whole number of seconds, for `DEJAVU_TEST_OPEN_EVERY_S`.
+fn every_secs(v: Option<&str>) -> Option<u64> {
+    v?.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
+/// The soak's trim period for a re-open every `n` s: one and a half re-opens (Home
+/// every 2 min, the trim every 3 min), never as often as the re-open itself.
+fn trim_period(n: u64) -> u64 {
+    (n * 3 / 2).max(n + 1)
+}
+
+/// `DEJAVU_TEST_OPEN_EVERY_S=<n>` (debug builds only, the soak): every `n` s the window
+/// is closed as the close button does it and opened on Home again (with
+/// `DEJAVU_TEST_NOACTIVATE=1`, never taking the foreground). With `DEJAVU_TEST_TRIM=1`
+/// and `DEJAVU_TEST_OPEN=<clip>`, that clip is also opened again every
+/// `trim_period(n)` s, so the trim hook writes a new trim each time. Main thread.
+fn start_test_reopen() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(n) = every_secs(std::env::var("DEJAVU_TEST_OPEN_EVERY_S").ok().as_deref()) else {
+        return;
+    };
+    let home = slint::Timer::default();
+    home.start(slint::TimerMode::Repeated, Duration::from_secs(n), || {
+        log::write("test: re-opening home");
+        if let Some(ui) = current_window() {
+            hide_as_user(&ui);
+        }
+        open_now(OpenTarget::Home);
+    });
+    let mut timers = vec![home];
+    if player::test_hooks::trim_wanted()
+        && let Some(OpenTarget::Clip(path)) = test_open()
+    {
+        let clip = slint::Timer::default();
+        clip.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(trim_period(n)),
+            move || {
+                log::write("test: re-opening the clip");
+                // A clip already open would not read its keyframes again.
+                with_player(player::PlayerController::leave);
+                open_now(OpenTarget::Clip(path.clone()));
+            },
+        );
+        timers.push(clip);
+    }
+    TEST_TIMERS.with(|t| t.borrow_mut().extend(timers));
+}
+
+/// Frames the window has drawn, for the idle test (`DEJAVU_TEST_OPEN=home`).
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `DEJAVU_TEST_OPEN=home` (debug builds only): counts `AfterRendering` and logs
+/// `test: frames <n>` whenever the count changed, checked four times a second off the
+/// Slint thread, so an idle window that never redraws logs nothing new.
+fn count_frames_for_test(ui: &AppWindow) {
+    if !cfg!(debug_assertions) || std::env::var_os("DEJAVU_TEST_OPEN").is_none_or(|v| v != "home") {
+        return;
+    }
+    let set = ui.window().set_rendering_notifier(|state, _| {
+        if matches!(state, slint::RenderingState::AfterRendering) {
+            FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    if let Err(e) = set {
+        log::write(&format!("test: frames not counted ({e})"));
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("DejaVu test frames".into())
+        .spawn(|| {
+            let mut last = 0;
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let n = FRAMES.load(Ordering::Relaxed);
+                if n != last {
+                    last = n;
+                    log::write(&format!("test: frames {n}"));
+                }
+            }
+        });
 }
 
 /// The window's HWND, once it has one (after the first show).
@@ -892,6 +986,23 @@ mod tests {
         assert_eq!(gate.route(OpenTarget::Home), None);
         assert_eq!(gate.run(), None, "no backend never turns into running");
         assert!(!gate.available() && gate.dead());
+    }
+
+    #[test]
+    fn open_every_takes_whole_positive_seconds() {
+        assert_eq!(every_secs(Some("120")), Some(120));
+        assert_eq!(every_secs(Some(" 30 ")), Some(30));
+        assert_eq!(every_secs(Some("0")), None);
+        assert_eq!(every_secs(Some("-5")), None);
+        assert_eq!(every_secs(Some("soon")), None);
+        assert_eq!(every_secs(None), None);
+    }
+
+    #[test]
+    fn the_soak_trims_every_one_and_a_half_reopens() {
+        // DEJAVU_TEST_OPEN_EVERY_S=120: Home every 2 min, the trim every 3 min.
+        assert_eq!(trim_period(120), 180);
+        assert_eq!(trim_period(1), 2, "never faster than the re-open");
     }
 
     #[test]

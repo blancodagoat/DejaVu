@@ -711,6 +711,7 @@ impl Inner {
         if !self.open || self.clip.as_ref().is_none_or(|c| c.path != path) {
             return;
         }
+        let mut test_trim = false;
         match keys {
             Ok((duration, keys)) if !keys.is_empty() => {
                 let duration = if duration > 0 {
@@ -718,7 +719,12 @@ impl Inner {
                 } else {
                     self.duration
                 };
-                self.trim = Some(TrimState::new(keys, duration));
+                let mut sel = TrimState::new(keys, duration);
+                if test_hooks::trim_wanted() {
+                    test_hooks::whole_minus_one(&mut sel);
+                    test_trim = true;
+                }
+                self.trim = Some(sel);
             }
             Ok(_) => {
                 log::write("trim: the clip has no keyframes to cut at");
@@ -730,6 +736,10 @@ impl Inner {
             }
         }
         self.show_trim();
+        if test_trim {
+            log::write("test: trimming the open clip");
+            self.save_trim();
+        }
     }
 
     /// The trim bar and Save trim from the current state.
@@ -1827,6 +1837,34 @@ pub mod test_hooks {
         static ARMED: Cell<bool> = const { Cell::new(false) };
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static FORCE_TRIM: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Unit tests: the trim hook as `DEJAVU_TEST_TRIM=1` arms it, on this thread only.
+    #[cfg(test)]
+    pub fn force_trim_for_test(on: bool) {
+        FORCE_TRIM.with(|f| f.set(on));
+    }
+
+    /// `DEJAVU_TEST_TRIM=1`: every clip whose keyframes arrive is trimmed at once, the
+    /// whole clip minus its last second, so the exe tests and the soak have a trim
+    /// writing while the clip plays.
+    pub fn trim_wanted() -> bool {
+        #[cfg(test)]
+        if FORCE_TRIM.with(Cell::get) {
+            return true;
+        }
+        cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_TRIM").is_some_and(|v| v == "1")
+    }
+
+    /// The hook's selection: from the first keyframe to 1 s before the end.
+    pub fn whole_minus_one(sel: &mut super::TrimState) {
+        sel.set_in(0);
+        sel.set_out(sel.duration - super::SEC);
+    }
+
     fn env_ms(name: &str) -> Option<u64> {
         if !cfg!(debug_assertions) {
             return None;
@@ -2803,6 +2841,33 @@ mod tests {
         let _ = render(ui.window(), 1120, 680, 1.0);
         advance(200);
         render(ui.window(), 1120, 680, 1.0)
+    }
+
+    #[test]
+    fn the_test_trim_hook_saves_the_whole_clip_minus_one_second() {
+        test_hooks::force_trim_for_test(true);
+        let r = rig();
+        test_hooks::force_trim_for_test(false);
+        let trims: Vec<_> = r
+            .calls
+            .borrow()
+            .iter()
+            .filter(|x| matches!(x, Call::Trim(..)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            trims,
+            [Call::Trim(PathBuf::from(CURRENT), 0, secs_of(2, 47) - SEC)],
+            "one trim from the first keyframe to 1 s before the end"
+        );
+        let vm = r.ui.global::<PlayerVm>();
+        assert!(vm.get_trim_busy());
+    }
+
+    #[test]
+    fn without_the_hook_keyframes_start_no_trim() {
+        let r = rig();
+        assert!(!r.calls.borrow().iter().any(|x| matches!(x, Call::Trim(..))));
     }
 
     #[test]
