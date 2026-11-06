@@ -25,6 +25,7 @@ fn main() -> ExitCode {
         Some("probe") => probe(),
         Some("probefile") if args.len() > 2 => probe_file(Path::new(&args[2])),
         Some("soakrecord") => soak_record(),
+        Some("partloop") if args.len() > 3 => part_loop(Path::new(&args[2]), &args[3..]),
         Some("audiopid") if args.len() > 2 => match args[2].parse() {
             Ok(pid) => audio_pid(pid),
             Err(_) => {
@@ -119,6 +120,24 @@ fn soak_record() -> ExitCode {
     println!("      soakrecord: buffering until killed");
     loop {
         std::thread::park();
+    }
+}
+
+/// Stitches `inputs` into `<clips>/partloop_<stamp>_emergency.mp4` over and over until
+/// killed: the killed-mid-save half of the recovery test.
+fn part_loop(clips: &Path, inputs: &[String]) -> ExitCode {
+    let inputs: Vec<std::path::PathBuf> = inputs.iter().map(Into::into).collect();
+    loop {
+        let out = dejavu_core::naming::emergency_clip_path(
+            clips,
+            "partloop",
+            chrono::Local::now().naive_local(),
+            &|p| p.exists(),
+        );
+        if let Err(e) = dejavu_win::remux::concat(&inputs, &out) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
     }
 }
 

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dejavu_core::config::Config;
+use dejavu_core::exit::ExitReason;
 use dejavu_core::log;
 use dejavu_win::buffer::{ENGINE_OP_TIMEOUT, ReplayBuffer, SHUTDOWN_BUDGET, on_mta};
 use dejavu_win::com::ComGuard;
@@ -333,6 +334,81 @@ fn no_save_starts_after_shutdown() {
     assert!(err.contains("shutting down"), "{err}");
 }
 
+fn files(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(d)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[test]
+fn exit_with_nothing_buffered_saves_nothing() {
+    let d = dir("emergency-empty");
+    let (b, _, buffer_dir) = buffer(&d, 60);
+    assert_eq!(
+        b.shutdown_saving(Some(ExitReason::TrayExit), "emptytest"),
+        None
+    );
+    assert_eq!(files(&d.join("clips")), Vec::<String>::new());
+    assert_eq!(files(&buffer_dir), Vec::<String>::new());
+    assert!(b.hold_save().is_none(), "the buffer is shut down");
+}
+
+#[test]
+fn a_failed_emergency_save_keeps_the_buffer_for_recovery() {
+    // An unreadable segment fails the stitch: the next launch's recovery gets another
+    // go at it instead of the exit deleting the only copy.
+    let d = dir("emergency-failed");
+    let (b, _, buffer_dir) = buffer(&d, 60);
+    let seg = buffer_dir.join("seg_20260101_120000000.mp4");
+    std::fs::write(&seg, b"not a video").unwrap();
+    assert_eq!(
+        b.shutdown_saving(Some(ExitReason::QuitEvent), "failtest"),
+        None
+    );
+    assert!(seg.exists(), "the segments stay for recovery");
+    assert!(
+        log_text().contains("emergency save failed"),
+        "{}",
+        log_text()
+    );
+    let clips = files(&d.join("clips"));
+    assert!(
+        clips.iter().all(|n| !n.ends_with(".mp4")),
+        "no clip and no part file: {clips:?}"
+    );
+}
+
+#[test]
+fn an_exit_without_a_reason_clears_the_buffer_as_before() {
+    let d = dir("emergency-none");
+    let (b, _, buffer_dir) = buffer(&d, 60);
+    std::fs::write(buffer_dir.join("seg_20260101_120000000.mp4"), b"x").unwrap();
+    assert_eq!(b.shutdown_saving(None, "x"), None);
+    assert_eq!(files(&buffer_dir), Vec::<String>::new());
+    assert_eq!(files(&d.join("clips")), Vec::<String>::new());
+}
+
+#[test]
+fn a_save_in_flight_at_exit_is_not_saved_twice() {
+    let d = dir("emergency-inflight");
+    let (b, _, buffer_dir) = buffer(&d, 60);
+    std::fs::write(buffer_dir.join("seg_20260101_120000000.mp4"), b"x").unwrap();
+    let save = b.hold_save().unwrap();
+    let t = thread::spawn(move || {
+        thread::sleep(ms(300));
+        drop(save);
+    });
+    assert_eq!(b.shutdown_saving(Some(ExitReason::TrayExit), "x"), None);
+    t.join().unwrap();
+    assert_eq!(files(&d.join("clips")), Vec::<String>::new());
+}
+
 #[test]
 fn window_target_is_stored_without_restarting_a_stopped_buffer() {
     let d = dir("target");
@@ -548,4 +624,79 @@ fn smoke_save_has_audio() {
         failures.lock().unwrap()
     );
     b.shutdown();
+}
+
+fn is_emergency_clip(out: &Path, clips: &Path, base: &str) {
+    assert_eq!(out.parent(), Some(clips));
+    let name = out.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with(&format!("{base}_")) && name.ends_with("_emergency.mp4"),
+        "{name}"
+    );
+    let probe = dejavu_win::mf::probe_video(out, 3).expect("probe");
+    assert!(probe.frames > 0, "the emergency clip decodes");
+    assert!(
+        files(clips).iter().all(|n| !n.ends_with(".part.mp4")),
+        "no part file left: {:?}",
+        files(clips)
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn exit_saves_the_buffer_as_an_emergency_clip() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("emergency-exit");
+    let (b, failures, buffer_dir) = buffer(&d, 4);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(9));
+    assert!(!segments(&buffer_dir).is_empty());
+
+    let clock = Instant::now();
+    let out = b
+        .shutdown_saving(Some(ExitReason::TrayExit), "emergencytest")
+        .expect("an exit with a buffer saves it");
+    let took = clock.elapsed();
+    println!("emergency save took {took:?}");
+    assert!(took < SHUTDOWN_BUDGET, "{took:?}");
+    is_emergency_clip(&out, &d.join("clips"), "emergencytest");
+    assert!(!b.running());
+    assert!(log_text().contains("emergency save"));
+    assert_eq!(
+        files(&buffer_dir),
+        Vec::<String>::new(),
+        "a saved exit leaves nothing for recovery"
+    );
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn a_paused_buffer_still_saves_on_exit() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("emergency-paused");
+    let (b, failures, buffer_dir) = buffer(&d, 4);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(9));
+    b.pause();
+    assert!(!b.running());
+    let out = b
+        .shutdown_saving(Some(ExitReason::EndSession), "pausedtest")
+        .expect("a paused buffer saves on exit");
+    is_emergency_clip(&out, &d.join("clips"), "pausedtest");
+    assert_eq!(files(&buffer_dir), Vec::<String>::new());
 }

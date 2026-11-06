@@ -13,13 +13,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dejavu_core::config::Config;
 use dejavu_core::log;
+use dejavu_core::naming::{is_clip, is_part_file};
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
 use dejavu_win::mf::{measure_audio_level, probe_video};
 use dejavu_win::native;
 use dejavu_win::paths::quarantine_dir_of;
-use dejavu_win::recovery::{recover, recover_with, with_timeout};
+use dejavu_win::recovery::{recover, recover_with, remove_part_files, with_timeout};
 use dejavu_win::testutil::{FixtureSpec, test_display, write_fixture};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -708,4 +709,101 @@ fn soak() {
         );
         let _ = std::fs::remove_file(&clip);
     }
+}
+
+#[test]
+fn startup_deletes_part_files_and_nothing_else() {
+    let (_, buffer, clips) = dirs("parts");
+    std::fs::create_dir_all(&clips).unwrap();
+    let keep = [
+        "game_2026-11-06_230405_emergency.mp4",
+        "holiday.part.mp4",
+        "notes.txt",
+    ];
+    for n in keep {
+        std::fs::write(clips.join(n), b"x").unwrap();
+    }
+    for n in [
+        "game_2026-11-06_230406_emergency.mp4.part.mp4",
+        "game_2026-11-06_230407.mp4.part.mp4",
+    ] {
+        std::fs::write(clips.join(n), b"x").unwrap();
+    }
+    assert_eq!(remove_part_files(&clips), 2);
+    let mut want: Vec<String> = keep.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    assert_eq!(names(&clips), want);
+
+    // Startup recovery runs it on the configured save root, with or without leftovers.
+    std::fs::write(
+        clips.join("x_2026-11-06_230408_emergency.mp4.part.mp4"),
+        b"x",
+    )
+    .unwrap();
+    let (b, _) = buffer_over(&buffer, &clips);
+    let (clip, timed_out) = b.recover_with_timeout(secs(30));
+    assert_eq!((clip, timed_out), (None, false));
+    assert_eq!(names(&clips), want);
+    b.shutdown();
+}
+
+#[test]
+#[ignore = "media"]
+fn a_save_killed_mid_write_never_leaves_a_clip() {
+    // The emergency save may be cut off by the shutdown watchdog or Windows itself.
+    // A child process stitches clips in a loop and is hard-killed while one is being
+    // written: what it leaves is either a whole clip or a part file, never a
+    // half-written .mp4, and the next start removes the part file.
+    let _com = ComGuard::mta();
+    let (_, buffer, clips) = dirs("killed-save");
+    std::fs::create_dir_all(&clips).unwrap();
+    let big = FixtureSpec {
+        width: 1280,
+        height: 720,
+        frames: 600,
+        ..spec(0, true)
+    };
+    let inputs: Vec<PathBuf> = (0..4)
+        .map(|i| fixture(&buffer, &format!("seg_20260101_12{i:02}00000.mp4"), &big))
+        .collect();
+
+    let mut caught = false;
+    for attempt in 0..20 {
+        let child = Command::new(env!("CARGO_BIN_EXE_dejavu-probe"))
+            .arg("partloop")
+            .arg(&clips)
+            .args(&inputs)
+            .spawn()
+            .expect("spawn partloop");
+        let victim = Victim(child);
+        // Kill the moment a part file shows up: the child is mid-write.
+        let clock = Instant::now();
+        while clock.elapsed() < secs(20) && !names(&clips).iter().any(|n| n.ends_with(".part.mp4"))
+        {
+            thread::sleep(ms(1));
+        }
+        thread::sleep(ms(5 * attempt as u64 % 40));
+        drop(victim);
+
+        let all: Vec<PathBuf> = names(&clips).into_iter().map(|n| clips.join(n)).collect();
+        for clip in all.iter().filter(|p| is_clip(p)) {
+            let name = clip.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.ends_with("_emergency.mp4"), "{name}");
+            assert!(
+                probe_video(clip, 3).is_ok_and(|p| p.frames > 0),
+                "every finished name is a whole, playable clip: {name}"
+            );
+        }
+        let parts = all.iter().filter(|p| is_part_file(p)).count();
+        if parts > 0 {
+            caught = true;
+            assert!(all.iter().filter(|p| is_part_file(p)).all(|p| !is_clip(p)));
+            assert_eq!(remove_part_files(&clips), parts);
+            assert!(!names(&clips).iter().any(|n| n.ends_with(".part.mp4")));
+            break;
+        }
+    }
+    assert!(caught, "never killed the child mid-write");
+    // The segments the save read are untouched, for recovery.
+    assert_eq!(segs(&buffer).len(), inputs.len());
 }

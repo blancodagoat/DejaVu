@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::Local;
 use dejavu_core::log;
-use dejavu_core::naming::{owned_key, recovery_plan, unique_clip_path};
+use dejavu_core::naming::{is_part_file, owned_key, recovery_plan, unique_clip_path};
 
 use crate::buffer::{join_segment, list_segments};
 use crate::com::spawn_mta;
@@ -130,6 +130,27 @@ pub fn with_timeout(
         }
     }
     (None, true)
+}
+
+/// Deletes the part files a killed save left in `save_root` (`<clip>.mp4.part.mp4`):
+/// the remuxer renames a clip into place only once it is whole, so a part file is
+/// never a clip and nothing reads it again. Returns how many went. Run at startup,
+/// when no save of this instance can be writing one.
+pub fn remove_part_files(save_root: &Path) -> usize {
+    let Ok(files) = list_files(save_root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for file in files.iter().filter(|f| is_part_file(f)) {
+        // Locked (a sync client mid-scan): the next start retries it.
+        if fs::remove_file(file).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        log::write(&format!("removed {removed} unfinished clip part file(s)"));
+    }
+    removed
 }
 
 /// The files (not directories) directly in `dir`: C# `Directory.GetFiles`.

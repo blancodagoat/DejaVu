@@ -15,8 +15,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use dejavu_core::config::{self, Config, Quality};
+use dejavu_core::exit::{ExitReason, names_the_game};
 use dejavu_core::hotkey::HotkeyBinding;
 use dejavu_core::log;
+use dejavu_core::naming::UNKNOWN;
 use dejavu_core::panic::payload_text;
 use dejavu_core::text::fit_utf16;
 use dejavu_core::ui::{
@@ -32,6 +34,7 @@ use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
@@ -52,8 +55,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, SPI_SETWORKAREA, SW_SHOWNORMAL, SetForegroundWindow,
     SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenuEx, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_INITMENUPOPUP, WM_LBUTTONDBLCLK, WM_MBUTTONDBLCLK, WM_NULL, WM_RBUTTONDBLCLK, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    WM_ENDSESSION, WM_INITMENUPOPUP, WM_LBUTTONDBLCLK, WM_MBUTTONDBLCLK, WM_NULL,
+    WM_QUERYENDSESSION, WM_RBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
@@ -97,6 +101,15 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static INSTANCE: OnceLock<Instance> = OnceLock::new();
 /// A manual "Check for updates" is running; its menu item is disabled meanwhile.
 static CHECKING: AtomicBool = AtomicBool::new(false);
+/// Why the message loop is ending; the first request wins. `None` when it ended with
+/// nobody asking (a failed `GetMessage`), which saves nothing.
+static EXIT_REASON: Mutex<Option<ExitReason>> = Mutex::new(None);
+/// The exit sequence has run (or is running): the session end and the loop's end
+/// both lead to it.
+static TORN_DOWN: AtomicBool = AtomicBool::new(false);
+/// The shutdown block reason Windows shows while an emergency save holds up a
+/// shutdown, restart or sign-out.
+const SAVING_REASON: PCWSTR = w!("Saving your replay");
 
 thread_local! {
     // All shell-thread state: only the shell thread reads or writes these.
@@ -115,6 +128,10 @@ thread_local! {
     /// The corner indicator. Borrowed shared while in use: its calls can pump messages
     /// back into the shell's WndProc.
     static INDICATOR: RefCell<Option<Indicator>> = const { RefCell::new(None) };
+    /// The last foreground app that names a game: `(pid seen last, name)`. The tray
+    /// menu that holds Exit takes the foreground itself, so the emergency clip is
+    /// named after what was in front before it.
+    static LAST_GAME: RefCell<(u32, String)> = const { RefCell::new((0, String::new())) };
 }
 
 /// A balloon's icon (WinForms `ToolTipIcon`).
@@ -160,12 +177,25 @@ pub fn run_shell() -> i32 {
         }
     }
 
+    drop(app);
+    teardown(shell.hwnd());
+    drop(shell);
+    0
+}
+
+/// The exit sequence, once per process: the end of the message loop and a Windows
+/// session end both run it, on the shell thread.
+fn teardown(hwnd: HWND) {
+    if TORN_DOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
     log::write("exiting");
 
     // Shutting down flushes the last segment through Media Foundation and the audio
     // device, and either can wedge on a dead device: the tray icon vanished and the
     // process lived on (1.4 issue #4). Teardown gets a bounded window, inside the 15 s
-    // a --takeover relaunch waits, and then the process goes regardless.
+    // a --takeover relaunch waits, and then the process goes regardless. The
+    // emergency save runs inside it too: the buffer's 8 s budget ends first.
     let _ = std::thread::Builder::new()
         .name("DejaVu shutdown watchdog".into())
         .spawn(|| {
@@ -176,15 +206,78 @@ pub fn run_shell() -> i32 {
             });
         });
 
-    // Tray first, so the icon is gone the moment the user clicked Exit, then the
-    // update notifier, the buffer, the hotkey thread, the indicator.
-    shell.remove_tray();
-    APP.with(|a| a.borrow_mut().take());
-    app.shutdown();
-    let indicator = INDICATOR.with(|i| i.borrow_mut().take());
+    // Tray first, so the icon is gone the moment the user clicked Exit; the save runs
+    // on with no UI left. Then the update notifier, the buffer (saved first when the
+    // exit is orderly), the hotkey thread, the indicator.
+    notify(hwnd, NIM_DELETE);
+    track_foreground();
+    let reason = *lock(&EXIT_REASON);
+    // try_borrow: a session end can arrive while a borrow is live (a menu or dialog
+    // pumping messages), and a panic here would open an error dialog mid-shutdown.
+    let app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.take()));
+    if let Some(app) = app {
+        app.shutdown(reason, &last_game());
+    }
+    let indicator = INDICATOR.with(|i| i.try_borrow_mut().ok().and_then(|mut i| i.take()));
     drop(indicator);
-    drop(shell);
-    0
+}
+
+/// Records why the loop is ending; an earlier reason is kept.
+fn note_exit(reason: ExitReason) {
+    let mut r = lock(&EXIT_REASON);
+    if r.is_none() {
+        *r = Some(reason);
+    }
+}
+
+/// `WM_ENDSESSION`: Windows may end the process any time after this returns, so the
+/// emergency save runs here, with a block reason up so a shutdown screen says why it
+/// waits. The user can still choose to shut down anyway; the segments then stay for
+/// startup recovery.
+fn end_session(hwnd: HWND) {
+    note_exit(ExitReason::EndSession);
+    let blocked = unsafe { ShutdownBlockReasonCreate(hwnd, SAVING_REASON) }.is_ok();
+    teardown(hwnd);
+    if blocked {
+        unsafe {
+            let _ = ShutdownBlockReasonDestroy(hwnd);
+        }
+    }
+    std::process::exit(0);
+}
+
+/// Remembers the foreground app when it names a game. The name needs a process
+/// snapshot, so it is resolved only when the foreground pid changes.
+fn track_foreground() {
+    let pid = native::foreground_pid();
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    LAST_GAME.with(|g| {
+        let Ok(mut g) = g.try_borrow_mut() else {
+            return;
+        };
+        if g.0 == pid {
+            return;
+        }
+        g.0 = pid;
+        let name = native::app_name(pid);
+        if names_the_game(&name) {
+            g.1 = name;
+        }
+    });
+}
+
+/// The emergency clip's base name.
+fn last_game() -> String {
+    LAST_GAME.with(|g| {
+        let name = g.borrow().1.clone();
+        if name.is_empty() {
+            UNKNOWN.to_string()
+        } else {
+            name
+        }
+    })
 }
 
 /// Runs `f` on the shell thread. Dropped when no shell window exists (yet).
@@ -219,9 +312,10 @@ pub(crate) fn shell_hwnd() -> Option<HWND> {
     (hwnd != 0).then_some(HWND(hwnd as *mut _))
 }
 
-/// Ends the shell's message loop, from any thread. A `PostQuitMessage` on the caller's
-/// thread would only end that thread's loop.
-pub fn exit() {
+/// Ends the shell's message loop, from any thread, for `reason`. A `PostQuitMessage`
+/// on the caller's thread would only end that thread's loop.
+pub fn exit(reason: ExitReason) {
+    note_exit(reason);
     post(|| unsafe { PostQuitMessage(0) });
 }
 
@@ -386,7 +480,7 @@ impl App {
                 ),
                 // Posted to the shell: a PostQuitMessage here would only end the
                 // hotkey thread's loop.
-                Signal::Quit => exit(),
+                Signal::Quit => exit(ExitReason::QuitEvent),
             }),
         );
         if let Some(instance) = INSTANCE.get() {
@@ -554,11 +648,12 @@ impl App {
         });
     }
 
-    /// Exit teardown after the tray is gone: the buffer, then the hotkey thread.
-    fn shutdown(&self) {
+    /// Exit teardown after the tray is gone: the buffer, saved as `<game>_..._emergency`
+    /// when the exit is orderly and something is buffered, then the hotkey thread.
+    fn shutdown(&self, reason: Option<ExitReason>, game: &str) {
         let notifier = lock(&self.notifier).take();
         drop(notifier);
-        self.buffer.shutdown();
+        self.buffer.shutdown_saving(reason, game);
         let hotkeys = lock(&self.hotkeys).take();
         if let Some(h) = hotkeys {
             h.shutdown();
@@ -679,11 +774,6 @@ impl Shell {
     fn hwnd(&self) -> HWND {
         HWND(self.hwnd as *mut _)
     }
-
-    /// Removes the tray icon now (the first exit step). Dropping repeats it harmlessly.
-    pub fn remove_tray(&self) {
-        notify(self.hwnd(), NIM_DELETE);
-    }
 }
 
 impl Drop for Shell {
@@ -738,6 +828,15 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         }
         WM_TIMER if wparam.0 == PULSE_TIMER => {
             sync_pause_ui();
+            track_foreground();
+            LRESULT(0)
+        }
+        // Shutdown, restart and sign-out are allowed; the save happens at the end.
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                end_session(hwnd);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
@@ -898,7 +997,7 @@ fn announce_update(version: (u32, u32, u32), url: &str) {
             Icon::Info,
         );
         Box::new(|| match update::run_scoop_update_and_relaunch() {
-            Ok(()) => exit(),
+            Ok(()) => exit(ExitReason::Takeover),
             // 1.4's Process.Start threw into the ThreadException dialog and the app
             // stayed up: quitting with no relaunch coming would stop the recording.
             Err(e) => {
@@ -1812,7 +1911,10 @@ fn show_menu(hwnd: HWND) {
     match cmd {
         Command::Save => app.request_save(),
         Command::Pause => toggle_pause(),
-        Command::Exit => unsafe { PostQuitMessage(0) },
+        Command::Exit => {
+            note_exit(ExitReason::TrayExit);
+            unsafe { PostQuitMessage(0) }
+        }
         Command::OpenFolder => open_save_folder(hwnd),
         Command::ChangeFolder => app.change_save_folder(hwnd),
         Command::ChangeHotkey => hotkey_dialog::show(&app),
@@ -1821,7 +1923,7 @@ fn show_menu(hwnd: HWND) {
         Command::RestartAsAdmin => {
             // On success the new instance waits for this pid, so leave promptly.
             if elevation::try_restart_elevated() {
-                exit();
+                exit(ExitReason::RestartAsAdmin);
             }
         }
         Command::CaptureAuto => app.set_capture_target("auto"),
@@ -2478,7 +2580,7 @@ mod tests {
                     .join()
                     .unwrap();
                 }
-                exit();
+                exit(ExitReason::TrayExit);
                 let mut msg = MSG::default();
                 while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                     unsafe { DispatchMessageW(&msg) };

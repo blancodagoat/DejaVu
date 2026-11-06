@@ -107,14 +107,59 @@ pub fn unique_clip_path(
     now: NaiveDateTime,
     exists: &dyn Fn(&Path) -> bool,
 ) -> PathBuf {
+    tagged_clip_path(root, base, "", now, exists)
+}
+
+/// The tag an emergency save's name carries.
+pub const EMERGENCY_TAG: &str = "emergency";
+
+/// `<base>_<stamp>_emergency.mp4`, with the same collision rule as every clip
+/// (`_emergency_2.mp4`, ...).
+pub fn emergency_clip_path(
+    root: &Path,
+    base: &str,
+    now: NaiveDateTime,
+    exists: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    tagged_clip_path(root, base, &format!("_{EMERGENCY_TAG}"), now, exists)
+}
+
+fn tagged_clip_path(
+    root: &Path,
+    base: &str,
+    tag: &str,
+    now: NaiveDateTime,
+    exists: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
     let stamp = now.format("%Y-%m-%d_%H%M%S");
-    let mut path = root.join(format!("{base}_{stamp}.mp4"));
+    let mut path = root.join(format!("{base}_{stamp}{tag}.mp4"));
     let mut n = 2;
     while exists(&path) {
-        path = root.join(format!("{base}_{stamp}_{n}.mp4"));
+        path = root.join(format!("{base}_{stamp}{tag}_{n}.mp4"));
         n += 1;
     }
     path
+}
+
+/// What the remuxer appends to a clip name while it writes; the file is renamed to the
+/// clip only once the write finished.
+pub const PART_SUFFIX: &str = ".part.mp4";
+
+/// A clip still being written, or one a killed process left half-written:
+/// `<clip>.mp4.part.mp4`. Never a clip, and safe to delete at startup.
+pub fn is_part_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.to_ascii_lowercase().ends_with(".mp4.part.mp4")
+}
+
+/// A finished clip in the save folder: an `.mp4` that is not a part file.
+pub fn is_clip(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.to_ascii_lowercase().ends_with(".mp4") && !is_part_file(path)
 }
 
 /// Lowercase, no path, no .exe, filename-safe.
@@ -325,6 +370,59 @@ mod tests {
             unique_clip_path(&root, "game", t, &|x| taken.iter().any(|y| y == x)),
             p(r"C:\V\game_2026-11-05_120000_3.mp4")
         );
+    }
+
+    #[test]
+    fn emergency_clip_names_carry_the_tag_and_never_overwrite() {
+        let t = dt(2026, 11, 6, 23, 4, 5, 0);
+        let root = p(r"C:\V");
+        assert_eq!(
+            emergency_clip_path(&root, "game", t, &|_| false),
+            p(r"C:\V\game_2026-11-06_230405_emergency.mp4")
+        );
+        // A normal clip of the same second does not collide with it.
+        let normal = p(r"C:\V\game_2026-11-06_230405.mp4");
+        assert_eq!(
+            emergency_clip_path(&root, "game", t, &|x| x == normal),
+            p(r"C:\V\game_2026-11-06_230405_emergency.mp4")
+        );
+        let taken = [
+            p(r"C:\V\game_2026-11-06_230405_emergency.mp4"),
+            p(r"C:\V\game_2026-11-06_230405_emergency_2.mp4"),
+        ];
+        assert_eq!(
+            emergency_clip_path(&root, "game", t, &|x| taken.iter().any(|y| y == x)),
+            p(r"C:\V\game_2026-11-06_230405_emergency_3.mp4")
+        );
+        // The base is the sanitised app name, as for every clip.
+        assert_eq!(
+            emergency_clip_path(&root, &sanitise(Some("Overwatch 2.exe")), t, &|_| false),
+            p(r"C:\V\overwatch-2_2026-11-06_230405_emergency.mp4")
+        );
+    }
+
+    #[test]
+    fn part_files_are_never_clips() {
+        for part in [
+            "game_2026-11-06_230405_emergency.mp4.part.mp4",
+            "game_2026-11-06_230405.mp4.part.mp4",
+            "GAME_2026-11-06_230405.MP4.PART.MP4",
+        ] {
+            assert!(is_part_file(&p(part)), "{part}");
+            assert!(!is_clip(&p(part)), "{part}");
+        }
+        for clip in [
+            "game_2026-11-06_230405_emergency.mp4",
+            "recovered_2026-11-06_230405.mp4",
+            "G.MP4",
+        ] {
+            assert!(!is_part_file(&p(clip)), "{clip}");
+            assert!(is_clip(&p(clip)), "{clip}");
+        }
+        // Only the remuxer's own part names: a user's "x.part.mp4" is left alone.
+        assert!(!is_part_file(&p("holiday.part.mp4")));
+        assert!(is_clip(&p("holiday.part.mp4")));
+        assert!(!is_clip(&p("notes.txt")));
     }
 
     #[test]

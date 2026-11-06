@@ -18,10 +18,11 @@ use chrono::{Local, NaiveDateTime};
 use dejavu_core::buffer_logic::FailureState;
 use dejavu_core::capture_math::Codec;
 use dejavu_core::config::Config;
+use dejavu_core::exit::{ExitReason, emergency_save_wanted};
 use dejavu_core::log;
 use dejavu_core::naming::{
-    SegmentPaths, enough_space, parse_segment_start, path_too_long, prune_keep, prune_victims,
-    segment_paths, select_segments, unique_clip_path,
+    SegmentPaths, emergency_clip_path, enough_space, parse_segment_start, path_too_long,
+    prune_keep, prune_victims, segment_paths, select_segments, unique_clip_path,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
@@ -362,7 +363,7 @@ impl ReplayBuffer {
         let clock = Instant::now();
         self.stop();
         let finalize_ms = clock.elapsed().as_millis();
-        let result = self.save_segments(app_name, &clock, finalize_ms);
+        let result = self.save_segments(app_name, false, &clock, finalize_ms);
         if was_running {
             self.start();
         }
@@ -372,19 +373,12 @@ impl ReplayBuffer {
     fn save_segments(
         &self,
         app_name: &str,
+        emergency: bool,
         clock: &Instant,
         finalize_ms: u128,
     ) -> Result<PathBuf, String> {
-        let (buffer_minutes, save_root) = {
-            let c = self.config();
-            (c.buffer_minutes, c.save_root.clone())
-        };
-        let segments = select_segments(
-            &list_segments(&self.inner.buffer_dir),
-            now(),
-            buffer_minutes as i64 * 60,
-            self.inner.segment_seconds as i64,
-        );
+        let save_root = self.config().save_root.clone();
+        let segments = self.window_segments();
         if segments.is_empty() {
             return Err("Nothing buffered yet.".into());
         }
@@ -406,7 +400,12 @@ impl ReplayBuffer {
             ));
         }
 
-        let output = unique_clip_path(&save_root, app_name, now(), &|p| p.exists());
+        let exists = |p: &Path| p.exists();
+        let output = if emergency {
+            emergency_clip_path(&save_root, app_name, now(), &exists)
+        } else {
+            unique_clip_path(&save_root, app_name, now(), &exists)
+        };
 
         // System.IO handles long paths; the Media Foundation URL APIs do not, and fail
         // with a bare HRESULT after the folder was created just fine.
@@ -442,6 +441,9 @@ impl ReplayBuffer {
         let save_root = self.config().save_root.clone();
         let dir = buffer_dir.clone();
         recovery::with_timeout(&buffer_dir, &quarantine, t, move || {
+            // An exit cut off mid-save (the budget, the watchdog, Windows) left its
+            // part file; its segments are still here for the recovery below.
+            recovery::remove_part_files(&save_root);
             recovery::recover(&dir, &save_root)
         })
     }
@@ -471,16 +473,70 @@ impl ReplayBuffer {
     /// out keeps the buffer directory: the process is about to exit regardless, and
     /// the next launch recovers the segments instead of the concat losing them.
     pub fn shutdown_within(&self, budget: Duration) {
+        self.shutdown_core(None, "", budget);
+    }
+
+    /// The orderly exit: like `shutdown`, but whatever is buffered is first saved as
+    /// `<app_name>_<stamp>_emergency.mp4` (`exit::emergency_save_wanted` says when).
+    /// A paused buffer saves too. The whole exit, finalize and remux included, stays
+    /// within [`SHUTDOWN_BUDGET`]; a save that does not finish by then keeps the buffer
+    /// for startup recovery, and the part file it was writing is deleted at the next
+    /// start. Returns the clip.
+    pub fn shutdown_saving(&self, reason: Option<ExitReason>, app_name: &str) -> Option<PathBuf> {
+        self.shutdown_core(reason, app_name, SHUTDOWN_BUDGET)
+    }
+
+    fn shutdown_core(
+        &self,
+        reason: Option<ExitReason>,
+        app_name: &str,
+        budget: Duration,
+    ) -> Option<PathBuf> {
         let deadline = Instant::now() + budget;
-        {
-            // Under the save count's lock: no save registers after this.
-            let _n = lock(&self.inner.saves);
+        let (in_flight, own) = {
+            // Under the save count's lock: no save registers after this. The emergency
+            // save registers in the same breath, so the wait below covers it.
+            let mut n = lock(&self.inner.saves);
+            let in_flight = *n > 0;
             self.inner.closed.store(true, Ordering::SeqCst);
-        }
+            let own = reason.is_some() && !in_flight;
+            if own {
+                *n += 1;
+            }
+            let guard = own.then(|| SaveGuard {
+                inner: self.inner.clone(),
+            });
+            (in_flight, guard)
+        };
         // A save in flight has stopped the engine already, or is stopping it; either
-        // way it cannot restart now.
+        // way it cannot restart now. Otherwise this finalizes the in-flight segment the
+        // emergency save stitches last.
+        let clock = Instant::now();
         self.stop();
+        let finalize_ms = clock.elapsed().as_millis();
         let _ = lock(&self.inner.timer).send(TimerCmd::Quit);
+
+        let buffered = own.is_some() && !self.window_segments().is_empty();
+        let emergency = match own {
+            Some(guard) if emergency_save_wanted(reason, buffered, in_flight) => {
+                let label = reason.map_or("", ExitReason::label);
+                log::write(&format!("emergency save requested ({label})"));
+                let (tx, rx) = mpsc::channel();
+                let me = self.clone();
+                let name = app_name.to_string();
+                spawn_mta("DejaVu emergency save", move || {
+                    let _guard = guard;
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        me.save_segments(&name, true, &clock, finalize_ms)
+                    }))
+                    .unwrap_or_else(|p| Err(payload_text(&*p)));
+                    let _ = tx.send(result);
+                });
+                Some(rx)
+            }
+            // Nothing buffered: the guard is released here.
+            _ => None,
+        };
 
         let mut n = lock(&self.inner.saves);
         while *n > 0 {
@@ -498,9 +554,36 @@ impl ReplayBuffer {
         let pending = *n;
         drop(n);
         if pending > 0 {
-            log::write("shutdown: a save is still running; leaving the buffer for recovery");
-            return;
+            log::write(if emergency.is_some() {
+                "shutdown: the emergency save did not finish in time; leaving the buffer for recovery"
+            } else {
+                "shutdown: a save is still running; leaving the buffer for recovery"
+            });
+            return None;
         }
+
+        let clip = match emergency.map(|rx| rx.try_recv()) {
+            Some(Ok(Ok(path))) => {
+                let mb = fs::metadata(&path).map(|m| m.len()).unwrap_or(0) / 1024 / 1024;
+                let file = path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                log::write(&format!("emergency save: saved {file} ({mb} MB)"));
+                Some(path)
+            }
+            Some(Ok(Err(msg))) => {
+                log::write(&format!("emergency save failed: {msg}"));
+                log::write("shutdown: leaving the buffer for recovery");
+                return None;
+            }
+            Some(Err(_)) => {
+                log::write("emergency save failed: (no result)");
+                log::write("shutdown: leaving the buffer for recovery");
+                return None;
+            }
+            None => None,
+        };
         if let Ok(entries) = fs::read_dir(&self.inner.buffer_dir) {
             for e in entries.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_file()) {
@@ -508,6 +591,18 @@ impl ReplayBuffer {
                 }
             }
         }
+        clip
+    }
+
+    /// The segments a save started now would stitch, oldest first.
+    fn window_segments(&self) -> Vec<PathBuf> {
+        let buffer_minutes = self.config().buffer_minutes;
+        select_segments(
+            &list_segments(&self.inner.buffer_dir),
+            now(),
+            buffer_minutes as i64 * 60,
+            self.inner.segment_seconds as i64,
+        )
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {

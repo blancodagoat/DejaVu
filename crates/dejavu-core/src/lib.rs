@@ -5,6 +5,7 @@ pub mod buffer_logic;
 pub mod capture_math;
 pub mod chime;
 pub mod config;
+pub mod exit;
 pub mod hotkey;
 pub mod issue;
 pub mod log;

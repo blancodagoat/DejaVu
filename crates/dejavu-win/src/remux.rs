@@ -57,7 +57,7 @@ pub fn concat(inputs: &[PathBuf], output: &Path) -> std::result::Result<(), Stri
     // sync engine grabs a growing MP4 that has no moov box yet — uploading garbage
     // and sometimes holding the handle mid-write.
     let mut temp = OsString::from(output.as_os_str());
-    temp.push(".part.mp4");
+    temp.push(dejavu_core::naming::PART_SUFFIX);
     let temp = PathBuf::from(temp);
     let result = write_all(&readers, &temp)
         .and_then(|()| std::fs::rename(&temp, output).map_err(|e| e.to_string()));
