@@ -14,3 +14,4 @@ pub mod recovery;
 pub mod remux;
 #[doc(hidden)]
 pub mod testutil;
+pub mod thumbs;
