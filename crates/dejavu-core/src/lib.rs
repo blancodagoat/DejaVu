@@ -11,6 +11,7 @@ pub mod issue;
 pub mod log;
 pub mod naming;
 pub mod panic;
+pub mod placement;
 pub mod procs;
 pub mod remux_plan;
 pub mod selftidy;

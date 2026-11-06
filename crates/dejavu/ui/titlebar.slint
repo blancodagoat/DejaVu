@@ -1,6 +1,7 @@
-// The title bar, drawn in the client area (the native caption goes away in Task 3,
-// which also does the hit testing). Layout from the mockup's .titlebar: 40px with a 1px
-// bottom border; mark, wordmark, status, then the save control and the caption buttons.
+// The title bar, drawn in the client area: the native caption is gone and
+// window/chrome.rs does the hit testing from the geometry this file exports. Layout
+// from the mockup's .titlebar: 40px with a 1px bottom border; mark, wordmark, status,
+// then the save control and the caption buttons.
 
 import { Theme } from "theme.slint";
 import { FocusRing, IconGlyph, Kbd } from "widgets.slint";
@@ -81,13 +82,17 @@ component BarControl {
 }
 
 // A Windows caption button: 46px wide, hover in `hover`, close in the system red.
+// The maximize button never sees the pointer (Windows owns it for the snap layouts
+// flyout), so its hover comes from outside through `native-hover`.
 component CaptionButton inherits Rectangle {
     in property <string> glyph;
     in property <string> label;
     in property <bool> close;
+    in property <bool> native-hover;
     callback clicked;
+    property <bool> lit: touch.has-hover || self.native-hover;
     width: 46px;
-    background: touch.has-hover ? (self.close ? Theme.caption-close : Theme.hover) : transparent;
+    background: self.lit ? (self.close ? Theme.caption-close : Theme.hover) : transparent;
     animate background { duration: Theme.quick; }
     accessible-role: button;
     accessible-label: self.label;
@@ -97,7 +102,7 @@ component CaptionButton inherits Rectangle {
     IconGlyph {
         glyph: root.glyph;
         size: 10px;
-        color: touch.has-hover ? (root.close ? Theme.caption-close-glyph : Theme.text) : Theme.dim;
+        color: root.lit ? (root.close ? Theme.caption-close-glyph : Theme.text) : Theme.dim;
     }
     touch := TouchArea {
         clicked => {
@@ -119,6 +124,8 @@ export component TitleBar inherits Rectangle {
     in property <string> back-label: "Clips";
     in property <string> crumb;
     in property <bool> maximized;
+    // The pointer is on the maximize button (forwarded from WM_NCMOUSEMOVE).
+    in property <bool> caption-hover;
     callback back-clicked;
     callback save-clicked;
     callback minimize;
@@ -128,6 +135,15 @@ export component TitleBar inherits Rectangle {
     // Where the rec dot sits, for the title bar tests and Task 3's caption rects.
     out property <length> rec-dot-x: status.x + dot.absolute-position.x - status.absolute-position.x;
     out property <length> buttons-x: caption.x;
+    // The interactive children, for chrome.rs: everything else in the bar drags the
+    // window. x and width in the bar's own coordinates; all of them span its height.
+    out property <length> back-x: wordmark.x + wordmark.width + Theme.s6;
+    out property <length> back-width: root.show-back ? root.back-live-width : 0;
+    out property <length> save-x: save.absolute-position.x - root.absolute-position.x;
+    out property <length> save-width: save.width;
+    out property <length> button-width: 46px;
+    // Written by the back pill, which lives inside an `if` and so cannot be named here.
+    property <length> back-live-width;
 
     property <string> rest: (root.game-text != "" ? " · " + root.game-text : "")
         + (root.codec-text != "" ? " · " + root.codec-text : "");
@@ -166,6 +182,12 @@ export component TitleBar inherits Rectangle {
                 label: "Back to " + root.back-label;
                 height: 30px;
                 width: back-row.preferred-width;
+                init => {
+                    root.back-live-width = self.width;
+                }
+                changed width => {
+                    root.back-live-width = self.width;
+                }
                 clicked => {
                     root.back-clicked();
                 }
@@ -211,8 +233,10 @@ export component TitleBar inherits Rectangle {
             horizontal-stretch: 0;
             VerticalLayout {
                 alignment: center;
+                // No words yet, no dot: a bare ring would claim a state nobody named.
                 dot := RecDot {
                     state: root.status-state;
+                    visible: root.status-text != "";
                 }
             }
             HorizontalLayout {
@@ -297,6 +321,7 @@ export component TitleBar inherits Rectangle {
             CaptionButton {
                 glyph: root.maximized ? "\u{E923}" : "\u{E922}";
                 label: root.maximized ? "Restore" : "Maximize";
+                native-hover: root.caption-hover;
                 clicked => {
                     root.maximize-toggle();
                 }

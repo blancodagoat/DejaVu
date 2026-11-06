@@ -590,3 +590,170 @@ fn caught_shell_panic_is_logged() {
     assert!(status.is_some(), "still running 10 s after the quit event");
     home.assert_run_value_unchanged();
 }
+
+fn send_point(hwnd: isize, msg: u32, x: i32, y: i32) -> Option<isize> {
+    let packed = ((y as u16 as u32) << 16) | (x as u16 as u32);
+    let mut result = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            HWND(hwnd as *mut _),
+            msg,
+            WPARAM(0),
+            LPARAM(packed as i32 as isize),
+            SMTO_NORMAL,
+            2000,
+            Some(&mut result as *mut usize),
+        )
+    };
+    (ok.0 != 0).then_some(result as isize)
+}
+
+/// The client area in screen coordinates and the window's scale.
+fn client_screen_rect(hwnd: isize) -> (windows::Win32::Foundation::RECT, f32) {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let h = HWND(hwnd as *mut _);
+    let mut r = RECT::default();
+    let mut origin = POINT::default();
+    unsafe {
+        GetClientRect(h, &mut r).unwrap();
+        let _ = ClientToScreen(h, &mut origin);
+    }
+    let dpi = unsafe { GetDpiForWindow(h) }.max(96);
+    (
+        RECT {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + r.right,
+            bottom: origin.y + r.bottom,
+        },
+        dpi as f32 / 96.0,
+    )
+}
+
+/// Plan stage 2 Task 3: the client-area title bar answers the native hit test, a
+/// maximized window fills the work area exactly, and a move lands in window.json.
+#[test]
+#[ignore = "desktop"]
+fn chrome_hit_test() {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WM_EXITSIZEMOVE, WM_NCHITTEST,
+    };
+
+    let mut home = TestHome::new("chrome");
+    let Some(pid) = start(&mut home, &[("DEJAVU_TEST_OPEN", "home")]) else {
+        return;
+    };
+    let app = wait_app_window(pid, secs(5))
+        .unwrap_or_else(|| panic!("no window from DEJAVU_TEST_OPEN:\n{}", home.log()));
+    let hwnd = app.hwnd;
+    let h = HWND(hwnd as *mut _);
+
+    // Logical point in the client -> screen point.
+    let at = |lx: f32, ly: f32| {
+        let (r, s) = client_screen_rect(hwnd);
+        (r.left + (lx * s) as i32, r.top + (ly * s) as i32)
+    };
+    let width = || {
+        let (r, s) = client_screen_rect(hwnd);
+        (r.right - r.left) as f32 / s
+    };
+    let hit = |(x, y): (i32, i32)| send_point(hwnd, WM_NCHITTEST, x, y).map(|v| v as u32);
+
+    // The chrome goes on after the first show: wait for the caption to answer.
+    let end = Instant::now() + secs(3);
+    while hit(at(500.0, 20.0)) != Some(HTCAPTION) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let w = width();
+    assert_eq!(hit(at(500.0, 20.0)), Some(HTCAPTION), "drag area");
+    // The status sits right after the wordmark; it drags too.
+    assert_eq!(hit(at(115.0, 20.0)), Some(HTCAPTION), "status text");
+    assert_eq!(hit(at(w - 69.0, 20.0)), Some(HTMAXBUTTON), "maximize");
+    assert_eq!(hit(at(w - 23.0, 20.0)), Some(HTCLIENT), "close");
+    // The save control ends 6 px before the 138 px of caption buttons.
+    assert_eq!(
+        hit(at(w - 138.0 - 6.0 - 15.0, 20.0)),
+        Some(HTCLIENT),
+        "save"
+    );
+    // The library (and its search field) is below the bar: plain client area.
+    assert_eq!(hit(at(w - 120.0, 80.0)), Some(HTCLIENT), "below the bar");
+    let (r, _) = client_screen_rect(hwnd);
+    assert_eq!(hit((r.left + 500, r.top + 1)), Some(HTTOP), "top edge");
+
+    // Maximized: the client is exactly the work area.
+    unsafe {
+        let _ = ShowWindow(h, SW_MAXIMIZE);
+    }
+    let end = Instant::now() + secs(3);
+    while !unsafe { IsZoomed(h) }.as_bool() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let m = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        assert!(GetMonitorInfoW(m, &mut info).as_bool());
+    }
+    let (client, _) = client_screen_rect(hwnd);
+    let work = info.rcWork;
+    assert_eq!(
+        (client.left, client.top, client.right, client.bottom),
+        (work.left, work.top, work.right, work.bottom),
+        "maximized client vs work area"
+    );
+    unsafe {
+        let _ = ShowWindow(h, SW_RESTORE);
+    }
+    std::thread::sleep(Duration::from_millis(600));
+
+    // A move, then the end of the move loop: window.json follows within 1 s.
+    unsafe {
+        SetWindowPos(
+            h,
+            None,
+            -31000,
+            -31500,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .unwrap();
+    }
+    let _ = send(hwnd, WM_EXITSIZEMOVE, 0, 2000);
+    let path = home.data.join("window.json");
+    let end = Instant::now() + secs(1);
+    let (moved, last) = loop {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if let Some(p) = dejavu_core::placement::parse(&text)
+            && (p.x, p.y) == (-31000, -31500)
+        {
+            break (true, text);
+        }
+        if Instant::now() > end {
+            break (false, text);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(moved, "window.json after the move: {last}");
+    let p = dejavu_core::placement::parse(&last).unwrap();
+    assert!(p.muted, "the pre-written mute survives");
+    assert!(!p.maximized);
+
+    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(
+        home.wait_exit(secs(10)).is_some(),
+        "still running after quit"
+    );
+    home.assert_run_value_unchanged();
+}

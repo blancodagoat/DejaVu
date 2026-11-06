@@ -70,6 +70,11 @@ pub fn log_path() -> PathBuf {
     data_dir().join("log.txt")
 }
 
+/// The window's placement, volume and mute (2.0 only; config.json keeps 1.4's schema).
+pub fn window_state_path() -> PathBuf {
+    data_dir().join("window.json")
+}
+
 /// `DEJAVU_BUFFER_DIR` verbatim when set and non-empty, else `%LOCALAPPDATA%\DejaVu\buffer`.
 pub fn buffer_dir() -> PathBuf {
     match std::env::var_os("DEJAVU_BUFFER_DIR") {
@@ -135,6 +140,10 @@ mod tests {
             PathBuf::from(r"D:\Temp\dejavu data\x\config.json")
         );
         assert_eq!(log_path(), PathBuf::from(r"D:\Temp\dejavu data\x\log.txt"));
+        assert_eq!(
+            window_state_path(),
+            PathBuf::from(r"D:\Temp\dejavu data\x\window.json")
+        );
     }
 
     #[test]

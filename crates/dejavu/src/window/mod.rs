@@ -5,15 +5,17 @@
 //! window that never starts, fails or hangs leaves the hotkey, the save and the exit
 //! exactly as they were.
 
+mod chrome;
 mod glprobe;
+mod placement;
 #[cfg(test)]
 mod testkit;
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -26,8 +28,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GetParent, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
+    EnumThreadWindows, GetParent, IsZoomed, SW_MAXIMIZE, SW_RESTORE, ShowWindow, WM_ENDSESSION,
+    WM_NCDESTROY, WM_QUERYENDSESSION,
 };
+
+use chrome::{CaptionLayout, CaptionRects, LRect};
 use windows::core::BOOL;
 
 slint::include_modules!();
@@ -144,6 +149,10 @@ thread_local! {
     static WINDOW: RefCell<Option<AppWindow>> = const { RefCell::new(None) };
     /// The test stall hook has fired.
     static STALLED: Cell<bool> = const { Cell::new(false) };
+    /// The title bar geometry the chrome's hit test reads.
+    static CAPTION: RefCell<Option<Arc<CaptionRects>>> = const { RefCell::new(None) };
+    /// The HWND the chrome is installed on, 0 before the first show.
+    static CHROME_HWND: Cell<isize> = const { Cell::new(0) };
 }
 
 /// True only while the loop runs and the window has not failed. Read live, every time.
@@ -176,6 +185,8 @@ pub fn hide_for_exit() {
         return;
     }
     let _ = slint::invoke_from_event_loop(|| {
+        // The exit's hide is not the user's: the placement stays as last written.
+        placement::freeze();
         let window = WINDOW.with(|w| w.borrow().as_ref().map(ComponentHandle::clone_strong));
         if let Some(w) = window {
             let _ = w.hide();
@@ -303,6 +314,7 @@ fn show(_target: OpenTarget) -> Result<(), String> {
         // Close and Alt+F4 hide; recording never stops.
         made.window()
             .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+        wire_title_bar(&made);
         *w = Some(made.clone_strong());
         Ok((made, true))
     })?;
@@ -312,6 +324,14 @@ fn show(_target: OpenTarget) -> Result<(), String> {
         window
             .window()
             .set_position(slint::PhysicalPosition::new(-32000, -32000));
+    } else if created {
+        // Where it was last time, so the first frame already shows there; the chrome
+        // then fits size and monitor exactly (`placement::apply`).
+        if let Some((x, y)) = placement::first_position() {
+            window
+                .window()
+                .set_position(slint::PhysicalPosition::new(x, y));
+        }
     }
     // Outside the borrow: show pumps messages.
     window.show().map_err(|e| e.to_string())?;
@@ -342,6 +362,16 @@ const HWND_RETRY: Duration = Duration::from_millis(10);
 fn after_shown(window: AppWindow, no_activate: bool, attempt: u32) {
     match hwnd_of(&window) {
         Some(hwnd) => {
+            if CHROME_HWND.with(|c| c.replace(hwnd.0 as isize)) == 0 {
+                let rects = caption_rects();
+                update_caption(&window);
+                chrome::install(hwnd.0 as isize, rects);
+                window.set_window_maximized(unsafe { IsZoomed(hwnd) }.as_bool());
+                let saved = placement::load();
+                if !no_activate {
+                    placement::apply(hwnd, &saved);
+                }
+            }
             guard_end_session(hwnd);
             if !no_activate {
                 bring_forward(hwnd);
@@ -353,6 +383,106 @@ fn after_shown(window: AppWindow, no_activate: bool, attempt: u32) {
             });
         }
         None => log::write("window has no HWND; the end-session guard is missing"),
+    }
+}
+
+/// The title bar's buttons and the geometry feed for the chrome's hit test.
+fn wire_title_bar(ui: &AppWindow) {
+    let weak = ui.as_weak();
+    ui.on_minimize_clicked(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.window().set_minimized(true);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_maximize_clicked(move || {
+        if let Some(hwnd) = weak.upgrade().as_ref().and_then(hwnd_of) {
+            toggle_maximized(hwnd);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_close_clicked(move || {
+        if let Some(ui) = weak.upgrade() {
+            let _ = ui.hide();
+        }
+    });
+    ui.on_save_clicked(crate::ui::request_save_from_window);
+    let weak = ui.as_weak();
+    ui.on_caption_geom_changed(move || {
+        if let Some(ui) = weak.upgrade() {
+            update_caption(&ui);
+        }
+    });
+}
+
+fn toggle_maximized(hwnd: HWND) {
+    unsafe {
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+    }
+}
+
+fn caption_rects() -> Arc<CaptionRects> {
+    CAPTION.with(|c| c.borrow_mut().get_or_insert_with(Arc::default).clone())
+}
+
+/// The bar's geometry as the hit test wants it.
+fn caption_layout(g: &CaptionGeom) -> CaptionLayout {
+    let full = |x: f32, w: f32| LRect::new(x, 0.0, w, g.height);
+    CaptionLayout {
+        drag: full(0.0, g.width),
+        min: full(g.min_x, g.button_width),
+        max: full(g.max_x, g.button_width),
+        close: full(g.close_x, g.button_width),
+        controls: vec![full(g.back_x, g.back_width), full(g.save_x, g.save_width)],
+    }
+}
+
+fn update_caption(ui: &AppWindow) {
+    caption_rects().set(caption_layout(&ui.get_caption_geom()));
+}
+
+/// From the chrome: the pointer moved on or off the maximize button.
+fn caption_hover_changed(on: bool) {
+    // Through the loop: the chrome may run inside a Slint call.
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = current_window() {
+            ui.set_caption_hover(on);
+        }
+    });
+}
+
+/// From the chrome: the window was maximized or restored.
+fn maximized_changed(maximized: bool) {
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = current_window() {
+            ui.set_window_maximized(maximized);
+        }
+    });
+}
+
+/// Main thread. The borrow ends before the caller touches the window.
+fn current_window() -> Option<AppWindow> {
+    WINDOW.with(|w| {
+        w.try_borrow()
+            .ok()
+            .and_then(|w| w.as_ref().map(ComponentHandle::clone_strong))
+    })
+}
+
+/// `DEJAVU_TEST_OPEN=home|<clip path>` (debug builds only): the exe tests open the
+/// window at startup without a focus-taking second launch.
+pub fn test_open() -> Option<OpenTarget> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let v = std::env::var_os("DEJAVU_TEST_OPEN")?;
+    if v.is_empty() {
+        None
+    } else if v == "home" {
+        Some(OpenTarget::Home)
+    } else {
+        Some(OpenTarget::Clip(PathBuf::from(v)))
     }
 }
 

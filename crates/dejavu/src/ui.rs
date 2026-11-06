@@ -190,6 +190,8 @@ pub fn run_shell() -> i32 {
     // Slint loop is not running yet.
     if app.first_run {
         window::request_open(OpenTarget::Home);
+    } else if let Some(target) = window::test_open() {
+        window::request_open(target);
     }
 
     let mut msg = MSG::default();
@@ -845,6 +847,15 @@ fn test_panic_post() -> bool {
 fn test_no_error_dialog() -> bool {
     cfg!(debug_assertions)
         && std::env::var_os("DEJAVU_TEST_NO_ERROR_DIALOG").is_some_and(|v| v == "1")
+}
+
+/// The title bar's save control: the same save as the hotkey's. Any thread.
+pub fn request_save_from_window() {
+    post(|| {
+        if let Some(app) = app() {
+            app.request_save();
+        }
+    });
 }
 
 /// The shell thread's `App`, if it is built.

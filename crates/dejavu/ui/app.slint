@@ -1,9 +1,26 @@
-// The DejaVu window. Colors and type come from theme.slint; the title bar
-// (titlebar.slint) moves in with the client-area chrome, which replaces the native
-// caption (stage 2 Task 3).
+// The DejaVu window. Colors and type come from theme.slint. The title bar is drawn in
+// the client area: the native caption is gone (window/chrome.rs), and the bar's
+// geometry goes out through `caption-geom` so the native hit test knows which parts
+// drag the window and which are controls.
 import { Theme } from "theme.slint";
+import { TitleBar, StatusState } from "titlebar.slint";
 
-export { Theme }
+export { Theme, StatusState }
+
+// The title bar's hit-test geometry in logical px, window coordinates. Every rect
+// spans the bar's full height; a width of 0 means the control is absent.
+export struct CaptionGeom {
+    height: length,
+    width: length,
+    min-x: length,
+    max-x: length,
+    close-x: length,
+    button-width: length,
+    back-x: length,
+    back-width: length,
+    save-x: length,
+    save-width: length,
+}
 
 export component AppWindow inherits Window {
     title: "DejaVu";
@@ -14,13 +31,75 @@ export component AppWindow inherits Window {
     background: Theme.bg;
     default-font-family: Theme.font-text;
 
-    Text {
-        text: "DejaVu";
-        color: Theme.text;
-        font-family: Theme.font-display;
-        font-weight: Theme.semibold;
-        font-size: Theme.heading;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+    in property <bool> window-maximized;
+    in property <bool> caption-hover;
+    in property <string> status-text;
+    in property <string> status-detail;
+    in property <StatusState> status-state: StatusState.idle;
+    in property <string> game-text;
+    in property <string> codec-text;
+    in property <string> save-label: "Save replay";
+    in property <[string]> keys;
+    in property <bool> show-back;
+    in property <string> crumb;
+
+    callback minimize-clicked;
+    callback maximize-clicked;
+    callback close-clicked;
+    callback save-clicked;
+    callback back-clicked;
+    // `caption-geom` moved; Rust reads it again.
+    callback caption-geom-changed;
+
+    out property <CaptionGeom> caption-geom: {
+        height: bar.height,
+        width: bar.width,
+        min-x: bar.buttons-x,
+        max-x: bar.buttons-x + bar.button-width,
+        close-x: bar.buttons-x + 2 * bar.button-width,
+        button-width: bar.button-width,
+        back-x: bar.back-x,
+        back-width: bar.back-width,
+        save-x: bar.save-x,
+        save-width: bar.save-width,
+    };
+    changed caption-geom => {
+        root.caption-geom-changed();
+    }
+
+    VerticalLayout {
+        spacing: 0;
+        bar := TitleBar {
+            maximized: root.window-maximized;
+            caption-hover: root.caption-hover;
+            status-text: root.status-text;
+            status-detail: root.status-detail;
+            status-state: root.status-state;
+            game-text: root.game-text;
+            codec-text: root.codec-text;
+            save-label: root.save-label;
+            keys: root.keys;
+            show-back: root.show-back;
+            crumb: root.crumb;
+            minimize => {
+                root.minimize-clicked();
+            }
+            maximize-toggle => {
+                root.maximize-clicked();
+            }
+            close => {
+                root.close-clicked();
+            }
+            save-clicked => {
+                root.save-clicked();
+            }
+            back-clicked => {
+                root.back-clicked();
+            }
+        }
+        // The library and the player move in here (later tasks).
+        Rectangle {
+            vertical-stretch: 1;
+        }
     }
 }
