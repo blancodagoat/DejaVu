@@ -735,10 +735,10 @@ fn current_window() -> Option<AppWindow> {
     })
 }
 
-/// `DEJAVU_TEST_OPEN=home|<clip path>` (debug builds only): the exe tests open the
+/// `DEJAVU_TEST_OPEN=home|<clip path>` (test hooks only): the exe tests open the
 /// window at startup without a focus-taking second launch.
 pub fn test_open() -> Option<OpenTarget> {
-    if !cfg!(debug_assertions) {
+    if !crate::ui::test_hooks_enabled() {
         return None;
     }
     let v = std::env::var_os("DEJAVU_TEST_OPEN")?;
@@ -762,13 +762,13 @@ fn trim_period(n: u64) -> u64 {
     (n * 3 / 2).max(n + 1)
 }
 
-/// `DEJAVU_TEST_OPEN_EVERY_S=<n>` (debug builds only, the soak): every `n` s the window
+/// `DEJAVU_TEST_OPEN_EVERY_S=<n>` (test hooks only, the soak): every `n` s the window
 /// is closed as the close button does it and opened on Home again (with
 /// `DEJAVU_TEST_NOACTIVATE=1`, never taking the foreground). With `DEJAVU_TEST_TRIM=1`
 /// and `DEJAVU_TEST_OPEN=<clip>`, that clip is also opened again every
 /// `trim_period(n)` s, so the trim hook writes a new trim each time. Main thread.
 fn start_test_reopen() {
-    if !cfg!(debug_assertions) {
+    if !crate::ui::test_hooks_enabled() {
         return;
     }
     let Some(n) = every_secs(std::env::var("DEJAVU_TEST_OPEN_EVERY_S").ok().as_deref()) else {
@@ -805,11 +805,13 @@ fn start_test_reopen() {
 /// Frames the window has drawn, for the idle test (`DEJAVU_TEST_OPEN=home`).
 static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `DEJAVU_TEST_OPEN=home` (debug builds only): counts `AfterRendering` and logs
+/// `DEJAVU_TEST_OPEN=home` (test hooks only): counts `AfterRendering` and logs
 /// `test: frames <n>` whenever the count changed, checked four times a second off the
 /// Slint thread, so an idle window that never redraws logs nothing new.
 fn count_frames_for_test(ui: &AppWindow) {
-    if !cfg!(debug_assertions) || std::env::var_os("DEJAVU_TEST_OPEN").is_none_or(|v| v != "home") {
+    if !crate::ui::test_hooks_enabled()
+        || std::env::var_os("DEJAVU_TEST_OPEN").is_none_or(|v| v != "home")
+    {
         return;
     }
     let set = ui.window().set_rendering_notifier(|state, _| {
@@ -855,25 +857,26 @@ fn bring_forward(hwnd: HWND) {
 }
 
 /// Exe tests set `DEJAVU_TEST_NOACTIVATE=1` so the window never takes the foreground.
-/// Debug builds only: a release build has no test hooks.
+/// Test hooks only: a shipped release build has none.
 fn test_no_activate() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_NOACTIVATE").is_some_and(|v| v == "1")
+    crate::ui::test_hooks_enabled()
+        && std::env::var_os("DEJAVU_TEST_NOACTIVATE").is_some_and(|v| v == "1")
 }
 
-/// `DEJAVU_TEST_FAIL_WINDOW=1` (debug builds only): the first `show` returns an error,
+/// `DEJAVU_TEST_FAIL_WINDOW=1` (test hooks only): the first `show` returns an error,
 /// as a GL context failure at first show would, so the exe tests can prove the tray
 /// notices a window that fails after startup. True once.
 fn fail_first_show_for_test() -> bool {
     static FIRED: AtomicBool = AtomicBool::new(false);
-    cfg!(debug_assertions)
+    crate::ui::test_hooks_enabled()
         && std::env::var_os("DEJAVU_TEST_FAIL_WINDOW").is_some_and(|v| v == "1")
         && !FIRED.swap(true, Ordering::SeqCst)
 }
 
-/// `DEJAVU_TEST_STALL_UI_MS` (debug builds only): once the window is open, the Slint
+/// `DEJAVU_TEST_STALL_UI_MS` (test hooks only): once the window is open, the Slint
 /// thread is kept busy that long, to prove a hung window never delays a save.
 fn stall_for_test() {
-    if !cfg!(debug_assertions) || STALLED.with(|s| s.replace(true)) {
+    if !crate::ui::test_hooks_enabled() || STALLED.with(|s| s.replace(true)) {
         return;
     }
     let Some(ms) = std::env::var("DEJAVU_TEST_STALL_UI_MS")

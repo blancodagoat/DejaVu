@@ -1856,7 +1856,8 @@ pub mod test_hooks {
         if FORCE_TRIM.with(Cell::get) {
             return true;
         }
-        cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_TRIM").is_some_and(|v| v == "1")
+        crate::ui::test_hooks_enabled()
+            && std::env::var_os("DEJAVU_TEST_TRIM").is_some_and(|v| v == "1")
     }
 
     /// The hook's selection: from the first keyframe to 1 s before the end.
@@ -1866,14 +1867,14 @@ pub mod test_hooks {
     }
 
     fn env_ms(name: &str) -> Option<u64> {
-        if !cfg!(debug_assertions) {
+        if !crate::ui::test_hooks_enabled() {
             return None;
         }
         std::env::var(name).ok()?.parse().ok()
     }
 
     fn testing() -> bool {
-        cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_OPEN").is_some()
+        crate::ui::test_hooks_enabled() && std::env::var_os("DEJAVU_TEST_OPEN").is_some()
     }
 
     /// `test: video rect x,y wxh visible` on every change, so a test can compare the

@@ -25,16 +25,50 @@ pub struct FixtureSpec {
 
 const RATE: i64 = 48_000;
 
+/// The fixture's video codec.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FixtureCodec {
+    #[default]
+    H264,
+    /// The hardware AV1 encoder; the fixture is refused with `Err("no AV1 encoder")`
+    /// where `engine::av1_available()` is false, so callers SKIP.
+    Av1,
+}
+
+/// Frequency of audio track `track` (0-based): 440, 660, 880 Hz, then on in 220 Hz
+/// steps, so a test can tell the tracks apart.
+pub fn fixture_track_hz(track: u32) -> f64 {
+    440.0 + 220.0 * track as f64
+}
+
 /// Optional fixture features for the keyframe, trim and thumbnail tests.
 #[derive(Debug, Clone, Default)]
 pub struct FixtureExtras {
-    /// Keyframe interval in frames, set on the encoder with `CODECAPI_AVEncMPVGOPSize`.
+    /// Keyframe interval in frames, handed to the encoder as `CODECAPI_AVEncMPVGOPSize`
+    /// in `SetInputMediaType`'s encoding parameters (NVENC reads it only there) and
+    /// again through `ICodecAPI`.
     pub gop: Option<u32>,
     /// Frame `i` gets luma `16 + i * 200 / frames` instead of `spec.luma`.
     pub luma_ramp: bool,
     /// The frame index as 16 blocks of 64x32 px along the top-left, bit 0 first: luma 235
     /// for a 1, 16 for a 0 (the spike's strip). Needs a width of at least 1024.
     pub index_strip: bool,
+    /// The video codec (H.264 by default).
+    pub codec: FixtureCodec,
+    /// AAC tracks to write; 0 means `spec.audio as u32`. Track `n` carries the sine at
+    /// `fixture_track_hz(n)`.
+    pub audio_tracks: u32,
+}
+
+impl FixtureExtras {
+    /// The number of audio tracks the fixture gets.
+    fn tracks(&self, spec: &FixtureSpec) -> u32 {
+        if self.audio_tracks == 0 {
+            spec.audio as u32
+        } else {
+            self.audio_tracks
+        }
+    }
 }
 
 /// Writes `spec.frames` constant-luma NV12 frames (UV 128) through the in-box H.264
@@ -45,12 +79,16 @@ pub fn write_fixture(path: &Path, spec: &FixtureSpec) -> std::result::Result<(),
     write_fixture_ex(path, spec, &FixtureExtras::default())
 }
 
-/// `write_fixture` with a GOP size, a luma ramp or a frame-index strip.
+/// `write_fixture` with a GOP size, a luma ramp, a frame-index strip, AV1 or more than
+/// one audio track.
 pub fn write_fixture_ex(
     path: &Path,
     spec: &FixtureSpec,
     extras: &FixtureExtras,
 ) -> std::result::Result<(), String> {
+    if extras.codec == FixtureCodec::Av1 && !crate::engine::av1_available() {
+        return Err("no AV1 encoder".into());
+    }
     write(path, spec, extras).map_err(hr_text)
 }
 
@@ -73,6 +111,18 @@ fn fill_luma(y: &mut [u8], width: usize, spec: &FixtureSpec, extras: &FixtureExt
                 row[bit * 64..bit * 64 + 64].fill(v);
             }
         }
+    }
+}
+
+/// Encoding parameters for `SetInputMediaType`: the GOP size, as `Sink` passes it.
+fn gop_params(frames: u32) -> Result<IMFAttributes> {
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs: IMFAttributes =
+            attrs.ok_or_else(|| windows::core::Error::new(E_INVALIDARG, "no attributes"))?;
+        attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, frames)?;
+        Ok(attrs)
     }
 }
 
@@ -112,27 +162,43 @@ fn write(path: &Path, spec: &FixtureSpec, extras: &FixtureExtras) -> Result<()> 
     let (w, h) = (spec.width as usize, spec.height as usize);
     let ft = frame_ticks(spec.fps);
     unsafe {
-        let attrs = sink_writer_attrs(spec.fragmented, None, false);
+        // There is no software AV1 encoder in the box: AV1 needs the hardware MFT.
+        let av1 = extras.codec == FixtureCodec::Av1;
+        let attrs = sink_writer_attrs(spec.fragmented, None, av1);
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?;
 
-        let out = video_type(&MFVideoFormat_H264, spec)?;
+        let subtype = if av1 {
+            MFVideoFormat_AV1
+        } else {
+            MFVideoFormat_H264
+        };
+        let out = video_type(&subtype, spec)?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000)?;
         let vs = writer.AddStream(&out)?;
-        writer.SetInputMediaType(vs, &video_type(&MFVideoFormat_NV12, spec)?, None)?;
+        let input = video_type(&MFVideoFormat_NV12, spec)?;
         if let Some(gop) = extras.gop {
+            // NVENC reads its GOP only when the encoder is created here; an encoder that
+            // refuses the parameter fails the call and gets it through `ICodecAPI` alone.
+            if writer
+                .SetInputMediaType(vs, &input, &gop_params(gop)?)
+                .is_err()
+            {
+                writer.SetInputMediaType(vs, &input, None)?;
+            }
             set_gop(&writer, vs, gop)?;
+        } else {
+            writer.SetInputMediaType(vs, &input, None)?;
         }
 
-        let audio = if spec.audio {
+        let mut audio = Vec::new();
+        for track in 0..extras.tracks(spec) {
             let aac = create_audio_type(&MFAudioFormat_AAC, RATE as u32, 2, 16, 24_000, 0)?;
             let a = writer.AddStream(&aac)?;
             let pcm =
                 create_audio_type(&MFAudioFormat_PCM, RATE as u32, 2, 16, RATE as u32 * 4, 4)?;
             writer.SetInputMediaType(a, &pcm, None)?;
-            Some(a)
-        } else {
-            None
-        };
+            audio.push((a, fixture_track_hz(track)));
+        }
         writer.BeginWriting()?;
 
         let mut frame = vec![128u8; w * h * 3 / 2];
@@ -156,12 +222,12 @@ fn write(path: &Path, spec: &FixtureSpec, extras: &FixtureExtras) -> Result<()> 
             sample.SetSampleDuration(ft)?;
             writer.WriteSample(vs, &sample)?;
 
-            if let Some(a) = audio {
+            for &(a, hz) in &audio {
                 // This frame's interval of tone, interleaved with the video.
                 let (from, to) = (to_pcm(i * ft), to_pcm((i + 1) * ft));
                 let mut pcm = Vec::with_capacity((to - from) as usize * 4);
                 for n in from..to {
-                    let v = ((TAU * 440.0 * n as f64 / RATE as f64).sin() * 8000.0) as i16;
+                    let v = ((TAU * hz * n as f64 / RATE as f64).sin() * 8000.0) as i16;
                     pcm.extend_from_slice(&v.to_le_bytes());
                     pcm.extend_from_slice(&v.to_le_bytes());
                 }
@@ -270,6 +336,27 @@ mod tests {
             fragmented: false,
             audio: false,
         }
+    }
+
+    #[test]
+    fn audio_tracks_default_to_the_spec() {
+        let mut s = spec(320, 10);
+        let none = FixtureExtras::default();
+        assert_eq!(none.tracks(&s), 0);
+        s.audio = true;
+        assert_eq!(none.tracks(&s), 1);
+        let two = FixtureExtras {
+            audio_tracks: 2,
+            ..FixtureExtras::default()
+        };
+        assert_eq!(two.tracks(&s), 2);
+        assert_eq!(FixtureExtras::default().codec, FixtureCodec::H264);
+    }
+
+    #[test]
+    fn tracks_get_440_660_880() {
+        let hz: Vec<f64> = (0..3).map(fixture_track_hz).collect();
+        assert_eq!(hz, [440.0, 660.0, 880.0]);
     }
 
     #[test]

@@ -8,6 +8,11 @@ license.workspace = true
 name = "DejaVu"
 path = "src/main.rs"
 
+[features]
+# The `DEJAVU_TEST_*` env hooks in a release build, for release exe tests
+# (`--release --features test-hooks`). Debug builds always have them; shipped builds never.
+test-hooks = []
+
 [dependencies]
 chrono.workspace = true
 dejavu-core.workspace = true

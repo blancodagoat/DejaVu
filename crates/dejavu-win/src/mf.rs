@@ -362,19 +362,56 @@ pub fn measure_audio_level(path: &Path) -> std::result::Result<f64, String> {
 /// and brief sound at `hz`, barely registers. Test instrumentation: it finds a quiet
 /// test tone under whatever else is playing.
 pub fn measure_tone_level(path: &Path, hz: f64) -> std::result::Result<f64, String> {
+    measure_tone_level_track(path, hz, 0)
+}
+
+/// The source reader's stream index of the `track`-th audio stream (0-based) in the
+/// file's `trak` order. The MF MPEG-4 source lists its streams in reverse `trak` order
+/// (a video + two audio file reads as audio 2, audio 1, video, and the stream
+/// identifiers are just 1, 2, 3 in that listing), so the last audio index is track 0.
+/// `fixture_two_audio_tracks` (tests/media.rs) pins this down.
+fn audio_stream_index(reader: &IMFSourceReader, track: u32) -> Result<u32> {
+    let mut audio = Vec::new();
+    for index in 0u32.. {
+        // Past the last stream this fails with MF_E_INVALIDSTREAMNUMBER.
+        let Ok(t) = (unsafe { reader.GetNativeMediaType(index, 0) }) else {
+            break;
+        };
+        if unsafe { t.GetGUID(&MF_MT_MAJOR_TYPE)? } == MFMediaType_Audio {
+            audio.push(index);
+        }
+    }
+    audio
+        .iter()
+        .rev()
+        .nth(track as usize)
+        .copied()
+        .ok_or_else(|| windows::core::Error::from(MF_E_INVALIDSTREAMNUMBER))
+}
+
+/// `measure_tone_level` on the file's `track`-th audio stream (0-based). An error when
+/// the file has no such stream.
+pub fn measure_tone_level_track(
+    path: &Path,
+    hz: f64,
+    track: u32,
+) -> std::result::Result<f64, String> {
     let run = || -> Result<f64> {
         ensure_started()?;
+        let probe = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None)? };
+        let stream = audio_stream_index(&probe, track)?;
+        drop(probe);
         let pcm = create_audio_type(&MFAudioFormat_PCM, 0, 0, 16, 0, 0)?;
-        let reader = open_reader(path, FIRST_AUDIO, Some(pcm))?;
+        let reader = open_reader(path, stream, Some(pcm))?;
         let (rate, channels) = unsafe {
-            let t = reader.GetCurrentMediaType(FIRST_AUDIO)?;
+            let t = reader.GetCurrentMediaType(stream)?;
             (
                 t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
                 t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
             )
         };
         let mut samples = Vec::new();
-        read_samples(&reader, FIRST_AUDIO, |s, _| {
+        read_samples(&reader, stream, |s, _| {
             with_bytes(s, |b| {
                 samples.extend(b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)));
             })?;

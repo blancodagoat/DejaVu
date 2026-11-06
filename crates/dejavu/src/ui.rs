@@ -841,35 +841,42 @@ impl App {
     }
 }
 
-/// `DEJAVU_TEST_NO_AUTOSTART=1` (debug builds only): the first-run exe test must not
+/// The `DEJAVU_TEST_*` env hooks are read only in a debug build or one built with the
+/// `test-hooks` feature (`--release --features test-hooks` for release exe tests); a
+/// shipped release build has none.
+pub fn test_hooks_enabled() -> bool {
+    cfg!(any(debug_assertions, feature = "test-hooks"))
+}
+
+/// `DEJAVU_TEST_NO_AUTOSTART=1` (test hooks only): the first-run exe test must not
 /// write HKCU Run with the test exe's path.
 fn test_no_autostart() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_NO_AUTOSTART").is_some_and(|v| v == "1")
+    test_hooks_enabled() && std::env::var_os("DEJAVU_TEST_NO_AUTOSTART").is_some_and(|v| v == "1")
 }
 
-/// `DEJAVU_TEST_PANIC_SHELL=1` (debug builds only): the shell thread panics right after
+/// `DEJAVU_TEST_PANIC_SHELL=1` (test hooks only): the shell thread panics right after
 /// `App::start`, outside the WndProc wrapper, so the exe test can check the process ends.
 fn test_panic_shell() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_PANIC_SHELL").is_some_and(|v| v == "1")
+    test_hooks_enabled() && std::env::var_os("DEJAVU_TEST_PANIC_SHELL").is_some_and(|v| v == "1")
 }
 
-/// `DEJAVU_TEST_PANIC_POST=1` (debug builds only): a posted job panics, so the exe test
+/// `DEJAVU_TEST_PANIC_POST=1` (test hooks only): a posted job panics, so the exe test
 /// can check a panic `drain` catches still reaches the log through the hook.
 fn test_panic_post() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_PANIC_POST").is_some_and(|v| v == "1")
+    test_hooks_enabled() && std::env::var_os("DEJAVU_TEST_PANIC_POST").is_some_and(|v| v == "1")
 }
 
-/// `DEJAVU_TEST_NO_ERROR_DIALOG=1` (debug builds only): `report` logs the message it
+/// `DEJAVU_TEST_NO_ERROR_DIALOG=1` (test hooks only): `report` logs the message it
 /// would show instead of opening a modal box that takes the foreground.
 fn test_no_error_dialog() -> bool {
-    cfg!(debug_assertions)
+    test_hooks_enabled()
         && std::env::var_os("DEJAVU_TEST_NO_ERROR_DIALOG").is_some_and(|v| v == "1")
 }
 
-/// `DEJAVU_TEST_QUIET=1` (debug builds only): balloons carry `NIIF_NOSOUND`, so the exe
+/// `DEJAVU_TEST_QUIET=1` (test hooks only): balloons carry `NIIF_NOSOUND`, so the exe
 /// tests never play the Windows notification sound. Release balloons match 1.4.
 fn test_quiet() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_QUIET").is_some_and(|v| v == "1")
+    test_hooks_enabled() && std::env::var_os("DEJAVU_TEST_QUIET").is_some_and(|v| v == "1")
 }
 
 static LINK: OnceLock<AppLink> = OnceLock::new();
@@ -2566,6 +2573,21 @@ mod tests {
 
     /// One test at a time owns the process-wide shell statics.
     static SERIAL: StdMutex<()> = StdMutex::new(());
+
+    /// Run in each build: `cargo test` (debug), `--release --features test-hooks`, and a
+    /// plain `--release`, where a set `DEJAVU_TEST_QUIET=1` must change nothing.
+    #[test]
+    fn test_hooks_only_in_debug_or_with_the_feature() {
+        let want = cfg!(debug_assertions) || cfg!(feature = "test-hooks");
+        assert_eq!(test_hooks_enabled(), want);
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Quiet balloons are harmless to any other test that reads the flag meanwhile.
+        unsafe { std::env::set_var("DEJAVU_TEST_QUIET", "1") };
+        let quiet = test_quiet();
+        unsafe { std::env::remove_var("DEJAVU_TEST_QUIET") };
+        assert_eq!(quiet, want, "DEJAVU_TEST_QUIET=1 read with hooks {want}");
+        assert!(!test_quiet());
+    }
 
     #[test]
     fn quiet_balloons_add_nosound_and_loud_ones_match_1_4() {
