@@ -7,9 +7,10 @@ use std::path::Path;
 
 use dejavu_core::capture_math::{
     Codec, KeyClock, Pacer, SegmentClock, bitrate_for, fit_encoder, frame_ticks, gop_frames,
-    pack_rate, pack_size,
+    held_duration, pack_rate, pack_size,
 };
 use dejavu_core::log;
+use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VARIANT;
@@ -43,6 +44,19 @@ pub struct Sink {
     /// Each refusal is logged once per sink.
     gop_refusal_logged: bool,
     force_refusal_logged: bool,
+    /// The newest frame, held until the next one arrives so its duration is the real
+    /// gap. Hardware encoders (NVENC among them) rebuild output timestamps from the
+    /// previous sample's duration: a fixed one-frame duration on a frame followed by a
+    /// long static gap collapses that gap, and the video track ends up shorter than the
+    /// audio.
+    held: Option<Held>,
+}
+
+/// A copied frame waiting for its duration.
+struct Held {
+    sample: IMFSample,
+    time: i64,
+    key: bool,
 }
 
 fn subtype(c: Codec) -> GUID {
@@ -98,10 +112,11 @@ impl Sink {
                 frames: 0,
                 quality_mode: false,
                 codec_api: None,
-                keys: KeyClock::default(),
+                keys: KeyClock::new(frame_ticks(fps)),
                 key_control: true,
                 gop_refusal_logged: false,
                 force_refusal_logged: false,
+                held: None,
             })
         };
         run().map_err(hr_text)
@@ -141,9 +156,16 @@ impl Sink {
             t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_for(quality))
         })?;
         let stream = unsafe { writer.AddStream(&output)? };
-        unsafe { writer.SetInputMediaType(stream, &self.input_type, None)? };
-        self.quality_mode = try_set_quality_mode(&writer, stream, quality);
+        // Encoder settings on the input type: NVENC reads its GOP only when the encoder
+        // is created here; set through `ICodecAPI` afterwards it is accepted and ignored.
         let gop = gop_frames(self.fps);
+        let params = encoder_params(self.key_control.then_some(gop))?;
+        // An encoder that refuses a parameter fails the call; it still gets the GOP
+        // through `ICodecAPI` below.
+        if unsafe { writer.SetInputMediaType(stream, &self.input_type, &params) }.is_err() {
+            unsafe { writer.SetInputMediaType(stream, &self.input_type, None)? };
+        }
+        self.quality_mode = try_set_quality_mode(&writer, stream, quality);
         if self.key_control && !try_set_gop(&writer, stream, gop) && !self.gop_refusal_logged {
             self.gop_refusal_logged = true;
             log::write(&format!(
@@ -177,18 +199,6 @@ impl Sink {
             return Ok(());
         };
         let at = |stage: &'static str| move |e: windows::core::Error| (stage, hr_text(e));
-        // The GOP bounds the key gap at full frame rate; this bounds it in sample time
-        // when frames arrive only on change. A refusal leaves the GOP keys.
-        if self.key_control && self.keys.force_due(time) {
-            let forced = self.codec_api.as_ref().is_some_and(|api| unsafe {
-                api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))
-                    .is_ok()
-            });
-            if !forced && !self.force_refusal_logged {
-                self.force_refusal_logged = true;
-                log::write("encoder refused forced keyframes");
-            }
-        }
         unsafe {
             let buffer = sample.GetBufferByIndex(0).map_err(at("sample-buffer"))?;
             let dxgi: IMFDXGIBuffer = buffer.cast().map_err(at("sample-buffer"))?;
@@ -203,18 +213,54 @@ impl Sink {
                 .SetCurrentLength(self.width * self.height * 4)
                 .map_err(at("copy"))?;
             sample.SetSampleTime(time).map_err(at("timestamps"))?;
-            sample
-                .SetSampleDuration(frame_ticks(self.fps))
-                .map_err(at("timestamps"))?;
-            writer
-                .WriteSample(self.stream, &sample)
-                .map_err(at("write"))?;
+        }
+        // The GOP bounds the key gap at full frame rate; this bounds it in sample time
+        // when frames arrive only on change.
+        let key = self.key_control && self.keys.force_due(time);
+        let next = Held { sample, time, key };
+        if let Some(prev) = self.held.replace(next) {
+            let writer = writer.clone();
+            self.send(&writer, prev, time).map_err(at("write"))?;
         }
         self.frames += 1;
         Ok(())
     }
 
+    /// Writes a held frame lasting until `until`, forcing a key first when it is due.
+    fn send(&mut self, writer: &IMFSinkWriter, h: Held, until: i64) -> Result<()> {
+        if h.key {
+            let forced = self.codec_api.as_ref().is_some_and(|api| unsafe {
+                api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))
+                    .is_ok()
+            });
+            if !forced && !self.force_refusal_logged {
+                self.force_refusal_logged = true;
+                log::write("encoder refused forced keyframes");
+            }
+        }
+        let duration = held_duration(h.time, until, frame_ticks(self.fps));
+        unsafe {
+            h.sample.SetSampleDuration(duration)?;
+            writer.WriteSample(self.stream, &h.sample)
+        }
+    }
+
+    /// Writes the held frame, if any, with a one-frame duration: the segment ends.
+    fn flush_held(&mut self) {
+        let (Some(h), Some(w)) = (self.held.take(), self.writer.clone()) else {
+            return;
+        };
+        let end = h.time + frame_ticks(self.fps);
+        if let Err(e) = self.send(&w, h, end) {
+            log::write(&format!(
+                "last frame of the segment not written: {}",
+                hr_text(e)
+            ));
+        }
+    }
+
     pub fn take_writer(&mut self) -> Option<IMFSinkWriter> {
+        self.flush_held();
         // The encoder goes with its writer; nothing may hold it past Finalize.
         self.codec_api = None;
         self.writer.take()
@@ -233,6 +279,9 @@ impl Sink {
 
     /// A new segment: sample times restart at zero. The pacer carries on.
     pub fn reset_segment(&mut self) {
+        // `take_writer` already wrote it; a frame from another segment's clock must
+        // not reach the new writer.
+        self.held = None;
         self.clock.reset();
         self.keys.reset();
         self.frames = 0;
@@ -262,7 +311,7 @@ impl Sink {
 
 impl Drop for Sink {
     fn drop(&mut self) {
-        if let Some(w) = self.writer.take() {
+        if let Some(w) = self.take_writer() {
             Sink::finalize(w);
         }
         let _ = unsafe { self.allocator.UninitializeSampleAllocator() };
@@ -287,6 +336,20 @@ fn video_type(
         t.SetUINT32(&MF_MT_INTERLACE_MODE, 2 /* progressive */)?;
         extra(&t)?;
         Ok(t)
+    }
+}
+
+/// Encoding parameters for `SetInputMediaType`, which hands them to the encoder before
+/// it starts: the GOP size in frames, when given.
+fn encoder_params(gop: Option<u32>) -> Result<IMFAttributes> {
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs: IMFAttributes = attrs.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+        if let Some(frames) = gop {
+            attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, frames)?;
+        }
+        Ok(attrs)
     }
 }
 

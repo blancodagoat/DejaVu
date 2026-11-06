@@ -133,6 +133,17 @@ impl SegmentClock {
     }
 }
 
+/// The duration of a frame shown at `time` until the next one at `next`: the real gap,
+/// so encoders that rebuild timestamps from durations keep a static screen's length.
+/// A gap that is not positive (a clock step) gets one frame.
+pub fn held_duration(time: i64, next: i64, frame_100ns: i64) -> i64 {
+    if next > time {
+        next - time
+    } else {
+        frame_100ns.max(1)
+    }
+}
+
 /// The longest keyframe gap a recording may have, so a trim's start snaps close.
 /// The design allows 1 to 2 s.
 pub const KEYFRAME_SECONDS: i64 = 1;
@@ -145,19 +156,30 @@ pub fn gop_frames(fps: u32) -> u32 {
 /// Forces a keyframe once `KEYFRAME_SECONDS` of sample time has passed. WGC delivers
 /// frames only on change, so a GOP counted in frames can span minutes of a static
 /// screen; this bounds the gap in time.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyClock {
     last_key: Option<i64>,
+    /// Half a frame: frame times are truncated ticks (60 fps is 166 666, so frame 60
+    /// lands at 9 999 960), and without it the key waits for frame 61.
+    slack: i64,
 }
 
 impl KeyClock {
-    /// True for the first frame of a segment and whenever at least
-    /// `KEYFRAME_SECONDS` have passed since the last forced key; a true result
-    /// records `now_100ns` as that key.
+    /// A clock for frames `frame_100ns` apart.
+    pub fn new(frame_100ns: i64) -> Self {
+        Self {
+            last_key: None,
+            slack: frame_100ns.max(0) / 2,
+        }
+    }
+
+    /// True for the first frame of a segment and whenever `KEYFRAME_SECONDS` (less half
+    /// a frame) have passed since the last forced key; a true result records
+    /// `now_100ns` as that key.
     pub fn force_due(&mut self, now_100ns: i64) -> bool {
         let due = match self.last_key {
             None => true,
-            Some(k) => now_100ns - k >= KEYFRAME_SECONDS * 10_000_000,
+            Some(k) => now_100ns - k + self.slack >= KEYFRAME_SECONDS * 10_000_000,
         };
         if due {
             self.last_key = Some(now_100ns);
@@ -272,7 +294,7 @@ mod tests {
         assert_eq!(gop_frames(60), 60);
         assert_eq!(gop_frames(0), 1);
         assert_eq!(gop_frames(144), 144);
-        let mut k = KeyClock::default();
+        let mut k = KeyClock::new(frame_ticks(60));
         assert!(k.force_due(0));
         assert!(!k.force_due(5_000_000));
         assert!(k.force_due(10_000_000));
@@ -282,6 +304,29 @@ mod tests {
         // A static screen: the next frame after a long gap is due at once.
         assert!(k.force_due(40_000_000));
         assert!(!k.force_due(40_166_666));
+
+        // 60 fps frame times are truncated: frame 60 is at 9 999 960, one tick short of
+        // a second, and is still the key; every 60th frame after it too.
+        let ft = frame_ticks(60);
+        let mut k = KeyClock::new(ft);
+        let keys: Vec<i64> = (0..301).filter(|&i| k.force_due(i * ft)).collect();
+        assert_eq!(keys, vec![0, 60, 120, 180, 240, 300]);
+        // Frame 59 is not: the slack is half a frame, not a whole one.
+        let mut k = KeyClock::new(ft);
+        assert!(k.force_due(0));
+        assert!(!k.force_due(59 * ft));
+    }
+
+    #[test]
+    fn held_duration_is_the_gap() {
+        let ft = frame_ticks(60);
+        assert_eq!(held_duration(0, ft, ft), ft);
+        // A static screen: the frame lasts until the next change.
+        assert_eq!(held_duration(8_000_000, 38_000_000, ft), 30_000_000);
+        // Never zero or negative.
+        assert_eq!(held_duration(5, 5, ft), ft);
+        assert_eq!(held_duration(9, 5, ft), ft);
+        assert_eq!(held_duration(9, 5, 0), 1);
     }
 
     #[test]

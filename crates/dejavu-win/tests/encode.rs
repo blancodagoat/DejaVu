@@ -195,6 +195,35 @@ fn key_codecs() -> Vec<Codec> {
     v
 }
 
+/// Sleeps `ticks` of 100 ns. The keyframe tests pace frames in real time, as WGC
+/// delivers them: hardware encoders work asynchronously, and a forced key set while
+/// back-to-back frames are still queued lands on an earlier frame.
+fn pace(ticks: i64) {
+    std::thread::sleep(std::time::Duration::from_nanos(ticks as u64 * 100));
+}
+
+/// Packet times of a segment's video track, in 100 ns, decode order (ffprobe).
+fn packet_times(seg: &Path) -> Option<Vec<i64>> {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args(["packet=pts_time", "-of", "csv=p=0", "-i"])
+        .arg(seg)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| {
+            l.trim()
+                .parse::<f64>()
+                .ok()
+                .map(|s| (s * 1e7).round() as i64)
+        })
+        .collect()
+}
+
 #[test]
 #[ignore = "desktop"]
 fn keyframes_every_second() {
@@ -208,25 +237,33 @@ fn keyframes_every_second() {
         let out = dir(&format!("keys-{codec:?}")).join("seg.mp4");
         sink.create_writer(&out).unwrap();
         assert_eq!(sink.codec(), codec, "the encoder fell back");
-        // 10 s of sample time, every frame different.
-        for i in 0..(10 * fps as i64) {
+        // 5 s of sample time at full rate, every frame different.
+        let frames = 5 * fps as i64;
+        for i in 0..frames {
             let fill = vec![(16 + (i * 7) % 220) as u8; (w * h * 4) as usize];
             upload(&gpu, &tex, &fill, w * 4);
+            pace(ft);
             sink.write_frame(&tex, i * ft).unwrap();
         }
         Sink::finalize(sink.take_writer().unwrap());
         let info = clip_info(&out);
         let gap = max_gap(&info.keyframes_100ns, info.duration_100ns);
+        let at: Vec<i64> = info
+            .keyframes_100ns
+            .iter()
+            .map(|k| (k + ft / 2) / ft)
+            .collect();
         println!(
-            "{codec:?}: {} keys, max gap {} ms",
-            info.keyframes_100ns.len(),
+            "{codec:?}: keys at frames {at:?}, max gap {} ms",
             gap / 10_000
         );
         assert!(
             gap <= KEYFRAME_SECONDS * SECOND + ft,
-            "{codec:?} key gap {gap}: {:?}",
-            info.keyframes_100ns
+            "{codec:?} key gap {gap}: frames {at:?}"
         );
+        // One key a second and no strays: each stray is a whole extra I-frame.
+        let want: Vec<i64> = (0..5).map(|s| s * fps as i64).collect();
+        assert_eq!(at, want, "{codec:?} keys");
     }
 }
 
@@ -237,25 +274,57 @@ fn keyframes_every_second_on_a_static_screen() {
     let Some(gpu) = gpu() else { return };
     let (w, h, fps) = (640u32, 360u32, 60u32);
     let ft = frame_ticks(fps);
-    // 5 frames in the first second, then one every 3 s: what WGC delivers on a mostly
-    // static screen.
+    // What WGC delivers on a mostly static screen: 5 frames in the first second, then
+    // three times a 3 s gap followed by a short burst at full rate.
     let mut times: Vec<i64> = (0..5).map(|i| i * SECOND / 5).collect();
-    times.extend((1..=4).map(|i| 8 * SECOND / 10 + i * 3 * SECOND));
+    for g in 1..=3 {
+        let start = 8 * SECOND / 10 + g * 3 * SECOND + (g - 1) * 5 * ft;
+        times.extend((0..5).map(|i| start + i * ft));
+    }
     for codec in key_codecs() {
         let tex = texture(&gpu, w, h, 0);
         let mut sink = Sink::new(&gpu, w, h, fps, 70, codec).unwrap();
         let out = dir(&format!("static-{codec:?}")).join("seg.mp4");
         sink.create_writer(&out).unwrap();
         assert_eq!(sink.codec(), codec, "the encoder fell back");
+        let mut prev = 0;
         for (i, &t) in times.iter().enumerate() {
-            let fill = vec![(40 + i * 20) as u8; (w * h * 4) as usize];
+            let fill = vec![(40 + i * 9) as u8; (w * h * 4) as usize];
             upload(&gpu, &tex, &fill, w * 4);
+            // Real time between frames, a long gap shortened to 300 ms: the encoder is
+            // idle either way.
+            pace((t - prev).min(3_000_000));
+            prev = t;
             sink.write_frame(&tex, t).unwrap();
         }
         assert_eq!(sink.frames_in_segment() as usize, times.len());
         Sink::finalize(sink.take_writer().unwrap());
+
+        // Every frame keeps its time: hardware encoders rebuild output timestamps from
+        // sample durations, and a fixed one-frame duration collapsed each gap.
+        match packet_times(&out) {
+            Some(pts) => {
+                assert_eq!(pts.len(), times.len(), "{codec:?}: {pts:?}");
+                // Within the MP4 timescale's rounding.
+                for (got, want) in pts.iter().zip(&times) {
+                    assert!(
+                        (got - want).abs() <= 1_000,
+                        "{codec:?}: {pts:?} vs {times:?}"
+                    );
+                }
+            }
+            None => println!("SKIP: frame times (no ffprobe on PATH)"),
+        }
+
         let info = clip_info(&out);
         println!("{codec:?}: keys {:?}", info.keyframes_100ns);
+        // The clip lasts as long as the capture: last frame plus one frame.
+        let end = times.last().unwrap() + ft;
+        assert!(
+            (info.duration_100ns - end).abs() <= ft,
+            "{codec:?}: duration {} vs {end}",
+            info.duration_100ns
+        );
         for pair in times.windows(2) {
             if pair[1] - pair[0] >= KEYFRAME_SECONDS * SECOND {
                 let t = pair[1];
@@ -266,6 +335,11 @@ fn keyframes_every_second_on_a_static_screen() {
                 );
             }
         }
+        assert!(
+            info.keyframes_100ns.len() <= 4,
+            "{codec:?}: stray keys {:?}",
+            info.keyframes_100ns
+        );
     }
 }
 
