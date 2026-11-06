@@ -6,11 +6,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use chrono::Local;
 use dejavu_core::log;
-use dejavu_core::naming::{is_part_file, owned_key, recovery_plan, unique_clip_paths};
+use dejavu_core::naming::{is_mdat_tmp, is_part_file, owned_key, recovery_plan, unique_clip_paths};
 
 use crate::buffer::{join_segment, list_segments};
 use crate::com::spawn_mta;
@@ -168,6 +168,49 @@ pub fn remove_part_files(save_root: &Path) -> usize {
     }
     if removed > 0 {
         log::write(&format!("removed {removed} unfinished clip part file(s)"));
+    }
+    removed
+}
+
+/// How long a broken re-encode set aside by `swap::recover_backups` is kept.
+pub const BROKEN_KEEP: Duration = Duration::from_secs(30 * 86_400);
+
+/// Sweeps what an interrupted shrink left in `save_root` (flat, never recursed): every
+/// writer temp file (`*.mdat.tmp`) goes, and so does a `*.dejavu-broken` re-encode once
+/// its mtime is more than 30 days old; a younger one is logged and kept. Only deletes
+/// files that are never clips, and never recycles, so it is safe on the MTA startup
+/// thread. Returns how many files went.
+pub fn remove_shrink_leftovers(save_root: &Path) -> usize {
+    let Ok(files) = list_files(save_root) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for file in files {
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if is_mdat_tmp(&file) {
+            // Locked: the next start retries it.
+            if fs::remove_file(&file).is_ok() {
+                removed += 1;
+            }
+        } else if name.to_ascii_lowercase().ends_with(".dejavu-broken") {
+            let old = fs::metadata(&file)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > BROKEN_KEEP);
+            if old {
+                if fs::remove_file(&file).is_ok() {
+                    removed += 1;
+                    log::write(&format!("shrink: removed {name}"));
+                }
+            } else {
+                log::write(&format!("shrink: kept a broken re-encode {name}"));
+            }
+        }
     }
     removed
 }

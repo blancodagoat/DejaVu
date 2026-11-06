@@ -869,6 +869,55 @@ fn startup_deletes_part_files_and_nothing_else() {
 }
 
 #[test]
+fn mdat_tmp_swept_at_start() {
+    let (_, buffer, clips) = dirs("shrink-leftovers");
+    std::fs::create_dir_all(&clips).unwrap();
+    let set_age = |p: &Path, days: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(SystemTime::now() - secs(days * 24 * 3600))
+            .unwrap();
+    };
+    let tmp = clips.join("x.part.mp4.mdat.tmp");
+    std::fs::write(&tmp, b"x").unwrap();
+    let old = clips.join("g_2026-10-01_120000.mp4.broken-20261001_120000000.dejavu-broken");
+    std::fs::write(&old, b"x").unwrap();
+    set_age(&old, 31);
+    let young = clips.join("g_2026-11-05_120000.mp4.broken-20261105_120000000.dejavu-broken");
+    std::fs::write(&young, b"x").unwrap();
+    set_age(&young, 1);
+    let keep = [
+        "g_2026-11-06_120000.mp4",
+        "g_2026-11-06_120000.original.mp4",
+    ];
+    for n in keep {
+        std::fs::write(clips.join(n), b"x").unwrap();
+    }
+
+    let (b, _) = buffer_over(&buffer, &clips);
+    let (clip, timed_out) = b.recover_with_timeout(secs(30));
+    assert_eq!((clip, timed_out), (None, false));
+    assert!(!tmp.exists(), "a fresh mdat.tmp goes");
+    assert!(!old.exists(), "a 31-day-old broken re-encode goes");
+    assert!(young.exists(), "a 1-day-old broken re-encode stays");
+    for n in keep {
+        assert!(clips.join(n).exists(), "{n}");
+    }
+    let log = log_text();
+    assert!(log.contains(&format!(
+        "shrink: removed {}",
+        old.file_name().unwrap().to_string_lossy()
+    )));
+    assert!(log.contains(&format!(
+        "shrink: kept a broken re-encode {}",
+        young.file_name().unwrap().to_string_lossy()
+    )));
+    b.shutdown();
+}
+
+#[test]
 #[ignore = "media"]
 fn a_save_killed_mid_write_never_leaves_a_clip() {
     // The emergency save may be cut off by the shutdown watchdog or Windows itself.

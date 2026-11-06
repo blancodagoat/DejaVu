@@ -89,6 +89,16 @@ pub fn thumbs_dir() -> PathBuf {
     }
 }
 
+/// `shrink.json`: what the background shrink did with each clip. Local, beside the
+/// buffer (`%LOCALAPPDATA%\DejaVu\shrink.json`), or `DEJAVU_DATA_DIR\shrink.json` when
+/// that is set so tests never touch the real state.
+pub fn shrink_state_path() -> PathBuf {
+    match std::env::var_os("DEJAVU_DATA_DIR") {
+        Some(custom) if !custom.is_empty() => PathBuf::from(custom).join("shrink.json"),
+        _ => known(&FOLDERID_LocalAppData, &[NAME, "shrink.json"]),
+    }
+}
+
 /// `DEJAVU_BUFFER_DIR` verbatim when set and non-empty, else `%LOCALAPPDATA%\DejaVu\buffer`.
 pub fn buffer_dir() -> PathBuf {
     match std::env::var_os("DEJAVU_BUFFER_DIR") {

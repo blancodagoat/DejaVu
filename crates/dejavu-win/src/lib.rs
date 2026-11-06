@@ -17,6 +17,7 @@ pub mod recovery;
 pub mod remux;
 pub mod shellops;
 pub mod svt;
+pub mod swap;
 #[doc(hidden)]
 pub mod testutil;
 pub mod thumbs;

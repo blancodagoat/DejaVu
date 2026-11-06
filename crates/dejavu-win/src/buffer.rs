@@ -537,6 +537,9 @@ impl ReplayBuffer {
             // An exit cut off mid-save (the budget, the watchdog, Windows) left its
             // part file; its segments are still here for the recovery below.
             recovery::remove_part_files(&save_root);
+            // A shrink cut off mid-write left its writer's temp file, and a failed
+            // replace may have set a broken re-encode aside.
+            recovery::remove_shrink_leftovers(&save_root);
             recovery::recover(&dir, &save_root)
         })
     }
