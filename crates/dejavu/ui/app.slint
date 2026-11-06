@@ -75,6 +75,21 @@ export global PlayerVm {
     in-out property <int> confirm-delete;
     in-out property <string> error-text;
     in-out property <length> list-viewport-y;
+    in-out property <string> save-trim-label: "Save trim";
+    in-out property <bool> trim-ready;
+    in-out property <bool> can-save;
+    in-out property <bool> trim-busy;
+    in-out property <image> strip;
+    in-out property <bool> has-strip;
+    in-out property <float> trim-in;
+    in-out property <float> trim-out;
+    in-out property <float> trim-snapped;
+    in-out property <string> readout-in;
+    in-out property <string> readout-out;
+    in-out property <string> size-text;
+    in-out property <bool> starts-early;
+    in-out property <float> frame-secs: 1 / 60;
+    in-out property <string> notice-action;
     // Read back by Rust.
     in-out property <bool> renaming;
     in-out property <length> vx;
@@ -99,6 +114,13 @@ export global PlayerVm {
     callback video-rect-changed;
     callback renaming-changed;
     callback row-shown(int);
+    callback set-in(float);
+    callback set-out(float);
+    callback mark-in;
+    callback mark-out;
+    callback trim-drag-end;
+    callback save-trim;
+    callback notice-act;
 }
 
 // The title bar's hit-test geometry in logical px, window coordinates. Every rect
@@ -149,6 +171,10 @@ export component AppWindow inherits Window {
     // The list's border and footer, for the player renders.
     out property <length> player-list-x: player.list-x;
     out property <length> player-footer-y: player.footer-y;
+    out property <length> player-trim-bar-y: player.trim-bar-y;
+    out property <length> player-trim-left-x: player.trim-left-x;
+    out property <length> player-trim-right-x: player.trim-right-x;
+    out property <length> player-trim-head-x: player.trim-head-x;
     // Where the title bar's rec dot sits, for the status renders.
     out property <length> rec-dot-x: bar.rec-dot-x;
 
@@ -353,6 +379,21 @@ export component AppWindow inherits Window {
                 confirm-delete: PlayerVm.confirm-delete;
                 error-text: PlayerVm.error-text;
                 list-viewport-y <=> PlayerVm.list-viewport-y;
+                save-trim-label: PlayerVm.save-trim-label;
+                trim-ready: PlayerVm.trim-ready;
+                can-save: PlayerVm.can-save;
+                trim-busy: PlayerVm.trim-busy;
+                strip: PlayerVm.strip;
+                has-strip: PlayerVm.has-strip;
+                trim-in: PlayerVm.trim-in;
+                trim-out: PlayerVm.trim-out;
+                trim-snapped: PlayerVm.trim-snapped;
+                readout-in: PlayerVm.readout-in;
+                readout-out: PlayerVm.readout-out;
+                size-text: PlayerVm.size-text;
+                starts-early: PlayerVm.starts-early;
+                frame-secs: PlayerVm.frame-secs;
+                notice-action: PlayerVm.notice-action;
                 changed renaming => {
                     PlayerVm.renaming = self.renaming;
                     PlayerVm.renaming-changed();
@@ -411,6 +452,27 @@ export component AppWindow inherits Window {
                 }
                 row-shown(i) => {
                     PlayerVm.row-shown(i);
+                }
+                set-in(t) => {
+                    PlayerVm.set-in(t);
+                }
+                set-out(t) => {
+                    PlayerVm.set-out(t);
+                }
+                mark-in => {
+                    PlayerVm.mark-in();
+                }
+                mark-out => {
+                    PlayerVm.mark-out();
+                }
+                trim-drag-end => {
+                    PlayerVm.trim-drag-end();
+                }
+                save-trim => {
+                    PlayerVm.save-trim();
+                }
+                notice-act => {
+                    PlayerVm.notice-act();
                 }
             }
         }

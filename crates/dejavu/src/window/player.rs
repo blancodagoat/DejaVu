@@ -14,6 +14,11 @@
 //! the clip open, and recycling an open file fails with a sharing violation. Confirming
 //! closes the engine, waits (asynchronously, at most 3 s) for its `Closed`, and only
 //! then sends the delete.
+//!
+//! Trim (Task 19): the clip's keyframes are read on the `DejaVu keyframes` worker when
+//! it opens, and until they arrive the trim controls stay off. Save trim hands the
+//! snapped start and the out-point to `Library::trim`; one trim writes at a time, and
+//! the original stays open and untouched.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveDate;
+use dejavu_core::image_math::{TILE, TILES};
 use dejavu_core::library as lib;
 use dejavu_core::library::ClipRecord;
 use dejavu_core::library_store::clip_key;
@@ -31,6 +37,7 @@ use dejavu_win::player::{self as engine, Player, PlayerEvent, PlayerOptions};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
 use super::images::{Loader, Pixels};
+use super::trim::{self, TrimState};
 use super::{AppWindow, ListRow, PlayerVm};
 use crate::library::{LibEvent, Snapshot};
 
@@ -44,6 +51,8 @@ const SEC: i64 = 10_000_000;
 const POSTER_CACHE: usize = 200;
 /// A 92 px poster at 2x.
 const POSTER_MAX: (u32, u32) = (192, 108);
+/// The hover strip as saved, decoded at full size for the trim bar.
+const STRIP_MAX: (u32, u32) = (TILES * TILE.0, TILE.1);
 /// Mirrors player.slint's `ListMetrics.row-height`.
 const ROW_HEIGHT: f32 = 68.0;
 /// Above and below the list's rows: the title bar, list header, chips and footer.
@@ -69,7 +78,24 @@ pub trait Backend {
     fn copy(&mut self, path: &Path) -> Result<(), String>;
     /// Volume or mute changed: remembered in `window.json`.
     fn audio_changed(&mut self, volume: f64, muted: bool);
+    /// Reads the clip's keyframes off the UI thread; `keys_loaded` follows.
+    fn load_keys(&mut self, path: &Path);
+    /// Asks the library for a trim; `false` when there is no library to ask.
+    fn trim(&mut self, src: &Path, start_key: i64, out: i64) -> bool;
 }
+
+/// The link after the notice.
+#[derive(Debug, Clone, PartialEq)]
+enum NoticeAction {
+    None,
+    /// `Open`: the clip a trim just wrote.
+    Open(PathBuf),
+    /// `Try again`: the trim that failed.
+    Retry,
+}
+
+/// One trim request: the source, the snapped start and the out-point.
+type TrimRequest = (PathBuf, i64, i64);
 
 /// Where a delete is. The surface stays hidden in every state but `Idle`.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,7 +160,20 @@ struct Inner {
     closed_for_delete: bool,
     attempt: u64,
     notice_gen: u64,
+    notice_action: NoticeAction,
     renaming: bool,
+    /// The selection, once the keyframes are known.
+    trim: Option<TrimState>,
+    /// A trim is writing (one at a time).
+    trim_busy: bool,
+    /// The last trim sent, for `Try again`.
+    trim_retry: Option<TrimRequest>,
+    /// The handle dragged last: `true` for the in-point.
+    dragged_in: bool,
+    /// One frame of the current clip, in 100 ns.
+    frame: i64,
+    strip: Option<Image>,
+    strip_asked: bool,
 }
 
 /// The player's Rust side. The window keeps one for its life.
@@ -199,7 +238,15 @@ impl PlayerController {
             closed_for_delete: false,
             attempt: 0,
             notice_gen: 0,
+            notice_action: NoticeAction::None,
             renaming: false,
+            trim: None,
+            trim_busy: false,
+            trim_retry: None,
+            dragged_in: false,
+            frame: trim::frame_100ns(0),
+            strip: None,
+            strip_asked: false,
         }));
         let c = PlayerController { inner, loader };
         c.wire(&vm);
@@ -267,6 +314,20 @@ impl PlayerController {
         });
         let h = self.handle();
         vm.on_row_shown(move |r| h.run(|c| c.row_shown(r.max(0) as usize)));
+        let h = self.handle();
+        vm.on_set_in(move |t| h.with(|i| i.move_point(true, f64::from(t))));
+        let h = self.handle();
+        vm.on_set_out(move |t| h.with(|i| i.move_point(false, f64::from(t))));
+        let h = self.handle();
+        vm.on_mark_in(move || h.with(|i| i.mark(true)));
+        let h = self.handle();
+        vm.on_mark_out(move || h.with(|i| i.mark(false)));
+        let h = self.handle();
+        vm.on_trim_drag_end(move || h.with(|i| i.drag_end()));
+        let h = self.handle();
+        vm.on_save_trim(move || h.with(|i| i.save_trim()));
+        let h = self.handle();
+        vm.on_notice_act(move || h.run(|c| c.notice_act()));
     }
 
     /// Opens clip `key` of `snap` in the player and shows the player view.
@@ -274,7 +335,13 @@ impl PlayerController {
         let opened = self.inner.borrow_mut().open(key, snap);
         if opened {
             self.load_visible();
+            self.load_strip();
         }
+    }
+
+    /// On the Slint thread: the keyframes of `path`, read when it opened.
+    pub fn keys_loaded(&mut self, path: &Path, keys: trim::Keys) {
+        self.inner.borrow_mut().keys_loaded(path, keys);
     }
 
     /// Back, Esc, Alt+Left or a rail pick: the surface hides and the decoder is let go.
@@ -307,7 +374,17 @@ impl PlayerController {
                 self.inner.borrow_mut().failed(action, message);
                 After::Nothing
             }
-            _ => After::Nothing,
+            LibEvent::Trimmed(path) => {
+                self.inner.borrow_mut().trim_done(path);
+                After::Nothing
+            }
+            LibEvent::ThumbsReady(key) => {
+                if *key == self.inner.borrow().key {
+                    self.load_strip();
+                }
+                After::Nothing
+            }
+            LibEvent::Saved(_) => After::Nothing,
         };
         match after {
             After::Nothing => self.load_visible(),
@@ -417,6 +494,52 @@ impl PlayerController {
                 }
             });
         }
+    }
+
+    /// The notice's link: open the new trim, or send the failed trim again.
+    fn notice_act(&mut self) {
+        let action = self.inner.borrow().notice_action.clone();
+        match action {
+            NoticeAction::Open(path) => {
+                let key = path
+                    .file_name()
+                    .map(|n| clip_key(&n.to_string_lossy()))
+                    .unwrap_or_default();
+                let snap = self.inner.borrow().snap.clone();
+                if let Some(snap) = snap {
+                    self.open(&key, &snap);
+                }
+            }
+            NoticeAction::Retry => self.inner.borrow_mut().retry_trim(),
+            NoticeAction::None => {}
+        }
+    }
+
+    /// The current clip's strip for the trim bar, once, if it has one on disk.
+    fn load_strip(&mut self) {
+        let path = {
+            let mut i = self.inner.borrow_mut();
+            if i.strip.is_some() || i.strip_asked || !i.open {
+                return;
+            }
+            let Some(t) = i.snap.as_ref().and_then(|s| s.thumbs.get(&i.key)) else {
+                return;
+            };
+            let path = t.strip.clone();
+            i.strip_asked = true;
+            path
+        };
+        let key = self.inner.borrow().key.clone();
+        let weak = Rc::downgrade(&self.inner);
+        (self.loader)(
+            path,
+            STRIP_MAX,
+            Box::new(move |px| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.borrow_mut().strip_ready(&key, px);
+                }
+            }),
+        );
     }
 
     fn row_shown(&mut self, r: usize) {
@@ -547,6 +670,15 @@ impl Inner {
             return false;
         };
         let same = self.open && self.key == key && self.clip.is_some();
+        if !same {
+            self.trim = None;
+            self.strip = None;
+            self.strip_asked = false;
+            self.frame = trim::frame_100ns(clip.fps_milli);
+            if self.key != key {
+                self.clear_notice(self.notice_gen);
+            }
+        }
         self.key = key;
         self.delete = DeleteState::Idle;
         self.closed_for_delete = false;
@@ -568,9 +700,210 @@ impl Inner {
         if !same {
             self.backend.open(&path);
             self.backend.play();
+            self.backend.load_keys(&path);
         }
+        self.show_trim();
         self.place();
         true
+    }
+
+    fn keys_loaded(&mut self, path: &Path, keys: trim::Keys) {
+        if !self.open || self.clip.as_ref().is_none_or(|c| c.path != path) {
+            return;
+        }
+        match keys {
+            Ok((duration, keys)) if !keys.is_empty() => {
+                let duration = if duration > 0 {
+                    duration
+                } else {
+                    self.duration
+                };
+                self.trim = Some(TrimState::new(keys, duration));
+            }
+            Ok(_) => {
+                log::write("trim: the clip has no keyframes to cut at");
+                self.notice("This clip can't be trimmed: it has no keyframes.", 2);
+            }
+            Err(e) => {
+                log::write(&format!("trim: keyframes not read ({e})"));
+                self.notice(&format!("This clip can't be trimmed: {e}."), 2);
+            }
+        }
+        self.show_trim();
+    }
+
+    /// The trim bar and Save trim from the current state.
+    fn show_trim(&self) {
+        let busy = self.trim_busy;
+        let size = self.clip.as_ref().map_or(0, |c| c.size);
+        let frame = self.frame;
+        let t = self.trim.clone();
+        let (strip, has_strip) = match &self.strip {
+            Some(img) => (img.clone(), true),
+            None => (Image::default(), false),
+        };
+        self.vm(|vm| {
+            vm.set_trim_busy(busy);
+            vm.set_frame_secs(secs(frame));
+            vm.set_strip(strip);
+            vm.set_has_strip(has_strip);
+            match &t {
+                Some(t) => {
+                    vm.set_trim_ready(true);
+                    vm.set_can_save(t.can_save());
+                    vm.set_trim_in(secs(t.in_));
+                    vm.set_trim_out(secs(t.out));
+                    vm.set_trim_snapped(secs(t.snapped_in()));
+                    vm.set_readout_in(ss(lib::fmt_duration(t.snapped_in())));
+                    vm.set_readout_out(ss(lib::fmt_duration(t.out)));
+                    vm.set_size_text(ss(t.size_text(size)));
+                    vm.set_starts_early(t.starts_early(frame));
+                }
+                None => {
+                    vm.set_trim_ready(false);
+                    vm.set_can_save(false);
+                    vm.set_starts_early(false);
+                }
+            }
+            let label = if busy {
+                "Saving trim…".to_string()
+            } else {
+                t.as_ref()
+                    .map_or_else(|| "Save trim".to_string(), TrimState::label)
+            };
+            vm.set_save_trim_label(ss(label));
+        });
+    }
+
+    fn strip_ready(&mut self, key: &str, px: Option<Pixels>) {
+        if key != self.key {
+            return;
+        }
+        if let Some(px) = px {
+            self.strip = Some(Image::from_rgba8(px));
+            self.show_trim();
+        }
+    }
+
+    /// A handle moved to `s` seconds: the video scrubs there.
+    fn move_point(&mut self, is_in: bool, s: f64) {
+        if !self.open || self.delete != DeleteState::Idle {
+            return;
+        }
+        // Whole milliseconds: the markup's f32 seconds carry noise below that.
+        let t = (s * 1000.0).round() as i64 * 10_000;
+        let Some(sel) = self.trim.as_mut() else {
+            return;
+        };
+        let at = if is_in {
+            sel.set_in(t);
+            sel.in_
+        } else {
+            sel.set_out(t);
+            sel.out
+        };
+        self.dragged_in = is_in;
+        self.position = at;
+        self.backend.seek(at);
+        self.show_times();
+        self.show_trim();
+    }
+
+    /// I or O: the in- or out-point at the playhead.
+    fn mark(&mut self, is_in: bool) {
+        if !self.open || self.delete != DeleteState::Idle {
+            return;
+        }
+        let pos = self.position;
+        let Some(sel) = self.trim.as_mut() else {
+            return;
+        };
+        if is_in {
+            sel.set_in(pos);
+        } else {
+            sel.set_out(pos);
+        }
+        self.show_trim();
+    }
+
+    /// After dragging the in handle the video shows the frame the trim starts at.
+    fn drag_end(&mut self) {
+        if !self.dragged_in {
+            return;
+        }
+        if let Some(start) = self.trim.as_ref().map(TrimState::snapped_in) {
+            self.position = start;
+            self.backend.seek(start);
+            self.show_times();
+        }
+    }
+
+    fn save_trim(&mut self) {
+        if !self.open || self.trim_busy || self.delete != DeleteState::Idle {
+            return;
+        }
+        let (Some(sel), Some(clip)) = (&self.trim, &self.clip) else {
+            return;
+        };
+        if !sel.can_save() {
+            return;
+        }
+        let req = (clip.path.clone(), sel.snapped_in(), sel.out);
+        self.send_trim(req);
+    }
+
+    fn retry_trim(&mut self) {
+        if self.trim_busy {
+            return;
+        }
+        if let Some(req) = self.trim_retry.clone() {
+            self.send_trim(req);
+        }
+    }
+
+    fn send_trim(&mut self, req: TrimRequest) {
+        let (src, start, out) = req.clone();
+        self.trim_retry = Some(req);
+        if self.backend.trim(&src, start, out) {
+            self.trim_busy = true;
+            self.clear_notice(self.notice_gen);
+        } else {
+            self.notice_with(
+                "Couldn't save the trim: the library is not running.",
+                2,
+                NoticeAction::Retry,
+            );
+        }
+        self.show_trim();
+    }
+
+    fn trim_done(&mut self, path: &Path) {
+        self.trim_busy = false;
+        self.trim_retry = None;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if self.open {
+            self.notice_with(
+                &format!("Saved {name}"),
+                1,
+                NoticeAction::Open(path.to_path_buf()),
+            );
+        }
+        self.show_trim();
+    }
+
+    fn trim_failed(&mut self, message: &str) {
+        self.trim_busy = false;
+        if self.open {
+            self.notice_with(
+                &format!("Couldn't save the trim: {message}"),
+                2,
+                NoticeAction::Retry,
+            );
+        }
+        self.show_trim();
     }
 
     fn game_name(&self) -> String {
@@ -765,9 +1098,11 @@ impl Inner {
         self.place();
         self.backend.close();
         self.notice_gen += 1;
+        self.notice_action = NoticeAction::None;
         self.vm(|vm| {
             vm.set_notice(SharedString::new());
             vm.set_notice_kind(0);
+            vm.set_notice_action(SharedString::new());
             vm.set_playing(false);
         });
     }
@@ -915,19 +1250,32 @@ impl Inner {
     }
 
     fn notice(&mut self, text: &str, kind: i32) -> u64 {
+        self.notice_with(text, kind, NoticeAction::None)
+    }
+
+    fn notice_with(&mut self, text: &str, kind: i32, action: NoticeAction) -> u64 {
         self.notice_gen += 1;
+        let link = match &action {
+            NoticeAction::None => "",
+            NoticeAction::Open(_) => "Open",
+            NoticeAction::Retry => "Try again",
+        };
+        self.notice_action = action;
         self.vm(|vm| {
             vm.set_notice(ss(text));
             vm.set_notice_kind(kind);
+            vm.set_notice_action(ss(link));
         });
         self.notice_gen
     }
 
     fn clear_notice(&mut self, attempt: u64) {
         if self.notice_gen == attempt {
+            self.notice_action = NoticeAction::None;
             self.vm(|vm| {
                 vm.set_notice(SharedString::new());
                 vm.set_notice_kind(0);
+                vm.set_notice_action(SharedString::new());
             });
         }
     }
@@ -1124,6 +1472,10 @@ impl Inner {
     }
 
     fn failed(&mut self, action: &str, message: &str) {
+        if action == "trim" {
+            self.trim_failed(message);
+            return;
+        }
         let DeleteState::Deleting { permanently, .. } = self.delete else {
             return;
         };
@@ -1432,6 +1784,32 @@ impl Backend for LiveBackend {
     fn audio_changed(&mut self, volume: f64, muted: bool) {
         super::placement::set_audio(volume, muted);
     }
+    fn load_keys(&mut self, path: &Path) {
+        KEYS.with(|k| {
+            k.get_or_init(|| {
+                trim::KeyReader::start(|path, keys| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        super::with_player(|p| p.keys_loaded(&path, keys));
+                    });
+                })
+            })
+            .request(path);
+        });
+    }
+    fn trim(&mut self, src: &Path, start_key: i64, out: i64) -> bool {
+        match crate::library::global() {
+            Some(l) => {
+                l.trim(src.to_path_buf(), start_key, out);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+thread_local! {
+    /// The keyframe worker, started by the first open. Main thread only.
+    static KEYS: std::cell::OnceCell<trim::KeyReader> = const { std::cell::OnceCell::new() };
 }
 
 /// Debug-only hooks for the exe tests (`tests/exe.rs`). A release build has none.
@@ -1533,6 +1911,8 @@ mod tests {
         Reveal,
         Copy,
         Audio,
+        LoadKeys(PathBuf),
+        Trim(PathBuf, i64, i64),
     }
 
     type Calls = Rc<RefCell<Vec<Call>>>;
@@ -1595,6 +1975,15 @@ mod tests {
         }
         fn audio_changed(&mut self, _: f64, _: bool) {
             self.0.borrow_mut().push(Call::Audio);
+        }
+        fn load_keys(&mut self, path: &Path) {
+            self.0.borrow_mut().push(Call::LoadKeys(path.to_path_buf()));
+        }
+        fn trim(&mut self, src: &Path, start: i64, out: i64) -> bool {
+            self.0
+                .borrow_mut()
+                .push(Call::Trim(src.to_path_buf(), start, out));
+            true
         }
     }
 
@@ -1698,9 +2087,30 @@ mod tests {
         }
     }
 
-    /// Posters answer at once with flat fills of the mockup's tones.
+    /// The synthetic strip's 12 tile colors.
+    fn tile_rgb(i: u32) -> [u8; 3] {
+        [
+            40 + i as u8 * 16,
+            200 - i as u8 * 12,
+            60 + (i as u8 % 3) * 50,
+        ]
+    }
+
+    /// Posters answer at once with flat fills of the mockup's tones; strips with 12
+    /// distinct tiles.
     fn fake_loader() -> Loader {
-        Rc::new(|_path, _max, done| {
+        Rc::new(|_path, max, done| {
+            if max == STRIP_MAX {
+                let (tw, h) = (16u32, 9u32);
+                let mut buf = Pixels::new(tw * 12, h);
+                let w = tw * 12;
+                for (n, p) in buf.make_mut_slice().iter_mut().enumerate() {
+                    let [r, g, b] = tile_rgb((n as u32 % w) / tw);
+                    *p = slint::Rgba8Pixel { r, g, b, a: 255 };
+                }
+                done(Some(buf));
+                return;
+            }
             let mut buf = Pixels::new(48, 27);
             for p in buf.make_mut_slice() {
                 *p = slint::Rgba8Pixel {
@@ -1753,7 +2163,25 @@ mod tests {
             position_100ns: secs_of(1, 8),
             playing: true,
         });
+        c.keys_loaded(Path::new(CURRENT), Ok((secs_of(2, 47), key_grid())));
         Rig { ui, c, calls, snap }
+    }
+
+    const CURRENT: &str = r"C:\V\DejaVu\eldenring_2026-11-05_224500.mp4";
+
+    /// A keyframe every second over 2:47, as a DejaVu recording has.
+    fn key_grid() -> Vec<i64> {
+        (0..167).map(|i| i * SEC).collect()
+    }
+
+    fn ctrl(w: &slint::Window, c: char) {
+        w.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: Key::Control.into(),
+        });
+        key(w, c);
+        w.dispatch_event(slint::platform::WindowEvent::KeyReleased {
+            text: Key::Control.into(),
+        });
     }
 
     fn shot(r: &Rig) -> dejavu_win::imaging::Rgba {
@@ -2144,6 +2572,287 @@ mod tests {
         assert_eq!(r.ui.get_view(), 0);
         assert!(r.calls.borrow().contains(&Call::Close));
         assert!(r.calls.borrow().contains(&Call::Place(false)));
+    }
+
+    #[test]
+    fn trimbar_renders_like_the_mockup() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        // In 22 %, out 69 % of 2:47, as in the mockup.
+        let d = secs_of(2, 47) as f64 / SEC as f64;
+        vm.invoke_set_in((d * 0.22) as f32);
+        vm.invoke_set_out((d * 0.69) as f32);
+        r.c.inner.borrow_mut().position = secs_of(1, 8);
+        r.c.inner.borrow().show_times();
+        let img = shot(&r);
+        save_png("player-trim", &img);
+        let by = r.ui.get_player_trim_bar_y() as u32;
+        let (lx, rx, hx) = (
+            r.ui.get_player_trim_left_x(),
+            r.ui.get_player_trim_right_x(),
+            r.ui.get_player_trim_head_x(),
+        );
+        // The crop the mockup's .tl and .tc fill: x 20..800, the bar and its readout.
+        let crop = crop_of(&img, 0, by - 20, 820, 120);
+        save_png("trimbar", &crop);
+        assert!(vm.get_has_strip(), "the strip loaded");
+        assert_eq!(vm.get_trim_snapped(), 36.0, "snapped to the key at 0:36");
+        assert_eq!(vm.get_readout_in(), "0:36");
+        assert_eq!(vm.get_readout_out(), "1:55");
+        assert!(vm.get_starts_early(), "the in-point is 0.74 s past its key");
+        assert_eq!(vm.get_save_trim_label(), "Save trim · 1:19");
+        assert!(vm.get_can_save());
+        let accent = [0xe0, 0x91, 0x3f];
+        let mid = by + 28;
+        // The selection's 2px border at both edges, away from the handles.
+        assert_eq!(px(&img, lx as u32 + 1, by + 6), accent, "left edge");
+        assert_eq!(px(&img, rx as u32 - 2, by + 6), accent, "right edge");
+        // The handles: 8x24 accent bars centred on the edges.
+        assert_eq!(px(&img, lx as u32 + 1, mid), accent, "in handle");
+        assert_eq!(px(&img, rx as u32 - 1, mid), accent, "out handle");
+        // The shades: the tile under the scrim, outside the selection only.
+        let scrim = |c: [u8; 3]| {
+            let a = 0xb8 as f64 / 255.0;
+            let base = [0x0a, 0x09, 0x08];
+            [0, 1, 2].map(|k| (c[k] as f64 * (1.0 - a) + base[k] as f64 * a).round() as u8)
+        };
+        let near = |a: [u8; 3], b: [u8; 3]| (0..3).all(|k| a[k].abs_diff(b[k]) <= 3);
+        let tile_w = (780.0 - 22.0) / 12.0;
+        let x0 = 20.0 + tile_w / 2.0;
+        assert!(
+            near(px(&img, x0 as u32, mid), scrim(tile_rgb(0))),
+            "shaded left"
+        );
+        let last = 20.0 + 11.0 * (tile_w + 2.0) + tile_w / 2.0;
+        assert!(
+            near(px(&img, last as u32, mid), scrim(tile_rgb(11))),
+            "shaded right"
+        );
+        let inside = 20.0 + 5.0 * (tile_w + 2.0) + tile_w / 2.0;
+        assert!(inside > lx && inside < rx);
+        assert!(
+            near(px(&img, inside as u32, by + 12), tile_rgb(5)),
+            "selected tile"
+        );
+        // The playhead: text color, 4px past the bar.
+        let text = [0xf2, 0xec, 0xe2];
+        assert_eq!(px(&img, hx as u32, by + 40), text, "playhead");
+        assert_eq!(px(&img, hx as u32, by - 3), text, "playhead above the bar");
+        // The readout under the bar: accent times in the middle.
+        let mut warm = 0;
+        for y in by + 60..by + 80 {
+            for x in 260..560 {
+                let [r0, g0, b0] = px(&img, x, y);
+                if r0 > 150 && (90..170).contains(&g0) && b0 < 90 {
+                    warm += 1;
+                }
+            }
+        }
+        assert!(warm > 20, "accent readout ({warm} px)");
+    }
+
+    fn crop_of(
+        img: &dejavu_win::imaging::Rgba,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> dejavu_win::imaging::Rgba {
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for row in y..y + h {
+            let i = ((row * img.width + x) * 4) as usize;
+            pixels.extend_from_slice(&img.pixels[i..i + (w * 4) as usize]);
+        }
+        dejavu_win::imaging::Rgba {
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn keys_set_points() {
+        let r = rig();
+        let _ = shot(&r);
+        let w = r.ui.window();
+        let mut c = r.c;
+        c.on_event(PlayerEvent::Time {
+            position_100ns: 10 * SEC,
+            playing: true,
+        });
+        key(w, 'i');
+        c.on_event(PlayerEvent::Time {
+            position_100ns: 20 * SEC,
+            playing: true,
+        });
+        key(w, 'O');
+        let t = c.inner.borrow().trim.clone().unwrap();
+        assert_eq!((t.in_, t.out), (10 * SEC, 20 * SEC));
+        let vm = r.ui.global::<PlayerVm>();
+        assert_eq!((vm.get_trim_in(), vm.get_trim_out()), (10.0, 20.0));
+        assert_eq!(vm.get_save_trim_label(), "Save trim · 0:10");
+    }
+
+    #[test]
+    fn trim_waits_for_the_keyframes() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        let mut c = r.c;
+        c.open("eldenring_2026-11-04_232011.mp4", &r.snap);
+        let next = PathBuf::from(r"C:\V\DejaVu\eldenring_2026-11-04_232011.mp4");
+        assert!(r.calls.borrow().contains(&Call::LoadKeys(next.clone())));
+        assert!(!vm.get_trim_ready());
+        assert!(!vm.get_can_save());
+        assert_eq!(vm.get_save_trim_label(), "Save trim");
+        // A late answer for another clip changes nothing.
+        c.keys_loaded(Path::new(CURRENT), Ok((secs_of(2, 47), key_grid())));
+        assert!(!vm.get_trim_ready());
+        c.keys_loaded(&next, Err("truncated MP4".into()));
+        assert!(!vm.get_trim_ready());
+        assert_eq!(
+            vm.get_notice(),
+            "This clip can't be trimmed: truncated MP4."
+        );
+        c.keys_loaded(&next, Ok((secs_of(6, 30), key_grid())));
+        assert!(vm.get_trim_ready());
+        assert_eq!(vm.get_save_trim_label(), "Save trim", "the whole clip");
+    }
+
+    #[test]
+    fn save_trim_writes_once_then_offers_the_new_clip() {
+        let r = rig();
+        let _ = shot(&r);
+        let w = r.ui.window();
+        let vm = r.ui.global::<PlayerVm>();
+        let mut c = r.c;
+        // Ctrl+S on the whole clip does nothing.
+        r.calls.borrow_mut().clear();
+        ctrl(w, 's');
+        assert!(!r.calls.borrow().iter().any(|x| matches!(x, Call::Trim(..))));
+
+        vm.invoke_set_in(37.2);
+        vm.invoke_set_out(101.0);
+        assert_eq!(vm.get_save_trim_label(), "Save trim · 1:04");
+        r.calls.borrow_mut().clear();
+        ctrl(w, 's');
+        assert_eq!(
+            r.calls.borrow().as_slice(),
+            [Call::Trim(PathBuf::from(CURRENT), 37 * SEC, 101 * SEC)],
+            "the snapped start goes to the library"
+        );
+        assert_eq!(vm.get_save_trim_label(), "Saving trim…");
+        assert!(vm.get_trim_busy());
+        // Never two at once.
+        vm.invoke_save_trim();
+        ctrl(w, 's');
+        assert_eq!(
+            r.calls
+                .borrow()
+                .iter()
+                .filter(|x| matches!(x, Call::Trim(..)))
+                .count(),
+            1
+        );
+        // The original stays open: no close, no new open.
+        assert!(
+            !r.calls
+                .borrow()
+                .iter()
+                .any(|x| matches!(x, Call::Close | Call::Open(_)))
+        );
+
+        // Done: the library lists it, then says so.
+        let new = PathBuf::from(r"C:\V\DejaVu\eldenring_2026-11-05_224500_trim.mp4");
+        let mut snap = r.snap.clone();
+        let mut rec = snap.clips[0].clone();
+        rec.file_name = "eldenring_2026-11-05_224500_trim.mp4".into();
+        rec.path = new.clone();
+        rec.title = Some("Malenia, first kill (trim)".into());
+        snap.clips.insert(1, rec);
+        c.on_lib_event(&LibEvent::Snapshot(Arc::new(snap)));
+        c.on_lib_event(&LibEvent::Trimmed(new.clone()));
+        assert_eq!(
+            vm.get_notice(),
+            "Saved eldenring_2026-11-05_224500_trim.mp4"
+        );
+        assert_eq!(vm.get_notice_kind(), 1);
+        assert_eq!(vm.get_notice_action(), "Open");
+        assert!(!vm.get_trim_busy());
+        assert_eq!(vm.get_save_trim_label(), "Save trim · 1:04");
+        assert_eq!(
+            vm.get_title(),
+            "Malenia, first kill",
+            "the original still shows"
+        );
+        let img = shot_of(&r.ui);
+        save_png("player-trim-saved", &img);
+        r.calls.borrow_mut().clear();
+        vm.invoke_notice_act();
+        assert!(
+            r.calls.borrow().contains(&Call::Open(new)),
+            "{:?}",
+            r.calls.borrow()
+        );
+        assert_eq!(vm.get_title(), "Malenia, first kill (trim)");
+        assert_eq!(vm.get_notice(), "", "the notice belongs to the old clip");
+    }
+
+    fn shot_of(ui: &AppWindow) -> dejavu_win::imaging::Rgba {
+        let _ = render(ui.window(), 1120, 680, 1.0);
+        advance(200);
+        render(ui.window(), 1120, 680, 1.0)
+    }
+
+    #[test]
+    fn a_failed_trim_offers_try_again() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        let mut c = r.c;
+        vm.invoke_set_in(10.0);
+        vm.invoke_set_out(30.0);
+        vm.invoke_save_trim();
+        c.on_lib_event(&LibEvent::Failed {
+            action: "trim",
+            message: r"Not enough free space on D:\ for the trimmed clip.".into(),
+        });
+        assert_eq!(
+            vm.get_notice(),
+            r"Couldn't save the trim: Not enough free space on D:\ for the trimmed clip."
+        );
+        assert_eq!(vm.get_notice_kind(), 2);
+        assert_eq!(vm.get_notice_action(), "Try again");
+        assert!(!vm.get_trim_busy());
+        assert_eq!(
+            c.delete_state(),
+            DeleteState::Idle,
+            "a trim failure is not a delete's"
+        );
+        r.calls.borrow_mut().clear();
+        vm.invoke_notice_act();
+        assert_eq!(
+            r.calls.borrow().as_slice(),
+            [Call::Trim(PathBuf::from(CURRENT), 10 * SEC, 30 * SEC)]
+        );
+        assert!(vm.get_trim_busy());
+    }
+
+    #[test]
+    fn dragging_scrubs_and_the_in_handle_settles_on_its_key() {
+        let r = rig();
+        let vm = r.ui.global::<PlayerVm>();
+        r.calls.borrow_mut().clear();
+        vm.invoke_set_in(12.5);
+        vm.invoke_set_in(14.4);
+        assert_eq!(
+            r.calls.borrow().as_slice(),
+            [Call::Seek(125 * SEC / 10), Call::Seek(144 * SEC / 10)]
+        );
+        vm.invoke_trim_drag_end();
+        assert_eq!(r.calls.borrow().last(), Some(&Call::Seek(14 * SEC)));
+        r.calls.borrow_mut().clear();
+        vm.invoke_set_out(60.0);
+        vm.invoke_trim_drag_end();
+        assert_eq!(r.calls.borrow().as_slice(), [Call::Seek(60 * SEC)]);
     }
 
     #[test]

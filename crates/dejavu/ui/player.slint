@@ -10,6 +10,7 @@
 
 import { Theme } from "theme.slint";
 import { Button, ButtonKind, Chip, Kbd, IconGlyph, FocusRing, ListView } from "widgets.slint";
+import { TrimBar } from "trimbar.slint";
 
 export struct ListRow {
     key: string,
@@ -254,6 +255,22 @@ export component PlayerView {
     in property <int> confirm-delete;
     in property <string> error-text;
     in property <string> save-trim-label: "Save trim";
+    // The trim bar (Task 19). Times in seconds.
+    in property <bool> trim-ready;
+    in property <bool> can-save;
+    in property <bool> trim-busy;
+    in property <image> strip;
+    in property <bool> has-strip;
+    in property <float> trim-in;
+    in property <float> trim-out;
+    in property <float> trim-snapped;
+    in property <string> readout-in;
+    in property <string> readout-out;
+    in property <string> size-text;
+    in property <bool> starts-early;
+    in property <float> frame-secs: 1 / 60;
+    // A link after the notice ("Open", "Try again"), or "".
+    in property <string> notice-action;
     in-out property <length> list-viewport-y;
     // The rename editor is open (Rust hides the video surface).
     out property <bool> renaming: root.editing;
@@ -268,6 +285,11 @@ export component PlayerView {
     // Where the list's border and footer sit, for the renders.
     out property <length> list-x: list.absolute-position.x;
     out property <length> footer-y: footer.absolute-position.y;
+    // The trim bar's geometry, for the renders.
+    out property <length> trim-bar-y: trim.bar-y;
+    out property <length> trim-left-x: trim.left-x;
+    out property <length> trim-right-x: trim.right-x;
+    out property <length> trim-head-x: trim.head-x;
 
     callback back;
     callback toggle-play;
@@ -288,6 +310,15 @@ export component PlayerView {
     callback video-rect-changed;
     // List row `i` was created (it scrolled into view): Rust loads its poster.
     callback row-shown(int);
+    // Trim: a handle moved (seconds), I or O at the playhead, a drag ended, Save trim,
+    // and the notice's link.
+    callback set-in(float);
+    callback set-out(float);
+    callback mark-in;
+    callback mark-out;
+    callback trim-drag-end;
+    callback save-trim;
+    callback notice-act;
 
     property <bool> editing;
 
@@ -337,6 +368,12 @@ export component PlayerView {
             }
             if (event.modifiers.alt && event.text == Key.LeftArrow) {
                 root.back();
+                return accept;
+            }
+            if (event.modifiers.control && !event.modifiers.alt && (event.text == "s" || event.text == "S")) {
+                if (root.can-save && !root.trim-busy && root.confirm-delete == 0) {
+                    root.save-trim();
+                }
                 return accept;
             }
             if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
@@ -392,6 +429,14 @@ export component PlayerView {
             }
             if (event.text == Key.F2) {
                 root.start-rename();
+                return accept;
+            }
+            if (event.text == "i" || event.text == "I") {
+                root.mark-in();
+                return accept;
+            }
+            if (event.text == "o" || event.text == "O") {
+                root.mark-out();
                 return accept;
             }
             reject
@@ -568,8 +613,10 @@ export component PlayerView {
                         Button {
                             text: root.save-trim-label;
                             kind: ButtonKind.primary;
-                            // Task 19 enables it with the trim bar.
-                            enabled: false;
+                            enabled: root.can-save && !root.trim-busy;
+                            clicked => {
+                                root.save-trim();
+                            }
                         }
                     }
                     if root.confirm-delete != 0: HorizontalLayout {
@@ -594,9 +641,39 @@ export component PlayerView {
                     }
                 }
 
+                trim := TrimBar {
+                    strip: root.strip;
+                    has-strip: root.has-strip;
+                    duration: root.duration-secs;
+                    duration-text: root.duration-text;
+                    position: root.position-secs;
+                    in-point: root.trim-in;
+                    out-point: root.trim-out;
+                    snapped-in: root.trim-snapped;
+                    readout-in: root.readout-in;
+                    readout-out: root.readout-out;
+                    size-text: root.size-text;
+                    ready: root.trim-ready;
+                    frame: root.frame-secs;
+                    starts-early: root.starts-early;
+                    scrub(t) => {
+                        root.seek-to(t);
+                    }
+                    set-in(t) => {
+                        root.set-in(t);
+                    }
+                    set-out(t) => {
+                        root.set-out(t);
+                    }
+                    drag-end => {
+                        root.trim-drag-end();
+                    }
+                }
+
                 // Transport: play/pause, the time, the notice, then volume.
                 HorizontalLayout {
-                    height: 30px;
+                    padding-top: 8px;
+                    height: 30px + 8px;
                     spacing: 10px;
                     GlyphButton {
                         glyph: root.playing ? Glyphs.pause : Glyphs.play;
@@ -628,7 +705,7 @@ export component PlayerView {
                             }
                         }
                         Text {
-                            horizontal-stretch: 1;
+                            horizontal-stretch: root.notice-action == "" ? 1 : 0;
                             text: root.notice;
                             font-family: Theme.font-text;
                             font-size: Theme.meta;
@@ -636,6 +713,16 @@ export component PlayerView {
                             overflow: elide;
                             vertical-alignment: center;
                             accessible-role: text;
+                        }
+                        if root.notice-action != "": Button {
+                            text: root.notice-action;
+                            kind: ButtonKind.quiet;
+                            clicked => {
+                                root.notice-act();
+                            }
+                        }
+                        if root.notice-action != "": Rectangle {
+                            horizontal-stretch: 1;
                         }
                     }
                     GlyphButton {

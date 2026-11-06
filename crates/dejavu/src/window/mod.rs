@@ -14,6 +14,7 @@ mod player;
 mod status;
 #[cfg(test)]
 mod testkit;
+mod trim;
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};

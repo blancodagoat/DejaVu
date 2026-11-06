@@ -15,6 +15,10 @@
 //! an STA) and waits up to 30 s for its answer. Only a clip directly in the save root
 //! can be deleted.
 //!
+//! Trim writes on its own `DejaVu trim` MTA thread, so thumbnails and stars go on while
+//! it copies; the worker records the result (the title with ` (trim)`, the game, the
+//! thumbnails queued first) when the thread reports back.
+//!
 //! The worker is never joined. A thumbnail being written at exit dies with the process;
 //! its `*.jpg.part` is swept by the next scan.
 
@@ -42,6 +46,7 @@ use dejavu_win::com::{ComGuard, lock, spawn_mta};
 use dejavu_win::gameinfo::{self, GameInfo};
 use dejavu_win::imaging::{self, Rgba};
 use dejavu_win::paths;
+use dejavu_win::remux::{self, Trimmed};
 use dejavu_win::shellops::{self, RecycleError};
 use dejavu_win::thumbs::{self, ThumbPaths};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -113,8 +118,6 @@ pub struct Snapshot {
 }
 
 /// What the worker tells the window. Delivered on the worker thread.
-// The window reads these from Task 14 on, and trim sends `Trimmed` from Task 19.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum LibEvent {
     Snapshot(Arc<Snapshot>),
@@ -122,6 +125,7 @@ pub enum LibEvent {
     ThumbsReady(String),
     /// The clips a save just wrote, after the snapshot that lists them.
     Saved(Vec<PathBuf>),
+    /// A trim's new clip, after the snapshot that lists it.
     Trimmed(PathBuf),
     Failed {
         action: &'static str,
@@ -134,6 +138,8 @@ type SaveRoot = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 type ThumbFn = Box<dyn Fn(&Path, &ThumbPaths) -> Result<(), String> + Send>;
 /// Recycles (`false`) or permanently deletes (`true`) one file, on the file ops STA.
 type FileOpFn = Arc<dyn Fn(&Path, bool) -> Result<(), RecycleError> + Send + Sync>;
+/// Writes `src` from `start_key` to `out` into the new file `dst` (`remux::trim`).
+type TrimFn = Arc<dyn Fn(&Path, i64, i64, &Path) -> Result<Trimmed, String> + Send + Sync>;
 
 enum Job {
     Rescan,
@@ -148,6 +154,17 @@ enum Job {
     Delete {
         path: PathBuf,
         permanently: bool,
+    },
+    Trim {
+        src: PathBuf,
+        start_key: i64,
+        out: i64,
+        /// The trim thread reports back on this.
+        back: Sender<Job>,
+    },
+    TrimDone {
+        src: PathBuf,
+        result: Result<Trimmed, String>,
     },
     /// Tests: the worker waits here until the sender is dropped or sends.
     #[cfg(test)]
@@ -171,6 +188,7 @@ struct Hooks {
     thumbs: ThumbFn,
     game_info: Box<dyn Fn(&Path) -> GameInfo + Send>,
     file_op: FileOpFn,
+    trim: TrimFn,
 }
 
 impl Hooks {
@@ -185,6 +203,7 @@ impl Hooks {
                     shellops::recycle(path)
                 }
             }),
+            trim: Arc::new(remux::trim),
         }
     }
 }
@@ -229,6 +248,7 @@ impl Library {
             last_save_error: None,
             thumbs_unsaved_since: None,
             file_ops: None,
+            trimming: HashSet::new(),
         };
         spawn_mta("DejaVu library", move || worker.run(rx));
         Library {
@@ -280,6 +300,21 @@ impl Library {
     /// else `Failed { action: "delete" }`, with the clip left alone.
     pub fn delete(&self, path: PathBuf, permanently: bool) {
         self.send(Job::Delete { path, permanently });
+    }
+
+    /// Writes `start_key..out` of `src` to a new clip next to it without re-encoding
+    /// (`naming::trim_clip_path`, then `remux::trim`) on a `DejaVu trim` thread. The
+    /// original is only read. Success copies the source's title with ` (trim)` and its
+    /// game, queues the new clip's thumbnails first, and emits a `Snapshot` and then
+    /// `Trimmed(path)`; anything else emits `Failed { action: "trim" }`. A second trim
+    /// of a clip whose trim is still writing is refused.
+    pub fn trim(&self, src: PathBuf, start_key: i64, out: i64) {
+        self.send(Job::Trim {
+            src,
+            start_key,
+            out,
+            back: self.tx.clone(),
+        });
     }
 
     /// The display name of a process-name key (`eldenring`): the index's rename or the
@@ -338,6 +373,8 @@ struct Worker {
     thumbs_unsaved_since: Option<Instant>,
     /// The `DejaVu file ops` STA, started by the first delete.
     file_ops: Option<FileOps>,
+    /// Sources whose trim is writing.
+    trimming: HashSet<PathBuf>,
 }
 
 impl Worker {
@@ -380,6 +417,7 @@ impl Worker {
         let mut scan = false;
         let mut edited = false;
         let mut saved: Vec<Vec<PathBuf>> = Vec::new();
+        let mut trimmed: Vec<PathBuf> = Vec::new();
         for job in jobs {
             match job {
                 Job::Rescan => scan = true,
@@ -405,6 +443,26 @@ impl Worker {
                     edited = true;
                 }
                 Job::Delete { path, permanently } => self.delete(&path, permanently),
+                Job::Trim {
+                    src,
+                    start_key,
+                    out,
+                    back,
+                } => self.start_trim(src, start_key, out, back),
+                Job::TrimDone { src, result } => {
+                    self.trimming.remove(&src);
+                    match result {
+                        Ok(t) => {
+                            self.apply_trimmed(&src, &t.path);
+                            trimmed.push(t.path);
+                            scan = true;
+                        }
+                        Err(message) => self.emit(LibEvent::Failed {
+                            action: "trim",
+                            message,
+                        }),
+                    }
+                }
                 #[cfg(test)]
                 Job::Stall(rx) => {
                     let _ = rx.recv();
@@ -428,6 +486,49 @@ impl Worker {
         }
         for clips in saved {
             self.emit(LibEvent::Saved(clips));
+        }
+        for path in trimmed {
+            if let Some(name) = file_name(&path) {
+                self.queue_front(clip_key(name), path.clone());
+            }
+            self.emit(LibEvent::Trimmed(path));
+        }
+    }
+
+    fn start_trim(&mut self, src: PathBuf, start_key: i64, out: i64, back: Sender<Job>) {
+        if self.trimming.contains(&src) {
+            self.emit(LibEvent::Failed {
+                action: "trim",
+                message: "a trim of this clip is still being saved".into(),
+            });
+            return;
+        }
+        let dst = naming::trim_clip_path(&src, &|p| p.exists());
+        self.trimming.insert(src.clone());
+        let trim = self.hooks.trim.clone();
+        spawn_mta("DejaVu trim", move || {
+            let result = dejavu_core::panic::contained("trim", || {
+                let t = trim(&src, start_key, out, &dst)?;
+                check_start(&src, start_key, t.start_100ns);
+                Ok(t)
+            })
+            .unwrap_or_else(|| Err("the trim stopped unexpectedly".into()));
+            // A worker that is gone has nobody to tell.
+            let _ = back.send(Job::TrimDone { src, result });
+        });
+    }
+
+    /// The new clip takes the source's game and its title with ` (trim)`.
+    fn apply_trimmed(&mut self, src: &Path, new: &Path) {
+        let (Some(src_name), Some(new_name)) = (file_name(src), file_name(new)) else {
+            return;
+        };
+        let meta = self.index.clips.get(&clip_key(src_name)).cloned();
+        if let Some(id) = meta.as_ref().and_then(|m| m.game_id.as_deref()) {
+            self.index.assign_game(new_name, id);
+        }
+        if let Some(title) = meta.and_then(|m| m.title) {
+            self.index.set_title(new_name, Some(trim_title(&title)));
         }
     }
 
@@ -1050,6 +1151,33 @@ fn file_ops_loop(rx: &Receiver<FileJob>, ready: &Sender<u32>) {
     }
 }
 
+/// `title (trim)`, the title cut so the suffix survives the index's 120-char cap.
+fn trim_title(title: &str) -> String {
+    const SUFFIX: &str = "(trim)";
+    let keep = 120 - SUFFIX.chars().count() - 1;
+    let head: String = title.chars().take(keep).collect();
+    format!("{} {SUFFIX}", head.trim_end())
+}
+
+/// Logs when the new file starts more than one frame away from the key the UI showed.
+fn check_start(src: &Path, shown: i64, started: i64) {
+    let fps = mp4::read_info_path(src, Detail::Summary)
+        .map(|i| i.fps_milli)
+        .unwrap_or(0);
+    let frame = if fps == 0 {
+        166_667
+    } else {
+        10_000_000_000 / i64::from(fps)
+    };
+    let delta = started - shown;
+    if delta.abs() > frame {
+        log::write(&format!(
+            "trim started {} ms from the shown keyframe",
+            delta / 10_000
+        ));
+    }
+}
+
 fn file_name(p: &Path) -> Option<&str> {
     p.file_name().and_then(|n| n.to_str())
 }
@@ -1194,6 +1322,15 @@ mod tests {
                 }
             }),
             file_op: Arc::new(|_, _| Err(RecycleError::Failed("no file ops here".into()))),
+            // A copy stands in for the remux: the new file is a real clip for the scan.
+            trim: Arc::new(|src, start, out, dst| {
+                fs::copy(src, dst).map_err(|e| e.to_string())?;
+                Ok(Trimmed {
+                    path: dst.to_path_buf(),
+                    start_100ns: start,
+                    end_100ns: out,
+                })
+            }),
         };
         (hooks, rx)
     }
@@ -2000,5 +2137,227 @@ mod tests {
         assert!(s.clips.iter().all(|c| c.duration_100ns.is_some()));
         assert!(took < Duration::from_secs(1), "cold scan {took:?}");
         assert!(read < 20 << 20, "{read} bytes read");
+    }
+
+    /// The next `Trimmed`, with every snapshot before it.
+    fn trimmed(rx: &Receiver<LibEvent>) -> (PathBuf, Vec<Arc<Snapshot>>) {
+        let end = Instant::now() + WAIT;
+        let mut snaps = Vec::new();
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(LibEvent::Trimmed(p)) => return (p, snaps),
+                Ok(LibEvent::Snapshot(s)) => snaps.push(s),
+                Ok(LibEvent::Failed { action, message }) => panic!("{action} failed: {message}"),
+                Ok(_) => {}
+                Err(e) => panic!("no Trimmed: {e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn trim_writes_a_new_clip_with_the_title_and_its_thumbnails_first() {
+        let tmp = TempDir::new("trim");
+        let root = tmp.sub("clips");
+        let src = put_clip(&root, "eldenring_2026-11-05_224500.mp4");
+        let before = (fs::read(&src).unwrap(), stat(&src));
+        let r = rig(&tmp, root.clone(), true);
+        snapshot(&r.events);
+        while r.thumbs.recv_timeout(Duration::from_millis(500)).is_ok() {}
+        r.lib
+            .note_saved(vec![src.clone()], "eldenring".into(), None);
+        r.lib.set_title(
+            "eldenring_2026-11-05_224500.mp4".into(),
+            Some("Malenia".into()),
+        );
+        snapshot(&r.events);
+        while r.thumbs.recv_timeout(Duration::from_millis(500)).is_ok() {}
+
+        r.lib.trim(src.clone(), 2 * 10_000_000, 8 * 10_000_000);
+        let (p, snaps) = trimmed(&r.events);
+        assert_eq!(p, root.join("eldenring_2026-11-05_224500_trim.mp4"));
+        let snap = snaps.last().expect("a snapshot before Trimmed");
+        let new = snap
+            .clips
+            .iter()
+            .find(|c| c.path == p)
+            .expect("the snapshot lists the new clip");
+        assert_eq!(new.title.as_deref(), Some("Malenia (trim)"));
+        assert_eq!(new.game, "eldenring");
+        assert_eq!(
+            r.thumbs.recv_timeout(WAIT).unwrap(),
+            "eldenring_2026-11-05_224500_trim.mp4",
+            "the new clip's thumbnails come first"
+        );
+        assert_eq!(
+            (fs::read(&src).unwrap(), stat(&src)),
+            before,
+            "source untouched"
+        );
+        // A second trim never overwrites the first.
+        r.lib.trim(src.clone(), 0, 5 * 10_000_000);
+        let (p2, _) = trimmed(&r.events);
+        assert_eq!(p2, root.join("eldenring_2026-11-05_224500_trim_2.mp4"));
+    }
+
+    #[test]
+    fn an_untitled_clip_trims_untitled() {
+        let tmp = TempDir::new("trim-untitled");
+        let root = tmp.sub("clips");
+        let src = put_clip(&root, "valorant_2026-11-05_211903.mp4");
+        let r = rig(&tmp, root, true);
+        snapshot(&r.events);
+        r.lib.trim(src, 0, 4 * 10_000_000);
+        let (p, snaps) = trimmed(&r.events);
+        let snap = snaps.last().unwrap();
+        let new = snap.clips.iter().find(|c| c.path == p).unwrap();
+        assert_eq!(new.title, None);
+    }
+
+    #[test]
+    fn a_failed_trim_is_reported_as_trim() {
+        let tmp = TempDir::new("trim-fail");
+        let root = tmp.sub("clips");
+        let src = put_clip(&root, "valorant_2026-11-05_211903.mp4");
+        let (mut hooks, thumbs) = fakes(true);
+        hooks.trim =
+            Arc::new(
+                |_, _, _, _| Err("Not enough free space on D:\\ for the trimmed clip.".into()),
+            );
+        let r = rig_hooks(paths_in(&tmp), root.clone(), hooks, thumbs);
+        snapshot(&r.events);
+        r.lib.trim(src, 0, 4 * 10_000_000);
+        let (action, message) = failed(&r.events);
+        assert_eq!(action, "trim");
+        assert!(message.contains("free space"), "{message}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "nothing written");
+    }
+
+    #[test]
+    fn two_trims_of_one_clip_never_run_at_once() {
+        let tmp = TempDir::new("trim-twice");
+        let root = tmp.sub("clips");
+        let src = put_clip(&root, "valorant_2026-11-05_211903.mp4");
+        let (mut hooks, thumbs) = fakes(true);
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = Mutex::new(go_rx);
+        let copy = hooks.trim.clone();
+        hooks.trim = Arc::new(move |src, start, out, dst| {
+            let _ = lock(&go_rx).recv();
+            copy(src, start, out, dst)
+        });
+        let r = rig_hooks(paths_in(&tmp), root, hooks, thumbs);
+        snapshot(&r.events);
+        r.lib.trim(src.clone(), 0, 4 * 10_000_000);
+        r.lib.trim(src, 0, 4 * 10_000_000);
+        let (action, message) = failed(&r.events);
+        assert_eq!(action, "trim");
+        assert!(message.contains("still being saved"), "{message}");
+        // The worker is not held by the writing trim: stars still go through.
+        r.lib
+            .set_star("valorant_2026-11-05_211903.mp4".into(), true);
+        assert!(snapshot(&r.events).clips[0].starred);
+        go_tx.send(()).unwrap();
+        trimmed(&r.events);
+    }
+
+    #[test]
+    fn trim_titles_keep_their_suffix() {
+        assert_eq!(trim_title("Malenia"), "Malenia (trim)");
+        let long = "x".repeat(200);
+        let t = trim_title(&long);
+        assert_eq!(t.chars().count(), 120);
+        assert!(t.ends_with(" (trim)"));
+    }
+
+    /// Stage 2 Task 19: the real remux through `Library::trim`, for every start the
+    /// trim bar can show on a 1 s GOP fixture.
+    #[test]
+    #[ignore = "media"]
+    fn save_trim_end_to_end() {
+        use dejavu_core::mp4::snap_before;
+        use dejavu_win::testutil::{FixtureExtras, FixtureSpec, write_fixture_ex};
+        const S: i64 = 10_000_000;
+        const FRAME: i64 = S / 30;
+        let tmp = TempDir::new("trim-e2e");
+        let root = tmp.sub("clips");
+        let src = root.join("fixture_2026-11-05_120000.mp4");
+        {
+            let _com = dejavu_win::com::ComGuard::mta();
+            dejavu_win::mf::ensure_started().unwrap();
+            write_fixture_ex(
+                &src,
+                &FixtureSpec {
+                    width: 640,
+                    height: 360,
+                    frames: 300,
+                    fps: 30,
+                    luma: 100,
+                    fragmented: false,
+                    audio: false,
+                },
+                &FixtureExtras {
+                    gop: Some(30),
+                    ..FixtureExtras::default()
+                },
+            )
+            .unwrap();
+        }
+        let before = (fs::read(&src).unwrap(), stat(&src));
+        let info = mp4::read_info_path(&src, Detail::Keyframes).unwrap();
+        let keys = info.keyframes_100ns.clone();
+        assert!(keys.len() >= 9, "keys {keys:?}");
+
+        let (mut hooks, thumbs) = fakes(true);
+        let (seen_tx, seen) = mpsc::channel::<Trimmed>();
+        let seen_tx = Mutex::new(seen_tx);
+        hooks.trim = Arc::new(move |src, start, out, dst| {
+            let t = remux::trim(src, start, out, dst)?;
+            let _ = lock(&seen_tx).send(t.clone());
+            Ok(t)
+        });
+        let r = rig_hooks(paths_in(&tmp), root.clone(), hooks, thumbs);
+        snapshot(&r.events);
+
+        let mut first = true;
+        for &key in &keys[..keys.len() - 1] {
+            // What the bar shows for an in-point a little after the key.
+            let snapped = snap_before(&keys, key + S / 2);
+            assert_eq!(snapped, key);
+            let out = (snapped + 2 * S).min(info.duration_100ns);
+            r.lib.trim(src.clone(), snapped, out);
+            let (p, _) = trimmed(&r.events);
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if first {
+                assert!(name.ends_with("_trim.mp4"), "{name}");
+                first = false;
+            }
+            assert!(name.contains("_trim"), "{name}");
+            let t = seen.recv_timeout(WAIT).unwrap();
+            assert!(
+                (t.start_100ns - snapped).abs() <= FRAME,
+                "start {} for the shown {snapped}",
+                t.start_100ns
+            );
+            let got = mp4::read_info_path(&p, Detail::Keyframes).unwrap();
+            assert!(
+                (got.duration_100ns - (out - snapped)).abs() <= FRAME,
+                "{name}: {} for {}",
+                got.duration_100ns,
+                out - snapped
+            );
+        }
+        assert_eq!(
+            (fs::read(&src).unwrap(), stat(&src)),
+            before,
+            "source untouched"
+        );
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".part")),
+            "no part file left"
+        );
     }
 }

@@ -1,0 +1,265 @@
+// The trim bar: the mockup's .tl and .tc. The clip's saved thumbnail strip as 12 tiles,
+// the parts outside the selection under the scrim, the selection as a 2px accent box
+// with a handle on each edge, and the playhead. The readout under it names the snapped
+// start (where the new file really begins), the out-point and the rough size.
+//
+// Times are seconds. Rust (window/player.rs) owns every value; the bar only reports
+// what the pointer and the keys ask for.
+
+import { Theme } from "theme.slint";
+import { FocusRing } from "widgets.slint";
+
+// One handle: an 8x24 accent bar (the mockup's 4px bar with its 2px border) on a 16px
+// wide hit area, keyboard focusable through Tab only.
+component Handle {
+    in property <string> label;
+    in property <length> bar-width;
+    in property <float> value;
+    in property <float> frame;
+    callback moved-to(float);
+    callback nudge(float);
+    callback released;
+    out property <bool> focused: fs.has-focus;
+    property <length> grab;
+    width: 16px;
+    accessible-role: slider;
+    accessible-label: self.label;
+    accessible-value: round(self.value) + " s";
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow) {
+                root.nudge(event.modifiers.shift ? -root.frame : -1);
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                root.nudge(event.modifiers.shift ? root.frame : 1);
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            x: (parent.width - 8px) / 2;
+            y: (parent.height - 24px) / 2;
+            width: 8px;
+            height: 24px;
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+        touch := TouchArea {
+            mouse-cursor: ew-resize;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.grab = self.mouse-x - root.width / 2;
+                }
+                if (event.kind == PointerEventKind.up) {
+                    root.released();
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.moved-to((root.x + self.mouse-x - root.grab) / max(1px, root.bar-width));
+                }
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus;
+        radius: Theme.r-chip;
+    }
+}
+
+export component TrimBar {
+    in property <image> strip;
+    in property <bool> has-strip;
+    in property <float> duration;
+    in property <float> position;
+    in property <float> in-point;
+    in property <float> out-point;
+    in property <float> snapped-in;
+    in property <string> readout-in;
+    in property <string> readout-out;
+    in property <string> size-text;
+    // The keyframes are known: the selection shows and the handles work.
+    in property <bool> ready;
+    // One frame in seconds, for Shift+arrow on a handle.
+    in property <float> frame: 1 / 60;
+    // `(starts at the keyframe)` follows the readout.
+    in property <bool> starts-early;
+    in property <string> duration-text: "0:00";
+
+    callback scrub(float);
+    callback set-in(float);
+    callback set-out(float);
+    callback drag-end;
+
+    // For the renders: where the bar is and where its edges and playhead draw.
+    out property <length> bar-y: bar.absolute-position.y;
+    out property <length> left-x: bar.absolute-position.x + root.edge(root.snapped-in);
+    out property <length> right-x: bar.absolute-position.x + root.edge(root.out-point);
+    out property <length> head-x: bar.absolute-position.x + root.edge(root.position);
+    out property <bool> in-focused: in-handle.focused;
+
+    pure function frac(t: float) -> float {
+        return root.duration > 0 ? clamp(t / root.duration, 0, 1) : 0;
+    }
+    pure function edge(t: float) -> length {
+        return bar.width * root.frac(t);
+    }
+
+    height: 56px + 7px + 15px;
+    accessible-role: groupbox;
+    accessible-label: "Trim";
+
+    bar := Rectangle {
+        y: 0;
+        height: 56px;
+        // The well, the tiles and the shades, clipped to the 6px corners.
+        well := Rectangle {
+            border-radius: Theme.r-control;
+            background: Theme.well;
+            clip: true;
+            property <length> tile-w: (self.width - 11 * 2px) / 12;
+            property <int> tile-px: floor(root.strip.width / 12);
+            if root.has-strip: Rectangle {
+                for i in 12: Image {
+                    x: i * (well.tile-w + 2px);
+                    width: well.tile-w;
+                    height: parent.height;
+                    source: root.strip;
+                    source-clip-x: i * well.tile-px;
+                    source-clip-y: 0;
+                    source-clip-width: well.tile-px;
+                    source-clip-height: root.strip.height;
+                    image-fit: fill;
+                    accessible-role: none;
+                }
+            }
+            if root.ready: Rectangle {
+                x: 0;
+                width: root.edge(root.snapped-in);
+                background: Theme.scrim;
+            }
+            if root.ready: Rectangle {
+                x: root.edge(root.out-point);
+                width: parent.width - self.x;
+                background: Theme.scrim;
+            }
+        }
+        // Click or drag anywhere else on the bar to move the playhead.
+        TouchArea {
+            mouse-cursor: pointer;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.scrub(clamp(self.mouse-x / max(1px, self.width), 0, 1) * root.duration);
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.scrub(clamp(self.mouse-x / max(1px, self.width), 0, 1) * root.duration);
+                }
+            }
+        }
+        if root.ready: Rectangle {
+            x: root.edge(root.snapped-in);
+            width: max(4px, root.edge(root.out-point) - self.x);
+            border-width: 2px;
+            border-color: Theme.accent;
+            border-radius: Theme.r-control;
+            background: transparent;
+        }
+        // The playhead: 2px of text color, 4px past the bar above and below.
+        Rectangle {
+            x: root.edge(root.position) - 1px;
+            y: -4px;
+            width: 2px;
+            height: parent.height + 8px;
+            background: Theme.text;
+        }
+        in-handle := Handle {
+            visible: root.ready;
+            x: root.edge(root.snapped-in) + 1px - self.width / 2;
+            height: parent.height;
+            label: "Trim start";
+            bar-width: bar.width;
+            value: root.snapped-in;
+            frame: root.frame;
+            moved-to(f) => {
+                root.set-in(clamp(f, 0, 1) * root.duration);
+            }
+            nudge(d) => {
+                root.set-in(root.in-point + d);
+            }
+            released => {
+                root.drag-end();
+            }
+        }
+        out-handle := Handle {
+            visible: root.ready;
+            x: root.edge(root.out-point) - 1px - self.width / 2;
+            height: parent.height;
+            label: "Trim end";
+            bar-width: bar.width;
+            value: root.out-point;
+            frame: root.frame;
+            moved-to(f) => {
+                root.set-out(clamp(f, 0, 1) * root.duration);
+            }
+            nudge(d) => {
+                root.set-out(root.out-point + d);
+            }
+            released => {
+                root.drag-end();
+            }
+        }
+    }
+
+    // The readout: 0:00, the selection, the duration.
+    HorizontalLayout {
+        y: 56px + 7px;
+        height: 15px;
+        Text {
+            text: "0:00";
+            font-family: Theme.font-figures;
+            font-size: Theme.caption;
+            color: Theme.dim;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            visible: root.ready;
+            Text {
+                text: root.readout-in + " → " + root.readout-out;
+                font-family: Theme.font-figures;
+                font-size: Theme.caption;
+                color: Theme.accent;
+                vertical-alignment: center;
+                accessible-role: text;
+                accessible-label: "Trim from " + root.readout-in + " to " + root.readout-out
+                    + ", " + root.size-text
+                    + (root.starts-early ? ", starts at the keyframe" : "");
+            }
+            Text {
+                text: " · " + root.size-text + (root.starts-early ? "  (starts at the keyframe)" : "");
+                font-family: Theme.font-figures;
+                font-size: Theme.caption;
+                color: Theme.dim;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        Text {
+            text: root.duration-text;
+            font-family: Theme.font-figures;
+            font-size: Theme.caption;
+            color: Theme.dim;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
