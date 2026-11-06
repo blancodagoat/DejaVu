@@ -1,5 +1,32 @@
 //! Capture failure / source-fallback state machine (port of `ReplayBuffer.cs`
-//! `OnEngineError`, the give-up path, `OnSegmentFinalized` and `StartCore`).
+//! `OnEngineError`, the give-up path, `OnSegmentFinalized` and `StartCore`), and the
+//! buffered length the window's title bar shows.
+
+use chrono::NaiveDateTime;
+
+use crate::naming::window_cutoff;
+
+/// Seconds of footage a save made now would hold: from the oldest segment the save
+/// would stitch (`select_segments`' cutoff) to `now`, capped at the window. 0 with no
+/// segments, and never negative when the stamps are ahead of a clock that jumped back.
+pub fn buffered_secs(
+    starts: &[NaiveDateTime],
+    now: NaiveDateTime,
+    window_secs: u32,
+    segment_seconds: u32,
+) -> u32 {
+    let cutoff = window_cutoff(
+        starts.iter().copied(),
+        now,
+        window_secs as i64,
+        segment_seconds as i64,
+    );
+    let Some(oldest) = starts.iter().copied().filter(|s| *s > cutoff).min() else {
+        return 0;
+    };
+    let secs = (now - oldest).num_seconds().clamp(0, window_secs as i64);
+    secs as u32
+}
 
 /// Counters guarded by the buffer's gate in 1.4.
 #[derive(Debug, Default)]
@@ -71,6 +98,56 @@ impl FailureState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Duration, NaiveDate};
+
+    fn t0() -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 11, 6)
+            .unwrap()
+            .and_hms_opt(20, 0, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn buffered_with_no_segments_is_zero() {
+        assert_eq!(buffered_secs(&[], t0(), 900, 30), 0);
+    }
+
+    #[test]
+    fn buffered_counts_from_the_oldest_segment() {
+        let now = t0();
+        assert_eq!(
+            buffered_secs(&[now - Duration::seconds(30)], now, 900, 30),
+            30
+        );
+    }
+
+    #[test]
+    fn buffered_is_capped_at_the_window() {
+        let now = t0();
+        // 20 minutes of 30 s segments, newest last.
+        let starts: Vec<_> = (0..40)
+            .map(|i| now - Duration::seconds(1200 - i * 30))
+            .collect();
+        assert_eq!(buffered_secs(&starts, now, 900, 30), 900);
+    }
+
+    #[test]
+    fn buffered_ignores_segments_outside_the_save_window() {
+        let now = t0();
+        // A stale segment from long ago plus a fresh one: only the fresh one counts,
+        // exactly as a save would stitch it.
+        let starts = [now - Duration::seconds(5000), now - Duration::seconds(10)];
+        assert_eq!(buffered_secs(&starts, now, 900, 30), 10);
+    }
+
+    #[test]
+    fn buffered_never_goes_negative_after_a_clock_jump_back() {
+        let now = t0();
+        assert_eq!(
+            buffered_secs(&[now + Duration::seconds(60)], now, 900, 30),
+            0
+        );
+    }
 
     #[test]
     fn errors_report_once_then_give_up() {

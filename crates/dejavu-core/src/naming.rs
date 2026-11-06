@@ -75,16 +75,22 @@ pub fn select_segments(
     window_secs: i64,
     segment_seconds: i64,
 ) -> Vec<PathBuf> {
-    let anchor = segs
-        .iter()
-        .map(|s| s.1)
-        .max()
-        .filter(|n| *n < now)
-        .unwrap_or(now);
-    let cutoff = anchor - chrono::Duration::seconds(window_secs + segment_seconds);
+    let cutoff = window_cutoff(segs.iter().map(|s| s.1), now, window_secs, segment_seconds);
     let mut kept: Vec<_> = segs.iter().filter(|s| s.1 > cutoff).collect();
     kept.sort_by_key(|s| s.1);
     kept.into_iter().map(|s| s.0.clone()).collect()
+}
+
+/// `select_segments`' cutoff: a segment starting after it is part of a save made now.
+/// Anchored on the newest start before `now`, or on `now` without one.
+pub fn window_cutoff(
+    starts: impl Iterator<Item = NaiveDateTime>,
+    now: NaiveDateTime,
+    window_secs: i64,
+    segment_seconds: i64,
+) -> NaiveDateTime {
+    let anchor = starts.max().filter(|n| *n < now).unwrap_or(now);
+    anchor - chrono::Duration::seconds(window_secs + segment_seconds)
 }
 
 /// How many segments `Prune` keeps: the buffer plus two.

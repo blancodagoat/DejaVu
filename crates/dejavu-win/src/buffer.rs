@@ -8,14 +8,14 @@ use std::any::Any;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, NaiveDateTime};
-use dejavu_core::buffer_logic::FailureState;
+use dejavu_core::buffer_logic::{FailureState, buffered_secs};
 use dejavu_core::capture_math::Codec;
 use dejavu_core::config::Config;
 use dejavu_core::exit::{ExitReason, emergency_save_wanted};
@@ -91,6 +91,39 @@ fn payload_text(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "(non-string panic payload)".into())
 }
 
+/// What the window's title bar shows, read without the engine lock (see
+/// [`ReplayBuffer::status`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BufferStatus {
+    pub running: bool,
+    /// The user paused it (tray or window); a give-up cool-down is not a pause.
+    pub paused_by_user: bool,
+    /// Seconds a save made now would hold, at most `window_secs`.
+    pub buffered_secs: u32,
+    pub window_secs: u32,
+    /// The codec the running engine writes; `None` while stopped.
+    pub codec: Option<Codec>,
+}
+
+const CODEC_NONE: u8 = 0;
+const CODEC_H264: u8 = 1;
+const CODEC_AV1: u8 = 2;
+
+fn codec_code(c: Codec) -> u8 {
+    match c {
+        Codec::H264 => CODEC_H264,
+        Codec::Av1 => CODEC_AV1,
+    }
+}
+
+fn codec_of(code: u8) -> Option<Codec> {
+    match code {
+        CODEC_H264 => Some(Codec::H264),
+        CODEC_AV1 => Some(Codec::Av1),
+        _ => None,
+    }
+}
+
 enum TimerCmd {
     Arm,
     Disarm,
@@ -122,6 +155,10 @@ struct Inner {
     running: AtomicBool,
     // Lock-free for the same reason; not persisted, window handles die with a session.
     window_target: AtomicIsize,
+    // Mirrors of `State::manually_paused` and the running engine's codec, written next
+    // to every change under the state lock and read without it by `status`.
+    paused_by_user: AtomicBool,
+    codec: AtomicU8,
     // Set by `shutdown`: a give-up cool-down that wakes afterwards must not start a
     // recorder nobody owns any more.
     closed: AtomicBool,
@@ -179,6 +216,8 @@ impl ReplayBuffer {
             on_failed,
             running: AtomicBool::new(false),
             window_target: AtomicIsize::new(0),
+            paused_by_user: AtomicBool::new(false),
+            codec: AtomicU8::new(CODEC_NONE),
             closed: AtomicBool::new(false),
             saves: Mutex::new(0),
             saves_done: Condvar::new(),
@@ -206,6 +245,29 @@ impl ReplayBuffer {
     /// A snapshot, deliberately lock-free.
     pub fn running(&self) -> bool {
         self.inner.running.load(Ordering::SeqCst)
+    }
+
+    /// The title bar's snapshot. Never takes the state lock, so it never waits behind
+    /// a 6 s engine op: atomics, one directory listing and the config read lock.
+    pub fn status(&self) -> BufferStatus {
+        let window_secs = self.config().buffer_minutes * 60;
+        let starts = list_buffer_starts(&self.inner.buffer_dir);
+        BufferStatus {
+            running: self.running(),
+            paused_by_user: self.inner.paused_by_user.load(Ordering::SeqCst),
+            buffered_secs: buffered_secs(&starts, now(), window_secs, self.inner.segment_seconds),
+            window_secs,
+            codec: codec_of(self.inner.codec.load(Ordering::SeqCst)),
+        }
+    }
+
+    /// Holds the state lock for `d`, calling `on_held` once it is taken. For tests of
+    /// what must not wait on it.
+    #[doc(hidden)]
+    pub fn hold_state_for_test(&self, d: Duration, on_held: impl FnOnce()) {
+        let _st = self.state();
+        on_held();
+        thread::sleep(d);
     }
 
     /// Pins capture to one window for this session (0 returns to the configured
@@ -245,7 +307,11 @@ impl ReplayBuffer {
 
     /// The user's pause: suppresses the automatic cool-down retry too.
     pub fn pause(&self) {
-        self.state().manually_paused = true;
+        {
+            let mut st = self.state();
+            st.manually_paused = true;
+            self.inner.paused_by_user.store(true, Ordering::SeqCst);
+        }
         self.stop();
     }
 
@@ -672,6 +738,7 @@ impl ReplayBuffer {
             }
             self.inner.running.store(true, Ordering::SeqCst);
             st.manually_paused = false;
+            self.inner.paused_by_user.store(false, Ordering::SeqCst);
             st.failure.on_start();
             st.audio_warned = false;
 
@@ -721,6 +788,9 @@ impl ReplayBuffer {
                     ""
                 },
             ));
+            self.inner
+                .codec
+                .store(codec_code(engine.codec()), Ordering::SeqCst);
             st.engine = Some(engine);
             st.engine_monitor = monitor;
             st.engine_window = window;
@@ -741,6 +811,7 @@ impl ReplayBuffer {
                 return;
             }
             self.inner.running.store(false, Ordering::SeqCst);
+            self.inner.codec.store(CODEC_NONE, Ordering::SeqCst);
             self.timer(TimerCmd::Disarm);
             let engine = st.engine.take();
             let audio = st.current_audio.take();
@@ -1073,6 +1144,31 @@ pub(crate) fn list_segments(dir: &Path) -> Vec<(PathBuf, NaiveDateTime)> {
                 return None;
             }
             parse_segment_start(&path).map(|start| (path, start))
+        })
+        .collect()
+}
+
+/// The start stamps of everything a save could stitch: the finished `seg_` files and
+/// the `vid_` file still being written. Without the latter the first segment of a run
+/// reads as nothing buffered for a whole segment length.
+fn list_buffer_starts(dir: &Path) -> Vec<NaiveDateTime> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_str()?;
+            if !name.to_ascii_lowercase().ends_with(".mp4") {
+                return None;
+            }
+            if name.starts_with("seg_") {
+                parse_segment_start(Path::new(name))
+            } else {
+                let stamp = name.strip_prefix("vid_")?;
+                parse_segment_start(Path::new(&format!("seg_{stamp}")))
+            }
         })
         .collect()
 }

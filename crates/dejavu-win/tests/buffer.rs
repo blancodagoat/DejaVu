@@ -13,7 +13,7 @@ use dejavu_core::config::Config;
 use dejavu_core::exit::ExitReason;
 use dejavu_core::log;
 use dejavu_core::naming::segment_paths;
-use dejavu_win::buffer::{ENGINE_OP_TIMEOUT, ReplayBuffer, SHUTDOWN_BUDGET, on_mta};
+use dejavu_win::buffer::{BufferStatus, ENGINE_OP_TIMEOUT, ReplayBuffer, SHUTDOWN_BUDGET, on_mta};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, Target};
 use dejavu_win::native;
@@ -926,4 +926,153 @@ fn auto_ignores_our_own_foreground_window() {
     }
     assert_eq!(after, monitor, "the engine followed our own window");
     assert!(!restarted, "the engine restarted for our own window");
+}
+
+/// Touches an empty segment file stamped `age` before now: `status` reads stamps from
+/// names only.
+fn stamp_file(buffer_dir: &Path, prefix: &str, age: Duration) {
+    let start = chrono::Local::now().naive_local() - chrono::Duration::from_std(age).unwrap();
+    let p = segment_paths(buffer_dir, start);
+    let path = match prefix {
+        "vid_" => p.video,
+        _ => p.segment,
+    };
+    std::fs::write(path, b"").unwrap();
+}
+
+#[test]
+fn status_of_a_stopped_buffer() {
+    let d = dir("status-stopped");
+    let (b, _, _) = buffer(&d, 30);
+    assert_eq!(
+        b.status(),
+        BufferStatus {
+            running: false,
+            paused_by_user: false,
+            buffered_secs: 0,
+            window_secs: Config::defaults(d.join("clips")).buffer_minutes * 60,
+            codec: None,
+        }
+    );
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn status_counts_the_buffer_on_disk_and_is_cheap() {
+    let d = dir("status-disk");
+    let (b, _, buffer_dir) = buffer(&d, 30);
+    // 26 segments of 30 s: 13 minutes, more than the default 5 minute window.
+    for i in 0..26u64 {
+        stamp_file(&buffer_dir, "seg_", secs(10 + i * 30));
+    }
+    let mut best = Duration::MAX;
+    let mut status = b.status();
+    for _ in 0..10 {
+        let clock = Instant::now();
+        status = b.status();
+        best = best.min(clock.elapsed());
+    }
+    println!("status() with 26 segments: {} us", best.as_micros());
+    assert_eq!(status.buffered_secs, status.window_secs);
+    assert!(best < ms(2), "status() took {best:?}");
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn status_counts_the_segment_still_being_written() {
+    let d = dir("status-inflight");
+    let (b, _, buffer_dir) = buffer(&d, 30);
+    // The first segment is a vid_ file until it rotates out.
+    stamp_file(&buffer_dir, "vid_", secs(4));
+    let n = b.status().buffered_secs;
+    assert!((4..=5).contains(&n), "buffered {n}");
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn status_never_waits_for_the_state_lock() {
+    let d = dir("status-lockfree");
+    let (b, _, _) = buffer(&d, 30);
+    let holder = b.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let t = thread::spawn(move || {
+        holder.hold_state_for_test(secs(2), move || held_tx.send(()).unwrap())
+    });
+    held_rx.recv().unwrap();
+    let clock = Instant::now();
+    let _ = b.status();
+    assert!(
+        clock.elapsed() < ms(50),
+        "status() waited {:?}",
+        clock.elapsed()
+    );
+    t.join().unwrap();
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+#[ignore = "desktop"]
+fn status_is_lock_free_and_true() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("status-live");
+    let (b, failures, _) = buffer(&d, 30);
+    b.start();
+    let waited = Instant::now();
+    while !b.running() && waited.elapsed() < secs(5) {
+        thread::sleep(ms(50));
+    }
+    assert!(b.running(), "the buffer did not start");
+    let recording = Instant::now();
+
+    let holder = b.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let t = thread::spawn(move || {
+        holder.hold_state_for_test(secs(3), move || held_tx.send(()).unwrap())
+    });
+    held_rx.recv().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = b.clone();
+    thread::spawn(move || {
+        let clock = Instant::now();
+        let s = reader.status();
+        tx.send((s, clock.elapsed())).unwrap();
+    });
+    let (held_status, took) = rx.recv_timeout(secs(5)).expect("status() returned");
+    assert!(
+        took < ms(50),
+        "status() waited {took:?} behind the state lock"
+    );
+    assert!(held_status.running);
+    t.join().unwrap();
+
+    thread::sleep(secs(5).saturating_sub(recording.elapsed()));
+    let s = b.status();
+    assert!(
+        (3..=7).contains(&s.buffered_secs),
+        "buffered {} after 5 s",
+        s.buffered_secs
+    );
+    assert!(s.codec.is_some());
+    assert!(!s.paused_by_user);
+
+    b.pause();
+    let s = b.status();
+    assert!(!s.running);
+    assert!(s.paused_by_user);
+    assert_eq!(s.codec, None);
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+    b.shutdown();
+    let _ = std::fs::remove_dir_all(&d);
 }
