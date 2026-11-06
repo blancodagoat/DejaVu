@@ -5,6 +5,7 @@ pub mod buffer;
 pub mod com;
 pub mod dll;
 pub mod engine;
+pub mod imaging;
 pub mod mf;
 pub mod native;
 pub mod paths;

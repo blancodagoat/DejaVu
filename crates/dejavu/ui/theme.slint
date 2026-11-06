@@ -1,0 +1,74 @@
+// Design tokens for the DejaVu window. This is the only .slint file that holds hex
+// values; every other file reads them from Theme.
+//
+// Sources:
+// - docs/superpowers/specs/2026-11-05-dejavu-2-design.md, "The window" / "Look", and
+//   HANDOFF section 1: the owner's palette (bg .. warning) and Segoe UI Variable.
+// - .superpowers/brainstorm/908-1793888911/content/layout-v2.html, the owner-approved
+//   mockup: on-accent ink (its primary button), the video well (.tl), the scrim
+//   (.dur), the type sizes, spacing steps and radii.
+// - The Windows caption convention: the close button turns #c42b1c with a white glyph
+//   on hover. It is the one color outside the palette and appears nowhere else.
+
+export global Theme {
+    // Palette (owner decision, not to be reopened).
+    out property <color> bg: #12100e;
+    out property <color> field: #1c1916;
+    out property <color> hover: #26211b;
+    out property <color> border: #2a251f;
+    out property <color> text: #f2ece2;
+    out property <color> dim: #8b837a;
+    out property <color> accent: #e0913f;
+    out property <color> warning: #e0563f;
+    // The three mockup-derived colors.
+    out property <color> on-accent: #1a120a;
+    out property <color> well: #0c0b0a;
+    // rgba(10, 9, 8, .72): .72 * 255 = 183.6, rounded to b8.
+    out property <color> scrim: #0a0908b8;
+    // Windows caption close button, hover only.
+    out property <color> caption-close: #c42b1c;
+    out property <color> caption-close-glyph: #ffffff;
+
+    // Type. Text for UI copy, Display for headings and the wordmark.
+    out property <string> font-text: "Segoe UI Variable Text";
+    out property <string> font-display: "Segoe UI Variable Display";
+    // Times, sizes and counts. Segoe UI's default digits are tabular; the Variable
+    // faces' are proportional, and Slint has no font-feature-settings to ask for tnum.
+    out property <string> font-figures: "Segoe UI";
+    // Segoe Fluent Icons ships with Windows 11; the window switches this to
+    // Segoe MDL2 Assets where it is missing (window/mod.rs).
+    in-out property <string> font-icon: "Segoe Fluent Icons";
+    out property <length> caption: 11px;
+    out property <length> small: 11.5px;
+    // The mockup's 12px status, save label and list counts.
+    out property <length> meta: 12px;
+    out property <length> body: 12.5px;
+    out property <length> ui: 13px;
+    out property <length> title: 15px;
+    out property <length> heading: 20px;
+    out property <int> regular: 400;
+    out property <int> semibold: 600;
+
+    // Spacing: the mockup's steps.
+    out property <length> s1: 4px;
+    out property <length> s2: 7px;
+    out property <length> s3: 10px;
+    out property <length> s4: 14px;
+    out property <length> s5: 18px;
+    out property <length> s6: 22px;
+    out property <length> s7: 26px;
+    // The 16px edge inset: title bar start, list headers, footers.
+    out property <length> inset: 16px;
+
+    // Radii.
+    out property <length> r-chip: 4px;
+    out property <length> r-control: 6px;
+    out property <length> r-row: 7px;
+    out property <length> r-video: 8px;
+    out property <length> r-window: 10px;
+
+    // Focus and motion.
+    out property <length> focus-width: 2px;
+    // Hover and press color changes only (dial MOTION 1).
+    out property <duration> quick: 120ms;
+}

@@ -1,0 +1,320 @@
+// The title bar, drawn in the client area (the native caption goes away in Task 3,
+// which also does the hit testing). Layout from the mockup's .titlebar: 40px with a 1px
+// bottom border; mark, wordmark, status, then the save control and the caption buttons.
+
+import { Theme } from "theme.slint";
+import { FocusRing, IconGlyph, Kbd } from "widgets.slint";
+
+export enum StatusState { idle, buffering, paused, stopped }
+
+// The Rec D mark, from assets/brand/dejavu-symbol-reversed.svg (the dark-background
+// geometry): the D, its hole and the dot as one path in the accent. The hole is drawn
+// counter-clockwise, so it stays open under either fill rule.
+// The viewbox crops the 256 canvas to the symbol's own 192 square.
+component Mark inherits Path {
+    width: 14px;
+    height: 14px;
+    viewbox-x: 33;
+    viewbox-y: 32;
+    viewbox-width: 192;
+    viewbox-height: 192;
+    fill: Theme.accent;
+    fill-rule: evenodd;
+    commands: "M33 32L128 32A96 96 0 0 1 128 224L33 224ZM63 61L63 195L128 195A65 67 0 0 0 128 61ZM128 98A30 30 0 1 1 128 158A30 30 0 1 1 128 98Z";
+    accessible-role: none;
+}
+
+// The recording state dot: filled warning while buffering, dim while paused, a hollow
+// warning ring while stopped, a hollow dim ring before the recorder has started.
+// No glow and no pulse: it marks a real state and nothing else.
+component RecDot inherits Rectangle {
+    in property <StatusState> state;
+    width: 7px;
+    height: 7px;
+    border-radius: 3.5px;
+    background: self.state == StatusState.buffering ? Theme.warning
+        : self.state == StatusState.paused ? Theme.dim : transparent;
+    border-width: self.state == StatusState.stopped || self.state == StatusState.idle ? 1.5px : 0;
+    border-color: self.state == StatusState.stopped ? Theme.warning : Theme.dim;
+}
+
+// A press target with a keyboard focus ring, for the title bar's own controls.
+component BarControl {
+    in property <string> label;
+    out property <bool> has-hover: touch.has-hover;
+    out property <bool> pressed: touch.pressed;
+    callback clicked;
+    property <bool> keyboard-focus;
+    accessible-role: button;
+    accessible-label: self.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        @children
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: Theme.r-control;
+    }
+}
+
+// A Windows caption button: 46px wide, hover in `hover`, close in the system red.
+component CaptionButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> close;
+    callback clicked;
+    width: 46px;
+    background: touch.has-hover ? (self.close ? Theme.caption-close : Theme.hover) : transparent;
+    animate background { duration: Theme.quick; }
+    accessible-role: button;
+    accessible-label: self.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+    IconGlyph {
+        glyph: root.glyph;
+        size: 10px;
+        color: touch.has-hover ? (root.close ? Theme.caption-close-glyph : Theme.text) : Theme.dim;
+    }
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component TitleBar inherits Rectangle {
+    in property <string> status-text;
+    // The dim words that follow the status, for example "14:32 of 15:00".
+    in property <string> status-detail;
+    in property <StatusState> status-state: StatusState.idle;
+    in property <string> game-text;
+    in property <string> codec-text;
+    in property <string> save-label;
+    in property <[string]> keys;
+    in property <bool> show-back;
+    in property <string> back-label: "Clips";
+    in property <string> crumb;
+    in property <bool> maximized;
+    callback back-clicked;
+    callback save-clicked;
+    callback minimize;
+    callback maximize-toggle;
+    callback close;
+
+    // Where the rec dot sits, for the title bar tests and Task 3's caption rects.
+    out property <length> rec-dot-x: status.x + dot.absolute-position.x - status.absolute-position.x;
+    out property <length> buttons-x: caption.x;
+
+    property <string> rest: (root.game-text != "" ? " · " + root.game-text : "")
+        + (root.codec-text != "" ? " · " + root.codec-text : "");
+
+    height: 40px;
+    background: Theme.bg;
+
+    HorizontalLayout {
+        padding-left: Theme.inset;
+        padding-bottom: 1px;
+        spacing: 0;
+
+        VerticalLayout {
+            alignment: center;
+            Mark { }
+        }
+        Rectangle {
+            width: Theme.s3;
+        }
+        wordmark := Text {
+            text: "DejaVu";
+            font-family: Theme.font-display;
+            font-size: Theme.ui;
+            font-weight: Theme.semibold;
+            letter-spacing: 0.13px;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+
+        if root.show-back: HorizontalLayout {
+            padding-left: Theme.s6;
+            spacing: Theme.s3;
+            VerticalLayout {
+            alignment: center;
+            back := BarControl {
+                label: "Back to " + root.back-label;
+                height: 30px;
+                width: back-row.preferred-width;
+                clicked => {
+                    root.back-clicked();
+                }
+                Rectangle {
+                    border-radius: Theme.r-control;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: back.has-hover ? Theme.hover : Theme.field;
+                    animate background { duration: Theme.quick; }
+                    back-row := HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: Theme.s3;
+                        spacing: 8px;
+                        IconGlyph {
+                            glyph: "\u{E72B}";
+                            size: 11px;
+                            color: Theme.text;
+                        }
+                        Text {
+                            text: root.back-label;
+                            font-family: Theme.font-text;
+                            font-size: Theme.body;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+            }
+            Text {
+                text: root.crumb;
+                visible: root.crumb != "";
+                font-family: Theme.font-text;
+                font-size: Theme.body;
+                color: Theme.dim;
+                vertical-alignment: center;
+            }
+        }
+
+        status := HorizontalLayout {
+            padding-left: Theme.s6;
+            spacing: 8px;
+            horizontal-stretch: 0;
+            VerticalLayout {
+                alignment: center;
+                dot := RecDot {
+                    state: root.status-state;
+                }
+            }
+            HorizontalLayout {
+                spacing: 0;
+                Text {
+                    text: root.status-text;
+                    font-family: Theme.font-text;
+                    font-size: Theme.meta;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+                // Times keep their width as they tick: tabular figures.
+                Text {
+                    text: root.status-detail != "" ? " " + root.status-detail : "";
+                    font-family: Theme.font-figures;
+                    font-size: Theme.meta;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.rest;
+                    font-family: Theme.font-text;
+                    font-size: Theme.meta;
+                    color: Theme.dim;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // The status shrinks before the right side does.
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+        alignment: center;
+        save := BarControl {
+            label: root.save-label;
+            height: 28px;
+            width: save-row.preferred-width;
+            clicked => {
+                root.save-clicked();
+            }
+            save-row := HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 8px;
+                Text {
+                    text: root.save-label;
+                    font-family: Theme.font-text;
+                    font-size: Theme.meta;
+                    // Dim turns text on hover (dim on hover fails AA).
+                    color: save.has-hover ? Theme.text : Theme.dim;
+                    vertical-alignment: center;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    for key in root.keys: VerticalLayout {
+                        alignment: center;
+                        Kbd {
+                            text: key;
+                        }
+                    }
+                }
+            }
+        }
+        }
+        Rectangle {
+            width: 6px;
+        }
+
+        caption := HorizontalLayout {
+            spacing: 0;
+            CaptionButton {
+                glyph: "\u{E921}";
+                label: "Minimize";
+                clicked => {
+                    root.minimize();
+                }
+            }
+            CaptionButton {
+                glyph: root.maximized ? "\u{E923}" : "\u{E922}";
+                label: root.maximized ? "Restore" : "Maximize";
+                clicked => {
+                    root.maximize-toggle();
+                }
+            }
+            CaptionButton {
+                glyph: "\u{E8BB}";
+                label: "Close";
+                close: true;
+                clicked => {
+                    root.close();
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.border;
+    }
+}

@@ -6,6 +6,8 @@
 //! exactly as they were.
 
 mod glprobe;
+#[cfg(test)]
+mod testkit;
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -294,6 +296,10 @@ fn show(_target: OpenTarget) -> Result<(), String> {
             return Ok((existing.clone_strong(), false));
         }
         let made = AppWindow::new().map_err(|e| e.to_string())?;
+        if !fluent_icons_installed() {
+            made.global::<Theme>()
+                .set_font_icon("Segoe MDL2 Assets".into());
+        }
         // Close and Alt+F4 hide; recording never stops.
         made.window()
             .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
@@ -315,6 +321,16 @@ fn show(_target: OpenTarget) -> Result<(), String> {
     after_shown(window, no_activate, 0);
     stall_for_test();
     Ok(())
+}
+
+/// Segoe Fluent Icons ships with Windows 11; Windows 10 has Segoe MDL2 Assets, which
+/// holds the same caption and navigation code points.
+fn fluent_icons_installed() -> bool {
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+    PathBuf::from(windir)
+        .join("Fonts")
+        .join("SegoeIcons.ttf")
+        .is_file()
 }
 
 /// How long `after_shown` keeps looking for the native window.

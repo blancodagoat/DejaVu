@@ -1,0 +1,479 @@
+// DejaVu's own widgets. Built here on the Slint primitives instead of std-widgets, so
+// the window never carries a stock component-library look (plan, Global Constraints,
+// "Look"). Every interactive widget is reachable with Tab and shows a 2px accent focus
+// ring for keyboard focus only (a click focuses without a ring, like :focus-visible).
+
+import { Theme } from "theme.slint";
+
+export enum ButtonKind { primary, secondary, quiet }
+
+// The keyboard focus ring: 2px accent, 2px clear of its control.
+export component FocusRing inherits Rectangle {
+    in property <bool> show;
+    in property <length> radius;
+    // The control's size; the ring sits at its origin's parent coordinates.
+    in property <length> target-width;
+    in property <length> target-height;
+    x: -2 * Theme.focus-width;
+    y: -2 * Theme.focus-width;
+    width: self.target-width + 4 * Theme.focus-width;
+    height: self.target-height + 4 * Theme.focus-width;
+    border-width: Theme.focus-width;
+    border-color: Theme.accent;
+    border-radius: self.radius + 2 * Theme.focus-width;
+    background: transparent;
+    visible: self.show;
+}
+
+// A Segoe Fluent Icons glyph (Segoe MDL2 Assets where Fluent is missing).
+export component IconGlyph inherits Text {
+    in property <string> glyph;
+    in property <length> size: 12px;
+    text: self.glyph;
+    font-family: Theme.font-icon;
+    font-size: self.size;
+    color: Theme.dim;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+    accessible-role: none;
+}
+
+// A keycap: 1px border with a 2px bottom edge, as in the mockup's .kbd.
+export component Kbd inherits Rectangle {
+    in property <string> text;
+    border-radius: Theme.r-chip;
+    background: Theme.border;
+    height: 21px;
+    width: label.preferred-width + 12px + 2px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: self.text;
+    Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 3px;
+        border-radius: Theme.r-chip - 1px;
+        background: Theme.bg;
+        label := Text {
+            text: root.text;
+            font-family: Theme.font-text;
+            font-size: Theme.caption;
+            color: Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// A 1px rule in the border color.
+export component Divider inherits Rectangle {
+    in property <bool> vertical;
+    background: Theme.border;
+    preferred-height: self.vertical ? 0 : 1px;
+    preferred-width: self.vertical ? 1px : 0;
+    min-height: self.vertical ? 0 : 1px;
+    max-height: self.vertical ? 10000px : 1px;
+    min-width: self.vertical ? 1px : 0;
+    max-width: self.vertical ? 1px : 10000px;
+}
+
+export component Button {
+    in property <ButtonKind> kind: ButtonKind.secondary;
+    in property <string> text;
+    in property <bool> enabled: true;
+    out property <bool> has-focus: fs.has-focus;
+    // True while the focus came from the keyboard; read by tests.
+    out property <bool> ring-shown: ring.visible;
+    callback clicked;
+    property <bool> keyboard-focus;
+    height: 30px;
+    min-width: label.preferred-width + 28px;
+    preferred-width: label.preferred-width + 28px;
+    accessible-role: button;
+    accessible-label: self.text;
+    accessible-enabled: self.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        face := Rectangle {
+            border-radius: Theme.r-control;
+            border-width: root.kind == ButtonKind.secondary ? 1px : 0;
+            border-color: Theme.border;
+            background: root.kind == ButtonKind.primary ? Theme.accent
+                : root.kind == ButtonKind.secondary ? (touch.has-hover && root.enabled ? Theme.hover : Theme.field)
+                : (touch.has-hover && root.enabled ? Theme.hover : transparent);
+            // The primary keeps its accent; hover and press read as a slight lift.
+            opacity: !root.enabled ? 0.45 : root.kind == ButtonKind.primary && touch.pressed ? 0.84
+                : root.kind == ButtonKind.primary && touch.has-hover ? 0.92 : 1;
+            animate background, opacity { duration: Theme.quick; }
+            label := Text {
+                text: root.text;
+                font-family: Theme.font-text;
+                font-size: Theme.body;
+                font-weight: root.kind == ButtonKind.primary ? Theme.semibold : Theme.regular;
+                color: root.kind == ButtonKind.primary ? Theme.on-accent
+                    : root.kind == ButtonKind.quiet && !touch.has-hover ? Theme.dim : Theme.text;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        touch := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+    ring := FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: Theme.r-control;
+    }
+}
+
+// A filter chip. Pill-shaped as in the mockup's .chip; `on` carries the accent border.
+export component Chip {
+    in property <string> text;
+    in property <bool> on;
+    out property <bool> has-focus: fs.has-focus;
+    callback clicked;
+    property <bool> keyboard-focus;
+    height: 24px;
+    min-width: label.preferred-width + 20px;
+    preferred-width: label.preferred-width + 20px;
+    accessible-role: button;
+    accessible-label: self.text;
+    accessible-checked: self.on;
+    accessible-checkable: true;
+    accessible-action-default => {
+        root.clicked();
+    }
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            border-radius: self.height / 2;
+            border-width: 1px;
+            border-color: root.on ? Theme.accent : Theme.border;
+            background: touch.has-hover ? Theme.hover : transparent;
+            animate background, border-color { duration: Theme.quick; }
+            label := Text {
+                text: root.text;
+                font-family: Theme.font-text;
+                font-size: Theme.small;
+                // Dim turns text on hover: dim on hover is 4.28:1, below AA.
+                color: root.on || touch.has-hover ? Theme.text : Theme.dim;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: root.height / 2;
+    }
+}
+
+// An on/off switch. On is the settings page's one accent moment.
+export component Switch {
+    in-out property <bool> on;
+    in property <string> label;
+    out property <bool> has-focus: fs.has-focus;
+    callback toggled(bool);
+    property <bool> keyboard-focus;
+    width: 34px;
+    height: 18px;
+    accessible-role: switch;
+    accessible-label: self.label;
+    accessible-checkable: true;
+    accessible-checked: self.on;
+    accessible-action-default => {
+        root.flip();
+    }
+    function flip() {
+        root.on = !root.on;
+        root.toggled(root.on);
+    }
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == Key.Space) {
+                root.flip();
+                return accept;
+            }
+            reject
+        }
+        track := Rectangle {
+            border-radius: self.height / 2;
+            border-width: root.on ? 0 : 1px;
+            border-color: touch.has-hover ? Theme.dim : Theme.border;
+            background: root.on ? Theme.accent : Theme.field;
+            animate background, border-color { duration: Theme.quick; }
+            knob := Rectangle {
+                width: 12px;
+                height: 12px;
+                y: 3px;
+                x: root.on ? parent.width - self.width - 3px : 3px;
+                border-radius: self.height / 2;
+                background: root.on ? Theme.on-accent : (touch.has-hover ? Theme.text : Theme.dim);
+                animate x, background { duration: Theme.quick; }
+            }
+        }
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.flip();
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: root.height / 2;
+    }
+}
+
+// One choice out of a few, in one control. Left and Right move the choice.
+export component Segmented {
+    in property <[string]> options;
+    in-out property <int> selected;
+    in property <string> label;
+    out property <bool> has-focus: fs.has-focus;
+    callback picked(int);
+    property <bool> keyboard-focus;
+    height: 30px;
+    accessible-role: tab-list;
+    accessible-label: self.label;
+    function pick(i: int) {
+        if (i >= 0 && i < root.options.length && i != root.selected) {
+            root.selected = i;
+            root.picked(i);
+        }
+    }
+    fs := FocusScope {
+        focus-gained(reason) => {
+            root.keyboard-focus = reason != FocusReason.pointer-click;
+        }
+        focus-lost => {
+            root.keyboard-focus = false;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow) {
+                root.pick(root.selected - 1);
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                root.pick(root.selected + 1);
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            border-radius: Theme.r-control;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.field;
+            HorizontalLayout {
+                padding: 2px;
+                spacing: 2px;
+                for option[i] in root.options: Rectangle {
+                    property <bool> current: i == root.selected;
+                    min-width: seg-label.preferred-width + 24px;
+                    border-radius: Theme.r-control - 2px;
+                    background: self.current || seg-touch.has-hover ? Theme.hover : transparent;
+                    animate background { duration: Theme.quick; }
+                    accessible-role: tab;
+                    accessible-label: option;
+                    accessible-item-selected: self.current;
+                    accessible-item-index: i;
+                    accessible-action-default => {
+                        root.pick(i);
+                    }
+                    seg-label := Text {
+                        text: option;
+                        font-family: Theme.font-text;
+                        font-size: Theme.body;
+                        color: parent.current || seg-touch.has-hover ? Theme.text : Theme.dim;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    seg-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.pick(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: fs.has-focus && root.keyboard-focus;
+        radius: Theme.r-control;
+    }
+}
+
+// The library search box. Enter fires `accepted`, Escape fires `escaped`.
+export component SearchField {
+    in-out property <string> text;
+    in property <string> placeholder;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    callback accepted;
+    callback escaped;
+    height: 30px;
+    preferred-width: 220px;
+    forward-focus: input;
+    accessible-role: text-input;
+    accessible-label: self.placeholder;
+    accessible-value: self.text;
+    public function focus-input() {
+        input.focus();
+    }
+    keys := FocusScope {
+        // Only Escape, which TextInput passes up; never a tab stop itself.
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.escaped();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            border-radius: Theme.r-control;
+            border-width: 1px;
+            border-color: input.has-focus ? Theme.dim : Theme.border;
+            background: Theme.field;
+            animate border-color { duration: Theme.quick; }
+            Text {
+                x: 10px;
+                width: parent.width - 20px;
+                text: root.placeholder;
+                visible: root.text == "";
+                font-family: Theme.font-text;
+                font-size: Theme.meta;
+                color: Theme.dim;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+            input := TextInput {
+                x: 10px;
+                width: parent.width - 20px;
+                text <=> root.text;
+                font-family: Theme.font-text;
+                font-size: Theme.meta;
+                color: Theme.text;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.on-accent;
+                vertical-alignment: center;
+                single-line: true;
+                edited => {
+                    root.edited(self.text);
+                }
+                accepted => {
+                    root.accepted();
+                }
+            }
+            TouchArea {
+                // A click anywhere in the box puts the caret in the text.
+                mouse-cursor: MouseCursor.text;
+                clicked => {
+                    input.focus();
+                }
+            }
+        }
+    }
+    FocusRing {
+        target-width: root.width;
+        target-height: root.height;
+        show: input.has-focus;
+        radius: Theme.r-control;
+    }
+}
+
+// A scrolling area with a thin 6px bar in the border color, dim on hover or drag.
+export component ScrollArea {
+    in-out property <length> content-y <=> flick.content-y;
+    out property <length> content-height: flick.content-height;
+    out property <length> visible-height: flick.height;
+    property <length> range: max(0px, flick.content-height - flick.height);
+    property <length> bar-length: flick.content-height > 0 ? max(24px, flick.height * flick.height / flick.content-height) : 0;
+    flick := Flickable {
+        width: 100%;
+        height: 100%;
+        @children
+    }
+    bar := Rectangle {
+        visible: root.range > 0;
+        x: root.width - 8px;
+        width: 6px;
+        height: root.bar-length;
+        y: root.range > 0 ? (-flick.content-y / root.range) * (root.height - self.height) : 0;
+        border-radius: 3px;
+        background: bar-touch.has-hover || bar-touch.pressed ? Theme.dim : Theme.border;
+        animate background { duration: Theme.quick; }
+        bar-touch := TouchArea {
+            property <length> start-y;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    self.start-y = flick.content-y;
+                }
+            }
+            moved => {
+                if (self.pressed && root.height > bar.height) {
+                    flick.content-y = max(-root.range, min(0px,
+                        self.start-y - (self.mouse-y - self.pressed-y) * root.range / (root.height - bar.height)));
+                }
+            }
+        }
+    }
+}
