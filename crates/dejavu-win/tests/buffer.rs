@@ -350,9 +350,18 @@ fn files(d: &Path) -> Vec<String> {
 fn exit_with_nothing_buffered_saves_nothing() {
     let d = dir("emergency-empty");
     let (b, _, buffer_dir) = buffer(&d, 60);
+    // An unjoined half is not a buffered segment, but the exit still clears it.
+    std::fs::create_dir_all(&buffer_dir).unwrap();
+    std::fs::write(buffer_dir.join("vid_20260101_120000000.mp4"), b"half").unwrap();
+    let clock = Instant::now();
     assert_eq!(
         b.shutdown_saving(Some(ExitReason::TrayExit), "emptytest"),
         None
+    );
+    let took = clock.elapsed();
+    assert!(
+        took < Duration::from_secs(1),
+        "nothing to save must not wait out the shutdown budget: {took:?}"
     );
     assert_eq!(files(&d.join("clips")), Vec::<String>::new());
     assert_eq!(files(&buffer_dir), Vec::<String>::new());

@@ -534,8 +534,12 @@ impl ReplayBuffer {
                 });
                 Some(rx)
             }
-            // Nothing buffered: the guard is released here.
-            _ => None,
+            // Nothing to save: release the guard now, or the wait below would wait on
+            // it until the budget runs out.
+            other => {
+                drop(other);
+                None
+            }
         };
 
         let mut n = lock(&self.inner.saves);
