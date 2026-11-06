@@ -1,0 +1,18 @@
+[package]
+name = "svt-av1-sys"
+version.workspace = true
+edition.workspace = true
+# Our FFI code is MIT; the SVT-AV1 library it builds and links is BSD-3-Clause-Clear with the
+# AOMedia Patent License 1.0 (see THIRD-PARTY-NOTICES.md).
+license = "MIT AND BSD-3-Clause-Clear"
+links = "SvtAv1Enc"
+build = "build.rs"
+
+[package.metadata.svt-av1]
+# third_party/SVT-AV1 is pinned here. Keep SVT_TAG in src/lib.rs and THIRD-PARTY-NOTICES.md in step.
+tag = "v4.3.0"
+commit = "e3d63405f9ba8219913a7276c2c47d10e5d022fe"
+
+[build-dependencies]
+cmake.workspace = true
+cc.workspace = true
