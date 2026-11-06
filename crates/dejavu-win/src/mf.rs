@@ -356,6 +356,69 @@ pub fn measure_audio_level(path: &Path) -> std::result::Result<f64, String> {
     run().map_err(hr_text)
 }
 
+/// Peak amplitude (0..1) of a steady `hz` tone in a file's first audio stream, decoded
+/// to 16-bit PCM: the channels are averaged, a Goertzel filter runs over each 100 ms
+/// block (a 10 Hz bin) and the median block is the level, so other sound in the mix,
+/// and brief sound at `hz`, barely registers. Test instrumentation: it finds a quiet
+/// test tone under whatever else is playing.
+pub fn measure_tone_level(path: &Path, hz: f64) -> std::result::Result<f64, String> {
+    let run = || -> Result<f64> {
+        ensure_started()?;
+        let pcm = create_audio_type(&MFAudioFormat_PCM, 0, 0, 16, 0, 0)?;
+        let reader = open_reader(path, FIRST_AUDIO, Some(pcm))?;
+        let (rate, channels) = unsafe {
+            let t = reader.GetCurrentMediaType(FIRST_AUDIO)?;
+            (
+                t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
+                t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?,
+            )
+        };
+        let mut samples = Vec::new();
+        read_samples(&reader, FIRST_AUDIO, |s, _| {
+            with_bytes(s, |b| {
+                samples.extend(b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)));
+            })?;
+            Ok(true)
+        })?;
+        Ok(tone_amplitude(&samples, channels.max(1) as usize, rate, hz))
+    };
+    run().map_err(hr_text)
+}
+
+/// The Goertzel core of `measure_tone_level` over interleaved 16-bit `samples`: the
+/// median over whole 100 ms blocks (none: 0). A Hann window keeps loud sound a few
+/// hundred Hz away from leaking into the bin.
+fn tone_amplitude(samples: &[i16], channels: usize, rate: u32, hz: f64) -> f64 {
+    let block = (rate / 10) as usize;
+    let frames: Vec<f64> = samples
+        .chunks_exact(channels)
+        .map(|f| f.iter().map(|&v| v as f64).sum::<f64>() / channels as f64)
+        .collect();
+    if block == 0 || frames.len() < block {
+        return 0.0;
+    }
+    let window: Vec<f64> = (0..block)
+        .map(|n| 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / block as f64).cos())
+        .collect();
+    let gain: f64 = window.iter().sum();
+    let coeff = 2.0 * (std::f64::consts::TAU * hz / rate as f64).cos();
+    let mut levels: Vec<f64> = frames
+        .chunks_exact(block)
+        .map(|b| {
+            let (mut s1, mut s2) = (0.0, 0.0);
+            for (x, w) in b.iter().zip(&window) {
+                let s0 = x * w + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+            2.0 * power.sqrt() / gain / 32768.0
+        })
+        .collect();
+    levels.sort_by(f64::total_cmp);
+    levels[levels.len() / 2]
+}
+
 /// End of the first audio stream in 100 ns: the max of sample time + duration over
 /// its native (undecoded) samples. A missing duration counts as 0. For tests and
 /// diagnostics.
@@ -504,6 +567,63 @@ pub(crate) mod tests {
             Some(windows::Win32::Foundation::E_FAIL)
         );
         assert_eq!((calls(), seen), (1, 0));
+    }
+
+    fn tone(hz: f64, amplitude: f64, rate: u32, frames: usize, channels: usize) -> Vec<f64> {
+        (0..frames)
+            .flat_map(|n| {
+                let v = (std::f64::consts::TAU * hz * n as f64 / rate as f64).sin() * amplitude;
+                std::iter::repeat_n(v, channels)
+            })
+            .collect()
+    }
+
+    fn pcm(v: &[f64]) -> Vec<i16> {
+        v.iter().map(|x| *x as i16).collect()
+    }
+
+    #[test]
+    fn tone_amplitude_reads_a_pure_tone() {
+        let s = pcm(&tone(440.0, 327.0, 48_000, 48_000, 2));
+        let a = tone_amplitude(&s, 2, 48_000, 440.0);
+        assert!((a - 327.0 / 32768.0).abs() < 0.0002, "{a}");
+    }
+
+    #[test]
+    fn tone_amplitude_ignores_loud_sound_elsewhere() {
+        // A tone 30 dB under a ~1 kHz signal and broadband noise still reads at its level.
+        let quiet = tone(440.0, 327.0, 44_100, 44_100, 1);
+        let loud = tone(997.0, 10_000.0, 44_100, 44_100, 1);
+        let mut seed = 1u32;
+        let mixed: Vec<f64> = quiet
+            .iter()
+            .zip(&loud)
+            .map(|(q, l)| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                q + l + (seed >> 16) as f64 / 65_536.0 * 2000.0 - 1000.0
+            })
+            .collect();
+        let a = tone_amplitude(&pcm(&mixed), 1, 44_100, 440.0);
+        assert!((a - 327.0 / 32768.0).abs() < 0.001, "{a}");
+        let loud_only = tone_amplitude(&pcm(&loud), 1, 44_100, 440.0);
+        assert!(loud_only < 0.0001, "{loud_only}");
+    }
+
+    #[test]
+    fn tone_amplitude_ignores_short_bursts_at_the_tone() {
+        // A notification or a voice crossing 440 Hz for 200 ms of a 2 s capture is not
+        // the steady test tone.
+        let mut s = vec![0.0; 2 * 48_000];
+        let burst = tone(440.0, 10_000.0, 48_000, 9_600, 2);
+        s[48_000..48_000 + burst.len()].copy_from_slice(&burst);
+        let a = tone_amplitude(&pcm(&s), 2, 48_000, 440.0);
+        assert!(a < 0.0001, "{a}");
+    }
+
+    #[test]
+    fn tone_amplitude_of_silence_and_nothing_is_zero() {
+        assert_eq!(tone_amplitude(&vec![0; 9600], 2, 48_000, 440.0), 0.0);
+        assert_eq!(tone_amplitude(&[], 2, 48_000, 440.0), 0.0);
     }
 
     #[test]

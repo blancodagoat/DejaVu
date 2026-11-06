@@ -1,11 +1,13 @@
-//! Synthetic MP4 fixtures for the gated media tests (not used by the app).
+//! Synthetic MP4 fixtures and the loopback test tone for the gated tests (not used by
+//! the app).
 
 use std::f64::consts::TAU;
 use std::path::Path;
 
 use dejavu_core::capture_math::{frame_ticks, pack_rate, pack_size};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::core::{GUID, HSTRING, Result};
+use windows::core::{GUID, HSTRING, PCWSTR, Result};
 
 use crate::mf::{create_audio_type, ensure_started, hr_text, sink_writer_attrs, write_pcm};
 
@@ -103,5 +105,103 @@ fn write(path: &Path, spec: &FixtureSpec) -> Result<()> {
             }
         }
         writer.Finalize()
+    }
+}
+
+/// Peak of the loopback test tone: 327 / 32768 is -40.0 dBFS, barely audible at a normal
+/// listening volume, yet `mf::measure_tone_level` picks it out of a busy mix.
+pub const TONE_PEAK: f64 = 327.0;
+
+/// Frequency of the loopback test tone; `mf::measure_tone_level` listens for it.
+pub const TONE_HZ: f64 = 440.0;
+
+/// 1 s of a 440 Hz tone (a whole number of cycles, so it loops without a click),
+/// 44100 Hz mono 16-bit at `TONE_PEAK`.
+pub fn tone_wav() -> Vec<u8> {
+    const RATE: u32 = 44100;
+    let samples: Vec<i16> = (0..RATE)
+        .map(|i| (TAU * TONE_HZ * i as f64 / RATE as f64).sin() * TONE_PEAK)
+        .map(|v| v as i16)
+        .collect();
+    let data_len = samples.len() as u32 * 2;
+    let mut w = Vec::with_capacity(44 + data_len as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&RATE.to_le_bytes());
+    w.extend_from_slice(&(RATE * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        w.extend_from_slice(&s.to_le_bytes());
+    }
+    w
+}
+
+/// Plays `tone_wav` on a loop from this process until dropped.
+pub struct Tone(#[allow(dead_code)] Box<[u8]>);
+
+impl Tone {
+    pub fn play() -> Tone {
+        let wav = tone_wav().into_boxed_slice();
+        unsafe {
+            let _ = PlaySoundW(
+                PCWSTR(wav.as_ptr() as *const u16),
+                None,
+                SND_MEMORY | SND_LOOP | SND_ASYNC,
+            );
+        }
+        Tone(wav)
+    }
+}
+
+impl Drop for Tone {
+    fn drop(&mut self) {
+        // A null sound stops playback before the memory it plays from is freed.
+        unsafe {
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn samples(wav: &[u8]) -> Vec<i16> {
+        assert_eq!(&wav[36..40], b"data");
+        wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect()
+    }
+
+    #[test]
+    fn tone_peaks_at_or_below_minus_40_dbfs() {
+        let peak = samples(&tone_wav())
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap();
+        let dbfs = 20.0 * (peak as f64 / 32768.0).log10();
+        assert!(dbfs <= -40.0, "tone peak {peak} is {dbfs:.2} dBFS");
+        // Still a tone, not silence: the loopback tests must hear it over an idle mix.
+        assert!(peak >= 300, "tone peak {peak}");
+    }
+
+    #[test]
+    fn tone_loops_on_a_whole_cycle() {
+        let s = samples(&tone_wav());
+        // The sample after the last one would be sample 0 again: no jump at the seam.
+        let next = (TAU * TONE_HZ * s.len() as f64 / 44100.0).sin() * TONE_PEAK;
+        assert_eq!(next as i16, s[0]);
+        assert!(s.len() as u32 <= 44100, "{} samples", s.len());
     }
 }

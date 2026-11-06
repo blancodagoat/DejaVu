@@ -8,9 +8,8 @@ use std::time::Duration;
 
 use dejavu_win::audio::{AudioLoopback, dump_audio_sessions};
 use dejavu_win::com::ComGuard;
-use dejavu_win::mf::{audio_duration_100ns, measure_audio_level};
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY};
-use windows::core::PCWSTR;
+use dejavu_win::mf::{audio_duration_100ns, measure_tone_level};
+use dejavu_win::testutil::{TONE_HZ, Tone};
 
 fn tmp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dejavu-audio-{}", std::process::id()));
@@ -18,69 +17,18 @@ fn tmp(name: &str) -> PathBuf {
     dir.join(name)
 }
 
-/// 2 s of a 440 Hz tone, 44100 Hz mono 16-bit, amplitude 12000 (as `WriteToneWav`).
-fn tone_wav() -> Vec<u8> {
-    const RATE: u32 = 44100;
-    let samples: Vec<i16> = (0..RATE * 2)
-        .map(|i| {
-            ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / RATE as f64).sin() * 12000.0) as i16
-        })
-        .collect();
-    let data_len = samples.len() as u32 * 2;
-    let mut w = Vec::with_capacity(44 + data_len as usize);
-    w.extend_from_slice(b"RIFF");
-    w.extend_from_slice(&(36 + data_len).to_le_bytes());
-    w.extend_from_slice(b"WAVEfmt ");
-    w.extend_from_slice(&16u32.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    w.extend_from_slice(&RATE.to_le_bytes());
-    w.extend_from_slice(&(RATE * 2).to_le_bytes());
-    w.extend_from_slice(&2u16.to_le_bytes());
-    w.extend_from_slice(&16u16.to_le_bytes());
-    w.extend_from_slice(b"data");
-    w.extend_from_slice(&data_len.to_le_bytes());
-    for s in samples {
-        w.extend_from_slice(&s.to_le_bytes());
-    }
-    w
-}
+/// How long each capture listens; the tone plays through three of them.
+const LISTEN: Duration = Duration::from_millis(1000);
 
-/// Plays the tone on a loop from this process until dropped.
-struct Tone(#[allow(dead_code)] Box<[u8]>);
-
-impl Tone {
-    fn play() -> Tone {
-        let wav = tone_wav().into_boxed_slice();
-        unsafe {
-            let _ = PlaySoundW(
-                PCWSTR(wav.as_ptr() as *const u16),
-                None,
-                SND_MEMORY | SND_LOOP | SND_ASYNC,
-            );
-        }
-        Tone(wav)
-    }
-}
-
-impl Drop for Tone {
-    fn drop(&mut self) {
-        // A null sound stops playback before the memory it plays from is freed.
-        unsafe {
-            let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
-        }
-    }
-}
-
-/// Level of 2.5 s of capture and the route it took; `None` when capture could not
-/// start.
+/// Level of the test tone's frequency over `LISTEN` of capture, and the route it
+/// took; `None` when capture could not start.
 fn capture(pid: u32, include: bool) -> Option<(f64, String)> {
     let path = tmp(&format!("cap_{pid}_{include}.mp4"));
     let capture = AudioLoopback::try_start(&path, pid, include, true, false)?;
     let route = capture.route().to_string();
-    std::thread::sleep(Duration::from_millis(2500));
+    std::thread::sleep(LISTEN);
     drop(capture);
-    let level = measure_audio_level(&path).unwrap();
+    let level = measure_tone_level(&path, TONE_HZ).unwrap();
     let _ = std::fs::remove_file(&path);
     Some((level, route))
 }
@@ -100,14 +48,18 @@ fn has_default_render() -> bool {
 fn exclusion_and_include() {
     let _com = ComGuard::mta();
     // Exclusion removes OUR audio from the mix but rightly keeps everything else, so
-    // the ambient level is measured first and every assertion is relative to it.
+    // the ambient level is measured first and every assertion is relative to it. Every
+    // level is the tone's own frequency band: at -40 dBFS the tone is far quieter than
+    // a call or a video in the mix, but such sound is rarely a steady 440 Hz.
     let ambient = capture_level(0, false);
     let tone_player = Tone::play();
     let heard = capture_level(0, false);
     let tone = heard - ambient;
-    if tone < 0.002 {
+    // The tone peaks at 0.01 (-40 dBFS; ~0.002 measured through Sonar); a muted
+    // device, or a chain that drops it, reads near 0 in the band.
+    if tone < 0.0005 {
         println!(
-            "SKIP audio: tone not measurable over ambient (ambient {ambient:.4}, with tone {heard:.4}): muted or loud system."
+            "SKIP audio: tone not measurable over ambient (ambient {ambient:.5}, with tone {heard:.5}): muted or loud system."
         );
         return;
     }
@@ -120,7 +72,7 @@ fn exclusion_and_include() {
     let excluded = capture_level(own, false);
     drop(tone_player);
     println!(
-        "audio levels: ambient {ambient:.4}, +tone {heard:.4}, excluded {excluded:.4}, included {included:.4} ({include_route})"
+        "audio levels: ambient {ambient:.5}, +tone {heard:.5}, excluded {excluded:.5}, included {included:.5} ({include_route})"
     );
     assert!(
         excluded >= 0.0 && excluded < ambient + tone / 10.0,
@@ -129,7 +81,7 @@ fn exclusion_and_include() {
     // Include mode is the inverse: our tree IS the mix, so the tone must survive. A
     // wrong mode flag captures everything but us and lands near silence here.
     assert!(
-        included > tone / 10.0,
+        included > tone / 2.0,
         "include mode hears the captured app's tone: tone {tone:.5}, included {included:.5}"
     );
     // The tone's live session sits on the default device, so include mode takes the
