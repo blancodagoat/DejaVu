@@ -373,6 +373,282 @@ pub fn mux_parallel(video: &Path, audio: &Path, output: &Path) -> std::result::R
     run().map_err(hr_text)
 }
 
+/// What a trim wrote. Times are in the source's timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trimmed {
+    pub path: PathBuf,
+    /// The pts of the key the new file starts at: the snapped key the UI showed, give or
+    /// take the half frame of clock skew between the MP4 index and Media Foundation.
+    pub start_100ns: i64,
+    /// The end of the last video frame written (a few frames past the out point when
+    /// B-frames needed them).
+    pub end_100ns: i64,
+}
+
+/// Writes `start_key_100ns..out_100ns` of `src` to the new file `dst` without
+/// re-encoding: the output starts at the key the reader reaches at `start_key_100ns`
+/// (within half a frame) and ends within one frame of `out_100ns`. `src` is only ever
+/// opened for reading, through Media Foundation; `dst` must not exist, and on failure
+/// neither `dst` nor its part file is left behind.
+pub fn trim(
+    src: &Path,
+    start_key_100ns: i64,
+    out_100ns: i64,
+    dst: &Path,
+) -> std::result::Result<Trimmed, String> {
+    let clock = std::time::Instant::now();
+    let result = trim_checked(src, start_key_100ns, out_100ns, dst);
+    match &result {
+        Ok(t) => dejavu_core::log::write(&format!(
+            "trim: {} {}..{} -> {} ({} ms)",
+            file_name(src),
+            seconds(t.start_100ns),
+            seconds(out_100ns),
+            file_name(dst),
+            clock.elapsed().as_millis()
+        )),
+        Err(e) => dejavu_core::log::write(&format!("trim failed: {e}")),
+    }
+    result
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn seconds(t: i64) -> String {
+    format!("{:.3}s", t as f64 / 10_000_000.0)
+}
+
+fn trim_checked(
+    src: &Path,
+    start_key: i64,
+    out: i64,
+    dst: &Path,
+) -> std::result::Result<Trimmed, String> {
+    use dejavu_core::naming::{enough_space, path_too_long};
+    use dejavu_core::trim_plan::{MIN_TRIM_100NS, estimate_bytes};
+
+    if out.saturating_sub(start_key) < MIN_TRIM_100NS {
+        return Err("A trim must be at least 1 second long.".into());
+    }
+    if dst.exists() {
+        return Err(format!("{} already exists.", file_name(dst)));
+    }
+    if path_too_long(dst) {
+        return Err(crate::buffer::PATH_TOO_LONG.into());
+    }
+    ensure_started().map_err(hr_text)?;
+    let reader = open(src).map_err(hr_text)?;
+
+    let file_bytes = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let need = estimate_bytes(file_bytes, duration(&reader).unwrap_or(0), start_key, out);
+    let dir = dst.parent().unwrap_or(Path::new("."));
+    if let Some((root, available)) = crate::buffer::free_space(dir)
+        && !enough_space(available, need)
+    {
+        return Err(format!(
+            "Not enough free space on {root} for the trimmed clip."
+        ));
+    }
+
+    let mut part = OsString::from(dst.as_os_str());
+    part.push(dejavu_core::naming::PART_SUFFIX);
+    let part = PathBuf::from(part);
+    let result = write_trim(&reader, start_key, out, &part).and_then(|(start, end)| {
+        // The writer is closed; the name was free at the start and is checked again so
+        // a file that appeared meanwhile is never replaced.
+        if dst.exists() {
+            return Err(format!("{} already exists.", file_name(dst)));
+        }
+        std::fs::rename(&part, dst).map_err(|e| e.to_string())?;
+        Ok(Trimmed {
+            path: dst.to_path_buf(),
+            start_100ns: start,
+            end_100ns: end,
+        })
+    });
+    if result.is_err() {
+        // Only the part file is ours: `dst` is never touched on failure.
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+/// The source's duration in 100 ns, from the media source.
+fn duration(reader: &IMFSourceReader) -> Option<i64> {
+    let v = unsafe {
+        reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+    }
+    .ok()?;
+    u64::try_from(&v).ok().and_then(|d| i64::try_from(d).ok())
+}
+
+/// One frame of the video type, from its frame rate; 1/60 s when it has none.
+fn frame_duration(t: &IMFMediaType) -> i64 {
+    let packed = unsafe { t.GetUINT64(&MF_MT_FRAME_RATE) }.unwrap_or(0);
+    let (num, den) = ((packed >> 32) as i64, (packed & 0xffff_ffff) as i64);
+    if num > 0 && den > 0 {
+        10_000_000 * den / num
+    } else {
+        166_667
+    }
+}
+
+/// Copies the trim into `part` and returns the actual start and the video end, both in
+/// source time. The writer is dropped before this returns, so the part file is closed
+/// for the rename or the delete.
+fn write_trim(
+    reader: &IMFSourceReader,
+    start_key: i64,
+    out: i64,
+    part: &Path,
+) -> std::result::Result<(i64, i64), String> {
+    use dejavu_core::trim_plan::{AudioGate, VideoCutter};
+
+    let mut video = None;
+    let mut audio = None;
+    for (i, t) in native_types(reader) {
+        let major = unsafe { t.GetMajorType() }.map_err(hr_text)?;
+        if major == MFMediaType_Video && video.is_none() {
+            video = Some((i, t));
+        } else if major == MFMediaType_Audio && audio.is_none() {
+            audio = Some((i, t));
+        }
+    }
+    let Some((video_in, video_type)) = video else {
+        return Err("The clip has no video to trim.".into());
+    };
+
+    let run = || -> std::result::Result<(i64, i64), String> {
+        let writer = file_writer(part).map_err(hr_text)?;
+        let video_out = add_stream(&writer, &video_type).map_err(hr_text)?;
+        let audio_io = match &audio {
+            Some((i, t)) => Some((*i, add_stream(&writer, t).map_err(hr_text)?)),
+            None => None,
+        };
+        unsafe {
+            reader
+                .SetStreamSelection(ALL_STREAMS, false)
+                .and_then(|()| reader.SetStreamSelection(video_in, true))
+                .map_err(hr_text)?;
+            if let Some((a, _)) = audio_io {
+                reader.SetStreamSelection(a, true).map_err(hr_text)?;
+            }
+            let position =
+                windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(start_key);
+            reader
+                .SetCurrentPosition(&GUID::zeroed(), &position)
+                .map_err(hr_text)?;
+            writer.BeginWriting().map_err(hr_text)?;
+        }
+
+        let mut cutter = VideoCutter::new(start_key, out, frame_duration(&video_type));
+        let mut gate = AudioGate::new(out);
+        // Samples the cutter or the gate may still write, by id.
+        let mut pending_video: HashMap<u64, (IMFSample, i64)> = HashMap::new();
+        let mut pending_audio: HashMap<u64, IMFSample> = HashMap::new();
+        let mut next_id = 0u64;
+        let (mut video_ended, mut audio_ended) = (false, audio_io.is_none());
+        let mut written_video = 0u64;
+        let mut end = i64::MIN;
+
+        let write_video = |id: u64,
+                           start: i64,
+                           pending: &mut HashMap<u64, (IMFSample, i64)>,
+                           end: &mut i64|
+         -> Result<()> {
+            if let Some((s, pts)) = pending.remove(&id) {
+                unsafe {
+                    let duration = s.GetSampleDuration().unwrap_or(0);
+                    *end = (*end).max(pts + duration);
+                    // Only a key within the half-frame tolerance lies before the start.
+                    s.SetSampleTime((pts - start).max(0))?;
+                    writer.WriteSample(video_out, &s)?;
+                }
+            }
+            Ok(())
+        };
+        let write_audio =
+            |id: u64, time: i64, pending: &mut HashMap<u64, IMFSample>| -> Result<()> {
+                if let (Some(s), Some((_, a_out))) = (pending.remove(&id), audio_io) {
+                    unsafe {
+                        s.SetSampleTime(time)?;
+                        writer.WriteSample(a_out, &s)?;
+                    }
+                }
+                Ok(())
+            };
+
+        while !(video_ended && audio_ended) {
+            if (cutter.done() || video_ended) && (gate.done() || audio_ended) {
+                break;
+            }
+            let r = read_sample(reader, ANY_STREAM).map_err(hr_text)?;
+            let is_video = r.index == video_in;
+            if r.flags & EOS != 0 {
+                if is_video {
+                    video_ended = true;
+                } else {
+                    audio_ended = true;
+                }
+            }
+            let Some(sample) = r.sample else { continue };
+            let pts = unsafe { sample.GetSampleTime() }.unwrap_or(r.time);
+            let id = next_id;
+            next_id += 1;
+            if is_video {
+                let key =
+                    unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+                let had_start = cutter.start().is_some();
+                pending_video.insert(id, (sample, pts));
+                let emit = cutter.push(id, pts, key);
+                if let Some(start) = cutter.start() {
+                    for v in emit {
+                        write_video(v, start, &mut pending_video, &mut end).map_err(hr_text)?;
+                        written_video += 1;
+                    }
+                    if !had_start {
+                        for (a, time) in gate.release(start) {
+                            write_audio(a, time, &mut pending_audio).map_err(hr_text)?;
+                        }
+                        pending_audio.clear();
+                    }
+                }
+                let held = cutter.held();
+                pending_video.retain(|k, _| held.contains(k));
+            } else if Some(r.index) == audio_io.map(|a| a.0) {
+                pending_audio.insert(id, sample);
+                for (a, time) in gate.push(id, pts, cutter.start()) {
+                    write_audio(a, time, &mut pending_audio).map_err(hr_text)?;
+                }
+                if cutter.start().is_some() {
+                    pending_audio.clear();
+                } else if let Some(oldest) = gate.held().next() {
+                    // The gate drops its oldest first and ids only grow, so what it
+                    // holds is every audio id from its oldest on.
+                    pending_audio.retain(|k, _| *k >= oldest);
+                }
+            }
+        }
+        let Some(start) = cutter.start() else {
+            return Err("The clip has no keyframe at or after the trim start.".into());
+        };
+        for v in cutter.finish() {
+            write_video(v, start, &mut pending_video, &mut end).map_err(hr_text)?;
+            written_video += 1;
+        }
+        if written_video == 0 {
+            return Err("The clip has no video between the trim points.".into());
+        }
+        unsafe { writer.Finalize() }.map_err(hr_text)?;
+        Ok((start, end))
+    };
+    run()
+}
+
 /// The next sample of `stream` and its time; `None` at end of stream.
 fn read(reader: &IMFSourceReader, stream: u32) -> Result<Option<(IMFSample, i64)>> {
     loop {

@@ -457,6 +457,21 @@ pub fn audio_duration_100ns(path: &Path) -> std::result::Result<i64, String> {
     run().map_err(hr_text)
 }
 
+/// The times of the first audio stream's native (undecoded) samples, in decode order.
+/// For tests and diagnostics.
+pub fn audio_sample_times(path: &Path) -> std::result::Result<Vec<i64>, String> {
+    let run = || -> Result<Vec<i64>> {
+        let reader = open_reader(path, FIRST_AUDIO, None)?;
+        let mut times = Vec::new();
+        read_samples(&reader, FIRST_AUDIO, |_, ts| {
+            times.push(ts);
+            Ok(true)
+        })?;
+        Ok(times)
+    };
+    run().map_err(hr_text)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

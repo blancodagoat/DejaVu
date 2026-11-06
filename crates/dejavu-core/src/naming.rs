@@ -190,6 +190,24 @@ fn tagged_clip_paths(
     }
 }
 
+/// Where a trim of `original` goes: `<stem>_trim.mp4` next to it, then
+/// `<stem>_trim_2.mp4`, and so on. A trim never overwrites anything, the original
+/// least of all.
+pub fn trim_clip_path(original: &Path, exists: &dyn Fn(&Path) -> bool) -> PathBuf {
+    let dir = original.parent().unwrap_or(Path::new(""));
+    let stem = original
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut path = dir.join(format!("{stem}_trim.mp4"));
+    let mut n = 2;
+    while exists(&path) || path == original {
+        path = dir.join(format!("{stem}_trim_{n}.mp4"));
+        n += 1;
+    }
+    path
+}
+
 /// What the remuxer appends to a clip name while it writes; the file is renamed to the
 /// clip only once the write finished.
 pub const PART_SUFFIX: &str = ".part.mp4";
@@ -516,6 +534,36 @@ mod tests {
         assert_eq!(
             unique_clip_paths(&root, "game", t, 1, &exists),
             vec![unique_clip_path(&root, "game", t, &exists)]
+        );
+    }
+
+    #[test]
+    fn trim_names_never_overwrite() {
+        let orig = p(r"D:\c\elden_2026-11-05_224500.mp4");
+        let first = p(r"D:\c\elden_2026-11-05_224500_trim.mp4");
+        assert_eq!(trim_clip_path(&orig, &|_| false), first);
+        assert_eq!(
+            trim_clip_path(&orig, &|x| x == first),
+            p(r"D:\c\elden_2026-11-05_224500_trim_2.mp4")
+        );
+        let taken = [first.clone(), p(r"D:\c\elden_2026-11-05_224500_trim_2.mp4")];
+        let t3 = trim_clip_path(&orig, &|x| taken.iter().any(|y| y == x));
+        assert_eq!(t3, p(r"D:\c\elden_2026-11-05_224500_trim_3.mp4"));
+        for t in [&first, &t3] {
+            assert!(is_clip(t), "{}", t.display());
+        }
+        // A trim of a trim, an upper-case extension and a non-ASCII name.
+        assert_eq!(
+            trim_clip_path(&first, &|_| false),
+            p(r"D:\c\elden_2026-11-05_224500_trim_trim.mp4")
+        );
+        assert_eq!(
+            trim_clip_path(&p(r"D:\c\G.MP4"), &|_| false),
+            p(r"D:\c\G_trim.mp4")
+        );
+        assert_eq!(
+            trim_clip_path(&p(r"D:\trim Ω é\é.mp4"), &|_| false),
+            p(r"D:\trim Ω é\é_trim.mp4")
         );
     }
 

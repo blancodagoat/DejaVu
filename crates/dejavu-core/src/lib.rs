@@ -18,5 +18,6 @@ pub mod remux_plan;
 pub mod selftidy;
 pub mod shell;
 pub mod text;
+pub mod trim_plan;
 pub mod ui;
 pub mod version;

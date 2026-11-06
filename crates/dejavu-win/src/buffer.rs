@@ -427,7 +427,7 @@ impl ReplayBuffer {
         // System.IO handles long paths; the Media Foundation URL APIs do not, and fail
         // with a bare HRESULT after the folder was created just fine.
         if path_too_long(&output) {
-            return Err("The save path is too long for Windows' media stack \u{2014} choose a shorter replays folder.".into());
+            return Err(PATH_TOO_LONG.into());
         }
 
         // Always through the remuxer, even for a single segment: the buffer files are
@@ -1112,9 +1112,13 @@ pub(crate) fn join_segment(video: &Path, audio: &Path, segment: &Path) {
     let _ = fs::rename(video, segment);
 }
 
+/// Why a save or a trim refuses a path the media stack can't open (1.4's text).
+pub(crate) const PATH_TOO_LONG: &str =
+    "The save path is too long for Windows' media stack \u{2014} choose a shorter replays folder.";
+
 /// The root of `dir` as `GetPathRoot` names it (`C:\`), and the bytes free there for
 /// this user. `None` when the query fails: the write decides.
-fn free_space(dir: &Path) -> Option<(String, u64)> {
+pub(crate) fn free_space(dir: &Path) -> Option<(String, u64)> {
     let full = std::path::absolute(dir).ok()?;
     let mut root = PathBuf::new();
     for c in full.components() {
