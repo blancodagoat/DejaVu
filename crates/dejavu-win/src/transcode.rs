@@ -86,13 +86,13 @@ pub fn shrink_encode(
     r
 }
 
-fn mdat_tmp(part: &Path) -> PathBuf {
+pub(crate) fn mdat_tmp(part: &Path) -> PathBuf {
     let mut s = part.as_os_str().to_owned();
     s.push(".mdat.tmp");
     PathBuf::from(s)
 }
 
-fn mp4_err(e: Mp4Error) -> String {
+pub(crate) fn mp4_err(e: Mp4Error) -> String {
     match e {
         Mp4Error::Fragmented => "fragmented source".into(),
         e => e.to_string(),
@@ -258,7 +258,7 @@ struct Out {
     last_frame_ticks: u32,
 }
 
-fn to_video_ticks(pts_100ns: i64) -> i64 {
+pub(crate) fn to_video_ticks(pts_100ns: i64) -> i64 {
     // Rounded: 166 666 (a 60 fps step in 100 ns) is 1500 ticks.
     let v = pts_100ns as i128 * VIDEO_TIMESCALE as i128;
     let q = (v + v.signum() * 5_000_000) / 10_000_000;

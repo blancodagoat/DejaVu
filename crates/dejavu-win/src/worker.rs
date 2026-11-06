@@ -172,8 +172,9 @@ pub fn serve(mut input: impl BufRead + Send + 'static, output: impl Write) -> i3
         Request::Shrink {
             src, part, threads, ..
         } => shrink_job(src, part, *threads, &ctl, &mut out),
+        Request::Export { src, part, threads } => export_job(src, part, *threads, &ctl, &mut out),
         _ => Event::Failed {
-            reason: "export not implemented".into(),
+            reason: "bad request".into(),
         },
     }))
     .unwrap_or_else(|p| Event::Failed {
@@ -272,6 +273,36 @@ fn shrink_job<W: Write>(
     Event::Rejected {
         reason: last,
         crf_tried: tried,
+    }
+}
+
+/// One export: `export::run`, its progress as `Encode` events out of
+/// `export::PROGRESS_UNITS`, and `Exported` with the part it wrote.
+fn export_job<W: Write>(
+    src: &Path,
+    part: &Path,
+    threads: u32,
+    ctl: &Control,
+    out: &mut Out<W>,
+) -> Event {
+    let r = crate::export::run(src, part, threads, ctl, &mut |done, total| {
+        out.emit(&Event::Progress {
+            phase: Phase::Encode,
+            done,
+            total,
+        })
+    });
+    match r {
+        Ok(r) => Event::Exported {
+            out: r.out,
+            bytes: r.bytes,
+            width: r.rung.width,
+            height: r.rung.height,
+            fps: r.rung.fps,
+            vmaf_mean: r.vmaf_mean,
+            attempts: r.attempts,
+        },
+        Err(reason) => Event::Failed { reason },
     }
 }
 

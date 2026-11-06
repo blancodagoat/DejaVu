@@ -155,7 +155,7 @@ impl Nearest {
     }
 }
 
-fn score_windows_with(
+pub(crate) fn score_windows_with(
     reference: &mut FrameSource,
     distorted: &mut FrameSource,
     windows: &[Window],

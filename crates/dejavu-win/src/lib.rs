@@ -1,10 +1,12 @@
 //! Windows capture, encode, audio, remux and buffer APIs.
 
+pub mod aac;
 pub mod audio;
 pub mod buffer;
 pub mod com;
 pub mod dll;
 pub mod engine;
+pub mod export;
 pub mod frames;
 pub mod gameinfo;
 pub mod idle_sense;

@@ -356,7 +356,7 @@ fn read_samples(
 }
 
 /// Runs `f` on the locked contiguous bytes of a sample.
-fn with_bytes<R>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+pub(crate) fn with_bytes<R>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer()?;
         let (mut data, mut len) = (std::ptr::null_mut(), 0u32);
@@ -453,7 +453,7 @@ pub fn measure_tone_level(path: &Path, hz: f64) -> std::result::Result<f64, Stri
 /// (a video + two audio file reads as audio 2, audio 1, video, and the stream
 /// identifiers are just 1, 2, 3 in that listing), so the last audio index is track 0.
 /// `fixture_two_audio_tracks` (tests/media.rs) pins this down.
-fn audio_stream_index(reader: &IMFSourceReader, track: u32) -> Result<u32> {
+pub(crate) fn audio_stream_index(reader: &IMFSourceReader, track: u32) -> Result<u32> {
     let mut audio = Vec::new();
     for index in 0u32.. {
         // Past the last stream this fails with MF_E_INVALIDSTREAMNUMBER.

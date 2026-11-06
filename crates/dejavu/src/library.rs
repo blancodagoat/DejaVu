@@ -201,6 +201,8 @@ enum Job {
     },
     /// The jobs service replaced the clip by its verified re-encode.
     Replaced(PathBuf),
+    /// The jobs service exported `src` for Discord as the new file `out`.
+    Exported { src: PathBuf, out: PathBuf },
     /// Tests: the worker waits here until the sender is dropped or sends.
     #[cfg(test)]
     Stall(Receiver<()>),
@@ -358,6 +360,13 @@ impl Library {
         self.send(Job::Replaced(path));
     }
 
+    /// From the jobs service after a Discord export was renamed into place: the new file
+    /// `out` takes `src`'s game (no title), then a scan lists it and queues its
+    /// thumbnails as for any new clip.
+    pub fn note_exported(&self, src: PathBuf, out: PathBuf) {
+        self.send(Job::Exported { src, out });
+    }
+
     /// The display name of a process-name key (`eldenring`): the index's rename or the
     /// name read from the exe, else the fallback. Any thread; a read lock only.
     pub fn game_name_for_key(&self, key: &str) -> String {
@@ -505,6 +514,10 @@ impl Worker {
                     }
                 }
                 Job::Replaced(path) => self.apply_replaced(&path),
+                Job::Exported { src, out } => {
+                    self.apply_exported(&src, &out);
+                    scan = true;
+                }
                 #[cfg(test)]
                 Job::Stall(rx) => {
                     let _ = rx.recv();
@@ -578,6 +591,22 @@ impl Worker {
             && let Some(jobs) = crate::jobs::global()
         {
             jobs.note_derived(new.to_owned());
+        }
+    }
+
+    /// An export takes its source's game, so a game whose id carries an exe path keeps
+    /// its rail row and icon. It gets no title.
+    fn apply_exported(&mut self, src: &Path, out: &Path) {
+        let (Some(src_name), Some(out_name)) = (file_name(src), file_name(out)) else {
+            return;
+        };
+        let id = self
+            .index
+            .clips
+            .get(&clip_key(src_name))
+            .and_then(|m| m.game_id.clone());
+        if let Some(id) = id {
+            self.index.assign_game(out_name, &id);
         }
     }
 
@@ -1964,6 +1993,39 @@ mod tests {
         assert_eq!(name(&b), "Beta Strike");
         let idx = index_on_disk(&r.paths);
         assert_eq!(idx.games[&a].exe.as_deref(), Some(alpha));
+    }
+
+    #[test]
+    fn export_lands_in_the_library() {
+        let tmp = TempDir::new("export");
+        let root = tmp.sub("clips");
+        let src = put_clip(&root, "game_2026-11-05_100000.mp4");
+        let r = rig(&tmp, root.clone(), true);
+        snapshot(&r.events);
+        while r.thumbs.recv_timeout(Duration::from_millis(500)).is_ok() {}
+        let alpha = r"C:\Games\Alpha\game.exe";
+        r.lib
+            .note_saved(vec![src.clone()], "game".into(), Some(alpha.into()));
+        snapshot_at_saved(&r.events);
+        while r.thumbs.recv_timeout(Duration::from_millis(500)).is_ok() {}
+
+        // The export as the jobs service leaves it: renamed into place, then noted.
+        let out = root.join("game_2026-11-05_100000_discord.mp4");
+        fs::copy(&src, &out).unwrap();
+        r.lib.note_exported(src.clone(), out.clone());
+        let s = snapshot(&r.events);
+        let c = s
+            .clips
+            .iter()
+            .find(|c| c.path == out)
+            .expect("the snapshot lists the export");
+        assert_eq!(c.game, game_id("game", Some(alpha)), "the source's game");
+        assert_eq!(c.title, None);
+        assert_eq!(
+            r.thumbs.recv_timeout(WAIT).unwrap(),
+            "game_2026-11-05_100000_discord.mp4",
+            "the export gets thumbnails"
+        );
     }
 
     #[test]
