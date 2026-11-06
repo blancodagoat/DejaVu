@@ -150,6 +150,8 @@ impl TestHome {
         let mut c = Command::new(env!("CARGO_BIN_EXE_DejaVu"));
         c.env("DEJAVU_DATA_DIR", &self.data)
             .env("DEJAVU_BUFFER_DIR", &self.buffer)
+            // Balloons carry NIIF_NOSOUND: no Windows notification sound from any test.
+            .env("DEJAVU_TEST_QUIET", "1")
             .creation_flags(CREATE_NO_WINDOW);
         if !self.activate {
             c.env("DEJAVU_TEST_NOACTIVATE", "1");

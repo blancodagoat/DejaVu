@@ -42,8 +42,8 @@ use windows::Win32::UI::Shell::{
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_NONE, NIIF_WARNING,
-    NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFY_ICON_INFOTIP_FLAGS,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_NONE, NIIF_NOSOUND,
+    NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFY_ICON_INFOTIP_FLAGS,
     NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -866,6 +866,12 @@ fn test_no_error_dialog() -> bool {
         && std::env::var_os("DEJAVU_TEST_NO_ERROR_DIALOG").is_some_and(|v| v == "1")
 }
 
+/// `DEJAVU_TEST_QUIET=1` (debug builds only): balloons carry `NIIF_NOSOUND`, so the exe
+/// tests never play the Windows notification sound. Release balloons match 1.4.
+fn test_quiet() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("DEJAVU_TEST_QUIET").is_some_and(|v| v == "1")
+}
+
 static LINK: OnceLock<AppLink> = OnceLock::new();
 
 /// The window's one door to the shell. Any thread; nothing here blocks for more than a
@@ -1256,12 +1262,7 @@ fn show_info(title: &str, text: &str, icon: Icon) {
     if hwnd == 0 {
         return;
     }
-    let flags: NOTIFY_ICON_INFOTIP_FLAGS = match icon {
-        Icon::None => NIIF_NONE,
-        Icon::Info => NIIF_INFO,
-        Icon::Warning => NIIF_WARNING,
-        Icon::Error => NIIF_ERROR,
-    };
+    let flags = info_flags(icon, test_quiet());
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: HWND(hwnd as *mut _),
@@ -1278,6 +1279,18 @@ fn show_info(title: &str, text: &str, icon: Icon) {
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
     }
+}
+
+/// The balloon's `dwInfoFlags`. `quiet` adds `NIIF_NOSOUND`, which stops Windows from
+/// playing its notification sound for the toast the balloon becomes.
+fn info_flags(icon: Icon, quiet: bool) -> NOTIFY_ICON_INFOTIP_FLAGS {
+    let flags = match icon {
+        Icon::None => NIIF_NONE,
+        Icon::Info => NIIF_INFO,
+        Icon::Warning => NIIF_WARNING,
+        Icon::Error => NIIF_ERROR,
+    };
+    if quiet { flags | NIIF_NOSOUND } else { flags }
 }
 
 /// `NIN_BALLOONUSERCLICK`: update, then report, then reveal.
@@ -2553,6 +2566,23 @@ mod tests {
 
     /// One test at a time owns the process-wide shell statics.
     static SERIAL: StdMutex<()> = StdMutex::new(());
+
+    #[test]
+    fn quiet_balloons_add_nosound_and_loud_ones_match_1_4() {
+        for (icon, base) in [
+            (Icon::None, NIIF_NONE),
+            (Icon::Info, NIIF_INFO),
+            (Icon::Warning, NIIF_WARNING),
+            (Icon::Error, NIIF_ERROR),
+        ] {
+            assert_eq!(info_flags(icon, false), base, "{icon:?} loud");
+            assert_eq!(
+                info_flags(icon, true),
+                base | NIIF_NOSOUND,
+                "{icon:?} quiet"
+            );
+        }
+    }
 
     #[test]
     fn app_link_reads_without_the_shell() {
