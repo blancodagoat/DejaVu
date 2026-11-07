@@ -87,7 +87,14 @@ filter = '''
 '''
 priority = 90
 
-# The desktop group is the longest serial chain: it starts with the run.
+# The exe tests start with the run, all but one. `shrink_on_idle_end_to_end` is load
+# sensitive (its card must show the idle wait, and its worker end with the job): it failed
+# its first try in both full passes where it ran beside the isolated exe tests' start, so it
+# goes last in the desktop group's queue.
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu::exe) & test(=shrink_on_idle_end_to_end)'
+priority = -10
+
 [[profile.gated.overrides]]
 filter = 'binary_id(dejavu::exe)'
 priority = 50
