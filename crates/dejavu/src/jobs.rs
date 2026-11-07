@@ -1146,6 +1146,18 @@ impl Core {
                 .open_clip
                 .as_deref()
                 .is_some_and(|o| same_path(o, &s.job.path));
+            if self.env.stamp(&s.job.path) != Some((s.job.size, s.job.mtime_ms)) {
+                // Changed or gone since the encode started (a swap can wait up to an
+                // hour): the part is a shrink of other content. Not an attempt; a later
+                // scan offers the clip again if it is still there.
+                log::write(&format!(
+                    "shrink: kept {}: it changed while its re-encode waited",
+                    s.job.name
+                ));
+                self.env.remove(&s.part);
+                self.set_state(&s.job.key, None);
+                continue;
+            }
             let result = if open {
                 Err(IN_USE.to_owned())
             } else {

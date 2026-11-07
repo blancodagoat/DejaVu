@@ -18,7 +18,7 @@ use dejavu_win::mf::probe_video;
 use dejavu_win::player::{
     Player, PlayerEvent, PlayerOptions, create_surface, destroy_surface, place_surface,
 };
-use dejavu_win::recovery::remove_part_files;
+use dejavu_win::recovery::{remove_part_files, remove_shrink_leftovers};
 use dejavu_win::swap::{Journal, recover_backups, replace_verified, replace_verified_with};
 use dejavu_win::testutil::write_detail_fixture;
 use dejavu_win::transcode::{Control, shrink_encode};
@@ -378,6 +378,13 @@ fn broken_new_file_restores_backup() {
     std::fs::copy(src, backup_path(&clip)).unwrap();
     let new = bytes(out);
     std::fs::write(&clip, &new[..new.len() / 2]).unwrap();
+    // Step 2 gave the new file the original's mtime, here 40 days old.
+    std::fs::File::options()
+        .write(true)
+        .open(&clip)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(40 * 86_400))
+        .unwrap();
     let j = TestJournal::new(d.join("bin"));
 
     let lines = recover_backups(&root, &j);
@@ -401,6 +408,9 @@ fn broken_new_file_restores_backup() {
     assert!(recover_backups(&root, &j).is_empty());
     assert_eq!(names(&root), after);
     assert!(names(&d.join("bin")).is_empty());
+    // The next start's sweep keeps it for BROKEN_KEEP from now, whatever its mtime.
+    assert_eq!(remove_shrink_leftovers(&root), 0);
+    assert_eq!(names(&root), after);
     let _ = std::fs::remove_dir_all(&d);
 }
 

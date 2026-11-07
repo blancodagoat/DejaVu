@@ -668,6 +668,52 @@ fn in_use_retry() {
     assert_eq!(r.fake.s().replaced, vec![p.clone()]);
 }
 
+/// A clip changed outside DejaVu while its swap waited is never replaced by a shrink of
+/// its old content: the part goes, nothing is recorded, and a later scan offers it again.
+#[test]
+fn changed_clip_not_swapped() {
+    let mut r = rig("changed-clip");
+    r.fake.s().forced = true;
+    let p = r.clip("game_2026-11-06_110000.mp4", 45);
+    r.offer(&[&p]);
+    r.core.handle(Msg::OpenClip(Some(p.clone())));
+    r.ticks(1);
+    r.shrunk();
+    let part = shrink_part_path(&p);
+    assert!(r.fake.s().files.contains_key(&part), "the part is kept");
+    // Edited elsewhere while the player held it: new size and mtime.
+    r.fake.add(&p, 120_000_000, NOW_MS - 2 * MIN);
+    r.core.handle(Msg::OpenClip(None));
+    assert!(r.fake.s().swaps.is_empty(), "swapped a changed clip");
+    assert!(r.fake.s().replaced.is_empty());
+    assert!(!r.fake.s().files.contains_key(&part), "the part is removed");
+    assert!(r.core.swaps.is_empty());
+    assert!(r.entry(&p).is_none(), "recorded as an outcome");
+    assert!(r.queued().is_empty());
+
+    // Only the mtime changed (same size): also not swapped.
+    let q = r.clip("game_2026-11-06_120000.mp4", 45);
+    r.offer(&[&q]);
+    r.core.handle(Msg::OpenClip(Some(q.clone())));
+    r.ticks(1);
+    r.shrunk();
+    r.fake.s().files.get_mut(&q).unwrap().mtime_ms += 1;
+    r.core.handle(Msg::OpenClip(None));
+    assert!(r.fake.s().swaps.is_empty(), "swapped a touched clip");
+    assert!(!r.fake.s().files.contains_key(&shrink_part_path(&q)));
+
+    // Gone: nothing to swap, the part goes.
+    let g = r.clip("game_2026-11-06_130000.mp4", 45);
+    r.offer(&[&g]);
+    r.core.handle(Msg::OpenClip(Some(g.clone())));
+    r.ticks(1);
+    r.shrunk();
+    r.fake.s().files.remove(&g);
+    r.core.handle(Msg::OpenClip(None));
+    assert!(r.fake.s().swaps.is_empty());
+    assert!(!r.fake.s().files.contains_key(&shrink_part_path(&g)));
+}
+
 #[test]
 fn forget_kills_running() {
     let mut r = rig("forget");

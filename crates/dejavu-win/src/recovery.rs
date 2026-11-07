@@ -10,7 +10,9 @@ use std::time::{Duration, SystemTime};
 
 use chrono::Local;
 use dejavu_core::log;
-use dejavu_core::naming::{is_mdat_tmp, is_part_file, owned_key, recovery_plan, unique_clip_paths};
+use dejavu_core::naming::{
+    broken_stamp, is_mdat_tmp, is_part_file, owned_key, recovery_plan, unique_clip_paths,
+};
 
 use crate::buffer::{join_segment, list_segments};
 use crate::com::spawn_mta;
@@ -177,7 +179,9 @@ pub const BROKEN_KEEP: Duration = Duration::from_secs(30 * 86_400);
 
 /// Sweeps what an interrupted shrink left in `save_root` (flat, never recursed): every
 /// writer temp file (`*.mdat.tmp`) goes, and so does a `*.dejavu-broken` re-encode once
-/// its mtime is more than 30 days old; a younger one is logged and kept. Only deletes
+/// it is more than 30 days old; a younger one is logged and kept. Its age counts from
+/// the later of the stamp in its name (when it was set aside) and its mtime: the swap
+/// gives a re-encode the original's mtime, which can be any age. Only deletes
 /// files that are never clips, and never recycles, so it is safe on the MTA startup
 /// thread. Returns how many files went.
 pub fn remove_shrink_leftovers(save_root: &Path) -> usize {
@@ -197,9 +201,12 @@ pub fn remove_shrink_leftovers(save_root: &Path) -> usize {
                 removed += 1;
             }
         } else if name.to_ascii_lowercase().ends_with(".dejavu-broken") {
-            let old = fs::metadata(&file)
-                .and_then(|m| m.modified())
-                .ok()
+            let set_aside = broken_stamp(&file)
+                .and_then(|t| t.and_local_timezone(Local).earliest())
+                .map(SystemTime::from);
+            let modified = fs::metadata(&file).and_then(|m| m.modified()).ok();
+            let old = set_aside
+                .max(modified)
                 .and_then(|t| now.duration_since(t).ok())
                 .is_some_and(|age| age > BROKEN_KEEP);
             if old {
@@ -226,4 +233,59 @@ fn list_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 fn try_delete(path: &Path) {
     let _ = fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dejavu_core::naming::broken_path;
+
+    fn touch(p: &Path, age: Duration) {
+        fs::write(p, b"x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
+
+    fn stamp(age: Duration) -> String {
+        (Local::now() - chrono::Duration::from_std(age).unwrap())
+            .format("%Y%m%d_%H%M%S%3f")
+            .to_string()
+    }
+
+    /// A broken re-encode carries the original's mtime (swap step 2), so its age is
+    /// counted from the stamp in its name, the moment it was set aside.
+    #[test]
+    fn broken_kept_from_when_it_was_set_aside() {
+        let d = std::env::temp_dir().join(format!("dejavu-leftovers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let day = Duration::from_secs(86_400);
+        let clip = |n: &str| d.join(format!("g_2026-11-06_23040{n}.mp4"));
+        // Set aside just now, mtime 400 days old: kept.
+        let fresh = broken_path(&clip("1"), &stamp(Duration::ZERO));
+        touch(&fresh, 400 * day);
+        // Set aside 29 days ago, mtime 400 days old: kept.
+        let young = broken_path(&clip("2"), &stamp(29 * day));
+        touch(&young, 400 * day);
+        // Set aside 31 days ago: removed.
+        let old = broken_path(&clip("3"), &stamp(31 * day));
+        touch(&old, 400 * day);
+        // Set aside 31 days ago but written since: kept (the later time counts).
+        let touched = broken_path(&clip("4"), &stamp(31 * day));
+        touch(&touched, day);
+        // No readable stamp: the mtime decides.
+        let bare_old = d.join("g_2026-11-06_230405.mp4.dejavu-broken");
+        touch(&bare_old, 31 * day);
+        let bare_new = d.join("g_2026-11-06_230406.mp4.broken-x.dejavu-broken");
+        touch(&bare_new, day);
+
+        assert_eq!(remove_shrink_leftovers(&d), 2);
+        assert!(fresh.exists() && young.exists() && touched.exists() && bare_new.exists());
+        assert!(!old.exists() && !bare_old.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
 }

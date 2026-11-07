@@ -1,7 +1,7 @@
 //! Segment and clip names, window selection, count pruning, app-name sanitising and
 //! crash-recovery ownership. Port of `ReplayBuffer.cs` and `SourceApp.Sanitise`.
 
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Timelike};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -291,6 +291,24 @@ pub fn is_backup(path: &Path) -> bool {
 /// `<file name>.broken-<stamp>.dejavu-broken`, never taken for a backup or a clip.
 pub fn broken_path(clip: &Path, stamp: &str) -> PathBuf {
     with_suffix(clip, &format!(".broken-{stamp}{BROKEN_SUFFIX}"))
+}
+
+/// When a broken file was set aside: the local time in its `broken_path` name, written
+/// `%Y%m%d_%H%M%S%3f` (or without the milliseconds). `None` for any other name.
+pub fn broken_stamp(path: &Path) -> Option<NaiveDateTime> {
+    let n = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let rest = n.strip_suffix(BROKEN_SUFFIX)?;
+    let stamp = &rest[rest.rfind(".broken-")? + ".broken-".len()..];
+    if !stamp.bytes().all(|c| c.is_ascii_digit() || c == b'_') {
+        return None;
+    }
+    let (date_time, ms) = match stamp.len() {
+        15 => (stamp, 0),
+        18 => (&stamp[..15], stamp[15..].parse::<u32>().ok()?),
+        _ => return None,
+    };
+    let t = NaiveDateTime::parse_from_str(date_time, "%Y%m%d_%H%M%S").ok()?;
+    t.with_nanosecond(ms * 1_000_000)
 }
 
 /// Where an original is kept beside its shrink: `<stem>.original.mp4`, then
@@ -750,6 +768,22 @@ mod tests {
             p(r"D:\c\a.mp4.broken-20261106_101500.dejavu-broken")
         );
         assert!(!is_backup(&broken));
+        assert_eq!(
+            broken_stamp(&broken),
+            NaiveDateTime::parse_from_str("20261106_101500", "%Y%m%d_%H%M%S").ok()
+        );
+        let ms = broken_path(&p(r"D:\c\a.mp4"), "20261106_101500123");
+        assert_eq!(
+            broken_stamp(&ms).map(|t| t.and_utc().timestamp_subsec_millis()),
+            Some(123)
+        );
+        assert_eq!(
+            broken_stamp(&p(r"D:\c\A.MP4.BROKEN-20261106_101500123.DEJAVU-BROKEN")),
+            broken_stamp(&ms)
+        );
+        assert_eq!(broken_stamp(&p(r"D:\c\a.mp4.dejavu-broken")), None);
+        assert_eq!(broken_stamp(&p(r"D:\c\a.mp4.broken-x.dejavu-broken")), None);
+        assert_eq!(broken_stamp(&p(r"D:\c\a.mp4")), None);
         assert!(!is_clip(&broken));
         assert!(!is_backup(&p(r"D:\c\a.mp4")));
 
