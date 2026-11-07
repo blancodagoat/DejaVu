@@ -770,7 +770,10 @@ fn alive(pid: u32) -> bool {
 
 /// Review Focus 2: a 60 fps capture keeps >= 98 % of its frames while a shrink worker
 /// re-encodes a 1080p60 clip, against a capture of the same length without one. Also
-/// prints the worker's encode fps under capture against with no capture. CPU and GPU
+/// prints the worker's encode fps under capture against with no capture. That rate
+/// counts frames fed to SVT-AV1, which first fills its pipeline (about 300 frames at
+/// 1080p60, preset 4) far faster than it encodes; it is the encode rate only once the
+/// pipeline is full (HANDOFF 3.10: the 8.2 fps once printed here was the fill). CPU and GPU
 /// heavy: take the lock, and run in release:
 /// `cargo test -p dejavu-win --test transcode --release --locked -- --ignored
 /// --test-threads=1 capture_keeps_up_while_shrinking`.
