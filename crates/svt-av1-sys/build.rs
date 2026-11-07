@@ -96,6 +96,7 @@ fn main() {
             cfg.define("COMPILE_C_ONLY", "ON");
         }
     }
+    drop_stale_generator(Path::new(&out));
     let dst = cfg.build_target("install").build();
 
     let lib = [dst.join("lib"), dst.join("lib64")]
@@ -115,6 +116,47 @@ fn main() {
         .include(&api)
         .warnings(false)
         .compile("svt_layout");
+}
+
+/// The generator the cmake crate will use: `CMAKE_GENERATOR` (target-specific forms first), or
+/// None for its default (a Visual Studio generator with MSVC).
+fn wanted_generator() -> Option<String> {
+    let target = env::var("TARGET").unwrap_or_default();
+    let host = env::var("HOST").unwrap_or_default();
+    let mut names = vec![
+        format!("CMAKE_GENERATOR_{target}"),
+        format!("CMAKE_GENERATOR_{}", target.replace('-', "_")),
+    ];
+    if target == host {
+        names.push("HOST_CMAKE_GENERATOR".into());
+    }
+    names.push("CMAKE_GENERATOR".into());
+    names.into_iter().find_map(|n| env::var(n).ok())
+}
+
+/// CMake refuses to reconfigure a build tree with a different generator ("Does not match the
+/// generator used previously"). A machine-wide `CMAKE_GENERATOR` (Ninja, for a compiler launcher
+/// such as sccache) set after a target dir was first built would make the next rerun of this
+/// script fail, so start that tree over instead.
+fn drop_stale_generator(out: &Path) {
+    let build = out.join("build");
+    let Ok(text) = fs::read_to_string(build.join("CMakeCache.txt")) else {
+        return;
+    };
+    let Some(cached) = text
+        .lines()
+        .find_map(|l| l.strip_prefix("CMAKE_GENERATOR:INTERNAL="))
+    else {
+        return;
+    };
+    let stale = match wanted_generator() {
+        Some(g) => g != cached,
+        None => !cached.starts_with("Visual Studio"),
+    };
+    if stale {
+        eprintln!("svt-av1-sys: CMake generator changed from {cached}; reconfiguring");
+        let _ = fs::remove_dir_all(&build);
+    }
 }
 
 /// The submodule's HEAD file and the commit it names, when it is a git checkout.
