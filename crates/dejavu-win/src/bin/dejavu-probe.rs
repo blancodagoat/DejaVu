@@ -26,7 +26,14 @@ fn main() -> ExitCode {
         Some("probe") => probe(),
         Some("probefile") if args.len() > 2 => probe_file(Path::new(&args[2])),
         Some("soakrecord") => soak_record(),
-        Some("spin3d") => report(spin3d()),
+        Some("spin3d") => match args.get(2).map(|n| n.parse::<u32>()) {
+            None => report(spin3d(SPIN_ITERS)),
+            Some(Ok(n)) if n > 0 => report(spin3d(n)),
+            Some(_) => {
+                eprintln!("spin3d takes a positive loop count");
+                ExitCode::from(2)
+            }
+        },
         Some("partloop") if args.len() > 3 => part_loop(Path::new(&args[2]), &args[3..]),
         Some("vmaf") => vmaf_cmd(&args[2..]),
         Some("shrinkstat") if args.len() > 2 => shrink_stat(&args[2..]),
@@ -390,11 +397,20 @@ unsafe extern "system" fn spin_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Shader loop count of one `spin3d` frame: enough GPU work that the loop is bound by
+/// the GPU, not by the CPU that submits it. On an RTX 4070 SUPER that is about
+/// 2.8 ms a frame and 98 % 3D use (PDH and nvidia-smi agree); with the old 48 the frame
+/// rate followed the CPU and PDH read 9 % (5.5 % to 1.9 % under load).
+const SPIN_ITERS: u32 = 32768;
+
 /// A 320x240 window, shown without activation, that draws a full-window pixel-shader
 /// quad and presents with sync interval 0, so its own 3D engine use is well above the
-/// idle gate's `GAME_GPU`: the "windowed game" of the idle test. Prints `hwnd <n>`,
-/// then runs until the window is closed (at most 60 s). No sound.
-fn spin3d() -> windows::core::Result<()> {
+/// idle gate's `GAME_GPU`: the "windowed game" of the idle test. Each frame carries
+/// `SPIN_ITERS` of shader work, so the GPU stays busy on the queued frames while a busy
+/// CPU delays the next submission; a near-empty frame made the reading follow CPU load.
+/// Prints `hwnd <n>`, then `presents <total>` about once a second, and runs until the
+/// window is closed (at most 60 s). `spin3d <iters>` overrides `SPIN_ITERS`. No sound.
+fn spin3d(iters: u32) -> windows::core::Result<()> {
     use std::io::Write;
     use std::time::Instant;
     use windows::Win32::Foundation::RECT;
@@ -414,23 +430,25 @@ fn spin3d() -> windows::core::Result<()> {
     };
     use windows::core::{Interface, PCSTR, s, w};
 
-    const SHADER: &str = r#"
-float4 vs(uint id : SV_VertexID) : SV_Position {
+    let shader = format!(
+        r#"
+float4 vs(uint id : SV_VertexID) : SV_Position {{
     float2 p = float2((id << 1) & 2, id & 2);
     return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-float4 ps(float4 pos : SV_Position) : SV_Target {
+}}
+float4 ps(float4 pos : SV_Position) : SV_Target {{
     float v = pos.x * 0.01 + pos.y * 0.013;
-    [loop] for (int i = 0; i < 48; i++) { v = sin(v * 1.7 + cos(v + i)); }
+    [loop] for (int i = 0; i < {iters}; i++) {{ v = sin(v * 1.7 + cos(v + i)); }}
     return float4(v * 0.5 + 0.5, 0.2, 0.4, 1);
-}
-"#;
+}}
+"#
+    );
     let compile = |entry: PCSTR, target: PCSTR| -> windows::core::Result<ID3DBlob> {
         let mut blob = None;
         unsafe {
             D3DCompile(
-                SHADER.as_ptr().cast(),
-                SHADER.len(),
+                shader.as_ptr().cast(),
+                shader.len(),
                 PCSTR::null(),
                 None,
                 None,
@@ -519,6 +537,7 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
     println!("hwnd {}", hwnd.0 as isize);
     let _ = std::io::stdout().flush();
     let start = Instant::now();
+    let (mut presents, mut reported) = (0u64, start);
     let mut msg = MSG::default();
     while start.elapsed() < Duration::from_secs(60) {
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -538,6 +557,14 @@ float4 ps(float4 pos : SV_Position) : SV_Target {
             context.PSSetShader(ps.as_ref(), None);
             context.Draw(3, 0);
             let _ = chain.Present(0, DXGI_PRESENT(0));
+        }
+        presents += 1;
+        let now = Instant::now();
+        if now.duration_since(reported) >= Duration::from_secs(1) {
+            reported = now;
+            // The test may have stopped reading; a closed pipe is not an error here.
+            let mut out = std::io::stdout();
+            let _ = writeln!(out, "presents {presents}").and_then(|()| out.flush());
         }
     }
     Ok(())

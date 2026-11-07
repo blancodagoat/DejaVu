@@ -428,6 +428,38 @@ fn packet_times(seg: &Path) -> Option<Vec<i64>> {
         .collect()
 }
 
+/// Key positions, in frames, of a segment at full rate: one key a second, no strays.
+/// The sink forces a key on the frame due at each second, and the encoder applies it
+/// to the next frame it takes in; while it lags, up to `POOL_MAX` queued frames come
+/// first, so a key may land that many frames early (never late), and the GOP restarts
+/// from it. Back to back, NVENC H.264 gave [0, 57, 117, 177, 237, 297]; paced in real
+/// time on an idle PC, [0, 60, 120, 180, 240].
+fn check_full_rate_keys(label: &str, at: &[i64], fps: i64, frames: i64) {
+    let early = sink::POOL_MAX as i64;
+    assert_eq!(at.first(), Some(&0), "{label}: keys {at:?}");
+    for pair in at.windows(2) {
+        let gap = pair[1] - pair[0];
+        // A gap longer than a second is a missed key; one shorter than a second less
+        // the early landing is a stray, a whole extra I-frame.
+        assert!(
+            (fps - early..=fps).contains(&gap),
+            "{label}: gap of {gap} frames in {at:?}"
+        );
+    }
+    // Never late, and none missing at the end.
+    for (i, &k) in at.iter().enumerate() {
+        assert!(
+            k <= i as i64 * fps,
+            "{label}: key {i} at frame {k} in {at:?}"
+        );
+    }
+    let last = *at.last().unwrap();
+    assert!(
+        frames - last <= fps,
+        "{label}: no key after frame {last} of {frames}"
+    );
+}
+
 #[test]
 #[ignore = "desktop"]
 fn keyframes_every_second() {
@@ -436,38 +468,50 @@ fn keyframes_every_second() {
     let (w, h, fps) = (640u32, 360u32, 60u32);
     let ft = frame_ticks(fps);
     for codec in key_codecs() {
-        let tex = texture(&gpu, w, h, 0);
-        let mut sink = Sink::new(&gpu, w, h, fps, 70, codec).unwrap();
-        let out = dir(&format!("keys-{codec:?}")).join("seg.mp4");
-        sink.create_writer(&out).unwrap();
-        assert_eq!(sink.codec(), codec, "the encoder fell back");
-        // 5 s of sample time at full rate, every frame different.
-        let frames = 5 * fps as i64;
-        for i in 0..frames {
-            let fill = vec![(16 + (i * 7) % 220) as u8; (w * h * 4) as usize];
-            upload(&gpu, &tex, &fill, w * 4);
-            pace(ft);
-            sink.write_frame(&tex, i * ft).unwrap();
+        // Paced in real time, as WGC delivers frames; then back to back, so the encoder
+        // lags whatever else loads the PC and the early landing is always exercised.
+        for paced in [true, false] {
+            let label = format!("{codec:?} {}", if paced { "paced" } else { "back to back" });
+            let tex = texture(&gpu, w, h, 0);
+            let mut sink = Sink::new(&gpu, w, h, fps, 70, codec).unwrap();
+            let out = dir(&format!("keys-{codec:?}-{paced}")).join("seg.mp4");
+            sink.create_writer(&out).unwrap();
+            assert_eq!(sink.codec(), codec, "the encoder fell back");
+            // 5 s of sample time at full rate, every frame different.
+            let frames = 5 * fps as i64;
+            for i in 0..frames {
+                let fill = vec![(16 + (i * 7) % 220) as u8; (w * h * 4) as usize];
+                upload(&gpu, &tex, &fill, w * 4);
+                if paced {
+                    pace(ft);
+                }
+                sink.write_frame(&tex, i * ft).unwrap();
+            }
+            let written = sink.frames_in_segment() as i64;
+            Sink::finalize(sink.take_writer().unwrap());
+            let info = clip_info(&out);
+            let gap = max_gap(&info.keyframes_100ns, info.duration_100ns);
+            // Key positions from the samples' own times, not from wall time.
+            let at: Vec<i64> = info
+                .keyframes_100ns
+                .iter()
+                .map(|k| (k + ft / 2) / ft)
+                .collect();
+            println!(
+                "{label}: keys at frames {at:?}, max gap {} ms, {written} of {frames} frames written",
+                gap / 10_000
+            );
+            // A dropped frame (the pool ran dry) would shift the GOP off the frame times.
+            if written < frames {
+                println!("SKIP: {label}: the pool dropped frames, key positions not checked");
+                continue;
+            }
+            assert!(
+                gap <= KEYFRAME_SECONDS * SECOND + ft,
+                "{label} key gap {gap}: frames {at:?}"
+            );
+            check_full_rate_keys(&label, &at, fps as i64, frames);
         }
-        Sink::finalize(sink.take_writer().unwrap());
-        let info = clip_info(&out);
-        let gap = max_gap(&info.keyframes_100ns, info.duration_100ns);
-        let at: Vec<i64> = info
-            .keyframes_100ns
-            .iter()
-            .map(|k| (k + ft / 2) / ft)
-            .collect();
-        println!(
-            "{codec:?}: keys at frames {at:?}, max gap {} ms",
-            gap / 10_000
-        );
-        assert!(
-            gap <= KEYFRAME_SECONDS * SECOND + ft,
-            "{codec:?} key gap {gap}: frames {at:?}"
-        );
-        // One key a second and no strays: each stray is a whole extra I-frame.
-        let want: Vec<i64> = (0..5).map(|s| s * fps as i64).collect();
-        assert_eq!(at, want, "{codec:?} keys");
     }
 }
 

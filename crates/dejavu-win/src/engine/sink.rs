@@ -70,6 +70,11 @@ fn injected(tags: bool, step: Step) -> Result<()> {
     Ok(())
 }
 
+/// Most samples in flight between the sink and the encoder. It also bounds how early a
+/// forced key can land: the encoder applies it to the next frame it takes in, and while
+/// it lags, the frames already queued come first.
+pub const POOL_MAX: u32 = 6;
+
 pub struct Sink {
     context: ID3D11DeviceContext,
     manager: IMFDXGIDeviceManager,
@@ -149,7 +154,7 @@ impl Sink {
             };
             unsafe {
                 allocator.SetDirectXManager(&gpu.manager)?;
-                allocator.InitializeSampleAllocatorEx(2, 6, None, &input_type)?;
+                allocator.InitializeSampleAllocatorEx(2, POOL_MAX, None, &input_type)?;
             }
             Ok(Sink {
                 context: gpu.context.clone(),

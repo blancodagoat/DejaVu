@@ -4,10 +4,11 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use dejavu_core::idle::GAME_GPU;
 use dejavu_win::idle_sense::{IdleSensors, fullscreen_now};
 use dejavu_win::native;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -142,9 +143,15 @@ fn pauses_for_fullscreen() {
     );
 }
 
+/// The `dejavu-probe spin3d` child: a windowed 3D app whose frames each carry a fixed
+/// GPU cost.
 struct Spin {
     child: Child,
     hwnd: HWND,
+    /// The child's own frame count (`presents <n>`, about once a second), read on a
+    /// thread. Printed with the PDH reading, so a low one tells a starved `spin3d` (few
+    /// frames) from a misread one (frames at the usual rate).
+    presents: Arc<AtomicU64>,
 }
 
 impl Spin {
@@ -154,10 +161,9 @@ impl Spin {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        out.read_line(&mut line).unwrap();
         let hwnd = line
             .trim()
             .strip_prefix("hwnd ")
@@ -167,9 +173,21 @@ impl Spin {
             let _ = child.wait();
             panic!("spin3d printed {line:?}");
         };
+        let presents = Arc::new(AtomicU64::new(0));
+        let count = presents.clone();
+        // Ends at the child's exit (end of file).
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                let Ok(line) = line else { break };
+                if let Some(n) = line.strip_prefix("presents ").and_then(|n| n.parse().ok()) {
+                    count.store(n, Ordering::Relaxed);
+                }
+            }
+        });
         Spin {
             child,
             hwnd: HWND(hwnd as _),
+            presents,
         }
     }
 
@@ -214,28 +232,39 @@ fn windowed_game_detected() {
         seen.as_millis()
     );
 
-    // 2. Without focus: its own 3D use, from the same PDH data.
+    // 2. Without focus: its own 3D use, from the same PDH data. Each spin3d frame is
+    // GPU-bound work, so the reading does not follow CPU load from other work.
+    // Readings are whole seconds, as the idle gate takes them; the first one would
+    // otherwise cover only the few milliseconds since step 1.
     let mut best = None::<f32>;
     let start = Instant::now();
+    let presents_before = spin.presents.load(Ordering::Relaxed);
     while start.elapsed() < Duration::from_secs(7) {
+        std::thread::sleep(Duration::from_secs(1));
         pump();
         sensors.sample();
         match sensors.pid_gpu_avg(pid) {
             None => break,
             Some(v) => {
                 best = Some(best.map_or(v, |b| b.max(v)));
-                if v >= 5.0 {
+                if v >= GAME_GPU {
                     break;
                 }
             }
         }
-        std::thread::sleep(Duration::from_secs(1));
     }
+    let presents = spin.presents.load(Ordering::Relaxed) - presents_before;
+    let secs = start.elapsed().as_secs_f32();
     match best {
         None => println!("      SKIP: PDH GPU load unavailable, pid_gpu_avg not exercised"),
         Some(v) => {
-            println!("      spin3d 3D use averaged {v:.1} %");
-            assert!(v >= 5.0, "spin3d's 3D use stayed at {v:.1} %");
+            println!(
+                "      spin3d 3D use averaged {v:.1} % ({presents} frames presented in {secs:.1} s)"
+            );
+            assert!(
+                v >= GAME_GPU,
+                "spin3d's 3D use stayed at {v:.1} % ({presents} frames presented in {secs:.1} s)"
+            );
         }
     }
 
