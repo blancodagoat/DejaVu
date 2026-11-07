@@ -9,10 +9,17 @@
 # run freely. When a test's resources were unclear it went in the stricter place.
 
 [test-groups]
-# Visible or foreground windows, the clipboard, the shell, and the exe tests: the real
-# DejaVu.exe holds `Local\DejaVu.SingleInstance`, listens on `Local\DejaVu.Quit` and
-# registers the save hotkey, so two of them can never run together.
+# Visible or foreground windows, the clipboard, the shell, and the exe tests that need the
+# real desktop: the foreground (second launch, the fullscreen game), screen capture of their
+# window (player live capture), the session's real idle gate (the two shrink-on-idle tests:
+# off the input desktop Windows reports the session as busy, and a fullscreen window
+# anywhere in the session holds every shrink) or a still PC (idle CPU).
 desktop = { max-threads = 1 }
+# The other exe tests. Each one's exe has its own instance (`DEJAVU_TEST_INSTANCE`: mutex,
+# show-settings and quit events), its own save hotkey and its own Win32 desktop
+# (`own_desktop` in tests/exe.rs), so they run side by side. Each still runs a capture and
+# an encoder session of its own.
+exe = { max-threads = 4 }
 # Screen capture (WGC or desktop duplication) of the shared display, plus the Activity
 # windows that keep it changing.
 capture = { max-threads = 1 }
@@ -87,7 +94,7 @@ priority = 50
 
 [[profile.gated.overrides]]
 filter = '''
-    binary_id(dejavu::exe)
+    (binary_id(dejavu::exe) & test(/^(second_launch_opens_the_window|player_live_capture|idle_cpu_with_the_window_hidden|shrink_pauses_for_a_fullscreen_game|shrink_on_idle_end_to_end|soak)$/))
   | binary_id(dejavu-win::player)
   | binary_id(dejavu-win::gameinfo)
   | binary_id(dejavu-win::idle)
@@ -98,6 +105,10 @@ filter = '''
   | (binary_id(dejavu-win::engine) & test(=minimized_window_errors))
 '''
 test-group = "desktop"
+
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu::exe)'
+test-group = "exe"
 
 [[profile.gated.overrides]]
 filter = '''

@@ -4,8 +4,12 @@
 //! Every test uses `TestHome`: a pre-written config (no first run, so no HKCU Run write;
 //! no save chime, mic, system audio, indicator or update check), its own data and
 //! buffer dirs, the Run value checked before and after, and the child killed on drop.
-//! The exe shares 1.4's single-instance mutex and named events, so every test SKIPs
-//! while a real DejaVu runs.
+//! A real DejaVu (1.4's mutex) makes every test SKIP.
+//!
+//! Side by side: each test's exe gets its own instance (`DEJAVU_TEST_INSTANCE`: its own
+//! single-instance mutex, show-settings and quit events) and its own save hotkey, and the
+//! tests that need neither the visible desktop, the foreground nor the tray run on a Win32
+//! desktop of their own (`own_desktop`). `.config/nextest.toml` lists which run where.
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -21,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_MESSAGE, IsWindowVisible, PostMessageW, SMTO_NORMAL, SendMessageTimeoutW, WM_ENDSESSION,
     WM_HOTKEY, WM_QUERYENDSESSION,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, HSTRING, w};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -39,7 +43,8 @@ fn run_value() -> Option<String> {
         .ok()
 }
 
-/// A real DejaVu (1.4 or a dev build) holds `Local\DejaVu.SingleInstance`.
+/// A real DejaVu (1.4 or a dev build without a test instance) holds
+/// `Local\DejaVu.SingleInstance`.
 fn real_dejavu_running() -> bool {
     unsafe {
         match OpenMutexW(
@@ -56,7 +61,7 @@ fn real_dejavu_running() -> bool {
     }
 }
 
-fn set_named_event(name: windows::core::PCWSTR) -> bool {
+fn set_named_event(name: &HSTRING) -> bool {
     unsafe {
         match OpenEventW(EVENT_MODIFY_STATE, false, name) {
             Ok(h) => {
@@ -76,6 +81,8 @@ struct TestHome {
     buffer: PathBuf,
     clips: PathBuf,
     run_before: Option<String>,
+    /// `DEJAVU_TEST_INSTANCE`: the suffix of this home's mutex and events.
+    instance: String,
     children: Vec<Child>,
     /// Off by default: the exe never takes the foreground (`DEJAVU_TEST_NOACTIVATE=1`).
     activate: bool,
@@ -94,7 +101,7 @@ impl TestHome {
             "bufferMinutes": 5,
             "quality": "High",
             "fps": 60,
-            "saveHotkey": "Alt+F10",
+            "saveHotkey": test_hotkey(test),
             "saveRoot": home.clips.to_string_lossy(),
             "showIndicator": false,
             "indicatorStyle": "dot",
@@ -141,6 +148,7 @@ impl TestHome {
             buffer,
             clips,
             run_before: run_value(),
+            instance: format!("exe-{}-{test}", std::process::id()),
             children: Vec::new(),
             activate: false,
         }
@@ -152,6 +160,7 @@ impl TestHome {
             .env("DEJAVU_BUFFER_DIR", &self.buffer)
             // Balloons carry NIIF_NOSOUND: no Windows notification sound from any test.
             .env("DEJAVU_TEST_QUIET", "1")
+            .env("DEJAVU_TEST_INSTANCE", &self.instance)
             .creation_flags(CREATE_NO_WINDOW);
         if !self.activate {
             c.env("DEJAVU_TEST_NOACTIVATE", "1");
@@ -238,6 +247,15 @@ impl TestHome {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Sets this home's quit event (`Local\DejaVu.Quit.<instance>`), as an outside manager
+    /// sets 1.4's.
+    fn quit(&self) -> bool {
+        set_named_event(&HSTRING::from(format!(
+            "Local\\DejaVu.Quit.{}",
+            self.instance
+        )))
     }
 
     /// The Run value is what it was before the test (absent on this PC).
@@ -363,6 +381,237 @@ fn decodes(path: &Path) -> u64 {
     dejavu_win::mf::probe_video(path, 3).map_or(0, |p| p.frames as u64)
 }
 
+/// Every `TestHome` name (a trailing `-<n>` dropped), in a fixed order: the index picks the
+/// home's save hotkey.
+const HOMES: [&str; 26] = [
+    "caught-panic",
+    "chrome",
+    "endsession",
+    "endsession-alone",
+    "endsession-playing",
+    "exit-playing",
+    "exit-shrink",
+    "exit-worker",
+    "fail-window",
+    "first-run",
+    "idle-cpu",
+    "idle-home",
+    "no-hw-av1",
+    "player-capture",
+    "player-delete",
+    "player-layout",
+    "quit",
+    "second-launch",
+    "shell-panic",
+    "shrink-delete",
+    "shrink-game",
+    "shrink-idle",
+    "shrink-open",
+    "shrink-tray-exit",
+    "soak",
+    "stall",
+];
+
+/// A save hotkey of the home's own, so tests side by side never fight over one (the loser
+/// would log "could not be registered" and show a balloon). The tests press it by posting
+/// WM_HOTKEY to the hotkey window, so which key it is never matters: F13-F24 with three
+/// modifiers, which no game or overlay uses.
+fn test_hotkey(test: &str) -> String {
+    const MODS: [&str; 4] = ["Ctrl+Alt+Shift", "Ctrl+Shift", "Ctrl+Alt", "Alt+Shift"];
+    let base = match test.rsplit_once('-') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => test,
+    };
+    let slot = HOMES
+        .iter()
+        .position(|h| *h == base)
+        .unwrap_or_else(|| panic!("add {base:?} to HOMES"));
+    format!("{}+F{}", MODS[slot / 12], 13 + slot % 12)
+}
+
+#[test]
+fn test_hotkeys_differ() {
+    let keys: std::collections::HashSet<String> = HOMES.iter().map(|h| test_hotkey(h)).collect();
+    assert_eq!(keys.len(), HOMES.len());
+    for k in &keys {
+        // An unparsable key would fall back to the default for every home.
+        let b = dejavu_core::hotkey::HotkeyBinding::parse(k).unwrap_or_else(|| panic!("{k}"));
+        assert_ne!(b, dejavu_core::hotkey::HotkeyBinding::DEFAULT_SAVE);
+    }
+    assert_eq!(test_hotkey("exit-shrink-2"), test_hotkey("exit-shrink"));
+    assert_eq!(test_hotkey("caught-panic"), "Ctrl+Alt+Shift+F13");
+    assert_eq!(test_hotkey("stall"), "Ctrl+Alt+F14");
+}
+
+/// Set in the child `own_desktop` starts: the desktop the test runs on.
+const DESKTOP_VAR: &str = "DEJAVU_EXE_TEST_DESKTOP";
+
+/// Runs the calling test (`name`: its function name) again, in a child test process on a
+/// Win32 desktop of its own (`CreateDesktopW`, `STARTUPINFOW.lpDesktop`). The exe the child
+/// starts inherits that desktop, so its windows, focus and z-order never meet another test's
+/// or the owner's. True in the parent: the child ran, its output is printed and its result
+/// asserted, so the test is done. False in the child, which goes on with the test.
+///
+/// Only for tests that need none of the visible desktop (screen capture of the window), the
+/// foreground, the tray icon (only the default desktop has a taskbar) and the real idle
+/// gate (off the input desktop `SHQueryUserNotificationState` reads QUNS_BUSY, so a shrink
+/// under `DEJAVU_TEST_IDLE=quiet` waits forever).
+/// `DEJAVU_TEST_SHARED_DESKTOP=1` runs them on the caller's desktop instead.
+fn own_desktop(name: &str) -> bool {
+    if std::env::var_os(DESKTOP_VAR).is_some()
+        || std::env::var_os("DEJAVU_TEST_SHARED_DESKTOP").is_some_and(|v| v == "1")
+    {
+        return false;
+    }
+    let desktop = format!("dejavu-test-{}-{name}", std::process::id());
+    let (code, out) = run_on_desktop(&desktop, name);
+    print!("{out}");
+    assert_eq!(code, 0, "{name} failed on desktop {desktop}");
+    assert!(
+        out.contains("test result: ok. 1 passed"),
+        "{name} did not run in the child:\n{out}"
+    );
+    true
+}
+
+/// The child of `own_desktop`: this test binary, filtered to `name`, on a new desktop, in a
+/// kill-on-close job (a parent that dies takes the child and its exe along). Its stdout
+/// and stderr go to a file, read back when it exits. `(exit code, output)`.
+fn run_on_desktop(desktop: &str, name: &str) -> (u32, String) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{GENERIC_ALL, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::Storage::FileSystem::{
+        CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS,
+    };
+    use windows::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        GetExitCodeProcess, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+        WaitForSingleObject,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let out_path = std::env::temp_dir().join(format!("{desktop}.out"));
+    // The longest isolated test takes about 3 min; past this the child is stuck.
+    const LIMIT_MS: u32 = 15 * 60 * 1000;
+    let exe = std::env::current_exe().expect("the test binary");
+    let mut cmd: Vec<u16> = format!(
+        "\"{}\" {name} --exact --include-ignored --nocapture --test-threads=1",
+        exe.display()
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    // This process's environment plus the marker, sorted as CreateProcessW wants it.
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case(DESKTOP_VAR))
+        .collect();
+    vars.push((DESKTOP_VAR.into(), desktop.into()));
+    vars.sort_by_key(|(k, _)| k.to_string_lossy().to_uppercase());
+    let mut env: Vec<u16> = Vec::new();
+    for (k, v) in &vars {
+        env.extend(k.encode_wide());
+        env.push(u16::from(b'='));
+        env.extend(v.encode_wide());
+        env.push(0);
+    }
+    env.push(0);
+    let station = HSTRING::from(format!("WinSta0\\{desktop}"));
+
+    let code = unsafe {
+        let desk = CreateDesktopW(
+            &HSTRING::from(desktop),
+            PCWSTR::null(),
+            None,
+            DESKTOP_CONTROL_FLAGS(0),
+            GENERIC_ALL.0,
+            None,
+        )
+        .expect("CreateDesktopW");
+        let inherit = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: true.into(),
+        };
+        let out = CreateFileW(
+            &HSTRING::from(out_path.as_os_str()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            Some(&inherit as *const SECURITY_ATTRIBUTES),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .expect("the child's output file");
+        let job = CreateJobObjectW(None, None).expect("CreateJobObjectW");
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const std::ffi::c_void,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .expect("job limits");
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(station.as_ptr() as *mut u16),
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: HANDLE::default(),
+            hStdOutput: out,
+            hStdError: out,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        CreateProcessW(
+            None,
+            Some(PWSTR(cmd.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            Some(env.as_ptr() as *const std::ffi::c_void),
+            None,
+            &startup,
+            &mut info,
+        )
+        .expect("CreateProcessW on the test desktop");
+        let _ = CloseHandle(out);
+        AssignProcessToJobObject(job, info.hProcess).expect("the child into the job");
+        ResumeThread(info.hThread);
+        let waited = WaitForSingleObject(info.hProcess, LIMIT_MS);
+        let mut code = 1;
+        if waited == WAIT_OBJECT_0 {
+            let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        } else {
+            let _ = TerminateJobObject(job, 1);
+        }
+        let _ = CloseHandle(info.hThread);
+        let _ = CloseHandle(info.hProcess);
+        // Kill-on-close: whatever the child left running ends here.
+        let _ = CloseHandle(job);
+        let _ = CloseDesktop(desk);
+        if waited != WAIT_OBJECT_0 {
+            let out = std::fs::read_to_string(&out_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&out_path);
+            panic!("{name} still ran after {LIMIT_MS} ms on desktop {desktop}:\n{out}");
+        }
+        code
+    };
+    let out = std::fs::read(&out_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    (code, String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Common start: SKIP when a real DejaVu runs; start; wait for buffering.
 fn start(home: &mut TestHome, env: &[(&str, &str)]) -> Option<u32> {
     if real_dejavu_running() {
@@ -379,6 +628,9 @@ fn start(home: &mut TestHome, env: &[(&str, &str)]) -> Option<u32> {
 #[test]
 #[ignore = "desktop"]
 fn first_run_opens_the_window_once() {
+    if own_desktop("first_run_opens_the_window_once") {
+        return;
+    }
     if real_dejavu_running() {
         println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
         return;
@@ -413,6 +665,9 @@ fn first_run_opens_the_window_once() {
 #[test]
 #[ignore = "desktop"]
 fn quit_with_window_open_exits_and_saves() {
+    if own_desktop("quit_with_window_open_exits_and_saves") {
+        return;
+    }
     let mut home = TestHome::new("quit");
     let Some(pid) = start(&mut home, &[]) else {
         return;
@@ -426,7 +681,7 @@ fn quit_with_window_open_exits_and_saves() {
     );
     // A few seconds of footage for the emergency save.
     std::thread::sleep(secs(3));
-    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(home.quit());
     let status = home.wait_exit(secs(10));
     assert!(status.is_some(), "still running 10 s after the quit event");
     let log = home.log();
@@ -441,6 +696,9 @@ fn quit_with_window_open_exits_and_saves() {
 #[test]
 #[ignore = "desktop"]
 fn stalled_ui_never_delays_a_save() {
+    if own_desktop("stalled_ui_never_delays_a_save") {
+        return;
+    }
     let mut home = TestHome::new("stall");
     let Some(pid) = start(&mut home, &[("DEJAVU_TEST_STALL_UI_MS", "5000")]) else {
         return;
@@ -571,12 +829,18 @@ fn end_session_case(test: &str, shell_too: bool, playing: bool) {
 #[test]
 #[ignore = "desktop"]
 fn end_session_on_the_slint_window_waits_for_the_save() {
+    if own_desktop("end_session_on_the_slint_window_waits_for_the_save") {
+        return;
+    }
     end_session_case("endsession", true, false);
 }
 
 #[test]
 #[ignore = "desktop"]
 fn end_session_on_the_slint_window_alone_still_saves() {
+    if own_desktop("end_session_on_the_slint_window_alone_still_saves") {
+        return;
+    }
     end_session_case("endsession-alone", false, false);
 }
 
@@ -585,6 +849,9 @@ fn end_session_on_the_slint_window_alone_still_saves() {
 #[test]
 #[ignore = "desktop"]
 fn end_session_with_player_playing() {
+    if own_desktop("end_session_with_player_playing") {
+        return;
+    }
     end_session_case("endsession-playing", true, true);
 }
 
@@ -593,6 +860,9 @@ fn end_session_with_player_playing() {
 #[test]
 #[ignore = "desktop"]
 fn shell_thread_panic_ends_the_process() {
+    if own_desktop("shell_thread_panic_ends_the_process") {
+        return;
+    }
     if real_dejavu_running() {
         println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
         return;
@@ -624,6 +894,9 @@ fn shell_thread_panic_ends_the_process() {
 #[test]
 #[ignore = "desktop"]
 fn window_failure_after_startup_is_noticed() {
+    if own_desktop("window_failure_after_startup_is_noticed") {
+        return;
+    }
     let mut home = TestHome::new("fail-window");
     let Some(pid) = start(&mut home, &[("DEJAVU_TEST_FAIL_WINDOW", "1")]) else {
         return;
@@ -673,6 +946,9 @@ fn window_failure_after_startup_is_noticed() {
 #[test]
 #[ignore = "desktop"]
 fn caught_shell_panic_is_logged() {
+    if own_desktop("caught_shell_panic_is_logged") {
+        return;
+    }
     let mut home = TestHome::new("caught-panic");
     let Some(_pid) = start(
         &mut home,
@@ -704,7 +980,7 @@ fn caught_shell_panic_is_logged() {
     assert!(log[hook..dialog].contains("ui.rs"), "no location:\n{log}");
     assert!(!log.contains("DejaVu shell panicked"), "{log}");
 
-    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(home.quit());
     let status = home.wait_exit(secs(10));
     assert!(status.is_some(), "still running 10 s after the quit event");
     home.assert_run_value_unchanged();
@@ -757,6 +1033,9 @@ fn client_screen_rect(hwnd: isize) -> (windows::Win32::Foundation::RECT, f32) {
 #[test]
 #[ignore = "desktop"]
 fn chrome_hit_test() {
+    if own_desktop("chrome_hit_test") {
+        return;
+    }
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
@@ -869,7 +1148,7 @@ fn chrome_hit_test() {
     assert!(p.muted, "the pre-written mute survives");
     assert!(!p.maximized);
 
-    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(home.quit());
     assert!(
         home.wait_exit(secs(10)).is_some(),
         "still running after quit"
@@ -984,6 +1263,9 @@ fn near(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 #[test]
 #[ignore = "desktop"]
 fn delete_the_playing_clip() {
+    if own_desktop("delete_the_playing_clip") {
+        return;
+    }
     let mut home = TestHome::new("player-delete");
     let clip = player_fixture(&home);
     let _bin = BinGuard(vec![clip.clone()]);
@@ -1018,7 +1300,7 @@ fn delete_the_playing_clip() {
     assert!(!log.contains("recycle failed"), "{log}");
     assert!(!log.contains("delete failed"), "{log}");
     assert!(!log.contains("deleted permanently"), "{log}");
-    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(home.quit());
     assert!(
         home.wait_exit(secs(10)).is_some(),
         "still running after quit"
@@ -1031,6 +1313,9 @@ fn delete_the_playing_clip() {
 #[test]
 #[ignore = "desktop"]
 fn surface_tracks_layout() {
+    if own_desktop("surface_tracks_layout") {
+        return;
+    }
     use windows::Win32::UI::WindowsAndMessaging::{
         HTTRANSPARENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, WM_NCHITTEST,
     };
@@ -1100,7 +1385,7 @@ fn surface_tracks_layout() {
         "hidden after leaving"
     );
 
-    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(home.quit());
     assert!(
         home.wait_exit(secs(10)).is_some(),
         "still running after quit"
@@ -1234,7 +1519,7 @@ fn player_live_capture() {
         [0x12, 0x10, 0x0e],
         "stage bg left of the well"
     );
-    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(home.quit());
     assert!(
         home.wait_exit(secs(10)).is_some(),
         "still running after quit"
@@ -1327,7 +1612,7 @@ fn trim_clips(home: &TestHome) -> Vec<PathBuf> {
 }
 
 fn quit_and_wait(home: &mut TestHome) {
-    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(home.quit());
     assert!(
         home.wait_exit(secs(10)).is_some(),
         "still running 10 s after the quit event:\n{}",
@@ -1358,7 +1643,7 @@ fn second_launch_opens_the_window() {
         std::thread::sleep(Duration::from_millis(20));
     }
     // Give the foreground back before any assert can fail.
-    let quit = set_named_event(w!("Local\\DejaVu.Quit"));
+    let quit = home.quit();
     let log = home.log();
     let app = app.unwrap_or_else(|| panic!("no window after a second launch:\n{log}"));
     assert_eq!(app.title, "DejaVu");
@@ -1379,6 +1664,9 @@ fn second_launch_opens_the_window() {
 #[test]
 #[ignore = "desktop"]
 fn exit_with_player_playing_and_trim_running() {
+    if own_desktop("exit_with_player_playing_and_trim_running") {
+        return;
+    }
     let mut home = TestHome::new("exit-playing");
     let clip = player_fixture(&home);
     let open = clip.to_string_lossy().to_string();
@@ -1408,7 +1696,7 @@ fn exit_with_player_playing_and_trim_running() {
     );
     let trim_done_first = !trim_clips(&home).is_empty();
     let asked = Instant::now();
-    assert!(set_named_event(w!("Local\\DejaVu.Quit")));
+    assert!(home.quit());
     let status = home.wait_exit(secs(10));
     let took = asked.elapsed();
     let log = home.log();
@@ -1463,6 +1751,9 @@ fn idle_cpu_with_the_window_hidden() {
 #[test]
 #[ignore = "desktop"]
 fn idle_home_does_not_redraw() {
+    if own_desktop("idle_home_does_not_redraw") {
+        return;
+    }
     let mut home = TestHome::with_config("idle-home", serde_json::json!({ "bufferMinutes": 1 }));
     let Some(pid) = start(&mut home, &[("DEJAVU_TEST_OPEN", "home")]) else {
         return;
@@ -1641,6 +1932,9 @@ fn alive(pid: u32) -> bool {
 #[test]
 #[ignore = "desktop"]
 fn exit_kills_the_worker() {
+    if own_desktop("exit_kills_the_worker") {
+        return;
+    }
     use chrono::{Duration as Span, Local};
     use std::time::SystemTime;
 
@@ -1778,6 +2072,9 @@ fn exit_kills_the_worker() {
 #[test]
 #[ignore = "desktop"]
 fn exit_timing_with_jobs() {
+    if own_desktop("exit_timing_with_jobs") {
+        return;
+    }
     use chrono::{Duration as Span, Local};
     use std::time::SystemTime;
 
@@ -1884,6 +2181,9 @@ fn exit_timing_with_jobs() {
 #[test]
 #[ignore = "desktop"]
 fn no_hw_av1_shrink_end_to_end() {
+    if own_desktop("no_hw_av1_shrink_end_to_end") {
+        return;
+    }
     use chrono::{Duration as Span, Local};
     use dejavu_win::testutil::{FixtureCodec, write_detail_fixture_as};
     use std::time::SystemTime;
@@ -2709,6 +3009,8 @@ fn compare_shrunk(shrunk: &Path, original: &Path, fps: u32, dir: &Path) {
 #[test]
 #[ignore = "desktop"]
 fn shrink_on_idle_end_to_end() {
+    // The real desktop: on another one Windows reports the session as busy
+    // (`SHQueryUserNotificationState` = QUNS_BUSY), and the idle gate never opens.
     use dejavu_core::idle::START_HOLD_S;
     if real_dejavu_running() {
         println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
@@ -2968,6 +3270,9 @@ fn shrink_pauses_for_a_fullscreen_game() {
 #[test]
 #[ignore = "desktop"]
 fn open_clip_is_swapped_after_the_player_closes() {
+    if own_desktop("open_clip_is_swapped_after_the_player_closes") {
+        return;
+    }
     if real_dejavu_running() {
         println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
         return;
@@ -3052,6 +3357,9 @@ fn open_clip_is_swapped_after_the_player_closes() {
 #[test]
 #[ignore = "desktop"]
 fn delete_mid_shrink_leaves_nothing() {
+    if own_desktop("delete_mid_shrink_leaves_nothing") {
+        return;
+    }
     if real_dejavu_running() {
         println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
         return;
@@ -3144,6 +3452,9 @@ fn delete_mid_shrink_leaves_nothing() {
 #[test]
 #[ignore = "desktop"]
 fn tray_exit_with_a_shrink_running() {
+    if own_desktop("tray_exit_with_a_shrink_running") {
+        return;
+    }
     if real_dejavu_running() {
         println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
         return;

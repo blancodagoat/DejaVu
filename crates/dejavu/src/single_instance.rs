@@ -11,9 +11,19 @@ use windows::Win32::System::Threading::{
     SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, PostMessageW};
-use windows::core::w;
+use windows::core::HSTRING;
 
 use crate::hotkeys::{WM_APP_QUIT, WM_APP_SHOW_SETTINGS};
+
+/// `Local\DejaVu.<base>`, as 1.4 names it. Test hooks only (debug, or `--features
+/// test-hooks`): `DEJAVU_TEST_INSTANCE=<id>` appends `.<id>` to the mutex and both events, so
+/// the exe tests run side by side. A shipped build never reads the variable.
+fn object_name(base: &str) -> HSTRING {
+    let instance = crate::ui::test_hooks_enabled()
+        .then(|| std::env::var("DEJAVU_TEST_INSTANCE").ok())
+        .flatten();
+    HSTRING::from(dejavu_core::shell::named_object(base, instance.as_deref()))
+}
 
 /// The first instance's ownership of `Local\DejaVu.SingleInstance`. The mutex is never
 /// released explicitly: process exit releases it.
@@ -23,7 +33,9 @@ pub struct Instance {
 
 /// `Some` when this is the first instance.
 pub fn acquire() -> Option<Instance> {
-    let handle = unsafe { CreateMutexW(None, true, w!("Local\\DejaVu.SingleInstance")) };
+    // Built first and dropped last: freeing the string must not touch the last error.
+    let name = object_name("SingleInstance");
+    let handle = unsafe { CreateMutexW(None, true, &name) };
     match handle {
         // Read right after the call: nothing in between may touch the thread's last error.
         Ok(h) if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS => {
@@ -53,11 +65,11 @@ impl Instance {
         // Auto-reset: one Set wakes the watcher once.
         let events = unsafe {
             (
-                CreateEventW(None, false, false, w!("Local\\DejaVu.ShowSettings")),
+                CreateEventW(None, false, false, &object_name("ShowSettings")),
                 // A named quit event so an outside manager (the Triumvirate suite) can ask
                 // for a clean exit instead of killing the process into its crash-recovery
                 // path.
-                CreateEventW(None, false, false, w!("Local\\DejaVu.Quit")),
+                CreateEventW(None, false, false, &object_name("Quit")),
             )
         };
         let (signal, quit) = match events {
@@ -111,10 +123,33 @@ pub fn signal_existing() {
         if let Ok(h) = OpenEventW(
             EVENT_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
             false,
-            w!("Local\\DejaVu.ShowSettings"),
+            &object_name("ShowSettings"),
         ) {
             let _ = SetEvent(h);
             let _ = CloseHandle(h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without the variable the names are 1.4's, byte for byte, in every build.
+    #[test]
+    fn object_names_without_an_instance_are_1_4_s() {
+        if std::env::var_os("DEJAVU_TEST_INSTANCE").is_some() {
+            println!("SKIP: DEJAVU_TEST_INSTANCE is set");
+            return;
+        }
+        assert_eq!(
+            object_name("SingleInstance").to_string(),
+            "Local\\DejaVu.SingleInstance"
+        );
+        assert_eq!(
+            object_name("ShowSettings").to_string(),
+            "Local\\DejaVu.ShowSettings"
+        );
+        assert_eq!(object_name("Quit").to_string(), "Local\\DejaVu.Quit");
     }
 }

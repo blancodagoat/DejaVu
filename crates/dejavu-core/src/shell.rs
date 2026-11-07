@@ -81,6 +81,25 @@ pub fn scoop_relaunch_args(exe: &Path, pid: u32) -> String {
     )
 }
 
+/// `Local\DejaVu.<base>`: the single-instance mutex (`SingleInstance`) and the named events
+/// (`ShowSettings`, `Quit`), byte for byte 1.4's. `instance` (the exe's `DEJAVU_TEST_INSTANCE`
+/// test hook, never read in a shipped build) appends `.<instance>`, so exe tests run side by
+/// side without sharing these with each other or with a real DejaVu. Only ASCII letters,
+/// digits, `-` and `_` are kept, at most 64 of them; nothing left means no suffix.
+pub fn named_object(base: &str, instance: Option<&str>) -> String {
+    let suffix: String = instance
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if suffix.is_empty() {
+        format!("Local\\DejaVu.{base}")
+    } else {
+        format!("Local\\DejaVu.{base}.{suffix}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +183,39 @@ mod tests {
         assert_eq!(
             scoop_relaunch_args(Path::new("C:\\O'B\\DejaVu.exe"), 7),
             "-NoProfile -Command \"scoop update; scoop update dejavu; Start-Process 'C:\\O''B\\DejaVu.exe' -ArgumentList '--takeover 7'\""
+        );
+    }
+
+    #[test]
+    fn named_objects_are_1_4_s_without_an_instance() {
+        assert_eq!(
+            named_object("SingleInstance", None),
+            "Local\\DejaVu.SingleInstance"
+        );
+        assert_eq!(named_object("Quit", None), "Local\\DejaVu.Quit");
+        assert_eq!(
+            named_object("ShowSettings", Some("")),
+            "Local\\DejaVu.ShowSettings"
+        );
+        // Nothing usable left is no suffix, never a trailing dot.
+        assert_eq!(named_object("Quit", Some("\\ ./")), "Local\\DejaVu.Quit");
+    }
+
+    #[test]
+    fn named_objects_take_the_test_instance() {
+        assert_eq!(
+            named_object("Quit", Some("exe-123_chrome")),
+            "Local\\DejaVu.Quit.exe-123_chrome"
+        );
+        // A backslash would name another namespace: it is dropped with the rest.
+        assert_eq!(
+            named_object("SingleInstance", Some("a\\b c.d")),
+            "Local\\DejaVu.SingleInstance.abcd"
+        );
+        let long = "x".repeat(100);
+        assert_eq!(
+            named_object("Quit", Some(&long)),
+            format!("Local\\DejaVu.Quit.{}", "x".repeat(64))
         );
     }
 }
