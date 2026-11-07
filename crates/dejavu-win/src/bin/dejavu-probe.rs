@@ -1014,12 +1014,107 @@ fn source_of(name: &str, copy: &Path) -> Result<Source, String> {
     })
 }
 
+/// Every input that decides a `shrinkstat` row: the clip's bytes, this binary (the worker
+/// it spawns is the same exe, SVT-AV1 and the VMAF port linked in) and every setting the
+/// shrink reads. A cached row is reused only when all of them match.
+#[derive(Debug, Clone, PartialEq)]
+struct ShrinkKeyInputs {
+    input_sha256: String,
+    binary_sha256: String,
+    threads: u32,
+    min_free_bytes: u64,
+    crf_ladder: Vec<u8>,
+    preset: u8,
+    keyframe_s: u32,
+    vmaf_bar: f64,
+    vmaf_port_margin: f64,
+    vmaf_window: u32,
+    min_saving: f64,
+    vmaf_model_sha256: String,
+    /// `DEJAVU_TEST_NO_HW_AV1` as set (it turns hardware AV1 decode off in test builds).
+    no_hw_av1: String,
+    /// `COMPUTERNAME`: the times are this PC's.
+    host: String,
+}
+
+impl ShrinkKeyInputs {
+    fn key(&self) -> dejavu_core::bench_cache::CacheKey {
+        dejavu_core::bench_cache::CacheKey::new("shrinkstat")
+            .with("input_sha256", &self.input_sha256)
+            .with("binary_sha256", &self.binary_sha256)
+            .with("threads", self.threads)
+            .with("min_free_bytes", self.min_free_bytes)
+            .with("crf_ladder", format!("{:?}", self.crf_ladder))
+            .with("preset", self.preset)
+            .with("keyframe_s", self.keyframe_s)
+            .with("vmaf_bar", self.vmaf_bar)
+            .with("vmaf_port_margin", self.vmaf_port_margin)
+            .with("vmaf_window", self.vmaf_window)
+            .with("min_saving", self.min_saving)
+            .with("vmaf_model_sha256", &self.vmaf_model_sha256)
+            .with("no_hw_av1", &self.no_hw_av1)
+            .with("host", &self.host)
+    }
+}
+
+/// The key inputs for one clip under the shipped settings.
+fn shrink_key_inputs(input_sha256: String, binary_sha256: String, threads: u32) -> ShrinkKeyInputs {
+    use dejavu_core::size_policy as sp;
+    let env = |k: &str| std::env::var(k).unwrap_or_default();
+    ShrinkKeyInputs {
+        input_sha256,
+        binary_sha256,
+        threads,
+        min_free_bytes: 0,
+        crf_ladder: sp::SHRINK_CRF_LADDER.to_vec(),
+        preset: sp::SHRINK_PRESET,
+        keyframe_s: sp::SHRINK_KEYFRAME_SECONDS,
+        vmaf_bar: sp::VMAF_BAR,
+        vmaf_port_margin: sp::VMAF_PORT_MARGIN,
+        vmaf_window: sp::VMAF_WINDOW,
+        min_saving: sp::SHRINK_MIN_SAVING,
+        vmaf_model_sha256: dejavu_core::bench_cache::sha256_hex(include_bytes!(
+            "../../../dejavu-core/src/vmaf/vmaf_v0.6.1.json"
+        )),
+        no_hw_av1: env("DEJAVU_TEST_NO_HW_AV1"),
+        host: env("COMPUTERNAME"),
+    }
+}
+
+/// `--no-cache` (anywhere) and the other arguments.
+fn shrink_args(args: &[String]) -> (bool, Vec<String>) {
+    let no_cache = args.iter().any(|a| a == "--no-cache");
+    let rest = args
+        .iter()
+        .filter(|a| *a != "--no-cache")
+        .cloned()
+        .collect();
+    (no_cache, rest)
+}
+
+/// A cached CSV row, under the clip's current name.
+fn cached_row(csv: &str, name: &str) -> Option<ShrinkRow> {
+    let mut row = ShrinkRow::from_csv(csv)?;
+    row.name = name.to_owned();
+    Some(row)
+}
+
 /// `shrinkstat <dir>`: copies each clip of `<dir>` to a temp folder (never touching
 /// `<dir>`), runs the real shrink job on the copy and prints one CSV row per clip, then
 /// `# ` summary lines. `shrinkstat --summary <out.csv>...` re-summarizes saved outputs,
 /// so runs made one clip at a time add up.
+///
+/// Rows are cached in `paths::bench_cache_dir()` by [`ShrinkKeyInputs`]: a clip measured
+/// before with the same bytes, binary and settings prints its stored row (times included)
+/// without a shrink. `--no-cache` always runs (and stores the new row); so does
+/// `DEJAVU_PROBE_KEEP`, which needs the output file. Failed jobs are never stored.
 fn shrink_stat(args: &[String]) -> ExitCode {
     use std::io::Write;
+    let (no_cache, args) = shrink_args(args);
+    if args.is_empty() {
+        eprintln!("usage: shrinkstat [--no-cache] <dir> | shrinkstat --summary <out.csv>...");
+        return ExitCode::from(2);
+    }
     if args[0] == "--summary" {
         let mut text = String::new();
         for f in &args[1..] {
@@ -1056,6 +1151,17 @@ fn shrink_stat(args: &[String]) -> ExitCode {
     let threads = dejavu_core::size_policy::encode_threads(
         std::thread::available_parallelism().map_or(4, |n| n.get() as u32),
     );
+    let cache = dejavu_core::bench_cache::BenchCache::new(paths::bench_cache_dir());
+    let keep = std::env::var_os(KEEP_ENV);
+    let exe = std::env::current_exe().unwrap_or_else(|_| "dejavu-probe.exe".into());
+    let binary_sha = match dejavu_core::bench_cache::file_sha256(&exe) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{}: {e}", exe.display());
+            let _ = std::fs::remove_dir_all(&tmp);
+            return ExitCode::FAILURE;
+        }
+    };
     println!("{SHRINK_HEADER}");
     let mut shrinks = Vec::new();
     for clip in clips {
@@ -1063,6 +1169,23 @@ fn shrink_stat(args: &[String]) -> ExitCode {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let key = match dejavu_core::bench_cache::file_sha256(&clip) {
+            Ok(h) => shrink_key_inputs(h, binary_sha.clone(), threads).key(),
+            Err(e) => {
+                eprintln!("{name}: read failed: {e}");
+                continue;
+            }
+        };
+        if !no_cache
+            && keep.is_none()
+            && let Some(row) = cache.get(&key).and_then(|csv| cached_row(&csv, &name))
+        {
+            eprintln!("{name}: cached ({})", cache.path_of(&key).display());
+            println!("{}", row.to_csv());
+            let _ = std::io::stdout().flush();
+            shrinks.push(row);
+            continue;
+        }
         let copy = tmp.join(&name);
         eprintln!("{name}: copying");
         if let Err(e) = std::fs::copy(&clip, &copy) {
@@ -1081,9 +1204,14 @@ fn shrink_stat(args: &[String]) -> ExitCode {
                 };
                 let row = shrink_row(&src, &run_job(&req));
                 println!("{}", row.to_csv());
-                if let Some(keep) = std::env::var_os(KEEP_ENV) {
+                if !row.failed()
+                    && let Err(e) = cache.put(&key, &row.to_csv())
+                {
+                    eprintln!("{name}: cache write failed: {e}");
+                }
+                if let Some(keep) = &keep {
                     let _ =
-                        std::fs::copy(&part, Path::new(&keep).join(format!("{name}.shrunk.mp4")));
+                        std::fs::copy(&part, Path::new(keep).join(format!("{name}.shrunk.mp4")));
                 }
                 let _ = std::fs::remove_file(&part);
                 shrinks.push(row);
@@ -1228,6 +1356,103 @@ mod tests {
             pid: 1,
             svt: "v".into(),
         }
+    }
+
+    fn key_inputs() -> ShrinkKeyInputs {
+        ShrinkKeyInputs {
+            input_sha256: "11".repeat(32),
+            binary_sha256: "22".repeat(32),
+            threads: 8,
+            min_free_bytes: 0,
+            crf_ladder: vec![32, 26],
+            preset: 4,
+            keyframe_s: 2,
+            vmaf_bar: 95.0,
+            vmaf_port_margin: 0.1,
+            vmaf_window: 24,
+            min_saving: 0.15,
+            vmaf_model_sha256: "33".repeat(32),
+            no_hw_av1: String::new(),
+            host: "PC".into(),
+        }
+    }
+
+    /// The same inputs hit; changing any one part of the key misses.
+    #[test]
+    fn shrink_cache_hits_on_same_inputs_and_misses_on_any_change() {
+        let dir = std::env::temp_dir().join(format!("dejavu-probe-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = dejavu_core::bench_cache::BenchCache::new(&dir);
+        let base = key_inputs();
+        assert_eq!(cache.get(&base.key()), None);
+        cache.put(&base.key(), "row").unwrap();
+        assert_eq!(cache.get(&key_inputs().key()).as_deref(), Some("row"));
+        type Change = fn(&mut ShrinkKeyInputs);
+        let changes: Vec<(&str, Change)> = vec![
+            ("input", |k| k.input_sha256 = "12".repeat(32)),
+            ("binary", |k| k.binary_sha256 = "23".repeat(32)),
+            ("threads", |k| k.threads = 4),
+            ("min_free", |k| k.min_free_bytes = 1),
+            ("crf ladder", |k| k.crf_ladder = vec![32]),
+            ("crf rung", |k| k.crf_ladder = vec![30, 26]),
+            ("preset", |k| k.preset = 5),
+            ("keyframe", |k| k.keyframe_s = 4),
+            ("vmaf bar", |k| k.vmaf_bar = 93.0),
+            ("port margin", |k| k.vmaf_port_margin = 0.2),
+            ("vmaf window", |k| k.vmaf_window = 12),
+            ("min saving", |k| k.min_saving = 0.2),
+            ("vmaf model", |k| k.vmaf_model_sha256 = "34".repeat(32)),
+            ("no hw av1", |k| k.no_hw_av1 = "1".into()),
+            ("host", |k| k.host = "OTHER".into()),
+        ];
+        for (what, change) in changes {
+            let mut k = key_inputs();
+            change(&mut k);
+            assert_eq!(cache.get(&k.key()), None, "{what} must miss");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live settings carry the shipped constants and the embedded VMAF model.
+    #[test]
+    fn shrink_key_inputs_use_the_shipped_settings() {
+        use dejavu_core::size_policy as sp;
+        let k = shrink_key_inputs("in".into(), "bin".into(), 6);
+        assert_eq!(
+            (k.input_sha256.as_str(), k.binary_sha256.as_str()),
+            ("in", "bin")
+        );
+        assert_eq!(k.threads, 6);
+        assert_eq!(k.crf_ladder, sp::SHRINK_CRF_LADDER.to_vec());
+        assert_eq!(k.preset, sp::SHRINK_PRESET);
+        assert_eq!(k.vmaf_bar, sp::VMAF_BAR);
+        assert_eq!(k.vmaf_window, sp::VMAF_WINDOW);
+        assert_eq!(k.vmaf_model_sha256.len(), 64);
+    }
+
+    #[test]
+    fn no_cache_flag_is_taken_from_anywhere() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(shrink_args(&s(&["clips"])), (false, s(&["clips"])));
+        assert_eq!(
+            shrink_args(&s(&["--no-cache", "clips"])),
+            (true, s(&["clips"]))
+        );
+        assert_eq!(
+            shrink_args(&s(&["clips", "--no-cache"])),
+            (true, s(&["clips"]))
+        );
+        assert_eq!(shrink_args(&s(&["--no-cache"])), (true, vec![]));
+    }
+
+    /// A cached row comes back under the clip's current name.
+    #[test]
+    fn cached_row_is_renamed_to_the_current_clip() {
+        let row = shrink_row(&src(), &[(0.0, started())]);
+        let back = cached_row(&row.to_csv(), "renamed.mp4").unwrap();
+        assert_eq!(back.name, "renamed.mp4");
+        assert_eq!(back.codec, row.codec);
+        assert_eq!(cached_row("garbage", "x.mp4"), None);
     }
 
     #[test]

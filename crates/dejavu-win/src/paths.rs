@@ -89,6 +89,16 @@ pub fn thumbs_dir() -> PathBuf {
     }
 }
 
+/// Cached measurement results (`dejavu-probe shrinkstat`): local, beside the buffer but never
+/// in it (`%LOCALAPPDATA%\DejaVu\bench-cache`), or `DEJAVU_DATA_DIR\bench-cache` when that
+/// is set.
+pub fn bench_cache_dir() -> PathBuf {
+    match std::env::var_os("DEJAVU_DATA_DIR") {
+        Some(custom) if !custom.is_empty() => PathBuf::from(custom).join("bench-cache"),
+        _ => known(&FOLDERID_LocalAppData, &[NAME, "bench-cache"]),
+    }
+}
+
 /// `prefs.json`: the app's own preferences (the shrink switch) beside `config.json`,
 /// which stays byte-identical to 1.4's.
 pub fn prefs_path() -> PathBuf {
