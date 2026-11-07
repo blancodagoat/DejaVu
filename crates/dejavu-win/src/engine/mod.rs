@@ -29,13 +29,19 @@ mod wgc;
 static AV1_REJECTED: AtomicBool = AtomicBool::new(false);
 
 /// Probed once: a hardware AV1 encoder AND an AV1 decoder. Saves are decode-verified,
-/// and Win10 has no in-box AV1 decoder even on GPUs that encode it.
+/// and Win10 has no in-box AV1 decoder even on GPUs that encode it. Under the
+/// `DEJAVU_TEST_NO_HW_AV1` hook the encoder is looked for on the WARP adapter only.
 pub fn av1_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        mf::ensure_started().is_ok()
-            && mf::has_hardware_encoder(&MFVideoFormat_AV1)
-            && mf::has_decoder(&MFVideoFormat_AV1)
+        let started = mf::ensure_started().is_ok();
+        let encoder = if mf::simulate_no_hw_av1() {
+            crate::dll::warp_adapter()
+                .is_ok_and(|w| mf::has_hardware_encoder_on(&MFVideoFormat_AV1, &w))
+        } else {
+            mf::has_hardware_encoder(&MFVideoFormat_AV1)
+        };
+        started && encoder && mf::has_decoder(&MFVideoFormat_AV1)
     })
 }
 

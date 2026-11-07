@@ -1234,6 +1234,57 @@ mod tests {
         save_png("settings-shrink-no-av1", &shot_shrink(&no_hw));
     }
 
+    /// The no-AV1 note from the live probe, not a fake flag: a child process with the
+    /// `DEJAVU_TEST_NO_HW_AV1` hook (the AV1 probes run on the WARP adapter) reads the
+    /// job service's live caps, and the shrink row it renders is pixel for pixel the
+    /// reviewed no-AV1 row, with the note's text and not the stats line.
+    #[test]
+    #[ignore = "desktop"]
+    fn no_hw_av1_note_from_the_live_probe() {
+        const NAME: &str = "window::settings::tests::no_hw_av1_note_from_the_live_probe";
+        if !dejavu_win::mf::simulate_no_hw_av1() {
+            assert!(
+                crate::ui::test_hooks_enabled(),
+                "a release build needs --features test-hooks"
+            );
+            dejavu_win::testutil::rerun_without_hw_av1(NAME, &[]);
+            return;
+        }
+        let caps = {
+            let _com = dejavu_win::com::ComGuard::mta();
+            crate::jobs::live_caps()
+        };
+        println!("live caps: {caps:?}");
+        assert!(!caps.hw_av1_decode, "the hook left hardware AV1 decode on");
+        assert!(caps.av1_decode_any, "the AV1 decoder MFT is still there");
+        let shrink = Cell::new(Some((true, 0, 0, false)));
+        let live = rig_with(Fake {
+            shrink: shrink.clone(),
+            no_hw_av1: !caps.hw_av1_decode,
+            ..Fake::default()
+        });
+        let vm = live.ui.global::<SettingsVm>();
+        assert!(!vm.get_shrink_available());
+        assert_eq!(vm.get_shrink_note(), NO_HW_AV1);
+        let img = shot_shrink(&live);
+        save_png("settings-shrink-no-av1-live", &img);
+        let reviewed = shot_shrink(&rig_with(Fake {
+            shrink: shrink.clone(),
+            no_hw_av1: true,
+            ..Fake::default()
+        }));
+        assert!(
+            img == reviewed,
+            "the live no-AV1 row differs from the reviewed one"
+        );
+        let with_av1 = shot_shrink(&rig_with(Fake {
+            shrink,
+            ..Fake::default()
+        }));
+        assert!(img != with_av1, "the note left no mark on the row");
+        println!("ran: the no-AV1 note under the hook");
+    }
+
     #[test]
     fn shrink_switch_uses_host() {
         let r = rig_with(Fake {

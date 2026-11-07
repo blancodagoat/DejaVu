@@ -805,8 +805,13 @@ impl Core {
             // Changes by itself: looked at again later.
             Skip::TooYoung => self.young.push((job.path, job.size, job.mtime_ms)),
             Skip::CloudOnly => self.shared.cloud_skipped.store(true, Ordering::SeqCst),
-            // Depends on this PC, not the file: kept for this run only.
-            Skip::NoHardwareAv1Decode | Skip::NoAv1Decoder | Skip::GaveUp => {
+            // Depends on this PC, not the file: kept for this run only. Logged once a
+            // run per clip, so a user asking why a clip was never shrunk can see it.
+            Skip::NoHardwareAv1Decode | Skip::NoAv1Decoder => {
+                log::write(&format!("shrink: skipped {}: {}", job.name, skip_text(&s)));
+                self.seen.insert(job.key, (job.size, job.mtime_ms));
+            }
+            Skip::GaveUp => {
                 self.seen.insert(job.key, (job.size, job.mtime_ms));
             }
             // Already recorded as such.
@@ -1395,6 +1400,13 @@ impl LiveEnv {
             idle_forced: test_idle_always(),
         }
     }
+}
+
+/// What the live environment reports for this PC: the real AV1 probes, as the job
+/// service sees them.
+#[cfg(test)]
+pub(crate) fn live_caps() -> Caps {
+    LiveEnv::new(PathBuf::new()).caps()
 }
 
 fn volume_root(dir: &Path) -> Option<String> {

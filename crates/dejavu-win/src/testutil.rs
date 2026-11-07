@@ -522,6 +522,39 @@ pub fn test_display() -> Option<String> {
         .map(|(_, device)| device.clone())
 }
 
+/// Runs the test `name` of the calling test binary again in a child process with the
+/// `DEJAVU_TEST_NO_HW_AV1=1` hook (plus `env`), and returns its stdout. Panics when the
+/// child fails, does not run exactly that one test, or prints a SKIP: the simulated PC
+/// is the point, so a skipped child is a failure. Needs a test-hooks build (debug, or
+/// `--features test-hooks`); check `cfg!(any(debug_assertions, feature =
+/// "test-hooks"))` before calling.
+pub fn rerun_without_hw_av1(name: &str, env: &[(&str, &str)]) -> String {
+    let exe = std::env::current_exe().expect("the test binary");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        name,
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env("DEJAVU_TEST_NO_HW_AV1", "1");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run the child test");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    println!("--- child {name} (DEJAVU_TEST_NO_HW_AV1=1) ---\n{stdout}{stderr}--- end child ---");
+    assert!(out.status.success(), "the child {name} failed");
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "the child did not run {name}"
+    );
+    assert!(!stdout.contains("SKIP"), "the child {name} skipped");
+    stdout
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

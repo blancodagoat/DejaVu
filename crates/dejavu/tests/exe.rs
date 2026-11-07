@@ -1896,3 +1896,133 @@ fn exit_timing_with_jobs() {
     println!("EXIT max with a shrink running: {max:?}");
     assert!(max < secs(10), "an exit with a shrink running took {max:?}");
 }
+
+/// A PC without hardware AV1 decode, simulated with `DEJAVU_TEST_NO_HW_AV1=1` (the AV1
+/// probes run on the WARP adapter, which has no video hardware): the H.264 clip is left
+/// alone and the log says why, the AV1 clip still shrinks to AV1 (its own codec), decoded
+/// in software, and its original goes to the test's bin stand-in. Run in release:
+/// `cargo test -p dejavu --release --features test-hooks --test exe --locked -- --ignored
+/// --test-threads=1 no_hw_av1_shrink_end_to_end`.
+#[test]
+#[ignore = "desktop"]
+fn no_hw_av1_shrink_end_to_end() {
+    use chrono::{Duration as Span, Local};
+    use dejavu_win::testutil::{FixtureCodec, write_detail_fixture_as};
+    use std::time::SystemTime;
+
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    // The AV1 source is made here, on this PC's real AV1 encoder, before the app starts.
+    assert!(
+        dejavu_win::engine::av1_available(),
+        "the AV1 source clip needs a hardware AV1 encoder"
+    );
+    let mut home = TestHome::new("no-hw-av1");
+    let stamp = Local::now() - Span::hours(2);
+    let name_at = |m: i64| {
+        format!(
+            "testgame_{}.mp4",
+            (stamp + Span::minutes(m)).format("%Y-%m-%d_%H%M%S")
+        )
+    };
+    let (av1_name, h264_name) = (name_at(0), name_at(1));
+    let (av1, h264) = (home.clips.join(&av1_name), home.clips.join(&h264_name));
+    {
+        let _com = dejavu_win::com::ComGuard::mta();
+        write_detail_fixture_as(&av1, 1280, 720, 30, 10, 1, FixtureCodec::Av1).expect("AV1");
+        write_detail_fixture_as(&h264, 1280, 720, 30, 10, 1, FixtureCodec::H264).expect("H.264");
+    }
+    let mtime = SystemTime::now() - Duration::from_secs(2 * 3600);
+    for p in [&av1, &h264] {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+    let since = (Local::now() - Span::hours(3)).naive_local();
+    std::fs::write(
+        home.data.join("prefs.json"),
+        format!(
+            r#"{{"schema":1,"shrinkClips":true,"shrinkSince":"{}"}}"#,
+            since.format("%Y-%m-%dT%H:%M:%S")
+        ),
+    )
+    .unwrap();
+    let bin = home.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let bin_text = bin.to_string_lossy().into_owned();
+    let env = [
+        ("DEJAVU_TEST_NO_HW_AV1", "1"),
+        ("DEJAVU_TEST_IDLE", "always"),
+        ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+        ("DEJAVU_TEST_RECYCLE_DIR", bin_text.as_str()),
+    ];
+    let (av1_bytes, h264_bytes) = (std::fs::read(&av1).unwrap(), std::fs::read(&h264).unwrap());
+
+    let Some(_) = start(&mut home, &env) else {
+        return;
+    };
+    let done = format!("shrink: {av1_name} ");
+    let shrunk = home.wait_log(&done, secs(300));
+    let log = home.log();
+    println!(
+        "{}",
+        log.lines()
+            .filter(|l| l.contains("shrink")
+                || l.contains("AV1")
+                || l.contains("frame source")
+                || l.contains("buffering started"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(shrunk, "no shrink of {av1_name} within 5 min:\n{log}");
+    assert!(
+        log.contains("test hook: no hardware AV1"),
+        "the hook was off:\n{log}"
+    );
+    assert!(log.contains("AV1 hardware decode: no"), "{log}");
+    assert!(log.contains("AV1 decode: software only"), "{log}");
+    // A PC without hardware AV1 records H.264.
+    assert!(log.contains("buffering started: codec H264"), "{log}");
+    assert!(
+        log.contains(&format!(
+            "shrink: skipped {h264_name}: this PC has no hardware AV1 decoder"
+        )),
+        "the H.264 skip is not in the log:\n{log}"
+    );
+    quit_and_wait(&mut home);
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    home.assert_run_value_unchanged();
+
+    // The H.264 clip is untouched; the AV1 clip shrank and its original is in the bin.
+    assert_eq!(
+        std::fs::read(&h264).unwrap(),
+        h264_bytes,
+        "the H.264 clip changed"
+    );
+    let after = std::fs::metadata(&av1).unwrap();
+    assert!(
+        after.len() < av1_bytes.len() as u64,
+        "the AV1 clip is not smaller"
+    );
+    let marker = dejavu_core::mp4::read_marker_path(&av1).expect("the marker");
+    assert!(marker.contains(r#""from":"av1""#), "{marker}");
+    let info = dejavu_core::mp4::read_info_path(&av1, dejavu_core::mp4::Detail::Summary).unwrap();
+    assert_eq!(&info.codec, b"av01", "the shrink did not write AV1");
+    let in_bin: Vec<_> = std::fs::read_dir(&bin)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(in_bin.len(), 1, "{in_bin:?}");
+    assert_eq!(
+        std::fs::read(bin.join(&in_bin[0])).unwrap(),
+        av1_bytes,
+        "the bin holds the AV1 original"
+    );
+    assert!(decodes(&av1) > 0);
+}

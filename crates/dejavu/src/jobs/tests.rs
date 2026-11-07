@@ -60,6 +60,8 @@ struct State {
     spawned: Vec<Request>,
     workers: Vec<Arc<FakeWorker>>,
     swap_results: Vec<Result<(), String>>,
+    /// A PC without hardware AV1 decode (an AV1 decoder MFT is still there).
+    no_hw_av1: bool,
     swaps: Vec<PathBuf>,
     removed: Vec<PathBuf>,
     replaced: Vec<PathBuf>,
@@ -146,7 +148,7 @@ impl Env for Fake {
     }
     fn caps(&mut self) -> Caps {
         Caps {
-            hw_av1_decode: true,
+            hw_av1_decode: !self.s().no_hw_av1,
             av1_decode_any: true,
         }
     }
@@ -378,6 +380,42 @@ fn queue_order_and_skips() {
     // A second offer of the same files decides nothing again.
     let calls = r.fake.s().media_calls.values().sum::<u32>();
     r.offer(&[&old, &mid, &new, &marked]);
+    assert_eq!(r.fake.s().media_calls.values().sum::<u32>(), calls);
+    assert!(r.queued().is_empty());
+}
+
+/// A PC without hardware AV1 decode: the H.264 clip is skipped for this run with no
+/// worker and no record (it depends on the PC, not the file), the AV1 clip still
+/// shrinks to AV1, its own codec, and Settings learns there is no hardware AV1.
+#[test]
+fn no_hw_av1_skips_h264_and_shrinks_av1() {
+    let mut r = rig("no-hw-av1");
+    r.fake.s().forced = true;
+    r.fake.s().no_hw_av1 = true;
+    let h264 = r.clip("game_2026-11-06_100000.mp4", 50);
+    let av1 = r.dir.join("game_2026-11-06_100500.mp4");
+    r.fake
+        .add_ex(&av1, 100_000_000, NOW_MS - 45 * MIN, 0, *b"av01", None);
+    r.offer(&[&h264, &av1]);
+    r.ticks(3);
+    assert_eq!(r.core.shared.hw_av1.load(Ordering::SeqCst), HW_NO);
+    assert_eq!(r.fake.spawned(), vec![av1.clone()]);
+    r.shrunk();
+    assert_eq!(r.fake.s().replaced, vec![av1.clone()]);
+    r.ticks(5);
+    assert_eq!(
+        r.fake.spawned(),
+        vec![av1.clone()],
+        "the H.264 clip never starts"
+    );
+    assert!(
+        r.entry(&h264).is_none(),
+        "a skip that depends on the PC is recorded"
+    );
+    // Offered again in the same run: decided once only.
+    let calls = r.fake.s().media_calls.values().sum::<u32>();
+    r.offer(&[&h264]);
+    r.ticks(2);
     assert_eq!(r.fake.s().media_calls.values().sum::<u32>(), calls);
     assert!(r.queued().is_empty());
 }

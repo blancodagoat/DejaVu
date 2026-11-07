@@ -13,6 +13,7 @@
 use std::path::Path;
 
 use dejavu_core::log;
+use windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VT_UI8;
 use windows::core::{HSTRING, Interface};
@@ -206,7 +207,12 @@ impl FrameSource {
 
     fn open_with(path: &Path, spec: FrameSpec, hardware: bool) -> Result<FrameSource, String> {
         let device = if hardware {
-            let d = GpuDevice::create()?;
+            let d = GpuDevice::create_for_decode()?;
+            // An adapter without a video device (WARP) decodes on the CPU anyway, and
+            // its textures would make `hardware()` claim a GPU decode.
+            if d.device.cast::<ID3D11VideoDevice>().is_err() {
+                return Err("the decode adapter has no video device".into());
+            }
             // In the shrink worker: the game and the recorder come first on the GPU.
             crate::io_priority::hint_gpu(&d.device);
             Some(d)

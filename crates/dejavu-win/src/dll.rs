@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, ID3D11Device, ID3D11DeviceContext,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIFactory4};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories,
 };
@@ -89,6 +89,13 @@ pub fn create_dxgi_factory1() -> Result<IDXGIFactory1> {
         return Err(E_POINTER.into());
     }
     Ok(unsafe { IDXGIFactory1::from_raw(raw) })
+}
+
+/// The WARP software adapter (`IDXGIFactory4::EnumWarpAdapter`): a D3D11 rasterizer
+/// on the CPU with no video decode or encode hardware behind it.
+pub fn warp_adapter() -> Result<IDXGIAdapter> {
+    let factory: IDXGIFactory4 = create_dxgi_factory1()?.cast()?;
+    unsafe { factory.EnumWarpAdapter() }
 }
 
 /// `CreateDirect3D11DeviceFromDXGIDevice`: the WinRT `IDirect3DDevice` for WGC.

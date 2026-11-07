@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The `DEJAVU_TEST_*` env hooks (`DEJAVU_TEST_NO_HW_AV1`) in a release build; debug
+# builds always have them. `dejavu`'s `test-hooks` turns this on.
+test-hooks = []
+
 [dependencies]
 dejavu-core.workspace = true
 svt-av1-sys.workspace = true

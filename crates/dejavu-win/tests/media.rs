@@ -7,12 +7,14 @@ use dejavu_core::capture_math::frame_ticks;
 use dejavu_core::mp4::{Detail, read_info_path};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::av1_available;
+use dejavu_win::mf::simulate_no_hw_av1;
 use dejavu_win::mf::{
     audio_duration_100ns, has_decoder, measure_audio_level, measure_tone_level,
     measure_tone_level_track, probe_video,
 };
 use dejavu_win::testutil::{
-    FixtureCodec, FixtureExtras, FixtureSpec, write_fixture, write_fixture_ex,
+    FixtureCodec, FixtureExtras, FixtureSpec, rerun_without_hw_av1, write_detail_fixture,
+    write_detail_fixture_as, write_fixture, write_fixture_ex,
 };
 use windows::Win32::Media::MediaFoundation::MFVideoFormat_H264;
 
@@ -167,13 +169,33 @@ fn fixture_gop_lands() {
 #[test]
 #[ignore = "media"]
 fn fixture_av1_refused_without_av1() {
-    let _g = ComGuard::mta();
-    if av1_available() {
-        println!("SKIP: this PC has AV1, so the refusal path is not reachable");
+    // This PC may have AV1: the body runs in a child that simulates a PC without it
+    // (the AV1 encoder is looked for on the WARP adapter, which has none).
+    if !simulate_no_hw_av1() {
+        if !cfg!(any(debug_assertions, feature = "test-hooks")) {
+            println!("SKIP: a release build without --features test-hooks has no hook");
+            return;
+        }
+        rerun_without_hw_av1("fixture_av1_refused_without_av1", &[]);
         return;
     }
+    let _g = ComGuard::mta();
+    assert!(!av1_available(), "the WARP adapter offered an AV1 encoder");
     let r = gop_fixture_keys("no-av1.mp4", FixtureCodec::Av1, GOP_CASES[0]);
     assert_eq!(r, Err("no AV1 encoder".to_string()));
+    let detail = tmp("no-av1-detail.mp4");
+    let r = write_detail_fixture_as(&detail, 320, 240, 30, 1, 0, FixtureCodec::Av1);
+    assert_eq!(r, Err("no AV1 encoder".to_string()));
+    // The H.264 half still works on that PC, and the default detail fixture falls back.
+    let keys = gop_fixture_keys("no-av1-h264.mp4", FixtureCodec::H264, GOP_CASES[0]).unwrap();
+    assert_keys_every_second(&keys, GOP_CASES[0].2);
+    write_detail_fixture(&detail, 320, 240, 30, 1, 0).unwrap();
+    let info = read_info_path(&detail, Detail::Summary).unwrap();
+    assert_eq!(
+        &info.codec, b"avc1",
+        "the default detail fixture is not H.264"
+    );
+    println!("ran: refusal path under the no-AV1 hook");
 }
 
 /// `soun` handler boxes in the file: one per audio track.

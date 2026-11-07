@@ -8,9 +8,10 @@ use std::sync::OnceLock;
 use dejavu_core::capture_math::sample_luma;
 use dejavu_core::log;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, ID3D11VideoDevice,
+    D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, ID3D11Device, ID3D11VideoDevice,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, HSTRING, Interface, Result};
@@ -76,20 +77,54 @@ fn any_mft_with(
     input: Option<&MFT_REGISTER_TYPE_INFO>,
     output: Option<&MFT_REGISTER_TYPE_INFO>,
 ) -> bool {
+    any_mft_on(flags, category, input, output, None)
+}
+
+/// `any_mft_with`; with `adapter`, through `MFTEnum2` filtered to that adapter's LUID
+/// (`MFT_ENUM_ADAPTER_LUID`), so a hardware MFT of another GPU is not counted.
+fn any_mft_on(
+    flags: MFT_ENUM_FLAG,
+    category: GUID,
+    input: Option<&MFT_REGISTER_TYPE_INFO>,
+    output: Option<&MFT_REGISTER_TYPE_INFO>,
+    adapter: Option<&IDXGIAdapter>,
+) -> bool {
     if ensure_started().is_err() {
         return false;
     }
     let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
-    let hr = unsafe {
-        MFTEnumEx(
-            category,
-            flags,
-            input.map(|i| i as *const _),
-            output.map(|o| o as *const _),
-            &mut activates,
-            &mut count,
-        )
+    let hr = match adapter {
+        None => unsafe {
+            MFTEnumEx(
+                category,
+                flags,
+                input.map(|i| i as *const _),
+                output.map(|o| o as *const _),
+                &mut activates,
+                &mut count,
+            )
+        },
+        Some(a) => (|| unsafe {
+            let luid = a.GetDesc()?.AdapterLuid;
+            let mut attrs = None;
+            MFCreateAttributes(&mut attrs, 1)?;
+            let attrs: IMFAttributes = attrs.ok_or(windows::Win32::Foundation::E_POINTER)?;
+            let bytes = std::slice::from_raw_parts(
+                (&luid as *const windows::Win32::Foundation::LUID).cast::<u8>(),
+                std::mem::size_of_val(&luid),
+            );
+            attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, bytes)?;
+            MFTEnum2(
+                category,
+                flags,
+                input.map(|i| i as *const _),
+                output.map(|o| o as *const _),
+                &attrs,
+                &mut activates,
+                &mut count,
+            )
+        })(),
     };
     if hr.is_err() {
         return false;
@@ -117,6 +152,34 @@ pub fn has_hardware_encoder(subtype: &GUID) -> bool {
     any_mft(MFT_CATEGORY_VIDEO_ENCODER, None, Some(&video_info(subtype)))
 }
 
+/// `has_hardware_encoder` for one adapter only (`MFTEnum2` with its LUID).
+pub fn has_hardware_encoder_on(subtype: &GUID, adapter: &IDXGIAdapter) -> bool {
+    any_mft_on(
+        ENUM_FLAGS,
+        MFT_CATEGORY_VIDEO_ENCODER,
+        None,
+        Some(&video_info(subtype)),
+        Some(adapter),
+    )
+}
+
+/// `DEJAVU_TEST_NO_HW_AV1=1` (test-hooks builds only: debug, or `--features
+/// test-hooks`) simulates a PC without hardware AV1. The AV1 decode probe, the AV1
+/// encoder check (`engine::av1_available`) and the frame source's decode device all
+/// run against the WARP software adapter instead of the default GPU; what they report
+/// is WARP's own answer. Read once per process.
+pub fn simulate_no_hw_av1() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = cfg!(any(debug_assertions, feature = "test-hooks"))
+            && std::env::var_os("DEJAVU_TEST_NO_HW_AV1").is_some_and(|v| v == "1");
+        if on {
+            log::write("test hook: no hardware AV1, AV1 probes run on the WARP adapter");
+        }
+        on
+    })
+}
+
 /// True when any decoder MFT (hardware or software) for the subtype is registered.
 /// Encoder presence alone is not enough to pick a codec: saves are decode-verified,
 /// and Win10 ships no AV1 decoder even on AV1-encoding GPUs.
@@ -136,13 +199,17 @@ pub fn has_hardware_decoder_mft(subtype: &GUID) -> bool {
     )
 }
 
-/// True when the default adapter's video device offers the D3D11 decoder `profile`
-/// and can decode it to NV12. Uses a fresh `GpuDevice` of its own, dropped on return.
+/// True when the decode adapter's video device offers the D3D11 decoder `profile`
+/// and can decode it to NV12. Uses a fresh `GpuDevice::create_for_decode` of its own,
+/// dropped on return.
 pub fn d3d11_decode_profile(profile: &GUID) -> bool {
-    let Ok(gpu) = crate::engine::device::GpuDevice::create() else {
-        return false;
-    };
-    let Ok(video) = gpu.device.cast::<ID3D11VideoDevice>() else {
+    crate::engine::device::GpuDevice::create_for_decode()
+        .is_ok_and(|gpu| d3d11_decode_profile_on(&gpu.device, profile))
+}
+
+/// `d3d11_decode_profile` on `device`: false when it has no video device at all.
+pub fn d3d11_decode_profile_on(device: &ID3D11Device, profile: &GUID) -> bool {
+    let Ok(video) = device.cast::<ID3D11VideoDevice>() else {
         return false;
     };
     unsafe {

@@ -5,18 +5,33 @@ use std::path::{Path, PathBuf};
 
 use dejavu_core::capture_math::{Codec, frame_ticks};
 use dejavu_win::com::ComGuard;
+use dejavu_win::dll::{d3d11_create_device_on, warp_adapter};
 use dejavu_win::engine::av1_available;
 use dejavu_win::engine::device::GpuDevice;
 use dejavu_win::engine::sink::Sink;
 use dejavu_win::frames::{Frame, FrameSource, FrameSpec};
-use dejavu_win::mf::{av1_decode_any, hardware_av1_decode, probe_video};
+use dejavu_win::mf::{
+    av1_decode_any, d3d11_decode_profile_on, hardware_av1_decode, has_decoder,
+    has_hardware_encoder_on, probe_video, simulate_no_hw_av1,
+};
 use dejavu_win::remux::concat;
-use dejavu_win::testutil::{FixtureExtras, FixtureSpec, write_fixture, write_fixture_ex};
+use dejavu_win::testutil::{
+    FixtureExtras, FixtureSpec, rerun_without_hw_av1, write_fixture, write_fixture_ex,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, ID3D11VideoDevice,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_UNSUPPORTED, IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_H264};
+use windows::core::Interface;
 
 fn dir(test: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("dejavu-frames-{}-{test}", std::process::id()));
@@ -333,4 +348,139 @@ fn av1_source() {
         let luma = mean(&f.y);
         assert!((luma - 126.0).abs() <= 6.0, "luma {luma}");
     }
+}
+
+fn adapter_of(gpu: &GpuDevice) -> IDXGIAdapter {
+    let dxgi: IDXGIDevice = gpu.device.cast().unwrap();
+    unsafe { dxgi.GetAdapter() }.unwrap()
+}
+
+/// What a PC without video hardware really reports, with no hook: the WARP software
+/// adapter has no D3D11 AV1 (or H.264) decoder profile and no hardware encoder MFT,
+/// while this PC's GPU has both. The `DEJAVU_TEST_NO_HW_AV1` hook relies on this.
+#[test]
+#[ignore = "media"]
+fn warp_adapter_has_no_av1_hardware() {
+    let _com = ComGuard::mta();
+    let warp_adapter = warp_adapter().unwrap();
+    // WARP has no video device at all: it refuses a device with video support.
+    let video = d3d11_create_device_on(
+        Some(&warp_adapter),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    );
+    println!(
+        "WARP with video support: {:?}",
+        video.as_ref().err().map(|e| e.code())
+    );
+    assert_eq!(video.err().map(|e| e.code()), Some(DXGI_ERROR_UNSUPPORTED));
+    let warp = GpuDevice::create_warp().expect("a WARP device");
+    assert!(
+        warp.device.cast::<ID3D11VideoDevice>().is_err(),
+        "WARP has a video device"
+    );
+    let desc = unsafe { warp_adapter.GetDesc() }.unwrap();
+    let name = String::from_utf16_lossy(&desc.Description);
+    println!("WARP adapter: {}", name.trim_end_matches('\0'));
+    let av1 = D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0;
+    let h264 = D3D11_DECODER_PROFILE_H264_VLD_NOFGT;
+    assert!(
+        !d3d11_decode_profile_on(&warp.device, &av1),
+        "WARP lists AV1 decode"
+    );
+    assert!(
+        !d3d11_decode_profile_on(&warp.device, &h264),
+        "WARP lists H.264 decode"
+    );
+    assert!(
+        !has_hardware_encoder_on(&MFVideoFormat_AV1, &warp_adapter),
+        "an AV1 hardware encoder on WARP"
+    );
+    assert!(
+        !has_hardware_encoder_on(&MFVideoFormat_H264, &warp_adapter),
+        "an H.264 hardware encoder on WARP"
+    );
+    // The same checks on the real GPU: the adapter filter is not what says no.
+    let gpu = GpuDevice::create().unwrap();
+    let gpu_adapter = adapter_of(&gpu);
+    let gpu_h264 = has_hardware_encoder_on(&MFVideoFormat_H264, &gpu_adapter);
+    let gpu_av1 = has_hardware_encoder_on(&MFVideoFormat_AV1, &gpu_adapter);
+    let gpu_av1_decode = d3d11_decode_profile_on(&gpu.device, &av1);
+    println!(
+        "GPU: H.264 encoder {gpu_h264}, AV1 encoder {gpu_av1}, AV1 decode profile {gpu_av1_decode}"
+    );
+    assert!(gpu_h264, "no H.264 hardware encoder on the default adapter");
+    assert!(
+        d3d11_decode_profile_on(&gpu.device, &h264),
+        "no H.264 decode on the GPU"
+    );
+    if av1_available() {
+        assert!(
+            gpu_av1 && gpu_av1_decode,
+            "this PC's AV1 not found by adapter"
+        );
+    }
+}
+
+/// A PC without hardware AV1 decode, simulated with the hook in a child process: the
+/// probe says no hardware AV1 (WARP has no AV1 profile) while an AV1 decoder MFT is
+/// still registered, `av1_available` is false, and an AV1 clip still decodes, in
+/// software. The clip is made here, on the real GPU, before the child starts.
+#[test]
+#[ignore = "media"]
+fn no_hw_av1_probe_and_decode() {
+    let _com = ComGuard::mta();
+    if !simulate_no_hw_av1() {
+        if !cfg!(any(debug_assertions, feature = "test-hooks")) {
+            println!("SKIP: a release build without --features test-hooks has no hook");
+            return;
+        }
+        assert!(
+            av1_available(),
+            "the AV1 source clip needs a hardware AV1 encoder"
+        );
+        let clip = av1_clip(&dir("no-hw-av1"));
+        let h264 = dir("no-hw-av1-h264").join("h264.mp4");
+        write_fixture(&h264, &spec(640, 360, 30, 30, 120)).unwrap();
+        let (a, b) = (clip.to_string_lossy(), h264.to_string_lossy());
+        rerun_without_hw_av1(
+            "no_hw_av1_probe_and_decode",
+            &[("DEJAVU_TEST_AV1_CLIP", &a), ("DEJAVU_TEST_H264_CLIP", &b)],
+        );
+        return;
+    }
+    let (hw, any) = (hardware_av1_decode(), av1_decode_any());
+    println!("AV1 hardware decode: {hw}, AV1 decode any: {any}");
+    assert!(!hw, "the hook left hardware AV1 decode on");
+    assert_eq!(
+        any,
+        has_decoder(&MFVideoFormat_AV1),
+        "the hook changed the MFT list"
+    );
+    assert!(any, "this PC has an AV1 decoder MFT");
+    assert!(!av1_available(), "the hook left the AV1 encoder on");
+
+    let clip = PathBuf::from(std::env::var_os("DEJAVU_TEST_AV1_CLIP").unwrap());
+    let mut src = FrameSource::open(&clip, FrameSpec::default()).unwrap();
+    println!("AV1 clip: hardware {}", src.hardware());
+    assert!(
+        !src.hardware(),
+        "the AV1 clip decoded on the GPU under the hook"
+    );
+    assert_eq!(src.size(), (640, 360));
+    let frames = all_frames(&mut src);
+    let expected = probe_video(&clip, 1000).unwrap().frames as usize;
+    println!("{} AV1 frames in software (probe {expected})", frames.len());
+    assert_eq!(frames.len(), expected);
+    for f in &frames {
+        assert_packed(f);
+        let luma = mean(&f.y);
+        assert!((luma - 126.0).abs() <= 6.0, "luma {luma}");
+    }
+
+    let h264 = PathBuf::from(std::env::var_os("DEJAVU_TEST_H264_CLIP").unwrap());
+    let mut src = FrameSource::open(&h264, FrameSpec::default()).unwrap();
+    println!("H.264 clip: hardware {}", src.hardware());
+    assert!(!src.hardware(), "WARP gave a GPU decode");
+    assert_eq!(all_frames(&mut src).len(), 30);
+    println!("ran: probe and decode under the no-AV1 hook");
 }
