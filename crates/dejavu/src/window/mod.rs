@@ -543,6 +543,30 @@ fn scroll_to_shrink(ui: &AppWindow) {
     ui.global::<SettingsVm>().set_viewport_y(-y);
 }
 
+/// `DEJAVU_TEST_TRACE_JOBS=1` (test hooks only): every change of a shown jobs text is
+/// logged as `test: <what> job "<text>"` (`what` is `title` for the title bar,
+/// `card <key>` for a card), so an exe test can follow what the window shows.
+/// Main thread.
+pub(crate) fn trace_job(what: &str, text: &str) {
+    thread_local! {
+        static ON: bool = crate::ui::test_hooks_enabled()
+            && std::env::var_os("DEJAVU_TEST_TRACE_JOBS").is_some_and(|v| v == "1");
+        static SHOWN: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    }
+    if !ON.with(|on| *on) {
+        return;
+    }
+    let changed = SHOWN.with(|m| {
+        m.borrow_mut()
+            .insert(what.to_owned(), text.to_owned())
+            .as_deref()
+            != Some(text)
+    });
+    if changed {
+        log::write(&format!("test: {what} job \"{text}\""));
+    }
+}
+
 /// The job service's events, once it runs. They arrive on the jobs thread and hop to
 /// the loop; a loop that is gone drops them. Main thread; again once the window is made
 /// (the service may start after the loop).

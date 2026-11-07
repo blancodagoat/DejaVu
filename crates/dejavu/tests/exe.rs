@@ -254,7 +254,10 @@ impl Drop for TestHome {
                 let _ = child.wait();
             }
         }
-        let _ = std::fs::remove_dir_all(&self.root);
+        // `DEJAVU_TEST_KEEP_HOME=1` keeps the folder for a look afterwards.
+        if std::env::var_os("DEJAVU_TEST_KEEP_HOME").is_none_or(|v| v != "1") {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 }
 
@@ -976,12 +979,14 @@ fn near(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 }
 
 /// Delete on the open clip releases the engine's handle first, so the recycle succeeds.
-/// One small fixture lands in the Recycle Bin of the drive holding %TEMP%.
+/// The small fixture lands in the Recycle Bin of the drive holding %TEMP%; the test
+/// removes that entry again when it ends.
 #[test]
 #[ignore = "desktop"]
 fn delete_the_playing_clip() {
     let mut home = TestHome::new("player-delete");
     let clip = player_fixture(&home);
+    let _bin = BinGuard(vec![clip.clone()]);
     let open = clip.to_string_lossy().to_string();
     let Some(pid) = start(
         &mut home,
@@ -1611,33 +1616,6 @@ fn soak() {
     home.assert_run_value_unchanged();
 }
 
-/// The pids whose parent is `pid`.
-fn children_of(pid: u32) -> Vec<u32> {
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-    let mut out = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return out;
-        };
-        let mut e = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut ok = Process32FirstW(snap, &mut e).is_ok();
-        while ok {
-            if e.th32ParentProcessID == pid {
-                out.push(e.th32ProcessID);
-            }
-            ok = Process32NextW(snap, &mut e).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    out
-}
-
 /// True while `pid` names a live process.
 fn alive(pid: u32) -> bool {
     use windows::Win32::Foundation::WAIT_TIMEOUT;
@@ -1716,7 +1694,7 @@ fn exit_kills_the_worker() {
     };
     let end = Instant::now() + secs(60);
     let worker = loop {
-        if let Some(&w) = children_of(pid).first() {
+        if let Some(&w) = children_running(pid, "DejaVu.exe").first() {
             break w;
         }
         assert!(
@@ -1854,7 +1832,7 @@ fn exit_timing_with_jobs() {
         };
         let end = Instant::now() + secs(60);
         let worker = loop {
-            if let Some(&w) = children_of(pid).first() {
+            if let Some(&w) = children_running(pid, "DejaVu.exe").first() {
                 break w;
             }
             assert!(
@@ -2025,4 +2003,1215 @@ fn no_hw_av1_shrink_end_to_end() {
         "the bin holds the AV1 original"
     );
     assert!(decodes(&av1) > 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// Stage 3 manual checks, automated (HANDOFF 3.11). Each drives the real exe with a temp
+// config, mostly with the window open on Home or the player (`DEJAVU_TEST_TRACE_JOBS=1`
+// logs every change of the title bar's and the cards' jobs text), and checks what the
+// owner's checklist row says they should see. Release: `cargo build -p dejavu-win
+// --release --bin dejavu-probe`, then `cargo test -p dejavu --release --features
+// test-hooks --test exe --locked -- --ignored --test-threads=1 <name>`.
+// ---------------------------------------------------------------------------------------
+
+/// A detail-fixture clip in `home`'s save root, named and dated two hours ago (old
+/// enough to shrink), with prefs that turn shrink on for clips saved since three hours
+/// ago. AV1 where the PC has an AV1 encoder, else H.264. `marked` gates each audio
+/// track's tone in 100 ms blocks so audio sync can be cross-correlated.
+fn shrink_fixture(
+    home: &TestHome,
+    size: (u32, u32),
+    fps: u32,
+    seconds: u32,
+    tracks: u32,
+    marked: bool,
+) -> (PathBuf, std::time::SystemTime) {
+    use chrono::{Duration as Span, Local};
+    use dejavu_win::testutil::{FixtureCodec, write_detail_fixture_marked};
+    let stamp = Local::now() - Span::hours(2);
+    let clip = home
+        .clips
+        .join(format!("testgame_{}.mp4", stamp.format("%Y-%m-%d_%H%M%S")));
+    let codec = if dejavu_win::engine::av1_available() {
+        FixtureCodec::Av1
+    } else {
+        FixtureCodec::H264
+    };
+    {
+        let _com = dejavu_win::com::ComGuard::mta();
+        write_detail_fixture_marked(&clip, size.0, size.1, fps, seconds, tracks, codec, marked)
+            .expect("detail fixture");
+    }
+    let mtime = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&clip)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let since = (Local::now() - Span::hours(3)).naive_local();
+    std::fs::write(
+        home.data.join("prefs.json"),
+        format!(
+            r#"{{"schema":1,"shrinkClips":true,"shrinkSince":"{}"}}"#,
+            since.format("%Y-%m-%dT%H:%M:%S")
+        ),
+    )
+    .unwrap();
+    (clip, mtime)
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// The texts `what` (`title`, or `card <key>`) showed, in order, from the trace hook.
+fn shown(log: &str, what: &str) -> Vec<String> {
+    let tag = format!("test: {what} job \"");
+    log.lines()
+        .filter_map(|l| l.split_once(tag.as_str()).map(|(_, t)| t))
+        .map(|t| t.strip_suffix('"').unwrap_or(t).to_owned())
+        .collect()
+}
+
+/// The percents among `texts` that end in `N%`.
+fn percents(texts: &[String]) -> Vec<u32> {
+    texts
+        .iter()
+        .filter_map(|t| t.strip_suffix('%')?.rsplit(' ').next()?.parse().ok())
+        .collect()
+}
+
+/// Polls `f` every 50 ms; the time it took when it held within `limit`.
+fn wait_for(limit: Duration, mut f: impl FnMut() -> bool) -> Option<Duration> {
+    let start = Instant::now();
+    loop {
+        if f() {
+            return Some(start.elapsed());
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The children of `pid` that run `exe` (a file name, matched without case).
+fn children_running(pid: u32, exe: &str) -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            let n = e
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(e.szExeFile.len());
+            let name = String::from_utf16_lossy(&e.szExeFile[..n]);
+            if e.th32ParentProcessID == pid && name.eq_ignore_ascii_case(exe) {
+                out.push(e.th32ProcessID);
+            }
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// The app's media worker (a child `DejaVu.exe --media-worker`), once one runs.
+fn wait_worker(home: &TestHome, pid: u32, limit: Duration) -> u32 {
+    let mut worker = None;
+    wait_for(limit, || {
+        worker = children_running(pid, "DejaVu.exe").first().copied();
+        worker.is_some()
+    })
+    .unwrap_or_else(|| panic!("no --media-worker within {limit:?}:\n{}", home.log()));
+    worker.unwrap()
+}
+
+/// User plus kernel CPU time of `pid` so far; `None` once it is gone.
+fn pid_cpu(pid: u32) -> Option<Duration> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    let ok =
+        unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) }.is_ok();
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+    ok.then(|| Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+}
+
+/// Shrink leftovers in `dir`: parts (`*.part.mp4`) and the writer's `*.mdat.tmp`.
+fn leftovers(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| {
+                    let n = n.to_lowercase();
+                    n.ends_with(dejavu_core::naming::PART_SUFFIX) || n.ends_with(".mdat.tmp")
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The original path a Recycle Bin `$I` file records (formats 1 and 2).
+fn bin_original(info: &[u8]) -> Option<String> {
+    let version = u64::from_le_bytes(info.get(..8)?.try_into().ok()?);
+    let units: Vec<u16> = match version {
+        1 => info.get(24..24 + 520)?,
+        2 => {
+            let n = u32::from_le_bytes(info.get(24..28)?.try_into().ok()?) as usize;
+            info.get(28..28 + n * 2)?
+        }
+        _ => return None,
+    }
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|&c| u16::from_le_bytes(c))
+    .collect();
+    Some(
+        String::from_utf16_lossy(&units)
+            .trim_end_matches('\0')
+            .to_owned(),
+    )
+}
+
+/// This user's Recycle Bin entries for `original` on its volume: (`$I` info, `$R` data).
+fn bin_entries(original: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let want = original.to_string_lossy().to_lowercase();
+    let root: String = want.chars().take(3).collect();
+    let mut out = Vec::new();
+    let Ok(sids) = std::fs::read_dir(Path::new(&root).join("$Recycle.Bin")) else {
+        return out;
+    };
+    for sid in sids.flatten() {
+        // The folders of other accounts refuse the listing.
+        let Ok(files) = std::fs::read_dir(sid.path()) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix("$I") else {
+                continue;
+            };
+            let hit = std::fs::read(f.path())
+                .ok()
+                .and_then(|b| bin_original(&b))
+                .is_some_and(|p| p.to_lowercase() == want);
+            if hit {
+                out.push((f.path(), f.path().with_file_name(format!("$R{rest}"))));
+            }
+        }
+    }
+    out
+}
+
+/// Takes `original`'s one Recycle Bin entry back out: its data moves to `to` and the
+/// entry's info file is removed, so the bin is as it was before the test.
+fn restore_from_bin(original: &Path, to: &Path) {
+    let entries = bin_entries(original);
+    assert_eq!(
+        entries.len(),
+        1,
+        "{} is in the Recycle Bin {} times",
+        original.display(),
+        entries.len()
+    );
+    let (info, data) = &entries[0];
+    std::fs::rename(data, to).expect("move the bin entry's data out");
+    std::fs::remove_file(info).expect("remove the bin entry's info file");
+    assert!(
+        bin_entries(original).is_empty(),
+        "the bin entry is still there"
+    );
+}
+
+/// Removes any Recycle Bin entry a test made for these originals when it ends, passed
+/// or not, so a failed run leaves the bin as it was.
+struct BinGuard(Vec<PathBuf>);
+
+impl Drop for BinGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            for (info, data) in bin_entries(p) {
+                let _ = std::fs::remove_file(data);
+                let _ = std::fs::remove_file(info);
+            }
+        }
+    }
+}
+
+/// `dejavu-probe.exe`, built next to the test's `DejaVu.exe`.
+fn probe_exe() -> PathBuf {
+    let p = Path::new(env!("CARGO_BIN_EXE_DejaVu")).with_file_name("dejavu-probe.exe");
+    assert!(
+        p.exists(),
+        "{} is missing: build it first (cargo build -p dejavu-win --bin dejavu-probe, \
+         with --release for a release run)",
+        p.display()
+    );
+    p
+}
+
+/// `dejavu-probe spin3d-fullscreen`: a 3D app in a borderless window over the primary
+/// monitor, shown without activation. Its `presents` count is read on a thread.
+struct FullscreenSpin {
+    child: Child,
+    hwnd: HWND,
+    presents: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl FullscreenSpin {
+    fn start() -> FullscreenSpin {
+        use std::io::{BufRead, BufReader};
+        let mut child = Command::new(probe_exe())
+            .arg("spin3d-fullscreen")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn dejavu-probe spin3d-fullscreen");
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        let Some(hwnd) = line
+            .trim()
+            .strip_prefix("hwnd ")
+            .and_then(|n| n.parse::<isize>().ok())
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("spin3d-fullscreen printed {line:?}");
+        };
+        let presents = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = presents.clone();
+        // Ends at the child's exit (end of file).
+        std::thread::spawn(move || {
+            for line in out.lines() {
+                let Ok(line) = line else { break };
+                if let Some(n) = line.strip_prefix("presents ").and_then(|n| n.parse().ok()) {
+                    count.store(n, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+        FullscreenSpin {
+            child,
+            hwnd: HWND(hwnd as _),
+            presents,
+        }
+    }
+
+    fn presents(&self) -> u64 {
+        self.presents.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Closes the window and waits for the child to exit.
+    fn close(mut self) {
+        use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        let gone = wait_for(secs(5), || matches!(self.child.try_wait(), Ok(Some(_))));
+        assert!(
+            gone.is_some(),
+            "spin3d-fullscreen did not exit after WM_CLOSE"
+        );
+    }
+}
+
+impl Drop for FullscreenSpin {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Gives `h` the foreground, through the current foreground thread's input (a
+/// background test process may not take it otherwise); returns the old foreground.
+fn take_foreground(h: HWND) -> HWND {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, SetForegroundWindow,
+    };
+    let prev = unsafe { GetForegroundWindow() };
+    let me = unsafe { GetCurrentThreadId() };
+    let fg_thread = unsafe { GetWindowThreadProcessId(prev, None) };
+    unsafe {
+        let attached =
+            fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(h);
+        let _ = SetForegroundWindow(h);
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+    }
+    prev
+}
+
+fn give_back_foreground(prev: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    if !prev.is_invalid() && unsafe { IsWindow(Some(prev)) }.as_bool() {
+        take_foreground(prev);
+    }
+}
+
+fn foreground_is(h: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    (unsafe { GetForegroundWindow() }) == h
+}
+
+/// The shell's hidden window (class `DejaVu.Shell`), which runs tray menu picks.
+fn shell_window(pid: u32) -> HWND {
+    let w = windows_of(pid)
+        .into_iter()
+        .find(|w| w.class == "DejaVu.Shell")
+        .expect("the DejaVu.Shell window");
+    HWND(w.hwnd as _)
+}
+
+/// The app's test-only message: `wParam` is a tray menu id, run as a tray menu pick.
+const WM_APP_TEST_MENU_PICK: u32 = 0x8000 + 32;
+/// The tray menu's Exit id (`ui.rs` `ID_EXIT`).
+const TRAY_EXIT: usize = 1;
+
+/// ffmpeg on PATH: the "another player" for the shrunk-against-original checks.
+fn ffmpeg_on_path() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Runs `tool` (ffmpeg or ffprobe) quietly in `dir`; its stdout, or a panic with stderr.
+fn run_tool(tool: &str, dir: &Path, args: &[&str]) -> Vec<u8> {
+    let out = Command::new(tool)
+        .args(["-hide_banner", "-v", "error"])
+        .args(args)
+        .current_dir(dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    assert!(
+        out.status.success(),
+        "{tool} {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// Per-frame VMAF of `dist` against `reference`, from ffmpeg's own libvmaf (both
+/// timelines start at 0).
+fn libvmaf_frames(dist: &Path, reference: &Path, dir: &Path) -> Vec<f64> {
+    let (d, r) = (dist.to_string_lossy(), reference.to_string_lossy());
+    run_tool(
+        "ffmpeg",
+        dir,
+        &[
+            "-nostdin",
+            "-i",
+            &d,
+            "-i",
+            &r,
+            "-lavfi",
+            "[0:v]setpts=PTS-STARTPTS[d];[1:v]setpts=PTS-STARTPTS[r];\
+             [d][r]libvmaf=log_fmt=json:log_path=vmaf.json:n_threads=8",
+            "-f",
+            "null",
+            "-",
+        ],
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("vmaf.json")).unwrap()).unwrap();
+    json["frames"]
+        .as_array()
+        .expect("libvmaf frames")
+        .iter()
+        .map(|f| f["metrics"]["vmaf"].as_f64().unwrap())
+        .collect()
+}
+
+/// `(codec_type, start_time)` of every stream, from ffprobe.
+fn stream_starts(path: &Path, dir: &Path) -> Vec<(String, f64)> {
+    let out = run_tool(
+        "ffprobe",
+        dir,
+        &[
+            "-show_entries",
+            "stream=codec_type,start_time",
+            "-of",
+            "csv=p=0",
+            &path.to_string_lossy(),
+        ],
+    );
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| {
+            let (kind, start) = l.trim().split_once(',')?;
+            Some((kind.to_owned(), start.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Audio track `track` as 48 kHz mono PCM on the file's own timeline (a late start is
+/// padded with silence, so a shift shows as a lag).
+fn track_pcm(path: &Path, track: u32, dir: &Path) -> Vec<f32> {
+    let map = format!("0:a:{track}");
+    let out = run_tool(
+        "ffmpeg",
+        dir,
+        &[
+            "-nostdin",
+            "-i",
+            &path.to_string_lossy(),
+            "-map",
+            &map,
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-f",
+            "s16le",
+            "-",
+        ],
+    );
+    out.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| f32::from(i16::from_le_bytes(c)))
+        .collect()
+}
+
+/// Normalised cross-correlation of `a` and `b` with `b` shifted by `lag` samples.
+fn ncc(a: &[f32], b: &[f32], lag: i64) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for (i, &x) in a.iter().enumerate() {
+        let j = i as i64 + lag;
+        if j < 0 || j as usize >= b.len() {
+            continue;
+        }
+        let y = b[j as usize];
+        ab += f64::from(x) * f64::from(y);
+        aa += f64::from(x) * f64::from(x);
+        bb += f64::from(y) * f64::from(y);
+    }
+    if aa == 0.0 || bb == 0.0 {
+        0.0
+    } else {
+        ab / (aa * bb).sqrt()
+    }
+}
+
+/// The lag (in samples, `b` against `a`) that lines the two tracks up, within ±`max`,
+/// and its correlation, plus the best correlation of the envelopes at least one gate
+/// block (100 ms) away from it: how unique the match is. Coarse on mean-removed 1 ms
+/// envelopes, then sample by sample around the coarse lag.
+fn audio_lag(a: &[f32], b: &[f32], max: i64) -> (i64, f64, f64) {
+    const BLOCK: usize = 48;
+    let env = |x: &[f32]| -> Vec<f32> {
+        let e: Vec<f32> = x
+            .chunks(BLOCK)
+            .map(|c| c.iter().map(|v| v.abs()).sum::<f32>() / c.len() as f32)
+            .collect();
+        let mean = e.iter().sum::<f32>() / e.len().max(1) as f32;
+        e.into_iter().map(|v| v - mean).collect()
+    };
+    let (ea, eb) = (env(a), env(b));
+    let m = max / BLOCK as i64;
+    let scores: Vec<(i64, f64)> = (-m..=m).map(|l| (l, ncc(&ea, &eb, l))).collect();
+    let &(coarse, _) = scores.iter().max_by(|x, y| x.1.total_cmp(&y.1)).unwrap();
+    let gate_blocks = (dejavu_win::testutil::AUDIO_MARK_SAMPLES / BLOCK as u64) as i64;
+    let runner_up = scores
+        .iter()
+        .filter(|(l, _)| (l - coarse).abs() >= gate_blocks)
+        .map(|s| s.1)
+        .fold(f64::MIN, f64::max);
+    let centre = coarse * BLOCK as i64;
+    let (lag, corr) = (centre - 2 * BLOCK as i64..=centre + 2 * BLOCK as i64)
+        .map(|l| (l, ncc(a, b, l)))
+        .max_by(|x, y| x.1.total_cmp(&y.1))
+        .unwrap();
+    (lag, corr, runner_up)
+}
+
+/// The frame shown at `t` seconds after a seek, as 8-bit luma.
+fn frame_at(path: &Path, t: f64, dir: &Path) -> Vec<u8> {
+    let at = format!("{t:.4}");
+    run_tool(
+        "ffmpeg",
+        dir,
+        &[
+            "-nostdin",
+            "-ss",
+            &at,
+            "-i",
+            &path.to_string_lossy(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-",
+        ],
+    )
+}
+
+fn luma_psnr(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len(), "frame sizes differ");
+    let mse = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum::<f64>()
+        / a.len() as f64;
+    if mse == 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0f64 * 255.0 / mse).log10()
+    }
+}
+
+/// HANDOFF 3.11 row 5: the shrunk clip against its original, decoded by ffmpeg (not the
+/// app's decoders). Picture: libvmaf on every frame, every `VMAF_WINDOW` window at or
+/// over the app's bar less the port's margin. Audio: as many tracks, each starting at
+/// the same offset from the video, and each track's PCM lined up with the original's
+/// within 1 ms by cross-correlation (the fixture gates its tones in 100 ms blocks, so
+/// the match is unique). Seeking: at four points the frame shown matches the original's
+/// frame there better than either neighbouring frame.
+fn compare_shrunk(shrunk: &Path, original: &Path, fps: u32, dir: &Path) {
+    use dejavu_core::size_policy::{VMAF_BAR, VMAF_PORT_MARGIN, VMAF_WINDOW};
+    std::fs::create_dir_all(dir).unwrap();
+    // Picture.
+    let frames = libvmaf_frames(shrunk, original, dir);
+    let windows: Vec<f64> = frames
+        .chunks(VMAF_WINDOW as usize)
+        .map(|w| w.iter().sum::<f64>() / w.len() as f64)
+        .collect();
+    let min = windows.iter().copied().fold(f64::MAX, f64::min);
+    let mean = frames.iter().sum::<f64>() / frames.len() as f64;
+    println!(
+        "libvmaf: {} frames, mean {mean:.2}, {} windows, lowest window {min:.2}",
+        frames.len(),
+        windows.len()
+    );
+    assert!(
+        min >= VMAF_BAR - VMAF_PORT_MARGIN,
+        "a VMAF window of the shrunk clip is {min:.2}: {windows:.2?}"
+    );
+
+    // Tracks and their start offsets.
+    let (s, o) = (stream_starts(shrunk, dir), stream_starts(original, dir));
+    println!("streams (type, start s): shrunk {s:?}, original {o:?}");
+    let count = |v: &[(String, f64)], k: &str| v.iter().filter(|x| x.0 == k).count();
+    assert_eq!(count(&s, "video"), 1);
+    assert_eq!(
+        count(&s, "audio"),
+        count(&o, "audio"),
+        "audio track count changed"
+    );
+    let offsets = |v: &[(String, f64)]| -> Vec<f64> {
+        let video = v.iter().find(|x| x.0 == "video").unwrap().1;
+        v.iter()
+            .filter(|x| x.0 == "audio")
+            .map(|x| x.1 - video)
+            .collect()
+    };
+    for (a, b) in offsets(&s).iter().zip(offsets(&o)) {
+        assert!(
+            (a - b).abs() <= 0.001,
+            "an audio track moved against the video: {a:.4} s vs {b:.4} s"
+        );
+    }
+
+    // Each track's sound, lined up.
+    for track in 0..count(&o, "audio") as u32 {
+        let (a, b) = (
+            track_pcm(original, track, dir),
+            track_pcm(shrunk, track, dir),
+        );
+        let (lag, corr, runner_up) = audio_lag(&a, &b, 48_000);
+        println!(
+            "audio track {track}: lag {lag} samples ({:.2} ms), correlation {corr:.4}, \
+             best envelope match 100 ms or more away {runner_up:.3}, {} vs {} samples",
+            lag as f64 / 48.0,
+            a.len(),
+            b.len()
+        );
+        assert!(lag.abs() <= 48, "audio track {track} is {lag} samples off");
+        assert!(
+            corr >= 0.99,
+            "audio track {track} correlates only {corr:.4}"
+        );
+        assert!(
+            runner_up < 0.5,
+            "the envelope match of track {track} is not unique ({runner_up:.3})"
+        );
+    }
+
+    // Seeking.
+    let ft = 1.0 / f64::from(fps);
+    let dur = frames.len() as f64 * ft;
+    for at in [0.25, 0.45, 0.7, 0.9] {
+        // Mid-frame, so both files land on the same frame by rule, not by rounding.
+        let t = ((dur * at / ft).floor() + 0.5) * ft;
+        let want = frame_at(original, t, dir);
+        let got = frame_at(shrunk, t, dir);
+        let same = luma_psnr(&want, &got);
+        let before = luma_psnr(&want, &frame_at(shrunk, t - ft, dir));
+        let after = luma_psnr(&want, &frame_at(shrunk, t + ft, dir));
+        println!(
+            "seek to {t:.3} s: {same:.1} dB against the original's frame, \
+             {before:.1} / {after:.1} dB a frame either side"
+        );
+        assert!(same >= 30.0, "the frame at {t:.3} s reads {same:.1} dB");
+        assert!(
+            same > before + 3.0 && same > after + 3.0,
+            "the seek to {t:.3} s did not land on the original's frame"
+        );
+    }
+}
+
+/// HANDOFF 3.11 rows 1 and 5. Shrink on, a High-preset clip two hours old, the PC idle
+/// (`DEJAVU_TEST_IDLE=quiet`: the load readings are off on this shared PC, the start hold
+/// and the fullscreen checks are real) and the window open on Home. The card waits for
+/// idle, then shows "Re-encoding N%" climbing, and the title bar "Re-encoding 1 clip ·
+/// N%"; the job does not start before the 60 s hold. Afterwards the clip is smaller,
+/// keeps its name, folder and date (its library place), and its card; the original is
+/// in the real Recycle Bin as `<stem>.original.mp4` with the original bytes, and is
+/// taken back out. Then row 5 compares the shrunk clip with that original.
+#[test]
+#[ignore = "desktop"]
+fn shrink_on_idle_end_to_end() {
+    use dejavu_core::idle::START_HOLD_S;
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    let mut home = TestHome::new("shrink-idle");
+    let fps = 30;
+    let (clip, mtime) = shrink_fixture(&home, (1280, 720), fps, 10, 2, true);
+    let name = file_name(&clip);
+    let card = format!("card {}", name.to_lowercase());
+    let original = std::fs::read(&clip).unwrap();
+    let stem = clip.file_stem().unwrap().to_string_lossy().into_owned();
+    let in_bin = home.clips.join(format!("{stem}.original.mp4"));
+    let _bin = BinGuard(vec![in_bin.clone()]);
+    let env = [
+        ("DEJAVU_TEST_IDLE", "quiet"),
+        ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+        ("DEJAVU_TEST_OPEN", "home"),
+        ("DEJAVU_TEST_TRACE_JOBS", "1"),
+    ];
+    let began = Instant::now();
+    let Some(pid) = start(&mut home, &env) else {
+        return;
+    };
+    let _ = wait_app_window(pid, secs(10));
+    let worker = wait_worker(&home, pid, secs(u64::from(START_HOLD_S) + 60));
+    let held = began.elapsed();
+    println!("the worker started {held:?} after the launch");
+    assert!(
+        held >= secs(u64::from(START_HOLD_S) - 1),
+        "the shrink started after {held:?}, inside the {START_HOLD_S} s idle hold"
+    );
+    let done = format!("shrink: {name} ");
+    assert!(
+        home.wait_log(&done, secs(300)),
+        "no shrink of {name} within 5 min:\n{}",
+        home.log()
+    );
+    // The card's last change (back to its meta line) follows the swap.
+    let cleared = wait_for(secs(5), || {
+        shown(&home.log(), &card)
+            .last()
+            .is_some_and(String::is_empty)
+            && shown(&home.log(), "title")
+                .last()
+                .is_some_and(String::is_empty)
+    });
+    let log = home.log();
+    let (cards, titles) = (shown(&log, &card), shown(&log, "title"));
+    println!("card: {cards:?}\ntitle: {titles:?}");
+    println!(
+        "{}",
+        log.lines()
+            .filter(|l| l.contains("shrink"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(cleared.is_some(), "the progress did not clear:\n{log}");
+    assert!(!alive(worker), "the worker outlived its job");
+    assert!(
+        cards.iter().any(|t| t == "Waiting for the PC to be idle"),
+        "the card never said it waits for idle: {cards:?}"
+    );
+    for (what, texts, prefix) in [
+        ("card", &cards, "Re-encoding "),
+        ("title bar", &titles, "Re-encoding 1 clip · "),
+    ] {
+        let pcts = percents(
+            &texts
+                .iter()
+                .filter(|t| t.starts_with(prefix))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            pcts.len() >= 3,
+            "the {what} showed too little progress: {texts:?}"
+        );
+        assert!(
+            pcts.windows(2).all(|w| w[0] <= w[1]),
+            "the {what}'s percent went back: {pcts:?}"
+        );
+        assert!(
+            *pcts.last().unwrap() >= 85,
+            "the {what} stopped at {pcts:?}"
+        );
+    }
+    quit_and_wait(&mut home);
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    home.assert_run_value_unchanged();
+
+    // Smaller, same name and folder, same date.
+    let after = std::fs::metadata(&clip).unwrap();
+    println!(
+        "{} -> {} bytes ({:.0} % smaller)",
+        original.len(),
+        after.len(),
+        (1.0 - after.len() as f64 / original.len() as f64) * 100.0
+    );
+    assert!(after.len() < original.len() as u64, "not smaller");
+    let delta = after
+        .modified()
+        .unwrap()
+        .duration_since(mtime)
+        .unwrap_or_else(|e| e.duration());
+    assert!(delta < secs(2), "the mtime moved by {delta:?}");
+    // The quit's emergency clip aside, the clip is the only file.
+    let others: Vec<PathBuf> = home
+        .clips()
+        .into_iter()
+        .filter(|p| p != &clip && !p.to_string_lossy().ends_with("_emergency.mp4"))
+        .collect();
+    assert!(others.is_empty(), "the save root holds more: {others:?}");
+    assert!(
+        leftovers(&home.clips).is_empty(),
+        "{:?}",
+        leftovers(&home.clips)
+    );
+    assert!(decodes(&clip) > 0);
+
+    // The original is in the real Recycle Bin under its backup name; take it back out.
+    let restored = home.root.join("restored-original.mp4");
+    restore_from_bin(&in_bin, &restored);
+    assert_eq!(
+        std::fs::read(&restored).unwrap(),
+        original,
+        "the bin held other bytes than the original"
+    );
+
+    // Row 5: the shrunk clip against the original it replaced.
+    if ffmpeg_on_path() {
+        compare_shrunk(&clip, &restored, fps, &home.root.join("compare"));
+    } else {
+        println!("SKIP row 5: no ffmpeg on PATH, the shrunk clip was not compared");
+    }
+}
+
+/// HANDOFF 3.11 row 2. A shrink runs (quiet idle hook, window on Home); a fullscreen 3D
+/// app (`dejavu-probe spin3d-fullscreen`) takes the foreground: within 5 s the title bar
+/// reads "Re-encoding paused (game running)" and the worker uses no CPU; a hotkey save
+/// still lands; the app's frame rate is printed. After the app closes, the shrink
+/// resumes once the 30 s resume hold has passed, and not before.
+#[test]
+#[ignore = "desktop"]
+fn shrink_pauses_for_a_fullscreen_game() {
+    use dejavu_core::idle::{RESUME_HOLD_S, START_HOLD_S};
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    let _ = probe_exe();
+    let mut home = TestHome::new("shrink-game");
+    let (clip, _) = shrink_fixture(&home, (1280, 720), 60, 30, 1, false);
+    let original = std::fs::read(&clip).unwrap();
+    let env = [
+        ("DEJAVU_TEST_IDLE", "quiet"),
+        ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+        ("DEJAVU_TEST_OPEN", "home"),
+        ("DEJAVU_TEST_TRACE_JOBS", "1"),
+    ];
+    let Some(pid) = start(&mut home, &env) else {
+        return;
+    };
+    let hotkey = hotkey_window(pid).expect("the hotkey window");
+    let worker = wait_worker(&home, pid, secs(u64::from(START_HOLD_S) + 60));
+    let running = |log: &str| {
+        shown(log, "title")
+            .last()
+            .is_some_and(|t| t.starts_with("Re-encoding 1 clip · ") && !t.ends_with(" 0%"))
+    };
+    assert!(
+        wait_for(secs(120), || running(&home.log())).is_some(),
+        "the title bar never showed the shrink running:\n{}",
+        home.log()
+    );
+
+    // The game starts and takes the foreground.
+    let spin = FullscreenSpin::start();
+    let prev = take_foreground(spin.hwnd);
+    let focused = wait_for(secs(2), || foreground_is(spin.hwnd)).is_some();
+    let paused_text = "Re-encoding paused (game running)";
+    let paused = wait_for(secs(10), || {
+        shown(&home.log(), "title").last().map(String::as_str) == Some(paused_text)
+    });
+    let presents_at_pause = (Instant::now(), spin.presents());
+    // A suspended worker uses no CPU.
+    let cpu0 = pid_cpu(worker);
+    std::thread::sleep(secs(2));
+    let cpu1 = pid_cpu(worker);
+    // A hotkey save while the game runs.
+    let saves = saved_lines(&home.log());
+    unsafe { PostMessageW(Some(hotkey), WM_HOTKEY, WPARAM(1), LPARAM(0)) }.unwrap();
+    let saved = wait_for(secs(20), || saved_lines(&home.log()) > saves);
+    let fps_paused = (spin.presents() - presents_at_pause.1) as f64
+        / presents_at_pause.0.elapsed().as_secs_f64();
+    give_back_foreground(prev);
+    spin.close();
+    let closed = Instant::now();
+    println!(
+        "foreground taken: {focused}; paused after {paused:?}; worker CPU {cpu0:?} -> {cpu1:?}; \
+         save took {saved:?}; spin3d drew {fps_paused:.0} frames/s while paused"
+    );
+    assert!(focused, "spin3d-fullscreen did not get the foreground");
+    let paused = paused.unwrap_or_else(|| panic!("no pause within 10 s:\n{}", home.log()));
+    assert!(paused <= secs(5), "the pause took {paused:?}");
+    assert!(
+        home.log().contains("shrink paused: game or fullscreen app"),
+        "{}",
+        home.log()
+    );
+    let (Some(c0), Some(c1)) = (cpu0, cpu1) else {
+        panic!("the worker ended while paused:\n{}", home.log());
+    };
+    assert!(
+        c1 - c0 <= Duration::from_millis(50),
+        "the paused worker used {:?} of CPU in 2 s",
+        c1 - c0
+    );
+    assert!(
+        saved.is_some(),
+        "no hotkey save within 20 s with the game running:\n{}",
+        home.log()
+    );
+
+    // 30 s after the game closes, the shrink resumes.
+    let resumed = wait_for(secs(u64::from(RESUME_HOLD_S) + 30), || {
+        home.log().contains("shrink resumed")
+    })
+    .map(|_| closed.elapsed());
+    println!("resumed {resumed:?} after the game closed");
+    let resumed = resumed.unwrap_or_else(|| panic!("no resume:\n{}", home.log()));
+    assert!(
+        resumed >= secs(u64::from(RESUME_HOLD_S) - 1),
+        "resumed {resumed:?} after the game, inside the {RESUME_HOLD_S} s hold"
+    );
+    assert!(
+        resumed <= secs(u64::from(RESUME_HOLD_S) + 10),
+        "resumed only {resumed:?} after the game"
+    );
+    assert!(
+        wait_for(secs(10), || running(&home.log())).is_some(),
+        "the title bar did not show the shrink running again:\n{}",
+        home.log()
+    );
+    assert!(alive(worker), "the resumed job is not the paused worker");
+    quit_and_wait(&mut home);
+    assert!(!alive(worker), "the worker outlived the app");
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    assert_eq!(std::fs::read(&clip).unwrap(), original, "the clip changed");
+    home.assert_run_value_unchanged();
+}
+
+/// HANDOFF 3.11 row 3. The clip plays in the player while its shrink runs and ends; it
+/// is not replaced while open (the finished part waits); once the player is left
+/// (`DEJAVU_TEST_LEAVE_WHEN`), the waiting swap is retried at once and replaces it with
+/// no error.
+#[test]
+#[ignore = "desktop"]
+fn open_clip_is_swapped_after_the_player_closes() {
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    let mut home = TestHome::new("shrink-open");
+    let (clip, _) = shrink_fixture(&home, (1280, 720), 30, 10, 1, false);
+    let name = file_name(&clip);
+    let original = std::fs::read(&clip).unwrap();
+    let part = dejavu_core::naming::shrink_part_path(&clip);
+    let bin = home.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let flag = home.root.join("leave.flag");
+    let (open, bin_text, flag_text) = (
+        clip.to_string_lossy().into_owned(),
+        bin.to_string_lossy().into_owned(),
+        flag.to_string_lossy().into_owned(),
+    );
+    let env = [
+        ("DEJAVU_TEST_IDLE", "always"),
+        ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+        ("DEJAVU_TEST_RECYCLE_DIR", bin_text.as_str()),
+        ("DEJAVU_TEST_OPEN", open.as_str()),
+        ("DEJAVU_TEST_LEAVE_WHEN", flag_text.as_str()),
+    ];
+    let Some(pid) = start(&mut home, &env) else {
+        return;
+    };
+    let worker = wait_worker(&home, pid, secs(60));
+    let ended = wait_for(secs(300), || !alive(worker));
+    assert!(ended.is_some(), "the shrink did not end within 5 min");
+    // Past the end of the encode, the clip is still the original and its part waits.
+    std::thread::sleep(secs(5));
+    let log = home.log();
+    assert!(!log.contains("shrink: kept"), "{log}");
+    assert!(
+        !log.contains(&format!("shrink: {name} ")),
+        "replaced while open:\n{log}"
+    );
+    assert!(part.exists(), "the finished part is not waiting:\n{log}");
+    assert_eq!(
+        std::fs::read(&clip).unwrap(),
+        original,
+        "the open clip changed"
+    );
+
+    std::fs::write(&flag, b"").unwrap();
+    assert!(
+        home.wait_log("test: leaving the player", secs(5)),
+        "{}",
+        home.log()
+    );
+    let left = Instant::now();
+    // Leaving the player retries the waiting swap at once (`Msg::OpenClip`).
+    let swapped = home.wait_log(&format!("shrink: {name} "), secs(90));
+    let took = left.elapsed();
+    println!("swapped {took:?} after the player was left");
+    let log = home.log();
+    assert!(swapped, "no swap within 90 s of closing:\n{log}");
+    assert!(
+        took <= secs(5),
+        "the swap waited {took:?} after the player closed"
+    );
+    assert!(!log.contains("shrink: kept"), "{log}");
+    quit_and_wait(&mut home);
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    home.assert_run_value_unchanged();
+    assert!(
+        std::fs::metadata(&clip).unwrap().len() < original.len() as u64,
+        "not smaller"
+    );
+    assert!(!part.exists(), "the part is left over");
+    let in_bin: Vec<_> = std::fs::read_dir(&bin).unwrap().flatten().collect();
+    assert_eq!(in_bin.len(), 1, "{in_bin:?}");
+    assert_eq!(std::fs::read(in_bin[0].path()).unwrap(), original);
+}
+
+/// HANDOFF 3.11 row 4. The clip is deleted (the player's Delete, the same library delete
+/// the card's menu runs) while its shrink runs: the delete lands at once, the worker
+/// ends, the title bar's progress clears, and after the next start no `*.part.mp4` or
+/// `*.mdat.tmp` is left in the save root. The deleted fixture is taken back out of the
+/// real Recycle Bin.
+#[test]
+#[ignore = "desktop"]
+fn delete_mid_shrink_leaves_nothing() {
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    let mut home = TestHome::new("shrink-delete");
+    let (clip, _) = shrink_fixture(&home, (1280, 720), 60, 30, 1, false);
+    let _bin = BinGuard(vec![clip.clone()]);
+    let name = file_name(&clip);
+    let flag = home.root.join("delete.flag");
+    let (open, flag_text) = (
+        clip.to_string_lossy().into_owned(),
+        flag.to_string_lossy().into_owned(),
+    );
+    let env = [
+        ("DEJAVU_TEST_IDLE", "always"),
+        ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+        ("DEJAVU_TEST_OPEN", open.as_str()),
+        ("DEJAVU_TEST_DELETE_WHEN", flag_text.as_str()),
+        ("DEJAVU_TEST_TRACE_JOBS", "1"),
+    ];
+    let Some(pid) = start(&mut home, &env) else {
+        return;
+    };
+    let worker = wait_worker(&home, pid, secs(60));
+    let shows = wait_for(secs(120), || {
+        percents(&shown(&home.log(), "title"))
+            .last()
+            .is_some_and(|&p| p >= 1)
+    });
+    assert!(
+        shows.is_some(),
+        "the title bar showed no progress:\n{}",
+        home.log()
+    );
+    let leftover_before = leftovers(&home.clips);
+    std::fs::write(&flag, b"").unwrap();
+    let asked = Instant::now();
+    let deleted = home.wait_log(&format!("deleted to the Recycle Bin: {name}"), secs(10));
+    let took = asked.elapsed();
+    let worker_gone = wait_for(secs(3), || !alive(worker));
+    let cleared = wait_for(secs(3), || {
+        shown(&home.log(), "title")
+            .last()
+            .is_some_and(String::is_empty)
+    });
+    let leftover_now = leftovers(&home.clips);
+    println!(
+        "leftovers while running {leftover_before:?}; delete took {took:?}; worker gone \
+         {worker_gone:?}; progress cleared {cleared:?}; leftovers after {leftover_now:?}"
+    );
+    let log = home.log();
+    assert!(deleted, "the delete did not go through:\n{log}");
+    assert!(took <= secs(3), "the delete took {took:?}");
+    assert!(!clip.exists(), "the clip is still in the save root");
+    assert!(worker_gone.is_some(), "the worker outlived the delete");
+    assert!(cleared.is_some(), "the title bar's progress stayed:\n{log}");
+    assert!(
+        !log.contains("recycle failed") && !log.contains("delete failed"),
+        "{log}"
+    );
+    quit_and_wait(&mut home);
+    home.children.clear();
+
+    // The next start leaves no shrink files behind.
+    let Some(_) = start(
+        &mut home,
+        &[
+            ("DEJAVU_TEST_IDLE", "always"),
+            ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+        ],
+    ) else {
+        return;
+    };
+    std::thread::sleep(secs(5));
+    let after_start = leftovers(&home.clips);
+    quit_and_wait(&mut home);
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    home.assert_run_value_unchanged();
+    restore_from_bin(&clip, &home.root.join("deleted-clip.mp4"));
+    assert!(
+        after_start.is_empty(),
+        "left after the next start: {after_start:?}"
+    );
+}
+
+/// HANDOFF 3.11 row 6, through the tray: Exit picked from the tray menu (the test hook
+/// runs the pick without opening the menu) while a shrink runs. The app is gone within
+/// 2 s with its emergency save, no worker is left, the clip is untouched and not
+/// counted as an attempt, and the next start shrinks it.
+#[test]
+#[ignore = "desktop"]
+fn tray_exit_with_a_shrink_running() {
+    if real_dejavu_running() {
+        println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
+        return;
+    }
+    let mut home = TestHome::new("shrink-tray-exit");
+    let (clip, _) = shrink_fixture(&home, (1280, 720), 60, 20, 1, false);
+    let name = file_name(&clip);
+    let original = std::fs::read(&clip).unwrap();
+    let bin = home.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let bin_text = bin.to_string_lossy().into_owned();
+    let env = [
+        ("DEJAVU_TEST_IDLE", "always"),
+        ("DEJAVU_TEST_NO_AUTOSTART", "1"),
+        ("DEJAVU_TEST_RECYCLE_DIR", bin_text.as_str()),
+    ];
+    let Some(pid) = start(&mut home, &env) else {
+        return;
+    };
+    let worker = wait_worker(&home, pid, secs(60));
+    std::thread::sleep(secs(2));
+    assert!(alive(worker), "the shrink ended before the exit");
+    let shell = shell_window(pid);
+    let asked = Instant::now();
+    unsafe {
+        PostMessageW(
+            Some(shell),
+            WM_APP_TEST_MENU_PICK,
+            WPARAM(TRAY_EXIT),
+            LPARAM(0),
+        )
+    }
+    .unwrap();
+    let exited = home.wait_exit(secs(10));
+    let took = asked.elapsed();
+    let gone = wait_for(secs(2), || !alive(worker));
+    println!("tray Exit took {took:?} with a shrink running; worker gone {gone:?}");
+    let log = home.log();
+    assert!(
+        exited.is_some(),
+        "still running 10 s after tray Exit:\n{log}"
+    );
+    assert!(log.contains("test: tray menu pick Exit"), "{log}");
+    assert!(took <= secs(2), "tray Exit took {took:?}");
+    assert!(gone.is_some(), "the media worker outlived the app");
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    assert!(log.contains("emergency save: saved"), "{log}");
+    assert!(
+        !log.contains(&format!("shrink: kept {name}")),
+        "the exit counted as an attempt:\n{log}"
+    );
+    assert_eq!(std::fs::read(&clip).unwrap(), original, "the clip changed");
+    home.children.clear();
+
+    // The next start redoes the job.
+    let Some(_) = start(&mut home, &env) else {
+        return;
+    };
+    assert!(
+        home.wait_log(&format!("shrink: {name} "), secs(300)),
+        "no shrink of {name} after the restart:\n{}",
+        home.log()
+    );
+    quit_and_wait(&mut home);
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+    home.assert_run_value_unchanged();
+    assert!(std::fs::metadata(&clip).unwrap().len() < original.len() as u64);
+    let in_bin: Vec<_> = std::fs::read_dir(&bin).unwrap().flatten().collect();
+    assert_eq!(in_bin.len(), 1, "{in_bin:?}");
+    assert_eq!(std::fs::read(in_bin[0].path()).unwrap(), original);
 }

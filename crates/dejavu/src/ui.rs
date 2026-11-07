@@ -75,6 +75,10 @@ use crate::{autostart, chime, elevation, hotkey_dialog, issue, theme, update};
 const WM_APP_POST: u32 = WM_APP + 30;
 /// The tray icon's callback message.
 const WM_APP_TRAY: u32 = WM_APP + 31;
+/// Test hooks only: `wParam` is a tray menu id, run as a pick from the tray menu (what
+/// `show_menu` does after `TrackPopupMenuEx`), so an exe test can choose tray Exit
+/// without opening the menu. Ignored in shipped builds.
+const WM_APP_TEST_MENU_PICK: u32 = WM_APP + 32;
 const TRAY_ID: u32 = 1;
 const ID_EXIT: u32 = 1;
 const ID_SAVE: u32 = 2;
@@ -1149,6 +1153,15 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         }
         WM_INITMENUPOPUP => {
             init_popup(HMENU(wparam.0 as *mut _));
+            LRESULT(0)
+        }
+        WM_APP_TEST_MENU_PICK if test_hooks_enabled() => {
+            if let Some(app) = app()
+                && let Some(cmd) = Command::from_id(wparam.0 as u32, &app.fps_choices)
+            {
+                log::write(&format!("test: tray menu pick {cmd:?}"));
+                run_command(cmd, Some(hwnd.0 as isize));
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == PULSE_TIMER => {

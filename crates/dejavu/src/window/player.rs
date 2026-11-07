@@ -1887,6 +1887,8 @@ pub mod test_hooks {
     thread_local! {
         static LAST: Cell<Option<Placed>> = const { Cell::new(None) };
         static ARMED: Cell<bool> = const { Cell::new(false) };
+        /// The `*_WHEN` hooks' poll timer.
+        static WATCH: slint::Timer = slint::Timer::default();
     }
 
     #[cfg(test)]
@@ -1942,30 +1944,75 @@ pub mod test_hooks {
         ));
     }
 
+    fn delete_open_clip() {
+        log::write("test: deleting the open clip");
+        if let Some(ui) = super::super::current_window() {
+            let vm = slint::ComponentHandle::global::<super::PlayerVm>(&ui);
+            vm.invoke_delete();
+            vm.invoke_confirm(true);
+        }
+    }
+
+    fn leave_player() {
+        log::write("test: leaving the player");
+        if let Some(ui) = super::super::current_window() {
+            ui.invoke_leave_view();
+        }
+    }
+
+    /// A `*_WHEN` hook's file: the action runs once that file exists.
+    fn env_path(name: &str) -> Option<std::path::PathBuf> {
+        if !crate::ui::test_hooks_enabled() {
+            return None;
+        }
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
     /// After the first open from `DEJAVU_TEST_OPEN`: `DEJAVU_TEST_DELETE_AFTER_MS` runs
     /// Delete and its confirmation; `DEJAVU_TEST_LEAVE_AFTER_MS` leaves the player.
+    /// `DEJAVU_TEST_DELETE_WHEN=<file>` and `DEJAVU_TEST_LEAVE_WHEN=<file>` do the same
+    /// once the test creates that file (polled 5 times a second), for a moment the test
+    /// picks while the app runs.
     pub fn opened() {
         if ARMED.with(|a| a.replace(true)) {
             return;
         }
         if let Some(ms) = env_ms("DEJAVU_TEST_DELETE_AFTER_MS") {
-            slint::Timer::single_shot(Duration::from_millis(ms), || {
-                log::write("test: deleting the open clip");
-                if let Some(ui) = super::super::current_window() {
-                    let vm = slint::ComponentHandle::global::<super::PlayerVm>(&ui);
-                    vm.invoke_delete();
-                    vm.invoke_confirm(true);
-                }
-            });
+            slint::Timer::single_shot(Duration::from_millis(ms), delete_open_clip);
         }
         if let Some(ms) = env_ms("DEJAVU_TEST_LEAVE_AFTER_MS") {
-            slint::Timer::single_shot(Duration::from_millis(ms), || {
-                log::write("test: leaving the player");
-                if let Some(ui) = super::super::current_window() {
-                    ui.invoke_leave_view();
-                }
-            });
+            slint::Timer::single_shot(Duration::from_millis(ms), leave_player);
         }
+        let mut pending: Vec<(std::path::PathBuf, fn())> = Vec::new();
+        pending.extend(env_path("DEJAVU_TEST_DELETE_WHEN").map(|p| (p, delete_open_clip as fn())));
+        pending.extend(env_path("DEJAVU_TEST_LEAVE_WHEN").map(|p| (p, leave_player as fn())));
+        if pending.is_empty() {
+            return;
+        }
+        let pending = std::cell::RefCell::new(pending);
+        WATCH.with(|t| {
+            t.start(
+                slint::TimerMode::Repeated,
+                Duration::from_millis(200),
+                move || {
+                    let due: Vec<fn()> = {
+                        let mut p = pending.borrow_mut();
+                        let (due, wait): (Vec<_>, Vec<_>) =
+                            p.drain(..).partition(|(f, _)| f.exists());
+                        *p = wait;
+                        due.into_iter().map(|(_, a)| a).collect()
+                    };
+                    for action in due {
+                        action();
+                    }
+                    if pending.borrow().is_empty() {
+                        WATCH.with(slint::Timer::stop);
+                    }
+                },
+            );
+        });
     }
 }
 

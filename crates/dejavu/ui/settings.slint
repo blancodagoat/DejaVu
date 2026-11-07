@@ -378,6 +378,10 @@ export component SettingsPage {
     // The Licenses panel shows in place of the page.
     in-out property <bool> licenses-open;
     in-out property <length> viewport-y <=> scroll.content-y;
+    // The Licenses panel's own scroll, for the readability test that pages through it.
+    in-out property <length> licenses-viewport-y <=> licenses-scroll.content-y;
+    out property <length> licenses-content-height: licenses-scroll.content-height;
+    out property <length> licenses-visible-height: licenses-scroll.visible-height;
     out property <length> content-height: scroll.content-height;
     out property <length> visible-height: scroll.visible-height;
     // Where the title bar's jobs link scrolls to: the shrink row, at the end of Saving.
@@ -826,7 +830,7 @@ export component SettingsPage {
                         vertical-alignment: center;
                     }
                 }
-                ScrollArea {
+                licenses-scroll := ScrollArea {
                     vertical-stretch: 1;
                     HorizontalLayout {
                         padding-right: 26px;

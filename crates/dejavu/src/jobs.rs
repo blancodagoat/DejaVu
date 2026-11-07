@@ -1303,6 +1303,25 @@ fn test_idle_always() -> bool {
         && std::env::var_os("DEJAVU_TEST_IDLE").is_some_and(|v| v == "always")
 }
 
+/// `DEJAVU_TEST_IDLE=quiet` (test hooks only): the PC reads as on AC with no CPU or GPU
+/// load from other apps, so a test on a shared PC is not paused as "PC busy"; the
+/// fullscreen and game checks and the gate's holds stay real.
+fn test_idle_quiet() -> bool {
+    crate::ui::test_hooks_enabled()
+        && std::env::var_os("DEJAVU_TEST_IDLE").is_some_and(|v| v == "quiet")
+}
+
+/// What the idle gate sees under `DEJAVU_TEST_IDLE=quiet`: `s` without the load
+/// readings and the battery.
+fn quiet_sample(s: Sample) -> Sample {
+    Sample {
+        on_battery: false,
+        cpu_other: None,
+        gpu_other: None,
+        ..s
+    }
+}
+
 /// `DEJAVU_TEST_RECYCLE_DIR=<dir>` (test hooks only): replaced originals move there
 /// instead of the Recycle Bin.
 fn test_recycle_dir() -> Option<PathBuf> {
@@ -1387,6 +1406,7 @@ struct LiveEnv {
     known_games: Arc<RwLock<HashSet<String>>>,
     recycler: Recycler,
     idle_forced: bool,
+    idle_quiet: bool,
 }
 
 impl LiveEnv {
@@ -1399,6 +1419,7 @@ impl LiveEnv {
             known_games: Arc::default(),
             recycler: Recycler::default(),
             idle_forced: test_idle_always(),
+            idle_quiet: test_idle_quiet(),
         }
     }
 }
@@ -1472,9 +1493,11 @@ impl Env for LiveEnv {
 
     fn sample(&mut self) -> Sample {
         let (exclude, games) = (self.exclude.clone(), self.known_games.clone());
-        self.sensors
+        let s = self
+            .sensors
             .get_or_insert_with(|| IdleSensors::new(exclude, games))
-            .sample()
+            .sample();
+        if self.idle_quiet { quiet_sample(s) } else { s }
     }
 
     fn memory(&self) -> Option<(u64, u64)> {

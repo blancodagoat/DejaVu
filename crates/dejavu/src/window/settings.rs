@@ -1370,4 +1370,174 @@ mod tests {
         r.view.opened();
         assert!(!vm.get_licenses_open());
     }
+
+    /// Words of `text` for the OCR comparison: lowercase letter and digit runs of at
+    /// least 4 characters (short words and punctuation are where OCR slips without the
+    /// text being any less readable).
+    fn ocr_words(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 4)
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    /// Windows OCR (en-US) over one rendered page.
+    fn ocr_page(img: &dejavu_win::imaging::Rgba) -> String {
+        use windows::Globalization::Language;
+        use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+        use windows::Media::Ocr::OcrEngine;
+        use windows::Storage::Streams::DataWriter;
+        let mut bgra = img.pixels.clone();
+        for p in bgra.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+        let writer = DataWriter::new().unwrap();
+        writer.WriteBytes(&bgra).unwrap();
+        let buffer = writer.DetachBuffer().unwrap();
+        let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+            &buffer,
+            BitmapPixelFormat::Bgra8,
+            img.width as i32,
+            img.height as i32,
+            BitmapAlphaMode::Premultiplied,
+        )
+        .unwrap();
+        let lang = Language::CreateLanguage(&windows::core::HSTRING::from("en-US")).unwrap();
+        let engine = OcrEngine::TryCreateFromLanguage(&lang).expect("the en-US OCR engine");
+        let result = engine.RecognizeAsync(&bitmap).unwrap().join().unwrap();
+        result.Text().unwrap().to_string()
+    }
+
+    /// Settings > About > Licenses, read back: the real panel is rendered at 150 % in a
+    /// window tall enough to show it whole and run through Windows OCR (in strips cut
+    /// between lines when it is taller than OCR takes), and every notice in
+    /// THIRD-PARTY-NOTICES.md (SVT-AV1's BSD 3-Clause Clear and patent license, the
+    /// libaom-derived BSD-2, fastfeat, safestringlib, VMAF) must come back with at least
+    /// 97 % of its words. Gated: it needs the en-US OCR language that Windows ships with
+    /// English installs.
+    #[test]
+    #[ignore = "ocr"]
+    fn licenses_are_readable() {
+        const SCALE: f32 = 1.5;
+        const MIN_RECALL: f64 = 0.97;
+        let r = rig();
+        let vm = r.ui.global::<SettingsVm>();
+        vm.set_licenses_open(true);
+        let _ = shot(&r);
+        let (content, visible) = (
+            r.ui.get_licenses_content_height(),
+            r.ui.get_licenses_visible_height(),
+        );
+        assert!(
+            visible > 200.0 && content > visible,
+            "the panel scrolls at 1120x680: {content} in {visible}"
+        );
+        // Grow the window by what the panel would scroll, plus a margin.
+        let tall = 680.0 + (content - visible) + 40.0;
+        let (w, h) = ((1120.0 * SCALE) as u32, (tall * SCALE) as u32);
+        let _ = render(r.ui.window(), w, h, SCALE);
+        advance(200);
+        let img = render(r.ui.window(), w, h, SCALE);
+        assert!(
+            r.ui.get_licenses_content_height() <= r.ui.get_licenses_visible_height() + 0.5,
+            "the panel still scrolls in the tall window"
+        );
+        save_png("settings-licenses-whole", &img);
+        // Strips of at most 9000 rows, each cut on a row of one colour (between lines).
+        let row_plain = |y: u32| {
+            let row = &img.pixels[(y * img.width * 4) as usize..((y + 1) * img.width * 4) as usize];
+            row.as_chunks::<4>().0.iter().all(|p| p[..3] == row[..3])
+        };
+        let mut text = String::new();
+        let mut top = 0u32;
+        let mut strips = 0;
+        while top < img.height {
+            let mut bottom = (top + 9000).min(img.height);
+            if bottom < img.height {
+                while bottom > top + 1000 && !row_plain(bottom) {
+                    bottom -= 1;
+                }
+                assert!(row_plain(bottom), "no gap between lines near row {bottom}");
+            }
+            let strip = dejavu_win::imaging::Rgba {
+                width: img.width,
+                height: bottom - top,
+                pixels: img.pixels
+                    [(top * img.width * 4) as usize..(bottom * img.width * 4) as usize]
+                    .to_vec(),
+            };
+            text.push_str(&ocr_page(&strip));
+            text.push('\n');
+            strips += 1;
+            top = bottom;
+        }
+        println!("{strips} OCR strips of a {w}x{h} render ({content} px of notices)");
+        let mut seen: std::collections::HashMap<String, usize> = Default::default();
+        for w in ocr_words(&text) {
+            *seen.entry(w).or_default() += 1;
+        }
+
+        // Each notice is a `## ` or `### ` section of the file the panel shows.
+        let mut sections: Vec<(String, String)> = Vec::new();
+        for line in NOTICES.lines() {
+            if let Some(h) = line
+                .strip_prefix("### ")
+                .or_else(|| line.strip_prefix("## "))
+            {
+                sections.push((h.to_owned(), String::new()));
+            } else if let Some((_, body)) = sections.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        for want in [
+            "LICENSE.md",
+            "PATENTS.md",
+            "LICENSE-BSD2.md",
+            "fastfeat",
+            "safestringlib",
+            "VMAF",
+        ] {
+            assert!(
+                sections.iter().any(|(h, _)| h.contains(want)),
+                "no {want} notice in THIRD-PARTY-NOTICES.md"
+            );
+        }
+        let mut worst = (1.0f64, String::new());
+        for (heading, body) in &sections {
+            let words = ocr_words(&format!("{heading}\n{body}"));
+            if words.is_empty() {
+                continue;
+            }
+            let mut need: std::collections::HashMap<&str, usize> = Default::default();
+            for w in &words {
+                *need.entry(w.as_str()).or_default() += 1;
+            }
+            let found: usize = need
+                .iter()
+                .map(|(w, n)| (*n).min(seen.get(*w).copied().unwrap_or(0)))
+                .sum();
+            let recall = found as f64 / words.len() as f64;
+            let missing: Vec<&str> = need
+                .keys()
+                .filter(|w| !seen.contains_key(**w))
+                .copied()
+                .take(12)
+                .collect();
+            println!(
+                "{heading}: {found} of {} words read ({:.1} %), missing {missing:?}",
+                words.len(),
+                recall * 100.0
+            );
+            if recall < worst.0 {
+                worst = (recall, heading.clone());
+            }
+            assert!(
+                recall >= MIN_RECALL,
+                "{heading}: only {:.1} % of its words were read back; missing {missing:?}",
+                recall * 100.0
+            );
+        }
+        println!("lowest: {} at {:.1} %", worst.1, worst.0 * 100.0);
+    }
 }

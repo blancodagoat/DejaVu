@@ -28,6 +28,7 @@ export global SettingsVm {
     in-out property <string> credits;
     in-out property <string> licenses-text;
     in-out property <bool> licenses-open;
+    in-out property <length> licenses-viewport-y;
     callback toggle-shrink;
     callback pick-capture(int);
     callback pick-buffer(int);
@@ -225,6 +226,8 @@ export component AppWindow inherits Window {
     out property <bool> settings-start-focused: settings.start-focused;
     out property <length> settings-content-height: settings.content-height;
     out property <length> settings-visible-height: settings.visible-height;
+    out property <length> licenses-content-height: settings.licenses-content-height;
+    out property <length> licenses-visible-height: settings.licenses-visible-height;
     // Where the title bar's rec dot sits, for the status renders.
     out property <length> rec-dot-x: bar.rec-dot-x;
     // Where the settings page's shrink row sits in its content, for the jobs link.
@@ -441,6 +444,7 @@ export component AppWindow inherits Window {
                         credits: SettingsVm.credits;
                         licenses-text: SettingsVm.licenses-text;
                         licenses-open <=> SettingsVm.licenses-open;
+                        licenses-viewport-y <=> SettingsVm.licenses-viewport-y;
                         viewport-y <=> SettingsVm.viewport-y;
                         toggle-shrink => { SettingsVm.toggle-shrink(); }
                         pick-capture(i) => { SettingsVm.pick-capture(i); }

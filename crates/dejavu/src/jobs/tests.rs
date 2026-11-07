@@ -994,3 +994,36 @@ fn exit_kill_is_not_an_attempt() {
     r.ticks(3);
     assert_eq!(r.fake.spawned().len(), 1);
 }
+
+#[test]
+fn quiet_sample_keeps_games_and_drops_load() {
+    use dejavu_core::idle::REASON_GAME;
+    let busy = Sample {
+        on_battery: true,
+        cpu_other: Some(90.0),
+        gpu_other: Some(90.0),
+        ..Sample::default()
+    };
+    let q = quiet_sample(busy.clone());
+    assert!(!q.on_battery && q.cpu_other.is_none() && q.gpu_other.is_none());
+    // A busy PC on battery reads as idle: the start hold runs out as on a quiet PC.
+    let mut g = IdleGate::new();
+    let gates: Vec<Gate> = (0..START_HOLD_S).map(|_| g.tick(&q)).collect();
+    assert_eq!(gates.last(), Some(&Gate::Run));
+    // A fullscreen app or a game still pauses it, and resuming waits the resume hold.
+    for game in [
+        Sample {
+            fullscreen: true,
+            ..busy.clone()
+        },
+        Sample {
+            game_foreground: true,
+            ..busy.clone()
+        },
+    ] {
+        assert_eq!(g.tick(&quiet_sample(game)), Gate::Pause(REASON_GAME));
+        let back: Vec<Gate> = (0..RESUME_HOLD_S).map(|_| g.tick(&q)).collect();
+        assert!(back[..back.len() - 1].iter().all(|x| *x == Gate::Wait));
+        assert_eq!(back.last(), Some(&Gate::Run));
+    }
+}

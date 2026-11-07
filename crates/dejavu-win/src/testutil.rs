@@ -58,6 +58,19 @@ pub struct FixtureExtras {
     /// AAC tracks to write; 0 means `spec.audio as u32`. Track `n` carries the sine at
     /// `fixture_track_hz(n)`.
     pub audio_tracks: u32,
+    /// The tone is gated on and off in 100 ms blocks (`fixture_audio_on`), so the
+    /// audio has an envelope a cross-correlation can lock onto (a plain sine repeats
+    /// every few milliseconds).
+    pub audio_marks: bool,
+}
+
+/// Length of one `audio_marks` block, in 48 kHz samples (100 ms).
+pub const AUDIO_MARK_SAMPLES: u64 = 4800;
+
+/// True when track `track`'s tone sounds at 48 kHz sample `n` of a fixture written with
+/// `audio_marks`: about three blocks in four, in a pattern that does not repeat.
+pub fn fixture_audio_on(track: u32, n: u64) -> bool {
+    !hash((n / AUDIO_MARK_SAMPLES) as u32, track, 0x5EED).is_multiple_of(4)
 }
 
 impl FixtureExtras {
@@ -127,6 +140,22 @@ pub fn write_detail_fixture_as(
     audio_tracks: u32,
     codec: FixtureCodec,
 ) -> std::result::Result<(), String> {
+    write_detail_fixture_marked(path, w, h, fps, seconds, audio_tracks, codec, false)
+}
+
+/// `write_detail_fixture_as`, with `audio_marks` gating each track's tone so audio sync
+/// can be measured by cross-correlation.
+#[allow(clippy::too_many_arguments)]
+pub fn write_detail_fixture_marked(
+    path: &Path,
+    w: u32,
+    h: u32,
+    fps: u32,
+    seconds: u32,
+    audio_tracks: u32,
+    codec: FixtureCodec,
+    audio_marks: bool,
+) -> std::result::Result<(), String> {
     if codec == FixtureCodec::Av1 && !crate::engine::av1_available() {
         return Err("no AV1 encoder".into());
     }
@@ -154,6 +183,7 @@ pub fn write_detail_fixture_as(
         gop: Some(fps),
         codec,
         audio_tracks,
+        audio_marks,
         ..Default::default()
     };
     let detail = Detail::new(w as usize, h as usize);
@@ -393,7 +423,7 @@ fn write(
             let pcm =
                 create_audio_type(&MFAudioFormat_PCM, RATE as u32, 2, 16, RATE as u32 * 4, 4)?;
             writer.SetInputMediaType(a, &pcm, None)?;
-            audio.push((a, fixture_track_hz(track)));
+            audio.push((a, track, fixture_track_hz(track)));
         }
         writer.BeginWriting()?;
 
@@ -422,12 +452,14 @@ fn write(
             sample.SetSampleDuration(ft)?;
             writer.WriteSample(vs, &sample)?;
 
-            for &(a, hz) in &audio {
+            for &(a, track, hz) in &audio {
                 // This frame's interval of tone, interleaved with the video.
                 let (from, to) = (to_pcm(i * ft), to_pcm((i + 1) * ft));
                 let mut pcm = Vec::with_capacity((to - from) as usize * 4);
                 for n in from..to {
-                    let v = ((TAU * hz * n as f64 / RATE as f64).sin() * 8000.0) as i16;
+                    let on = !extras.audio_marks || fixture_audio_on(track, n as u64);
+                    let amp = if on { 8000.0 } else { 0.0 };
+                    let v = ((TAU * hz * n as f64 / RATE as f64).sin() * amp) as i16;
                     pcm.extend_from_slice(&v.to_le_bytes());
                     pcm.extend_from_slice(&v.to_le_bytes());
                 }

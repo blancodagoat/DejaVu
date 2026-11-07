@@ -26,14 +26,17 @@ fn main() -> ExitCode {
         Some("probe") => probe(),
         Some("probefile") if args.len() > 2 => probe_file(Path::new(&args[2])),
         Some("soakrecord") => soak_record(),
-        Some("spin3d") => match args.get(2).map(|n| n.parse::<u32>()) {
-            None => report(spin3d(SPIN_ITERS)),
-            Some(Ok(n)) if n > 0 => report(spin3d(n)),
-            Some(_) => {
-                eprintln!("spin3d takes a positive loop count");
-                ExitCode::from(2)
+        Some(cmd @ ("spin3d" | "spin3d-fullscreen")) => {
+            let fullscreen = cmd == "spin3d-fullscreen";
+            match args.get(2).map(|n| n.parse::<u32>()) {
+                None => report(spin3d(SPIN_ITERS, fullscreen)),
+                Some(Ok(n)) if n > 0 => report(spin3d(n, fullscreen)),
+                Some(_) => {
+                    eprintln!("{cmd} takes a positive loop count");
+                    ExitCode::from(2)
+                }
             }
-        },
+        }
         Some("partloop") if args.len() > 3 => part_loop(Path::new(&args[2]), &args[3..]),
         Some("vmaf") => vmaf_cmd(&args[2..]),
         Some("shrinkstat") if args.len() > 2 => shrink_stat(&args[2..]),
@@ -410,7 +413,11 @@ const SPIN_ITERS: u32 = 32768;
 /// CPU delays the next submission; a near-empty frame made the reading follow CPU load.
 /// Prints `hwnd <n>`, then `presents <total>` about once a second, and runs until the
 /// window is closed (at most 60 s). `spin3d <iters>` overrides `SPIN_ITERS`. No sound.
-fn spin3d(iters: u32) -> windows::core::Result<()> {
+/// `spin3d-fullscreen` is the same loop in a borderless window over the whole primary
+/// monitor (the swap chain stays 320x240, stretched): a fullscreen game for the idle
+/// gate. It is also shown without activation; the test gives it the foreground for as
+/// long as it needs.
+fn spin3d(iters: u32, fullscreen: bool) -> windows::core::Result<()> {
     use std::io::Write;
     use std::time::Instant;
     use windows::Win32::Foundation::RECT;
@@ -425,8 +432,9 @@ fn spin3d(iters: u32) -> windows::core::Result<()> {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRect, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DispatchMessageW,
-        MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE, ShowWindow,
-        TranslateMessage, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        GetSystemMetrics, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+        SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WM_QUIT, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WS_POPUP,
     };
     use windows::core::{Interface, PCSTR, s, w};
 
@@ -481,15 +489,23 @@ float4 ps(float4 pos : SV_Position) : SV_Target {{
         right: 320,
         bottom: 240,
     };
-    unsafe { AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false)? };
+    let (style, x, y) = if fullscreen {
+        // The primary monitor's whole rect: what `foreground_covers_monitor` looks for.
+        r.right = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+        r.bottom = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+        (WS_POPUP, 0, 0)
+    } else {
+        unsafe { AdjustWindowRect(&mut r, WS_OVERLAPPEDWINDOW, false)? };
+        (WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT)
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
             w!("DejaVuProbe.Spin3d"),
             w!("spin3d"),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            style,
+            x,
+            y,
             r.right - r.left,
             r.bottom - r.top,
             None,

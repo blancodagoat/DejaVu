@@ -897,7 +897,9 @@ impl Inner {
             return;
         };
         if c < row.cards.row_count() {
-            row.cards.set_row_data(c, self.card(clip));
+            let card = self.card(clip);
+            super::trace_job(&format!("card {key}"), &card.job);
+            row.cards.set_row_data(c, card);
         }
     }
 

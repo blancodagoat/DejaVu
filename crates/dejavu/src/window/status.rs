@@ -347,6 +347,7 @@ pub fn apply(ui: &super::AppWindow, vm: &StatusVm) {
 pub fn apply_jobs(ui: &super::AppWindow, text: &str, running: bool) {
     ui.set_jobs_text(text.into());
     ui.set_jobs_running(running && !text.is_empty());
+    super::trace_job("title", text);
 }
 
 #[cfg(test)]
