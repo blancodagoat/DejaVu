@@ -286,14 +286,14 @@ fn h(o: &OwnedHandle) -> HANDLE {
     HANDLE(o.as_raw_handle())
 }
 
-/// Every thread of `pid` in one Toolhelp pass.
-fn thread_ids(pid: u32) -> Vec<u32> {
-    let mut ids = Vec::new();
+/// `(thread id, kernel base priority)` of every thread of `pid` in one Toolhelp pass.
+fn threads_of(pid: u32) -> Vec<(u32, i32)> {
+    let mut out = Vec::new();
     // SAFETY: the snapshot handle is owned and closed by `OwnedHandle`; `THREADENTRY32`
     // is plain data with `dwSize` set as the API requires.
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
-            return ids;
+            return out;
         };
         let snap = OwnedHandle::from_raw_handle(snap.0);
         let mut te = THREADENTRY32 {
@@ -303,12 +303,17 @@ fn thread_ids(pid: u32) -> Vec<u32> {
         let mut ok = Thread32First(h(&snap), &mut te).is_ok();
         while ok {
             if te.th32OwnerProcessID == pid {
-                ids.push(te.th32ThreadID);
+                out.push((te.th32ThreadID, te.tpBasePri));
             }
             ok = Thread32Next(h(&snap), &mut te).is_ok();
         }
     }
-    ids
+    out
+}
+
+/// Every thread of `pid` in one Toolhelp pass.
+fn thread_ids(pid: u32) -> Vec<u32> {
+    threads_of(pid).into_iter().map(|(id, _)| id).collect()
 }
 
 fn open_thread(tid: u32) -> Option<OwnedHandle> {
@@ -506,6 +511,14 @@ impl WorkerHandle {
     /// The exit code once the worker has exited within `t`.
     pub fn wait(&self, t: Duration) -> Option<i32> {
         wait_exit(&self.process, t)
+    }
+
+    /// `(thread id, kernel base priority)` of every worker thread, for tests. In
+    /// `IDLE_PRIORITY_CLASS` a thread's base priority is 1-6 (15 only for
+    /// `THREAD_PRIORITY_TIME_CRITICAL`); MMCSS would lift a thread to 16 or above.
+    #[doc(hidden)]
+    pub fn thread_base_priorities(&self) -> Vec<(u32, i32)> {
+        threads_of(self.pid)
     }
 
     /// `GetPriorityClass` of the worker, for tests.

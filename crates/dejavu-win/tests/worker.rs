@@ -369,6 +369,49 @@ fn priority_is_idle() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every worker thread (the job thread, SVT-AV1's pool, Media Foundation's work queues
+/// and decoder threads, the VMAF threads) keeps an idle-class base priority, during the
+/// encode and during verify: none was raised by MMCSS (`MFRegisterPlatformWithMMCSS` is
+/// never called) or by a library's own `SetThreadPriority` above `HIGHEST`.
+#[test]
+#[ignore = "media"]
+fn threads_stay_idle() {
+    let d = dir("threads");
+    let (src, part) = fixture(&d);
+    let (w, rx) = spawn(&shrink_req(&src, &part));
+    let dump = |when: &str| {
+        let t = w.thread_base_priorities();
+        let mut hist = std::collections::BTreeMap::<i32, u32>::new();
+        for (_, p) in &t {
+            *hist.entry(*p).or_default() += 1;
+        }
+        println!(
+            "THREADS {when}: {} threads, base priority -> count {hist:?}",
+            t.len()
+        );
+        assert!(!t.is_empty(), "{when}: no threads");
+        let high: Vec<_> = t.iter().filter(|(_, p)| *p > 6).collect();
+        assert!(
+            high.is_empty(),
+            "{when}: threads above idle class: {high:?}"
+        );
+    };
+    until(
+        &rx,
+        |e| matches!(e, Event::Progress { phase: Phase::Encode, done, .. } if *done >= 30),
+    );
+    dump("encode");
+    until(
+        &rx,
+        |e| matches!(e, Event::Progress { phase: Phase::Verify, done, .. } if *done > 0),
+    );
+    dump("verify");
+    let (_, fin) = until_final(&rx);
+    assert!(matches!(fin, Event::Shrunk { .. }), "{fin:?}");
+    drop(w);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The shrink worker's decode device: `SetGPUThreadPriority(-7)` is accepted and reads
 /// back as -7.
 #[test]
