@@ -10,12 +10,17 @@
 //!   handles the worker opens itself (the part file it writes and the files verify and the
 //!   audio copy read). Media Foundation's source reader opens its own handles, which keep
 //!   normal I/O priority.
+//! - GPU: `IDXGIDevice::SetGPUThreadPriority(-7)` on the D3D11 device the worker decodes
+//!   with (both encode passes and verify), so the game and the recorder's NVENC win
+//!   when they compete for the GPU.
 
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Storage::FileSystem::{
     FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow,
     SetFileInformationByHandle,
@@ -24,6 +29,7 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW, ProcessMemoryPriority,
     SetProcessInformation,
 };
+use windows::core::Interface;
 
 /// Set once by the shrink worker; read by every place that opens a file for the job.
 static LOW: AtomicBool = AtomicBool::new(false);
@@ -54,6 +60,31 @@ pub fn hint(f: &File) {
     if LOW.load(Ordering::SeqCst) {
         let _ = set_low(f);
     }
+}
+
+/// The lowest GPU thread priority `IDXGIDevice::SetGPUThreadPriority` accepts.
+pub const GPU_PRIORITY_LOW: i32 = -7;
+
+/// Lowers `device`'s GPU priority when `lower_for_shrink` has run. Best effort.
+pub fn hint_gpu(device: &ID3D11Device) {
+    if LOW.load(Ordering::SeqCst) {
+        let _ = set_gpu_low(device);
+    }
+}
+
+/// `IDXGIDevice::SetGPUThreadPriority(GPU_PRIORITY_LOW)` on `device`.
+pub fn set_gpu_low(device: &ID3D11Device) -> Result<(), String> {
+    let dxgi: IDXGIDevice = device.cast().map_err(|e| format!("GPU priority: {e}"))?;
+    // SAFETY: a live COM interface; the value is inside the documented -7..=7 range.
+    unsafe { dxgi.SetGPUThreadPriority(GPU_PRIORITY_LOW) }.map_err(|e| format!("GPU priority: {e}"))
+}
+
+/// `IDXGIDevice::GetGPUThreadPriority` of `device`, for tests.
+#[doc(hidden)]
+pub fn gpu_priority(device: &ID3D11Device) -> Option<i32> {
+    let dxgi: IDXGIDevice = device.cast().ok()?;
+    // SAFETY: a live COM interface.
+    unsafe { dxgi.GetGPUThreadPriority() }.ok()
 }
 
 /// Sets the low I/O priority hint on `f`.

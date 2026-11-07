@@ -206,7 +206,10 @@ impl FrameSource {
 
     fn open_with(path: &Path, spec: FrameSpec, hardware: bool) -> Result<FrameSource, String> {
         let device = if hardware {
-            Some(GpuDevice::create()?)
+            let d = GpuDevice::create()?;
+            // In the shrink worker: the game and the recorder come first on the GPU.
+            crate::io_priority::hint_gpu(&d.device);
+            Some(d)
         } else {
             None
         };

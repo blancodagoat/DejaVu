@@ -368,3 +368,17 @@ fn priority_is_idle() {
     assert!(gone_within(pid, Duration::from_millis(200)));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The shrink worker's decode device: `SetGPUThreadPriority(-7)` is accepted and reads
+/// back as -7.
+#[test]
+#[ignore = "media"]
+fn gpu_priority_lowers() {
+    let gpu = dejavu_win::engine::device::GpuDevice::create().expect("a GPU device");
+    assert_eq!(dejavu_win::io_priority::gpu_priority(&gpu.device), Some(0));
+    dejavu_win::io_priority::set_gpu_low(&gpu.device).expect("SetGPUThreadPriority");
+    assert_eq!(
+        dejavu_win::io_priority::gpu_priority(&gpu.device),
+        Some(dejavu_win::io_priority::GPU_PRIORITY_LOW)
+    );
+}
