@@ -145,6 +145,11 @@ pub(crate) trait Env: Send {
     fn reserve(&self, dir: &Path) -> u64;
     /// `DEJAVU_TEST_IDLE=always`: the gate always says Run.
     fn idle_forced(&self) -> bool;
+    /// `DEJAVU_TEST_IDLE_HOLD_S=<start>,<resume>`: the idle gate's holds in ticks;
+    /// `None` keeps the real ones.
+    fn idle_holds(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn sample(&mut self) -> Sample;
     /// `(available, total)` physical memory in bytes; `None` when unknown.
     fn memory(&self) -> Option<(u64, u64)>;
@@ -468,6 +473,7 @@ impl Core {
         let data = shrink_store::load(&store_path);
         *lock(&shared.stats) = data.totals();
         let since = prefs.shrink_since.unwrap_or_else(|| now_local(env.now()));
+        let gate = new_gate(env.idle_holds());
         Core {
             env,
             shared,
@@ -487,7 +493,7 @@ impl Core {
             seen: HashMap::new(),
             run: None,
             swaps: Vec::new(),
-            gate: IdleGate::new(),
+            gate,
             ticks: 0,
             generation: 0,
             open_clip: None,
@@ -852,7 +858,7 @@ impl Core {
         }
         if self.run.is_none() && self.queue.is_empty() {
             // Nothing to do: the next job waits the full start hold again.
-            self.gate = IdleGate::new();
+            self.gate = new_gate(self.env.idle_holds());
             self.publish();
             return;
         }
@@ -1303,6 +1309,36 @@ fn test_idle_always() -> bool {
         && std::env::var_os("DEJAVU_TEST_IDLE").is_some_and(|v| v == "always")
 }
 
+/// The idle gate, with the holds `DEJAVU_TEST_IDLE_HOLD_S` asks for, if any.
+fn new_gate(holds: Option<(u32, u32)>) -> IdleGate {
+    match holds {
+        Some((start, resume)) => IdleGate::with_holds(start, resume),
+        None => IdleGate::new(),
+    }
+}
+
+/// `<start>,<resume>` as two whole tick counts, each at least 1.
+fn parse_holds(v: &str) -> Option<(u32, u32)> {
+    let (a, b) = v.split_once(',')?;
+    let (a, b) = (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?);
+    (a >= 1 && b >= 1).then_some((a, b))
+}
+
+/// `DEJAVU_TEST_IDLE_HOLD_S=<start>,<resume>` (test hooks only): the idle gate's start
+/// and resume holds, in ticks (seconds), instead of `START_HOLD_S` and `RESUME_HOLD_S`,
+/// so an exe test that does not test a hold does not sit through it.
+fn test_idle_holds() -> Option<(u32, u32)> {
+    if !crate::ui::test_hooks_enabled() {
+        return None;
+    }
+    let v = std::env::var("DEJAVU_TEST_IDLE_HOLD_S").ok()?;
+    let holds = parse_holds(&v);
+    if holds.is_none() {
+        log::write(&format!("test: DEJAVU_TEST_IDLE_HOLD_S={v} ignored"));
+    }
+    holds
+}
+
 /// `DEJAVU_TEST_IDLE=quiet` (test hooks only): the PC reads as on AC with no CPU or GPU
 /// load from other apps, so a test on a shared PC is not paused as "PC busy"; the
 /// fullscreen and game checks and the gate's holds stay real.
@@ -1407,6 +1443,7 @@ struct LiveEnv {
     recycler: Recycler,
     idle_forced: bool,
     idle_quiet: bool,
+    idle_holds: Option<(u32, u32)>,
 }
 
 impl LiveEnv {
@@ -1420,6 +1457,7 @@ impl LiveEnv {
             recycler: Recycler::default(),
             idle_forced: test_idle_always(),
             idle_quiet: test_idle_quiet(),
+            idle_holds: test_idle_holds(),
         }
     }
 }
@@ -1489,6 +1527,10 @@ impl Env for LiveEnv {
 
     fn idle_forced(&self) -> bool {
         self.idle_forced
+    }
+
+    fn idle_holds(&self) -> Option<(u32, u32)> {
+        self.idle_holds
     }
 
     fn sample(&mut self) -> Sample {

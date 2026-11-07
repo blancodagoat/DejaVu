@@ -996,6 +996,36 @@ fn exit_kill_is_not_an_attempt() {
 }
 
 #[test]
+fn test_holds_parse_two_counts_of_at_least_one() {
+    assert_eq!(parse_holds("2,30"), Some((2, 30)));
+    assert_eq!(parse_holds(" 5 , 1 "), Some((5, 1)));
+    for bad in ["", "5", "0,30", "2,0", "a,b", "2,30,4", "-1,3"] {
+        assert_eq!(parse_holds(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn new_gate_keeps_the_real_holds_unless_asked() {
+    use dejavu_core::idle::REASON_GAME;
+    let q = quiet_sample(Sample::default());
+    let mut g = new_gate(None);
+    let gates: Vec<Gate> = (0..START_HOLD_S).map(|_| g.tick(&q)).collect();
+    assert!(gates[..gates.len() - 1].iter().all(|x| *x == Gate::Wait));
+    assert_eq!(gates.last(), Some(&Gate::Run));
+    let mut g = new_gate(Some((2, RESUME_HOLD_S)));
+    assert_eq!(g.tick(&q), Gate::Wait);
+    assert_eq!(g.tick(&q), Gate::Run);
+    let fs = Sample {
+        fullscreen: true,
+        ..Sample::default()
+    };
+    assert_eq!(g.tick(&fs), Gate::Pause(REASON_GAME));
+    let back: Vec<Gate> = (0..RESUME_HOLD_S).map(|_| g.tick(&q)).collect();
+    assert!(back[..back.len() - 1].iter().all(|x| *x == Gate::Wait));
+    assert_eq!(back.last(), Some(&Gate::Run));
+}
+
+#[test]
 fn quiet_sample_keeps_games_and_drops_load() {
     use dejavu_core::idle::REASON_GAME;
     let busy = Sample {

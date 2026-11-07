@@ -2318,6 +2318,10 @@ fn no_hw_av1_shrink_end_to_end() {
 /// enough to shrink), with prefs that turn shrink on for clips saved since three hours
 /// ago. AV1 where the PC has an AV1 encoder, else H.264. `marked` gates each audio
 /// track's tone in 100 ms blocks so audio sync can be cross-correlated.
+/// The idle gate's start hold, in seconds, for the shrink tests that do not test it
+/// (`DEJAVU_TEST_IDLE_HOLD_S`); `shrink_on_idle_end_to_end` keeps the real one.
+const FAST_START_HOLD_S: u32 = 2;
+
 fn shrink_fixture(
     home: &TestHome,
     size: (u32, u32),
@@ -3152,11 +3156,12 @@ fn shrink_on_idle_end_to_end() {
 /// app (`dejavu-probe spin3d-fullscreen`) takes the foreground: within 5 s the title bar
 /// reads "Re-encoding paused (game running)" and the worker uses no CPU; a hotkey save
 /// still lands; the app's frame rate is printed. After the app closes, the shrink
-/// resumes once the 30 s resume hold has passed, and not before.
+/// resumes once the 30 s resume hold has passed, and not before. The start hold is
+/// `FAST_START_HOLD_S` (`DEJAVU_TEST_IDLE_HOLD_S`); the resume hold is the real one.
 #[test]
 #[ignore = "desktop"]
 fn shrink_pauses_for_a_fullscreen_game() {
-    use dejavu_core::idle::{RESUME_HOLD_S, START_HOLD_S};
+    use dejavu_core::idle::RESUME_HOLD_S;
     if real_dejavu_running() {
         println!("SKIP: a DejaVu is running (it owns the single-instance mutex)");
         return;
@@ -3165,8 +3170,12 @@ fn shrink_pauses_for_a_fullscreen_game() {
     let mut home = TestHome::new("shrink-game");
     let (clip, _) = shrink_fixture(&home, (1280, 720), 60, 30, 1, false);
     let original = std::fs::read(&clip).unwrap();
+    // The start hold is `shrink_on_idle_end_to_end`'s to test: a short one here, and the
+    // real resume hold.
+    let holds = format!("{FAST_START_HOLD_S},{RESUME_HOLD_S}");
     let env = [
         ("DEJAVU_TEST_IDLE", "quiet"),
+        ("DEJAVU_TEST_IDLE_HOLD_S", holds.as_str()),
         ("DEJAVU_TEST_NO_AUTOSTART", "1"),
         ("DEJAVU_TEST_OPEN", "home"),
         ("DEJAVU_TEST_TRACE_JOBS", "1"),
@@ -3175,7 +3184,7 @@ fn shrink_pauses_for_a_fullscreen_game() {
         return;
     };
     let hotkey = hotkey_window(pid).expect("the hotkey window");
-    let worker = wait_worker(&home, pid, secs(u64::from(START_HOLD_S) + 60));
+    let worker = wait_worker(&home, pid, secs(u64::from(FAST_START_HOLD_S) + 60));
     let running = |log: &str| {
         shown(log, "title")
             .last()

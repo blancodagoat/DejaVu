@@ -97,6 +97,8 @@ pub struct IdleGate {
     clear: u32,
     running: bool,
     has_run: bool,
+    /// `(start, resume)` holds in ticks; `None` is `(START_HOLD_S, RESUME_HOLD_S)`.
+    holds: Option<(u32, u32)>,
 }
 
 /// Mean of the `Some` readings among the last `n`; `None` when there are none.
@@ -132,6 +134,17 @@ impl IdleGate {
         IdleGate::default()
     }
 
+    /// A gate with other start and resume holds (in ticks, at least 1 each). Only the
+    /// test hooks' `DEJAVU_TEST_IDLE_HOLD_S` uses it; the product always runs [`new`].
+    ///
+    /// [`new`]: IdleGate::new
+    pub fn with_holds(start: u32, resume: u32) -> IdleGate {
+        IdleGate {
+            holds: Some((start.max(1), resume.max(1))),
+            ..IdleGate::default()
+        }
+    }
+
     /// One call per second.
     pub fn tick(&mut self, s: &Sample) -> Gate {
         push(&mut self.cpu, s.cpu_other);
@@ -159,11 +172,8 @@ impl IdleGate {
         self.clear = if quiet { self.clear + 1 } else { 0 };
         // The shorter hold is for resuming a job: a pause before the first run (a
         // fullscreen blip at start-up) does not cut the start hold short.
-        let hold = if self.has_run {
-            RESUME_HOLD_S
-        } else {
-            START_HOLD_S
-        };
+        let (start, resume) = self.holds.unwrap_or((START_HOLD_S, RESUME_HOLD_S));
+        let hold = if self.has_run { resume } else { start };
         if self.clear >= hold {
             self.running = true;
             self.has_run = true;
@@ -217,6 +227,22 @@ mod tests {
         let mut g = IdleGate::new();
         run_in(&mut g, &clear(), START_HOLD_S);
         assert_eq!(g.tick(&clear()), Gate::Run);
+    }
+
+    #[test]
+    fn other_holds_replace_both() {
+        let mut g = IdleGate::with_holds(3, 2);
+        run_in(&mut g, &clear(), 3);
+        let fs = Sample {
+            fullscreen: true,
+            ..clear()
+        };
+        assert_eq!(g.tick(&fs), Gate::Pause(REASON_GAME));
+        run_in(&mut g, &clear(), 2);
+        // Zero is read as one tick: the gate never opens without a quiet tick.
+        let mut g = IdleGate::with_holds(0, 0);
+        assert_eq!(g.tick(&fs), Gate::Pause(REASON_GAME));
+        run_in(&mut g, &clear(), 1);
     }
 
     #[test]
