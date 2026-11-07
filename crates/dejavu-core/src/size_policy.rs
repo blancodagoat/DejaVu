@@ -201,6 +201,69 @@ pub fn worthwhile(src_bytes: u64, out_bytes: u64) -> bool {
     out_bytes as f64 <= src_bytes as f64 * (1.0 - SHRINK_MIN_SAVING)
 }
 
+/// How far past the bar a shrink's projected size must be, times the share of frames
+/// still to come, before it stops early. See [`projected_too_big`].
+pub const SHRINK_PROJECT_MARGIN: f64 = 0.2;
+
+/// What a running shrink knows about its size, for [`projected_too_big`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SizeSoFar {
+    /// Media bytes written, video and audio.
+    pub written: u64,
+    /// Source audio bytes not written yet. Audio is copied byte for byte, so this is exact.
+    pub audio_left: u64,
+    /// Video frames written, and their bytes.
+    pub frames_out: u32,
+    pub video_out: u64,
+    /// The source's video bytes for its first `frames_out` samples, and for the rest.
+    pub src_video_done: u64,
+    pub src_video_left: u64,
+    pub frames_total: u32,
+}
+
+/// The media size a shrink is heading for: what is written, the audio left, and the rest
+/// of the source's video scaled by the output-to-source ratio so far. The source's encoder
+/// spends more bits on the same busy scenes, so the ratio holds where bytes per frame
+/// would not. Without source sizes it falls back to bytes per frame out. `None` before
+/// the first frame is out.
+pub fn projected_bytes(s: &SizeSoFar) -> Option<u64> {
+    if s.frames_out == 0 || s.video_out == 0 {
+        return None;
+    }
+    let rest = if s.src_video_done > 0 {
+        s.src_video_left as f64 * s.video_out as f64 / s.src_video_done as f64
+    } else {
+        let left = s.frames_total.saturating_sub(s.frames_out) as f64;
+        left * s.video_out as f64 / s.frames_out as f64
+    };
+    Some(
+        s.written
+            .saturating_add(s.audio_left)
+            .saturating_add(rest as u64),
+    )
+}
+
+/// Whether a shrink stops early as too big: once at least `min_frames` frames are out
+/// (one keyframe interval, so the sample holds a key frame), its projection is past
+/// `max_bytes` by more than [`SHRINK_PROJECT_MARGIN`] times the share of frames still to
+/// come. A clip well over the bar stops after its first interval; a borderline one runs
+/// on toward the exact byte check, so a busy opening does not throw away a clip that
+/// would have saved enough.
+pub fn projected_too_big(s: &SizeSoFar, min_frames: u32, max_bytes: u64) -> bool {
+    if s.frames_out < min_frames.max(1) {
+        return false;
+    }
+    let Some(p) = projected_bytes(s) else {
+        return false;
+    };
+    let left = if s.frames_total == 0 {
+        0.0
+    } else {
+        s.frames_total.saturating_sub(s.frames_out) as f64 / s.frames_total as f64
+    };
+    p as f64 > max_bytes as f64 * (1.0 + SHRINK_PROJECT_MARGIN * left)
+}
+
 /// Encoder threads for a background job: half the logical CPUs, at least one.
 pub fn encode_threads(logical_cpus: u32) -> u32 {
     (logical_cpus / 2).max(1)
@@ -450,5 +513,74 @@ mod tests {
         assert!(passes(&[95.2, 96.0], 0.1));
         assert!(!passes(&[95.09, 99.0], 0.1));
         assert!(!passes(&[], 0.1));
+    }
+
+    /// 600 frames, source video 10 MB spread evenly, no audio, output at `ratio` of the
+    /// source after `out` frames.
+    fn even(out: u32, ratio: f64) -> SizeSoFar {
+        let per = 10_000_000 / 600;
+        let done = per * out as u64;
+        let video_out = (done as f64 * ratio) as u64;
+        SizeSoFar {
+            written: video_out,
+            audio_left: 0,
+            frames_out: out,
+            video_out,
+            src_video_done: done,
+            src_video_left: 10_000_000 - done,
+            frames_total: 600,
+        }
+    }
+
+    #[test]
+    fn projection_scales_the_rest_of_the_source() {
+        // First 120 frames cheap in both; the output runs at half the source.
+        let s = SizeSoFar {
+            written: 600_000,
+            audio_left: 400_000,
+            frames_out: 120,
+            video_out: 500_000,
+            src_video_done: 1_000_000,
+            src_video_left: 9_000_000,
+            frames_total: 600,
+        };
+        assert_eq!(projected_bytes(&s), Some(600_000 + 400_000 + 4_500_000));
+        // Without source sizes: bytes per frame out.
+        let p = SizeSoFar {
+            src_video_done: 0,
+            src_video_left: 0,
+            ..s
+        };
+        assert_eq!(
+            projected_bytes(&p),
+            Some(600_000 + 400_000 + 480 * 500_000 / 120)
+        );
+        assert_eq!(projected_bytes(&SizeSoFar::default()), None);
+    }
+
+    #[test]
+    fn far_over_the_bar_stops_after_the_first_interval() {
+        let bar = 8_500_000;
+        assert!(!projected_too_big(&even(119, 1.5), 120, bar), "before min");
+        assert!(projected_too_big(&even(120, 1.5), 120, bar));
+        // Saving nothing (1.18 x the bar) also stops at the first interval.
+        let first = (60..=600).find(|&n| projected_too_big(&even(n, 1.0), 120, bar));
+        assert!(first.is_some_and(|n| n <= 120), "{first:?}");
+    }
+
+    #[test]
+    fn borderline_runs_on_and_under_the_bar_never_stops() {
+        let bar = 8_500_000;
+        // 10 % over the bar: the margin is 0.2 x share left, so it stops past half way.
+        let first = (120..=600).find(|&n| projected_too_big(&even(n, 0.935), 120, bar));
+        assert!(first.is_some_and(|n| n > 300 && n < 600), "{first:?}");
+        for n in [120, 300, 599, 600] {
+            assert!(!projected_too_big(&even(n, 0.84), 120, bar), "{n}");
+        }
+        // Frames past the table's count (a decoder emitting extra) do not panic.
+        assert!(!projected_too_big(&even(600, 0.5), 120, bar));
+        let mut extra = even(600, 0.5);
+        extra.frames_out = 700;
+        assert!(!projected_too_big(&extra, 120, bar));
     }
 }

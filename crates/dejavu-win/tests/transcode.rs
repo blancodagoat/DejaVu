@@ -360,30 +360,60 @@ fn too_big_aborts_early() {
     let _com = ComGuard::mta();
     let d = dir("big");
     let src = d.join("src.mp4");
-    write_detail_fixture(&src, 1280, 720, 60, 4, 1).unwrap();
+    // 20 s: longer than SVT-AV1's pipeline (about 300 frames) plus the first 2 s keyframe
+    // interval the projection waits for, as real clips are.
+    write_detail_fixture(&src, 1280, 720, 60, 20, 1).unwrap();
+    let total = mp4::read_info_path(&src, Detail::Summary).unwrap().frames;
     let part = d.join("src.shrink.mp4.part.mp4");
     let src_bytes = std::fs::metadata(&src).unwrap().len();
-    // 5 %, not the plan's 10 %: this fixture shrinks to about 26 % at CRF 32, so 10 % is
-    // reached at 38 % of the output and, with the encoder's ~45 frames in flight, at
-    // 57 % of the frames fed.
-    let mut last = (0, 0);
+    // This fixture shrinks to about a quarter at CRF 32, so a bar of a tenth is a clip
+    // well over the bar: by design it stops once the first keyframe interval (120 frames)
+    // is out, with the pipeline's frames decoded on top.
+    let cpu = process_cpu_ms();
+    let at = Instant::now();
     let r = shrink_encode(
         &src,
         &part,
         32,
         threads(),
-        src_bytes / 20,
+        src_bytes / 10,
         &Control::default(),
-        &mut |done, total| {
-            last = (done, total);
-        },
+        &mut |_, _| {},
     );
-    println!("stopped near frame {} of {}: {r:?}", last.0, last.1);
+    let (cpu, wall) = (process_cpu_ms() - cpu, at.elapsed().as_millis());
+    println!("{total} frames: {r:?} after {wall} ms wall, {cpu} ms CPU");
     let e = r.unwrap_err();
     assert!(e.starts_with("too big"), "{e}");
-    assert!(last.0 * 2 < last.1, "stopped at {} of {}", last.0, last.1);
+    // "... (projected at frame <out> of <total>, <decoded> decoded)"
+    let nums: Vec<u32> = e
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let [_, out, of, decoded] = nums[..] else {
+        panic!("not a projection stop: {e}");
+    };
+    assert_eq!(of, total);
+    assert!((120..=180).contains(&out), "stopped at frame {out} out");
+    // The pipeline's depth on top of that, measured about 300: under half the clip.
+    assert!(decoded * 2 < total, "decoded {decoded} of {total}");
     clean(&part);
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// CPU time of this process, user plus kernel, in ms.
+fn process_cpu_ms() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut c, mut e, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: the pseudo handle needs no closing and the out pointers are live locals.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }.unwrap();
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    (ft(k) + ft(u)) / 10_000
 }
 
 /// Copies `fixture` into `out` with the Task 6 writer, its audio starting `late_ms`

@@ -18,7 +18,9 @@ use dejavu_core::mp4_write::{
     AudioTrack, MOVIE_TIMESCALE, MdatMode, Mp4Writer, VideoTrack, av1c_from_sequence_header,
     moov_upper_bound,
 };
-use dejavu_core::size_policy::{SHRINK_KEYFRAME_SECONDS, SHRINK_PRESET, SourceCodec, marker_json};
+use dejavu_core::size_policy::{
+    SHRINK_KEYFRAME_SECONDS, SHRINK_PRESET, SizeSoFar, SourceCodec, marker_json, projected_too_big,
+};
 
 use crate::frames::{FrameSource, FrameSpec};
 use crate::svt::{BT709_LIMITED, Packet, Rc, SvtEncoder, SvtParams};
@@ -65,7 +67,10 @@ pub struct EncodeStats {
 }
 
 /// Re-encodes `src` into `part` at `crf` with `threads` encoder threads. Stops with
-/// `Err("too big: saves under 15%")` as soon as the media passes `max_bytes`, with
+/// `Err("too big: saves under 15%")` as soon as the media passes `max_bytes`, or earlier,
+/// with `Err("too big: saves under 15% (projected at frame <out> of <total>, <n> decoded)")`,
+/// once `size_policy::projected_too_big` says the rest of the clip will pass it (a clip
+/// well over the bar stops after its first keyframe interval is out); with
 /// `Err("low disk space")` when `ctl.min_free_bytes` is no longer free, and with
 /// `Err("cancelled")` on cancel; every error deletes `part`. `progress(done, total)`
 /// runs at most 4 times a second.
@@ -256,6 +261,17 @@ struct Out {
     frames: u32,
     max_bytes: u64,
     last_frame_ticks: u32,
+    /// Video bytes written.
+    video_bytes: u64,
+    /// Source audio bytes not written yet.
+    audio_left: u64,
+    /// `src_prefix[n]`: the source's video bytes in its first `n` samples.
+    src_prefix: Vec<u64>,
+    /// Frames out before the projection is trusted: one keyframe interval.
+    min_frames: u32,
+    total_frames: u32,
+    /// Frames decoded and sent to the encoder, for the message.
+    decoded: u32,
 }
 
 pub(crate) fn to_video_ticks(pts_100ns: i64) -> i64 {
@@ -289,6 +305,7 @@ impl Out {
             self.writer
                 .write(a.id, s.dts, s.duration, s.key, &self.buf)
                 .map_err(|e| format!("write audio: {e}"))?;
+            self.audio_left = self.audio_left.saturating_sub(s.size as u64);
             self.check_size()?;
         }
     }
@@ -296,6 +313,28 @@ impl Out {
     fn check_size(&self) -> Result<(), String> {
         if self.writer.bytes_written() > self.max_bytes {
             return Err("too big: saves under 15%".into());
+        }
+        Ok(())
+    }
+
+    /// Stops a clip whose projected size is past the bar (`size_policy::projected_too_big`).
+    fn check_projection(&self) -> Result<(), String> {
+        let n = self.src_prefix.len() - 1;
+        let done = self.src_prefix[(self.frames as usize).min(n)];
+        let s = SizeSoFar {
+            written: self.writer.bytes_written(),
+            audio_left: self.audio_left,
+            frames_out: self.frames,
+            video_out: self.video_bytes,
+            src_video_done: done,
+            src_video_left: self.src_prefix[n] - done,
+            frames_total: self.total_frames,
+        };
+        if projected_too_big(&s, self.min_frames, self.max_bytes) {
+            return Err(format!(
+                "too big: saves under 15% (projected at frame {} of {}, {} decoded)",
+                self.frames, self.total_frames, self.decoded
+            ));
         }
         Ok(())
     }
@@ -320,8 +359,10 @@ impl Out {
             .write(self.video, ticks, duration, p.key, &p.data)
             .map_err(|e| format!("write video: {e}"))?;
         self.frames += 1;
+        self.video_bytes += p.data.len() as u64;
         self.last_video_secs = ticks as f64 / VIDEO_TIMESCALE as f64;
         self.check_size()?;
+        self.check_projection()?;
         self.audio_until(self.last_video_secs + INTERLEAVE_SECS)
     }
 
@@ -436,6 +477,16 @@ fn encode(
         .map(|s| rescale(s.duration as u64, video.timescale, VIDEO_TIMESCALE) as u32)
         .filter(|&d| d > 0)
         .unwrap_or_else(|| (VIDEO_TIMESCALE as u64 * 1000 / fps_milli as u64) as u32);
+    let mut src_prefix = Vec::with_capacity(video.samples.len() + 1);
+    src_prefix.push(0u64);
+    for s in &video.samples {
+        src_prefix.push(src_prefix[src_prefix.len() - 1] + s.size as u64);
+    }
+    let audio_left = copies
+        .iter()
+        .flat_map(|c| c.table.samples.iter())
+        .map(|s| s.size as u64)
+        .sum();
     let mut out = Out {
         writer,
         video: video_id,
@@ -447,6 +498,12 @@ fn encode(
         frames: 0,
         max_bytes,
         last_frame_ticks,
+        video_bytes: 0,
+        audio_left,
+        src_prefix,
+        min_frames: keyint,
+        total_frames: info.frames.max(video.samples.len() as u32),
+        decoded: 0,
     };
 
     let total = info.frames;
@@ -466,10 +523,11 @@ fn encode(
     disk_ok(ctl.min_free_bytes)?;
     while let Some(f) = frames.next()? {
         ctl.checkpoint()?;
+        fed += 1;
+        out.decoded = fed;
         for p in enc.send(&f)? {
             out.packet(p)?;
         }
-        fed += 1;
         if last_disk.elapsed() >= DISK_CHECK_EVERY {
             disk_ok(ctl.min_free_bytes)?;
             last_disk = Instant::now();
