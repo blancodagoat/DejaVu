@@ -114,7 +114,8 @@ pub(crate) struct Store {
 
 impl Store {
     fn save(&mut self) {
-        match shrink_store::save(&self.path, &self.data) {
+        // Flushed and renamed through: it is the swap's journal (see `swap`).
+        match shrink_store::save_with(&self.path, &self.data, &swap::publish_file) {
             Ok(()) => self.last_error = None,
             Err(e) => {
                 if self.last_error.as_deref() != Some(e.as_str()) {

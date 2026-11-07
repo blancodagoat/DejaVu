@@ -186,6 +186,17 @@ fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
 
 /// Writes `path` through `<path>.tmp`, then renames. Refused for an untrusted store.
 pub fn save(path: &Path, s: &ShrinkStore) -> Result<(), String> {
+    save_with(path, s, &|from, to| fs::rename(from, to))
+}
+
+/// `save` with the final rename of the flushed `<path>.tmp` onto `path` done by
+/// `publish`. The app passes a write-through rename (`swap::publish_file`): the swap
+/// journal must be on disk before the rename it covers.
+pub fn save_with(
+    path: &Path,
+    s: &ShrinkStore,
+    publish: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     if s.untrusted {
         return Err(format!(
             "{} could not be read; refusing to overwrite it",
@@ -205,7 +216,7 @@ pub fn save(path: &Path, s: &ShrinkStore) -> Result<(), String> {
         f.write_all(&json)?;
         f.sync_all()
     };
-    write().and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
+    write().and_then(|_| publish(&tmp, path)).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("write {}: {e}", path.display())
     })
@@ -319,6 +330,32 @@ mod tests {
         assert_eq!(back, s);
         assert!(back.is_trusted());
         assert_eq!(back.schema, SCHEMA);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_with_publishes_the_whole_temp_file() {
+        let d = dir("publish");
+        let p = d.join("shrink.json");
+        let s = sample();
+        let seen = std::cell::RefCell::new(Vec::new());
+        save_with(&p, &s, &|from, to| {
+            // The temp file is complete and closed when it is handed over.
+            assert_eq!(parse(&fs::read(from)?).unwrap(), s);
+            seen.borrow_mut()
+                .push((from.to_path_buf(), to.to_path_buf()));
+            fs::rename(from, to)
+        })
+        .unwrap();
+        assert_eq!(
+            seen.into_inner(),
+            vec![(d.join("shrink.json.tmp"), p.clone())]
+        );
+        assert_eq!(load(&p), s);
+        // A failed publish leaves no temp file and reports the path.
+        let e = save_with(&p, &s, &|_, _| Err(std::io::Error::other("no"))).unwrap_err();
+        assert!(e.contains("shrink.json"), "{e}");
+        assert!(!d.join("shrink.json.tmp").exists());
         let _ = fs::remove_dir_all(&d);
     }
 

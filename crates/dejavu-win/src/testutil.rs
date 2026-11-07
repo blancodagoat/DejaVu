@@ -555,6 +555,54 @@ pub fn rerun_without_hw_av1(name: &str, env: &[(&str, &str)]) -> String {
     stdout
 }
 
+/// A swap journal kept the way the app keeps it: `recycle_pending` in a `shrink.json`
+/// loaded and saved (through `swap::publish_file`) on every change, so a process killed
+/// mid-swap leaves it on disk for the next one. "Recycling" moves the file into `bin`.
+pub struct FileJournal {
+    pub path: std::path::PathBuf,
+    pub bin: std::path::PathBuf,
+}
+
+impl FileJournal {
+    pub fn new(path: std::path::PathBuf, bin: std::path::PathBuf) -> FileJournal {
+        std::fs::create_dir_all(&bin).unwrap();
+        FileJournal { path, bin }
+    }
+
+    fn change(&self, f: impl FnOnce(&mut Vec<String>)) {
+        let mut s = dejavu_core::shrink_store::load(&self.path);
+        f(&mut s.recycle_pending);
+        dejavu_core::shrink_store::save_with(&self.path, &s, &crate::swap::publish_file)
+            .expect("save the test journal");
+    }
+}
+
+impl crate::swap::Journal for FileJournal {
+    fn add_pending(&self, original: &Path) {
+        let p = original.to_string_lossy().into_owned();
+        self.change(|v| {
+            if !v.contains(&p) {
+                v.push(p);
+            }
+        });
+    }
+    fn clear_pending(&self, original: &Path) {
+        let p = original.to_string_lossy();
+        self.change(|v| v.retain(|x| *x != p));
+    }
+    fn pending(&self) -> Vec<std::path::PathBuf> {
+        dejavu_core::shrink_store::load(&self.path)
+            .recycle_pending
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
+    fn recycle(&self, p: &Path) -> std::result::Result<(), String> {
+        let name = p.file_name().ok_or("no file name")?;
+        std::fs::rename(p, self.bin.join(name)).map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

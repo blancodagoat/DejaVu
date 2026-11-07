@@ -15,7 +15,15 @@
 //! A power cut between any two steps leaves either the old clip, or the new clip plus a
 //! backup or a journalled original; `recover_backups` finishes or undoes it at the next
 //! start. No step deletes a clip: a replaced original goes to the Recycle Bin.
+//!
+//! Durability: the one rename that publishes new data (the part onto the clip's name) comes
+//! after `FlushFileBuffers` on the part (step 2), and every rename here, and the journal's
+//! own save through `publish_file`, uses `MOVEFILE_WRITE_THROUGH`. The other renames move
+//! bytes that were already on disk (the old clip). `trace_fs_ops` records the order and
+//! the tests check it. No test can reach the disk's own write cache: a drive that
+//! acknowledges a flush it has not written can still lose the last rename on a power cut.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -25,7 +33,9 @@ use dejavu_core::log;
 use dejavu_core::mp4::{self, Detail, Mp4Error};
 use dejavu_core::naming::{backup_path, broken_path, is_backup, original_path};
 use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows::core::HSTRING;
 
 /// Where the originals waiting for the Recycle Bin are written down, and the recycle
@@ -78,8 +88,13 @@ pub fn replace_verified_with(
     //    don't move.
     let set = || -> std::io::Result<()> {
         let f = fs::OpenOptions::new().write(true).open(part)?;
+        note(|| FsOp::Write(part.to_path_buf()));
         f.set_times(fs::FileTimes::new().set_modified(modified))?;
-        f.sync_all()
+        // Step 4 publishes the part under the clip's name: its data (written by the
+        // encoder) and its new time reach the disk first.
+        f.sync_all()?;
+        note(|| FsOp::Flush(part.to_path_buf()));
+        Ok(())
     };
     set().map_err(|e| format!("set the time of {}: {e}", name(part)))?;
     step(2)?;
@@ -313,14 +328,7 @@ struct RenameError {
 /// `MoveFileExW` with `MOVEFILE_WRITE_THROUGH`: the rename is on disk when this returns.
 /// Never replaces an existing file.
 fn rename(from: &Path, to: &Path) -> Result<(), RenameError> {
-    let r = unsafe {
-        MoveFileExW(
-            &HSTRING::from(from.as_os_str()),
-            &HSTRING::from(to.as_os_str()),
-            MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    r.map_err(|e| {
+    move_file(from, to, MOVEFILE_WRITE_THROUGH).map_err(|e| {
         let code = e.code();
         RenameError {
             in_use: code == ERROR_SHARING_VIOLATION.to_hresult()
@@ -330,9 +338,222 @@ fn rename(from: &Path, to: &Path) -> Result<(), RenameError> {
     })
 }
 
+fn move_file(from: &Path, to: &Path, flags: MOVE_FILE_FLAGS) -> windows::core::Result<()> {
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(from.as_os_str()),
+            &HSTRING::from(to.as_os_str()),
+            flags,
+        )
+    }?;
+    note(|| FsOp::Rename {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        write_through: flags.0 & MOVEFILE_WRITE_THROUGH.0 != 0,
+        replace: flags.0 & MOVEFILE_REPLACE_EXISTING.0 != 0,
+    });
+    Ok(())
+}
+
+/// Puts `from` in place of `to` for good: `FlushFileBuffers` on `from`, then a rename over
+/// `to` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`. The app saves the swap
+/// journal (`shrink.json`) through it, so a journalled original is on disk before the
+/// rename that creates it.
+pub fn publish_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::OpenOptions::new().write(true).open(from)?.sync_all()?;
+    note(|| FsOp::Flush(from.to_path_buf()));
+    move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        .map_err(std::io::Error::from)
+}
+
+/// One file-system step of a swap, a recovery or a `publish_file`, as `trace_fs_ops`
+/// records it on the calling thread.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsOp {
+    /// The file's data or times are about to change.
+    Write(PathBuf),
+    /// `FlushFileBuffers` returned for the file.
+    Flush(PathBuf),
+    /// `MoveFileExW` succeeded with these flags.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+        write_through: bool,
+        replace: bool,
+    },
+}
+
+thread_local! {
+    static TRACE: RefCell<Option<Vec<FsOp>>> = const { RefCell::new(None) };
+}
+
+fn note(op: impl FnOnce() -> FsOp) {
+    TRACE.with(|t| {
+        if let Some(v) = t.borrow_mut().as_mut() {
+            v.push(op());
+        }
+    });
+}
+
+/// Runs `f` and returns the `FsOp`s it made on this thread, in order.
+#[doc(hidden)]
+pub fn trace_fs_ops<R>(f: impl FnOnce() -> R) -> (R, Vec<FsOp>) {
+    let prev = TRACE.with(|t| t.replace(Some(Vec::new())));
+    let r = f();
+    let ops = TRACE.with(|t| t.replace(prev)).unwrap_or_default();
+    (r, ops)
+}
+
+/// The durability rules for a trace: every rename is written through; a file changed in
+/// the trace is flushed after its last change and before its rename; and each of
+/// `published` (new data that must survive a power cut under its new name) is flushed
+/// before its rename, which must happen. The first broken rule, if any.
+#[doc(hidden)]
+pub fn check_durable_order(ops: &[FsOp], published: &[&Path]) -> Result<(), String> {
+    let mut renamed = vec![false; published.len()];
+    for (i, op) in ops.iter().enumerate() {
+        let FsOp::Rename {
+            from,
+            to,
+            write_through,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        if !write_through {
+            return Err(format!(
+                "op {i}: {} -> {} is not written through",
+                name(from),
+                name(to)
+            ));
+        }
+        let before = &ops[..i];
+        let last_write = before
+            .iter()
+            .rposition(|o| matches!(o, FsOp::Write(p) if p == from));
+        let last_flush = before
+            .iter()
+            .rposition(|o| matches!(o, FsOp::Flush(p) if p == from));
+        let must_flush = last_write.is_some() || published.contains(&from.as_path());
+        if must_flush && (last_flush.is_none() || last_flush < last_write) {
+            return Err(format!(
+                "op {i}: {} is renamed to {} before it is flushed",
+                name(from),
+                name(to)
+            ));
+        }
+        for (k, p) in published.iter().enumerate() {
+            if *p == from.as_path() {
+                renamed[k] = true;
+            }
+        }
+    }
+    match published.iter().zip(&renamed).find(|(_, r)| !**r) {
+        Some((p, _)) => Err(format!("{} was never renamed", name(p))),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::FileJournal;
+    use dejavu_core::naming::shrink_part_path;
+
+    fn temp(test: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dejavu-swapu-{}-{test}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn rename_at(ops: &[FsOp], from: &Path, to: &Path) -> usize {
+        ops.iter()
+            .position(|o| matches!(o, FsOp::Rename { from: f, to: t, .. } if f == from && t == to))
+            .unwrap_or_else(|| panic!("no rename {} -> {}", name(from), name(to)))
+    }
+
+    #[test]
+    fn swap_flushes_before_it_publishes() {
+        let d = temp("durable");
+        let root = d.join("clips");
+        fs::create_dir_all(&root).unwrap();
+        let clip = root.join("g_2026-11-06_230405.mp4");
+        fs::write(&clip, b"old clip").unwrap();
+        let part = shrink_part_path(&clip);
+        fs::write(&part, b"new clip").unwrap();
+        let state = d.join("state").join("shrink.json");
+        let j = FileJournal::new(state.clone(), d.join("bin"));
+
+        let (r, ops) = trace_fs_ops(|| replace_verified(&clip, &part, &j));
+        r.unwrap();
+        for op in &ops {
+            println!("{op:?}");
+        }
+        check_durable_order(&ops, &[&part]).unwrap();
+        assert_eq!(fs::read(&clip).unwrap(), b"new clip");
+
+        let backup = backup_path(&clip);
+        let original = root.join("g_2026-11-06_230405.original.mp4");
+        let to_backup = rename_at(&ops, &clip, &backup);
+        let to_clip = rename_at(&ops, &part, &clip);
+        let to_original = rename_at(&ops, &backup, &original);
+        let journalled = ops
+            .iter()
+            .position(|o| matches!(o, FsOp::Rename { to, .. } if *to == state))
+            .expect("the journal is saved through publish_file");
+        // The old clip moves aside before the new one takes its name, and becomes an
+        // original (recycled later) only once the new one is in place and journalled.
+        assert!(to_backup < to_clip, "{ops:?}");
+        assert!(to_clip < journalled, "{ops:?}");
+        assert!(journalled < to_original, "{ops:?}");
+        // Only the journal's save replaces a file.
+        for op in &ops {
+            if let FsOp::Rename { to, replace, .. } = op {
+                assert_eq!(*replace, *to == state, "{op:?}");
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn durable_order_catches_a_missing_flush() {
+        let part = PathBuf::from(r"D:\c\a.part");
+        let rename = |f: &Path, t: &str, write_through: bool| FsOp::Rename {
+            from: f.to_path_buf(),
+            to: PathBuf::from(t),
+            write_through,
+            replace: false,
+        };
+        // Never flushed.
+        let ops = [rename(&part, r"D:\c\a.mp4", true)];
+        assert!(check_durable_order(&ops, &[&part]).is_err());
+        // Flushed, then changed again.
+        let ops = [
+            FsOp::Flush(part.clone()),
+            FsOp::Write(part.clone()),
+            rename(&part, r"D:\c\a.mp4", true),
+        ];
+        assert!(check_durable_order(&ops, &[]).is_err());
+        // Not written through.
+        let ops = [
+            FsOp::Flush(part.clone()),
+            rename(&part, r"D:\c\a.mp4", false),
+        ];
+        assert!(check_durable_order(&ops, &[&part]).is_err());
+        // Never published.
+        assert!(check_durable_order(&[FsOp::Flush(part.clone())], &[&part]).is_err());
+        // The right order.
+        let ops = [
+            FsOp::Write(part.clone()),
+            FsOp::Flush(part.clone()),
+            rename(&part, r"D:\c\a.mp4", true),
+            rename(Path::new(r"D:\c\b.mp4"), r"D:\c\b.bak", true),
+        ];
+        assert_eq!(check_durable_order(&ops, &[&part]), Ok(()));
+    }
 
     #[test]
     fn clip_names_from_backups_and_originals() {
