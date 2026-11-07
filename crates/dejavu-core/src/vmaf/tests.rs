@@ -292,7 +292,7 @@ fn vmaf_features_match_libvmaf_on_fixed_pairs() {
 }
 
 /// Speed target: VIF plus motion on a 1920x1080 pair, single-threaded, under 60 ms in release
-/// (`cargo test --release -p dejavu-core vmaf_perf -- --ignored --nocapture`).
+/// (`cargo test --profile test-release -p dejavu-core vmaf_perf -- --ignored --nocapture`).
 #[test]
 #[ignore = "perf"]
 fn vmaf_perf_1080p_vif_and_motion() {
@@ -485,7 +485,7 @@ const ADM_C: f64 = 0.886564;
 
 /// Speed target: the whole per-frame score (VIF, ADM, motion, model) on a 1920x1080 pair,
 /// single-threaded, under 120 ms in release
-/// (`cargo test --release -p dejavu-core vmaf_perf -- --ignored --nocapture`).
+/// (`cargo test --profile test-release -p dejavu-core vmaf_perf -- --ignored --nocapture`).
 #[test]
 #[ignore = "perf"]
 fn vmaf_perf_1080p_scorer() {

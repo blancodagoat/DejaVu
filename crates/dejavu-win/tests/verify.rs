@@ -1,5 +1,5 @@
 //! Verify before replace. CPU and GPU heavy: take the GPU lock and run with
-//! `cargo test -p dejavu-win --test verify --release --locked -- --ignored --test-threads=1`.
+//! `cargo test -p dejavu-win --test verify --profile test-release --locked -- --ignored --test-threads=1`.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};

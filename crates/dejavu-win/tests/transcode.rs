@@ -1,5 +1,5 @@
 //! The SVT-AV1 shrink encode. CPU heavy: take the GPU lock and run with
-//! `cargo test -p dejavu-win --test transcode --release --locked -- --ignored --test-threads=1`.
+//! `cargo test -p dejavu-win --test transcode --profile test-release --locked -- --ignored --test-threads=1`.
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
@@ -805,7 +805,7 @@ fn alive(pid: u32) -> bool {
 /// 1080p60, preset 4) far faster than it encodes; it is the encode rate only once the
 /// pipeline is full (HANDOFF 3.10: the 8.2 fps once printed here was the fill). CPU and GPU
 /// heavy: take the lock, and run in release:
-/// `cargo test -p dejavu-win --test transcode --release --locked -- --ignored
+/// `cargo test -p dejavu-win --test transcode --profile test-release --locked -- --ignored
 /// --test-threads=1 capture_keeps_up_while_shrinking`.
 #[test]
 #[ignore = "desktop"]

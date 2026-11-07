@@ -2036,7 +2036,7 @@ mod tests {
     #[ignore = "perf"]
     fn apply_is_fast() {
         if cfg!(debug_assertions) {
-            println!("SKIP: run with --release");
+            println!("SKIP: run with --profile test-release");
             return;
         }
         init();

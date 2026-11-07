@@ -40,6 +40,13 @@ cargo test -p dejavu --bin DejaVu --locked -- --ignored --test-threads=1
 cargo test -p dejavu --test exe --locked -- --ignored --test-threads=1
 ```
 
+Release-mode test runs (the timing checks, the shrink and VMAF suites, release exe tests) use the `test-release` profile: release without LTO, so it links much faster. `--release` is for the shipped exe only:
+
+```
+cargo build -p dejavu-win --profile test-release --locked --bin dejavu-probe
+cargo test -p dejavu --profile test-release --features test-hooks --test exe --locked -- --ignored --test-threads=1
+```
+
 The exe suite includes a soak (`SOAK_MINUTES`, default 10) that saves every 70 s, so it shows a balloon per save; it is silent and never takes the foreground. Every exe test SKIPs while a real DejaVu is running, because they share its single-instance mutex. The `DEJAVU_TEST_*` hooks they use exist only in debug builds.
 
 ### The window (Slint)

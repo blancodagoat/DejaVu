@@ -862,7 +862,7 @@ impl App {
 }
 
 /// The `DEJAVU_TEST_*` env hooks are read only in a debug build or one built with the
-/// `test-hooks` feature (`--release --features test-hooks` for release exe tests); a
+/// `test-hooks` feature (`--profile test-release --features test-hooks` for release exe tests); a
 /// shipped release build has none.
 pub fn test_hooks_enabled() -> bool {
     cfg!(any(debug_assertions, feature = "test-hooks"))
@@ -2609,7 +2609,7 @@ mod tests {
     /// One test at a time owns the process-wide shell statics.
     static SERIAL: StdMutex<()> = StdMutex::new(());
 
-    /// Run in each build: `cargo test` (debug), `--release --features test-hooks`, and a
+    /// Run in each build: `cargo test` (debug), `--profile test-release --features test-hooks`, and a
     /// plain `--release`, where a set `DEJAVU_TEST_QUIET=1` must change nothing.
     #[test]
     fn test_hooks_only_in_debug_or_with_the_feature() {

@@ -1,5 +1,5 @@
 //! The media worker process. CPU and GPU heavy: take the GPU lock and run with
-//! `cargo test -p dejavu-win --test worker --release --locked -- --ignored --test-threads=1`.
+//! `cargo test -p dejavu-win --test worker --profile test-release --locked -- --ignored --test-threads=1`.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};

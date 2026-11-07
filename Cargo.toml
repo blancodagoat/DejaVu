@@ -93,3 +93,13 @@ opt-level = 2
 lto = true
 codegen-units = 1
 panic = "unwind"
+
+# Release-optimised builds for tests only: the gated exe tests, dejavu-probe for the soaks and
+# shrinkstat, and every `--profile test-release` suite. Same code as release (no debug
+# assertions, `PROFILE=release` in build scripts), without LTO, so a one-file change relinks in
+# seconds instead of minutes. The shipped exe and CI's release job keep `[profile.release]`.
+[profile.test-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

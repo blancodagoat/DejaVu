@@ -1636,7 +1636,7 @@ fn alive(pid: u32) -> bool {
 
 /// Exit with a shrink running: the worker dies with the app, the clip is untouched, and
 /// the next start shrinks it and moves the original to the test's bin stand-in. Run in
-/// release: `cargo test -p dejavu --release --features test-hooks --test exe --locked
+/// release: `cargo test -p dejavu --profile test-release --features test-hooks --test exe --locked
 /// -- --ignored --test-threads=1 exit_kills_the_worker`.
 #[test]
 #[ignore = "desktop"]
@@ -1773,7 +1773,7 @@ fn exit_kills_the_worker() {
 /// Stage 3 acceptance: the quit event (what tray Exit does) with a shrink running, three
 /// times. Every exit is inside the 10 s watchdog, the emergency clip is written and no
 /// worker is left; prints each time and the max. Run in release: `cargo test -p dejavu
-/// --release --features test-hooks --test exe --locked -- --ignored --test-threads=1
+/// --profile test-release --features test-hooks --test exe --locked -- --ignored --test-threads=1
 /// exit_timing_with_jobs`.
 #[test]
 #[ignore = "desktop"]
@@ -1879,7 +1879,7 @@ fn exit_timing_with_jobs() {
 /// probes run on the WARP adapter, which has no video hardware): the H.264 clip is left
 /// alone and the log says why, the AV1 clip still shrinks to AV1 (its own codec), decoded
 /// in software, and its original goes to the test's bin stand-in. Run in release:
-/// `cargo test -p dejavu --release --features test-hooks --test exe --locked -- --ignored
+/// `cargo test -p dejavu --profile test-release --features test-hooks --test exe --locked -- --ignored
 /// --test-threads=1 no_hw_av1_shrink_end_to_end`.
 #[test]
 #[ignore = "desktop"]
@@ -2010,7 +2010,7 @@ fn no_hw_av1_shrink_end_to_end() {
 // config, mostly with the window open on Home or the player (`DEJAVU_TEST_TRACE_JOBS=1`
 // logs every change of the title bar's and the cards' jobs text), and checks what the
 // owner's checklist row says they should see. Release: `cargo build -p dejavu-win
-// --release --bin dejavu-probe`, then `cargo test -p dejavu --release --features
+// --profile test-release --bin dejavu-probe`, then `cargo test -p dejavu --profile test-release --features
 // test-hooks --test exe --locked -- --ignored --test-threads=1 <name>`.
 // ---------------------------------------------------------------------------------------
 
@@ -2271,7 +2271,7 @@ fn probe_exe() -> PathBuf {
     assert!(
         p.exists(),
         "{} is missing: build it first (cargo build -p dejavu-win --bin dejavu-probe, \
-         with --release for a release run)",
+         with --profile test-release for a release run)",
         p.display()
     );
     p

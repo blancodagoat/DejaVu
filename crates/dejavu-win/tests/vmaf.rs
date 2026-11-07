@@ -1,5 +1,5 @@
 //! The VMAF port against libvmaf itself, on encodes made here with ffmpeg. Run with
-//! `cargo test -p dejavu-win --test vmaf --release --locked -- --ignored --test-threads=1`
+//! `cargo test -p dejavu-win --test vmaf --profile test-release --locked -- --ignored --test-threads=1`
 //! (take the shared GPU lock first: it encodes and scores 1080p video).
 //!
 //! The port's per-frame scores come from `dejavu-probe vmaf`; libvmaf's from ffmpeg's `libvmaf`
