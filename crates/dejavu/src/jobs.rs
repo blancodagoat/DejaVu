@@ -906,7 +906,8 @@ impl Core {
         self.env.remove(&r.part);
         let (avail, total) = self.env.memory().unwrap_or_default();
         log::write(&format!(
-            "shrink: stopped {} to free memory while paused ({} MB of {} MB available);              it runs again later",
+            "shrink: stopped {} to free memory while paused ({} MB of {} MB available); \
+             it runs again later",
             r.job.name,
             avail >> 20,
             total >> 20
