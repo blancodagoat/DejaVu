@@ -1,7 +1,8 @@
 //! The clip player on a real D3D11 device and IMFMediaEngine. Run with
 //! `cargo test -p dejavu-win --test player --locked -- --ignored --test-threads=1`.
 //!
-//! Nothing here makes sound: the fixtures are video only and every player is muted.
+//! Nothing here makes sound: every player is muted (volume 0); only the shrunk AV1
+//! fixture carries audio, and it is never played unmuted.
 //! The parent is an off-screen tool window shown without activation, so no test takes
 //! the foreground; each test destroys its windows before it returns.
 
@@ -576,4 +577,141 @@ fn surface_is_transparent_to_clicks() {
         )
     };
     assert_eq!(hit.0, HTTRANSPARENT as isize);
+}
+
+/// HANDOFF 3.11 row 5, the app's own player: the real shrink (SVT-AV1, the first CRF of
+/// the ladder) of a 2-track H.264 clip opens in IMFMediaEngine, shows its first frame,
+/// lands frame-exact on seeks and steps, and plays. SKIP where no AV1 decoder exists.
+#[test]
+#[ignore = "desktop"]
+fn shrunk_av1_two_track_clip_plays_and_seeks() {
+    use dejavu_core::size_policy::{SHRINK_CRF_LADDER, encode_threads};
+    use dejavu_win::testutil::FixtureCodec;
+    use dejavu_win::transcode::{Control, shrink_encode};
+    use windows::Win32::Media::MediaFoundation::MFVideoFormat_AV1;
+
+    let _g = ComGuard::mta();
+    if !dejavu_win::mf::has_decoder(&MFVideoFormat_AV1) {
+        println!("SKIP: no AV1 decoder");
+        return;
+    }
+    const N: u32 = 180;
+    let d = dir("shrunk-av1");
+    let src = d.join("src.mp4");
+    let spec = FixtureSpec {
+        width: W,
+        height: H,
+        frames: N,
+        fps: 60,
+        luma: 120,
+        fragmented: false,
+        audio: true,
+    };
+    let extras = FixtureExtras {
+        gop: Some(60),
+        index_strip: true,
+        codec: FixtureCodec::H264,
+        audio_tracks: 2,
+        ..FixtureExtras::default()
+    };
+    write_fixture_ex(&src, &spec, &extras).unwrap();
+    let clip = d.join("game_2026-11-07_120000.mp4");
+    let threads =
+        encode_threads(std::thread::available_parallelism().map_or(4, |n| n.get() as u32));
+    let t = Instant::now();
+    let stats = shrink_encode(
+        &src,
+        &clip,
+        SHRINK_CRF_LADDER[0],
+        threads,
+        u64::MAX,
+        &Control::default(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    println!(
+        "shrunk {N} frames to {} bytes in {:?}",
+        stats.bytes,
+        t.elapsed()
+    );
+    let tracks = dejavu_core::mp4::read_tracks_path(&clip).unwrap();
+    let audio = tracks.iter().filter(|t| &t.handler == b"soun").count();
+    let av1 = tracks
+        .iter()
+        .filter(|t| &t.handler == b"vide" && t.av1c.is_some())
+        .count();
+    assert_eq!(
+        (av1, audio),
+        (1, 2),
+        "the shrunk clip's AV1 and audio tracks"
+    );
+
+    let stage = Stage::new();
+    let (p, rx) = spawn(&stage, (W, H));
+    p.open(&clip);
+    let (duration, w, h) = loaded(&rx);
+    println!("Loaded: {duration} x {w}x{h}");
+    assert_eq!((w, h), (W, H));
+    assert!(
+        (duration - t100(N as f64 / FPS)).abs() <= t100(2.0 / FPS),
+        "duration {duration}"
+    );
+    p.seek(0);
+    seeked(&rx);
+    let first = p.read_back().expect("no first frame");
+    assert_eq!(strip_index(&first, 1.0, 0), 0, "the first frame");
+    // The picture is the fixture's, not the cleared background.
+    assert_ne!(rgb(&first, W / 2, H / 2), BG, "the first frame is drawn");
+
+    let f = |n: f64| n / FPS;
+    let targets = [
+        f(1.0),
+        f(59.0),
+        1.0,
+        f(61.5),
+        f(97.25),
+        f(119.0),
+        f(150.5),
+        f((N - 1) as f64),
+        f(30.0),
+    ];
+    let mut wrong = Vec::new();
+    for &t in &targets {
+        let want = (t * FPS + 1e-6).floor() as u32;
+        p.seek(t100(t));
+        seeked(&rx);
+        let got = shown_frame(&p);
+        println!("seek {t:.4}: frame {got} (want {want})");
+        if got != want {
+            wrong.push((t, want, got));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong frames (t, want, got): {wrong:?}");
+    p.step(1);
+    seeked(&rx);
+    assert_eq!(shown_frame(&p), 31, "step forward");
+    p.step(-2);
+    seeked(&rx);
+    assert_eq!(shown_frame(&p), 29, "step back");
+
+    // Plays (muted) through the 2-track clip: the clock moves past half a second.
+    p.play();
+    let moved = wait_for(&rx, Duration::from_secs(3), |e| match e {
+        PlayerEvent::Time {
+            position_100ns,
+            playing: true,
+        } if *position_100ns >= t100(29.0 / FPS + 0.5) => Some(*position_100ns),
+        PlayerEvent::Error(m) => panic!("error while playing: {m}"),
+        _ => None,
+    });
+    p.pause();
+    assert!(moved.is_some(), "playback did not advance half a second");
+    p.close();
+    wait_for(&rx, Duration::from_secs(3), |e| {
+        matches!(e, PlayerEvent::Closed).then_some(())
+    })
+    .expect("no Closed within 3 s");
+    drop(p);
+    drop(stage);
+    let _ = std::fs::remove_dir_all(&d);
 }
