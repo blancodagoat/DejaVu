@@ -1,0 +1,141 @@
+# cargo-nextest settings for the gated suites. Optional: `cargo test` works without it and CI
+# does not use it. The gated pass:
+#
+#   cargo nextest run --workspace --locked --profile gated --run-ignored only
+#
+# Every test runs in its own process. The test groups below say what may run at the same time:
+# one test at a time per shared resource, two at a time on the hardware encoder's session
+# pool, and the load-sensitive tests alone (threads-required = every slot). Tests not listed
+# run freely. When a test's resources were unclear it went in the stricter place.
+
+[test-groups]
+# Visible or foreground windows, the clipboard, the shell, and the exe tests: the real
+# DejaVu.exe holds `Local\DejaVu.SingleInstance`, listens on `Local\DejaVu.Quit` and
+# registers the save hotkey, so two of them can never run together.
+desktop = { max-threads = 1 }
+# Screen capture (WGC or desktop duplication) of the shared display, plus the Activity
+# windows that keep it changing.
+capture = { max-threads = 1 }
+# The default audio endpoints (loopback and microphone).
+audio = { max-threads = 1 }
+# The recording encoder tests (encode suite): rate control, key placement, pool use.
+encoder = { max-threads = 1 }
+# Tests that write or decode fixture clips on the hardware encoder and decoder. GeForce
+# drivers allow 8 encode sessions at once; this also keeps the CPU load near the old
+# three-lane pass, which the timing tests were tuned against.
+media = { max-threads = 2 }
+
+[profile.gated]
+default-filter = '''
+    (package(dejavu-win) & kind(test))
+  | binary_id(dejavu::bin/DejaVu)
+  | (binary_id(dejavu::exe) & not test(=soak))
+  | binary_id(svt-av1-sys::svt)
+'''
+# A failure is run once more. A test that passes on the retry is reported as FLAKY in the
+# summary (final-status-level), never counted as a plain pass.
+retries = 1
+fail-fast = false
+status-level = "retry"
+final-status-level = "flaky"
+# Shown for passing tests too: a gated test that prints SKIP did not exercise its path.
+success-output = "immediate"
+failure-output = "immediate-final"
+slow-timeout = { period = "120s" }
+# More slots than tests: a test waiting for its group holds a slot, so with fewer slots a
+# queue of desktop tests would block every other group. The groups bound the real
+# concurrency (at most 6 grouped tests plus a few free ones).
+test-threads = 256
+
+[profile.gated.junit]
+path = "junit-gated.xml"
+store-success-output = true
+store-failure-output = true
+
+# Load-sensitive tests run alone (threads-required = every slot) and first (priority 100),
+# so nothing has to drain for them: CPU, GPU or timing readings with a bar, and a still
+# desktop. `player_live_capture` and `second_launch_opens_the_window` need the desktop and the
+# foreground to themselves (they fail beside capture tests and other windows, and on some
+# runs even alone, under cargo test too: HANDOFF 3.11).
+[[profile.gated.overrides]]
+filter = '''
+    (binary_id(dejavu-win::idle) & test(/^(cpu_excludes_our_pids|windowed_game_detected|sample_is_cheap)$/))
+  | (binary_id(dejavu-win::encode) & test(=pool_exhaustion_is_silent))
+  | (binary_id(dejavu-win::duplication) & test(=static_desktop_still_sends))
+  | (binary_id(dejavu::exe) & test(/^(idle_cpu_with_the_window_hidden|player_live_capture|second_launch_opens_the_window)$/))
+  | (binary_id(dejavu::bin/DejaVu) & test(/^(window::home::tests::apply_is_fast|library::tests::five_thousand_clips_scan)$/))
+'''
+threads-required = "num-test-threads"
+priority = 100
+
+# The longest tests start early so none of them holds up the end of the run.
+[[profile.gated.overrides]]
+filter = '''
+    (binary_id(dejavu-win::vmaf) & test(=matches_libvmaf))
+  | (binary_id(dejavu-win::recovery) & test(=soak))
+  | (binary_id(dejavu-win::verify) & test(=damaged_outputs_fail))
+  | (binary_id(dejavu-win::transcode) & test(=capture_keeps_up_while_shrinking))
+  | (binary_id(dejavu-win::encode) & test(=keyframe_interval_cost))
+  | (binary_id(dejavu::bin/DejaVu) & test(=library::tests::real_length_cold_scan))
+'''
+priority = 90
+
+# The desktop group is the longest serial chain: it starts with the run.
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu::exe)'
+priority = 50
+
+[[profile.gated.overrides]]
+filter = '''
+    binary_id(dejavu::exe)
+  | binary_id(dejavu-win::player)
+  | binary_id(dejavu-win::gameinfo)
+  | binary_id(dejavu-win::idle)
+  | binary_id(dejavu-win::native)
+  | binary_id(dejavu-win::shellops)
+  | (binary_id(dejavu::bin/DejaVu) & test(/^(hotkey_dialog|hotkeys|indicator|ui|window)::/))
+  | (binary_id(dejavu-win::buffer) & test(=auto_ignores_our_own_foreground_window))
+  | (binary_id(dejavu-win::engine) & test(=minimized_window_errors))
+'''
+test-group = "desktop"
+
+[[profile.gated.overrides]]
+filter = '''
+    (binary_id(dejavu-win::buffer) & test(=smoke_save_has_audio))
+  | binary_id(dejavu-win::audio)
+'''
+test-group = "audio"
+
+[[profile.gated.overrides]]
+filter = '''
+    binary_id(dejavu-win::duplication)
+  | binary_id(dejavu-win::engine)
+  | binary_id(dejavu-win::buffer)
+  | (binary_id(dejavu-win::recovery) & test(/^(test_display_hosts_the_activity_window|smoke_crash_and_recover|soak)$/))
+  | (binary_id(dejavu-win::transcode) & test(=capture_keeps_up_while_shrinking))
+'''
+test-group = "capture"
+
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu-win::encode)'
+test-group = "encoder"
+
+[[profile.gated.overrides]]
+filter = '''
+    binary_id(dejavu-win::frames)
+  | binary_id(dejavu-win::imaging)
+  | binary_id(dejavu-win::media)
+  | binary_id(dejavu-win::mp4)
+  | binary_id(dejavu-win::remux)
+  | binary_id(dejavu-win::swap)
+  | binary_id(dejavu-win::thumbs)
+  | binary_id(dejavu-win::transcode)
+  | binary_id(dejavu-win::trim)
+  | binary_id(dejavu-win::verify)
+  | binary_id(dejavu-win::vmaf)
+  | binary_id(dejavu-win::worker)
+  | binary_id(dejavu-win::recovery)
+  | binary_id(svt-av1-sys::svt)
+  | (binary_id(dejavu::bin/DejaVu) & test(/^library::tests::(real_length_cold_scan|save_trim_end_to_end)$/))
+'''
+test-group = "media"
