@@ -330,6 +330,17 @@ fn video_type(subtype: &GUID, spec: &FixtureSpec) -> Result<IMFMediaType> {
     }
 }
 
+/// The fixture's sink-writer attributes: the app's, with throttling back on. The app
+/// turns it off so a capture thread never blocks, but a fixture feeds frames far faster
+/// than the encoder takes them, and unthrottled every raw frame queues in memory (a
+/// 10-minute 1440p120 fixture is 72000 frames of 5.5 MB: 0x8007000E). Throttled,
+/// `WriteSample` waits for the encoder, so memory stays bounded at any length.
+fn fixture_attrs(fragmented: bool, hw: bool) -> Result<IMFAttributes> {
+    let attrs = sink_writer_attrs(fragmented, None, hw);
+    unsafe { attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 0)? };
+    Ok(attrs)
+}
+
 fn write(
     path: &Path,
     spec: &FixtureSpec,
@@ -349,7 +360,7 @@ fn write(
     unsafe {
         // There is no software AV1 encoder in the box: AV1 needs the hardware MFT.
         let av1 = extras.codec == FixtureCodec::Av1;
-        let attrs = sink_writer_attrs(spec.fragmented, None, av1);
+        let attrs = fixture_attrs(spec.fragmented, av1)?;
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?;
 
         let subtype = if av1 {
@@ -540,6 +551,24 @@ mod tests {
         };
         assert_eq!(two.tracks(&s), 2);
         assert_eq!(FixtureExtras::default().codec, FixtureCodec::H264);
+    }
+
+    #[test]
+    fn fixtures_keep_the_sink_writer_throttled() {
+        for (fragmented, hw) in [(false, false), (true, false), (false, true)] {
+            let attrs = fixture_attrs(fragmented, hw).unwrap();
+            let off = unsafe { attrs.GetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING) }.unwrap_or(0);
+            assert_eq!(
+                off, 0,
+                "throttling disabled for fragmented={fragmented} hw={hw}"
+            );
+        }
+        // The app's own writers stay unthrottled.
+        let app = sink_writer_attrs(false, None, false);
+        assert_eq!(
+            unsafe { app.GetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING) }.unwrap(),
+            1
+        );
     }
 
     #[test]

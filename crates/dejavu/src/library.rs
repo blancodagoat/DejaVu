@@ -2279,7 +2279,11 @@ mod tests {
         let read = r.lib.last_scan_bytes();
         println!("20 real-length clips: cold scan {took:?}, {read} bytes read");
         assert_eq!(s.clips.len(), 20);
-        assert!(s.clips.iter().all(|c| c.duration_100ns.is_some()));
+        // Real length, not just a valid header: every clip reads as the full 10 minutes.
+        for c in &s.clips {
+            let d = c.duration_100ns.expect("duration");
+            assert!((d - 600 * 10_000_000).abs() < 10_000_000, "duration {d}");
+        }
         assert!(took < Duration::from_secs(1), "cold scan {took:?}");
         assert!(read < 20 << 20, "{read} bytes read");
     }
