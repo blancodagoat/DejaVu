@@ -1,0 +1,98 @@
+name: build
+
+# Forgejo Actions, two host-mode runners (no Docker):
+#   windows  the owner's PC. Builds and runs the pure tests, clippy and fmt.
+#   linux    the VPS, capped by systemd. Only the portable jobs: dejavu-core and fmt.
+# CI never runs `--ignored` suites or the exe: those need a desktop and a GPU and would touch
+# the real HKCU Run value, %APPDATA%\DejaVu and the screen. Releases go through the stage 5
+# release script, not CI. The 1.x C# build comes from release/1.5, not this branch.
+#
+# Trust: both runners are host mode. The windows job runs as the owner's own Windows account
+# and can read everything that account can (other repos' .env files, tokens, the desktop), so
+# every build.rs and proc macro in Cargo.lock runs with those rights. Only the owner pushes;
+# review dependency bumps before pushing them. There is deliberately no pull_request trigger,
+# so a fork or a contributor's PR never runs here. Never give these jobs secrets.
+
+on:
+  push:
+    # d1-ci is the branch that brought CI up; drop it once it is merged.
+    branches: [v2-rust, d1-ci]
+
+jobs:
+  rust:
+    runs-on: windows
+    timeout-minutes: 90
+    env:
+      VCVARS: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat
+    steps:
+      # Plain git instead of actions/checkout: no Node needed, and the private repo is read
+      # with the job token. SVT-AV1 is a pinned submodule that svt-av1-sys builds from source.
+      - name: Checkout
+        shell: cmd
+        run: |
+          git init -q . || exit /b 1
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git" || exit /b 1
+          git -c http.extraheader="Authorization: token ${{ github.token }}" fetch -q --depth 1 origin ${{ github.sha }} || exit /b 1
+          git checkout -q FETCH_HEAD || exit /b 1
+          git submodule update --init --depth 1 third_party/SVT-AV1
+
+      - name: Toolchain
+        shell: cmd
+        run: |
+          call "%VCVARS%" >nul 2>&1
+          cargo --version && rustc --version && echo target-dir=%CARGO_TARGET_DIR%
+
+      - name: Format
+        shell: cmd
+        run: |
+          call "%VCVARS%" >nul 2>&1
+          cargo fmt --all --check
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "%VCVARS%" >nul 2>&1
+          cargo build --workspace --locked
+
+      - name: Clippy
+        shell: cmd
+        run: |
+          call "%VCVARS%" >nul 2>&1
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Pure tests only. The gated suites (`-p dejavu-win --test <name> -- --ignored`) stay manual.
+      - name: Test
+        shell: cmd
+        run: |
+          call "%VCVARS%" >nul 2>&1
+          cargo test --workspace --locked
+
+  portable:
+    runs-on: linux
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        run: |
+          git init -q .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git -c http.extraheader="Authorization: token ${{ github.token }}" fetch -q --depth 1 origin ${{ github.sha }}
+          git checkout -q FETCH_HEAD
+
+      - name: Toolchain
+        run: cargo --version && rustc --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # These six naming tests compare against Windows paths built with `\` (C:\V\...), so on
+      # Linux Path::join gives `/` and they fail. They run on the windows job. Drop the skips
+      # once the tests are #[cfg(windows)] or separator-agnostic.
+      - name: Test dejavu-core
+        run: >-
+          cargo test -p dejavu-core --locked --
+          --skip naming::tests::clip_path_never_overwrites
+          --skip naming::tests::emergency_clip_names_carry_the_tag_and_never_overwrite
+          --skip naming::tests::recovery_ownership
+          --skip naming::tests::run_clips_are_numbered_oldest_first
+          --skip naming::tests::run_clips_never_overwrite
+          --skip naming::tests::segment_paths_share_one_stamp
