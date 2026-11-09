@@ -1642,6 +1642,9 @@ pub(crate) enum Command {
     CaptureDisplay(String),
     /// Records one window until restart; never saved. Not a menu item (id 0).
     CaptureWindow(isize),
+    /// Ticks or unticks one extra output device by endpoint ID (`extraAudioDevices`).
+    /// The settings page's only; not a menu item (id 0).
+    ExtraDevice(String),
 }
 
 fn position<T: PartialEq>(items: &[T], x: &T) -> Option<u32> {
@@ -1674,7 +1677,7 @@ impl Command {
                 ID_CAPTURE,
                 u32::try_from(*i).ok().filter(|&i| i < CAPTURE_IDS),
             ),
-            Command::CaptureDisplay(_) | Command::CaptureWindow(_) => 0,
+            Command::CaptureDisplay(_) | Command::CaptureWindow(_) | Command::ExtraDevice(_) => 0,
         }
     }
 
@@ -1879,6 +1882,10 @@ fn setting_checked(cmd: &Command, c: &Config) -> Option<bool> {
         Command::Fps(f) => c.fps == *f,
         Command::Backend(b) => c.capture_backend == *b,
         Command::Indicator(s) => indicator_choice(c.show_indicator, &c.indicator_style) == *s,
+        Command::ExtraDevice(id) => c
+            .extra_audio_devices
+            .iter()
+            .any(|x| dejavu_core::audio_devices::same_id(x, id)),
         _ => return None,
     })
 }
@@ -1911,6 +1918,12 @@ pub(crate) fn apply(cmd: &Command, c: &mut Config) -> bool {
         Command::Indicator(s) => {
             apply_indicator_choice(s, &mut c.show_indicator, &mut c.indicator_style);
             false
+        }
+        // As 1.5's tray: saved, then the buffer restarts so the next segment opens it.
+        Command::ExtraDevice(id) => {
+            c.extra_audio_devices =
+                dejavu_core::audio_devices::toggle_device(&c.extra_audio_devices, id);
+            true
         }
         _ => false,
     }

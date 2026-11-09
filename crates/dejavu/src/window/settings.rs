@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
+use dejavu_core::audio_devices::{OutputDevice, device_rows};
 use dejavu_core::config::{self, Config, Quality};
 use dejavu_core::ui::{
     BACKENDS, INDICATOR_CHOICES, display_label, indicator_choice, target_checked, window_label,
@@ -22,8 +23,8 @@ use dejavu_core::ui::{
 use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
 
 use super::{
-    AppWindow, AudioSettings, CaptureOption, GameSetting, RecordingSettings, SavingSettings,
-    SettingsVm, StartupSettings,
+    AppWindow, AudioDevice, AudioSettings, CaptureOption, GameSetting, RecordingSettings,
+    SavingSettings, SettingsVm, StartupSettings,
 };
 use crate::autostart::Reading;
 use crate::library::GameRow;
@@ -159,8 +160,15 @@ impl Host for Live {
                 dejavu_win::native::list_windows(crate::ui::CAPTURE_WINDOWS)
             })
             .unwrap_or_default();
+            // The output devices for "Also record these outputs", read here too: their
+            // friendly names come from each device's property store.
+            let outputs =
+                std::panic::catch_unwind(dejavu_win::audio::output_devices).unwrap_or_default();
             let _ = slint::invoke_from_event_loop(move || {
-                super::with_settings(|s| s.capture_listed(displays, windows));
+                super::with_settings(|s| {
+                    s.outputs_listed(outputs);
+                    s.capture_listed(displays, windows);
+                });
             });
         });
     }
@@ -300,6 +308,15 @@ pub fn pick_command(kind: Pick, i: i32, fps: &[u32]) -> Option<Command> {
     })
 }
 
+/// The command a click on row `i` of the device list stands for; `None` for the
+/// default output (always recorded) or an index outside the list.
+pub fn device_command(outputs: &[OutputDevice], c: &Config, i: i32) -> Option<Command> {
+    let row = device_rows(outputs, &c.extra_audio_devices)
+        .into_iter()
+        .nth(usize::try_from(i).ok()?)?;
+    (!row.is_default).then_some(Command::ExtraDevice(row.id))
+}
+
 /// Which control a pick came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
@@ -321,6 +338,8 @@ struct Inner {
     lines: Vec<Line>,
     displays: Vec<(String, String)>,
     windows_loading: bool,
+    /// Active output devices, read with the capture list.
+    outputs: Vec<OutputDevice>,
     startup: Option<Reading>,
     /// After a click on Start with Windows: the switch shows `!on` until a reading
     /// newer than this `seq` arrives.
@@ -357,6 +376,7 @@ impl SettingsView {
             lines: vec![Line::Auto],
             displays: Vec::new(),
             windows_loading: false,
+            outputs: Vec::new(),
             startup: None,
             startup_wait: None,
             checking: false,
@@ -396,6 +416,19 @@ impl SettingsView {
         vm.on_pick_backend(pick(Pick::Backend));
         vm.on_toggle(pick(Pick::Toggle));
         vm.on_pick_indicator(pick(Pick::Indicator));
+
+        let w = Rc::downgrade(&self.inner);
+        vm.on_toggle_device(move |i: i32| {
+            if let Some(inner) = w.upgrade() {
+                let cmd = {
+                    let i_ = inner.borrow();
+                    device_command(&i_.outputs, &i_.config, i)
+                };
+                if let Some(cmd) = cmd {
+                    run_previewed(&inner, cmd);
+                }
+            }
+        });
 
         let w = Rc::downgrade(&self.inner);
         vm.on_pick_capture(move |i| {
@@ -478,6 +511,12 @@ impl SettingsView {
     /// From the shell's settings hook (through the loop): the live values again.
     pub fn refresh(&self) {
         self.inner.borrow_mut().reread();
+        self.render();
+    }
+
+    /// The worker read the output devices.
+    pub fn outputs_listed(&self, outputs: Vec<OutputDevice>) {
+        self.inner.borrow_mut().outputs = outputs;
         self.render();
     }
 
@@ -648,6 +687,17 @@ impl Inner {
             microphone: Toggle::Microphone.get(c),
             keep_discord_out: Toggle::KeepDiscordOut.get(c),
             app_audio_only: Toggle::AppAudioOnly.get(c),
+            devices: ModelRc::new(VecModel::from(
+                device_rows(&self.outputs, &c.extra_audio_devices)
+                    .into_iter()
+                    .map(|r| AudioDevice {
+                        name: ss(&r.name),
+                        on: r.ticked,
+                        is_default: r.is_default,
+                        disconnected: r.disconnected,
+                    })
+                    .collect::<Vec<_>>(),
+            )),
         });
         let folder = c.save_root.to_string_lossy().into_owned();
         let choice = indicator_choice(c.show_indicator, &c.indicator_style);
@@ -1539,5 +1589,64 @@ mod tests {
             );
         }
         println!("lowest: {} at {:.1} %", worst.1, worst.0 * 100.0);
+    }
+
+    #[test]
+    fn extra_output_devices_list_and_toggle() {
+        use slint::Model;
+        let r = rig();
+        let vm = r.ui.global::<SettingsVm>();
+        // One output only: no list at all.
+        assert_eq!(vm.get_audio().devices.row_count(), 0);
+        let out = |id: &str, name: &str, is_default: bool| OutputDevice {
+            id: id.into(),
+            name: name.into(),
+            is_default,
+        };
+        r.view.outputs_listed(vec![
+            out("{chat}", "Sonar - Chat", false),
+            out("{game}", "Sonar - Gaming", true),
+        ]);
+        let rows: Vec<(String, bool, bool)> = vm
+            .get_audio()
+            .devices
+            .iter()
+            .map(|d| (d.name.to_string(), d.on, d.is_default))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Sonar - Gaming".to_string(), true, true),
+                ("Sonar - Chat".to_string(), false, false),
+            ]
+        );
+        vm.set_viewport_y(-440.0);
+        save_png("settings-devices", &shot(&r));
+        // The default is always recorded: a click on it is no command.
+        vm.invoke_toggle_device(0);
+        vm.invoke_toggle_device(7);
+        assert!(r.host.ran.borrow().is_empty());
+        vm.invoke_toggle_device(1);
+        assert_eq!(
+            r.host.ran.borrow().as_slice(),
+            [Command::ExtraDevice("{chat}".into())]
+        );
+        // Previewed at once: the switch is on before the shell answers.
+        assert!(vm.get_audio().devices.row_data(1).unwrap().on);
+    }
+
+    #[test]
+    fn extra_device_command_toggles_the_config_and_restarts() {
+        let mut c = Config::defaults(std::path::PathBuf::from(r"C:\V"));
+        assert!(crate::ui::apply(
+            &Command::ExtraDevice("{chat}".into()),
+            &mut c
+        ));
+        assert_eq!(c.extra_audio_devices, ["{chat}"]);
+        assert!(crate::ui::apply(
+            &Command::ExtraDevice("{CHAT}".into()),
+            &mut c
+        ));
+        assert!(c.extra_audio_devices.is_empty());
     }
 }

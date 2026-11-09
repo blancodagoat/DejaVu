@@ -36,6 +36,7 @@ export global SettingsVm {
     callback pick-fps(int);
     callback pick-backend(int);
     callback toggle(int);
+    callback toggle-device(int);
     callback pick-indicator(int);
     callback check-updates;
     callback toggle-startup;
@@ -453,6 +454,7 @@ export component AppWindow inherits Window {
                         pick-fps(i) => { SettingsVm.pick-fps(i); }
                         pick-backend(i) => { SettingsVm.pick-backend(i); }
                         toggle(i) => { SettingsVm.toggle(i); }
+                        toggle-device(i) => { SettingsVm.toggle-device(i); }
                         pick-indicator(i) => { SettingsVm.pick-indicator(i); }
                         check-updates => { SettingsVm.check-updates(); }
                         toggle-startup => { SettingsVm.toggle-startup(); }

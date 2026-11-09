@@ -36,11 +36,22 @@ export struct RecordingSettings {
     backend: int,
 }
 
+// One output device in the "Also record" list.
+export struct AudioDevice {
+    name: string,
+    on: bool,
+    // The default output: always recorded, shown without a switch.
+    is-default: bool,
+    // Ticked but not plugged in, kept so it can be unticked.
+    disconnected: bool,
+}
+
 export struct AudioSettings {
     system-audio: bool,
     microphone: bool,
     keep-discord-out: bool,
     app-audio-only: bool,
+    devices: [AudioDevice],
 }
 
 export struct SavingSettings {
@@ -395,6 +406,8 @@ export component SettingsPage {
     // A `Toggle` index: 0 system audio, 1 microphone, 2 Keep Discord out, 3 captured
     // app audio only, 4 save sound, 5 notify about new versions.
     callback toggle(int);
+    // An index into `audio.devices`.
+    callback toggle-device(int);
     callback pick-indicator(int);
     callback check-updates;
     callback toggle-startup;
@@ -572,6 +585,45 @@ export component SettingsPage {
                             controlled: true;
                             on: root.audio.app-audio-only;
                             toggled => { root.toggle(3); }
+                        }
+                    }
+                    if root.audio.devices.length > 1: Row {
+                        label: "Also record these outputs";
+                        description: "For mixers such as SteelSeries Sonar or Elgato Wave Link that put chat on its own output. The default output is always recorded.";
+                        note: root.audio.keep-discord-out ? "Discord stays out: an output Discord plays on is skipped." : "";
+                        top-aligned: true;
+                        VerticalLayout {
+                            spacing: 8px;
+                            for d[i] in root.audio.devices: HorizontalLayout {
+                                spacing: 12px;
+                                alignment: end;
+                                Text {
+                                    text: d.name;
+                                    font-family: Theme.font-text;
+                                    font-size: Theme.meta;
+                                    color: d.disconnected ? Theme.dim : Theme.text;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                    overflow: elide;
+                                    max-width: 260px;
+                                    accessible-role: none;
+                                }
+                                if d.is-default: Text {
+                                    text: "Always";
+                                    font-family: Theme.font-text;
+                                    font-size: Theme.meta;
+                                    color: Theme.dim;
+                                    vertical-alignment: center;
+                                    accessible-role: text;
+                                    accessible-label: d.name + ", always recorded";
+                                }
+                                if !d.is-default: Switch {
+                                    label: d.name;
+                                    controlled: true;
+                                    on: d.on;
+                                    toggled => { root.toggle-device(i); }
+                                }
+                            }
                         }
                     }
 
