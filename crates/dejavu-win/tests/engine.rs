@@ -223,3 +223,128 @@ fn drop_releases_session() {
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Clears the AV1 verdict, the forced failure and the colour-tag refusal, also when a
+/// test fails: all three are process-global.
+struct Av1Reset;
+
+impl Drop for Av1Reset {
+    fn drop(&mut self) {
+        dejavu_win::engine::force_av1_failure(None);
+        dejavu_win::engine::reset_av1_gate();
+        dejavu_win::engine::sink::reset_colour_tags();
+    }
+}
+
+/// #9, #10: an AV1 writer that takes a few frames and then fails with the header error
+/// is a codec rejection, not an engine error: the callback fires once, nothing reaches
+/// `on_error`, and after at most two engines (the first may be dropping its colour tags)
+/// AV1 is out and the next engine is H.264.
+#[test]
+#[ignore = "desktop"]
+fn header_error_after_a_few_frames_rejects_av1_without_an_error() {
+    let _com = ComGuard::mta();
+    if !dejavu_win::engine::av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    let _reset = Av1Reset;
+    dejavu_win::engine::reset_av1_gate();
+    dejavu_win::engine::sink::reset_colour_tags();
+    dejavu_win::engine::force_av1_failure(Some(dejavu_win::engine::Av1Fail::Write));
+    let _activity = Activity::start();
+    let d = dir("av1-reject");
+    for round in 0..2 {
+        if dejavu_win::engine::av1_rejected() {
+            break;
+        }
+        let Some((engine, errors)) = engine(60, 70) else {
+            return;
+        };
+        assert_eq!(engine.codec(), dejavu_core::capture_math::Codec::Av1);
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = calls.clone();
+        engine.on_codec_rejected(Arc::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        engine.start(&d.join(format!("r{round}.mp4"))).unwrap();
+        thread::sleep(Duration::from_secs(2));
+        let frames = engine.frames_in_segment();
+        drop(engine);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "round {round}: one callback"
+        );
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "round {round}: no engine error: {:?}",
+            errors.lock().unwrap()
+        );
+        assert!(
+            frames >= 3,
+            "round {round}: frames were accepted first ({frames})"
+        );
+    }
+    assert!(
+        dejavu_win::engine::av1_rejected(),
+        "AV1 is out after two rounds"
+    );
+    let Some((engine, errors)) = engine(60, 70) else {
+        return;
+    };
+    assert_eq!(engine.codec(), dejavu_core::capture_math::Codec::H264);
+    let out = d.join("h264.mp4");
+    engine.start(&out).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    engine.stop();
+    drop(engine);
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "{:?}",
+        errors.lock().unwrap()
+    );
+    assert!(dejavu_win::mf::probe_video(&out, 10).unwrap().frames > 0);
+}
+
+/// The first finalized AV1 segment is decoded back once; a good one keeps AV1 on, and
+/// a later non-header failure would be a device loss, not a rejection.
+#[test]
+#[ignore = "desktop"]
+fn first_good_av1_segment_verifies_the_session() {
+    let _com = ComGuard::mta();
+    if !dejavu_win::engine::av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    let _reset = Av1Reset;
+    dejavu_win::engine::reset_av1_gate();
+    let Some((engine, errors)) = engine(60, 70) else {
+        return;
+    };
+    let _activity = Activity::start();
+    let d = dir("av1-verify");
+    engine.start(&d.join("a.mp4")).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    let (tx, rx) = mpsc::channel();
+    engine
+        .rotate(
+            &d.join("b.mp4"),
+            Box::new(move |f| {
+                let _ = tx.send(f);
+            }),
+        )
+        .unwrap();
+    let frames = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    engine.stop();
+    drop(engine);
+    assert!(frames > 0);
+    let gate = dejavu_win::engine::av1_gate();
+    assert!(gate.verified(), "the first AV1 segment read back");
+    assert!(!gate.rejected());
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "{:?}",
+        errors.lock().unwrap()
+    );
+}

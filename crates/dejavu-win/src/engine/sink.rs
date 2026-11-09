@@ -4,7 +4,7 @@
 //! Port of `CaptureEngine.cs` ctor steps 9a-b, `CreateWriter`, `CreateWriterFor`,
 //! `CreateVideoType`, `TrySetQualityMode` and `WriteFrame`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use dejavu_core::capture_math::{
@@ -86,6 +86,8 @@ pub struct Sink {
     quality: u32,
     codec: Codec,
     writer: Option<IMFSinkWriter>,
+    /// The file the current writer writes.
+    path: Option<PathBuf>,
     stream: u32,
     pacer: Pacer,
     clock: SegmentClock,
@@ -167,6 +169,7 @@ impl Sink {
                 quality,
                 codec,
                 writer: None,
+                path: None,
                 stream: 0,
                 pacer: Pacer::new(frame_ticks(fps)),
                 clock: SegmentClock::default(),
@@ -189,6 +192,11 @@ impl Sink {
     /// if any, is untouched. An AV1 writer that fails falls back to H.264, sticky for
     /// this sink and the process, so every later segment matches.
     pub fn create_writer(&mut self, path: &Path) -> std::result::Result<(), String> {
+        // The startup self-test can rule AV1 out between this sink's creation and its
+        // first writer.
+        if self.codec == Codec::Av1 && super::av1_rejected() {
+            self.codec = Codec::H264;
+        }
         let writer = match self.create_writer_tagged(path, self.codec) {
             Ok(w) => w,
             Err(_) if self.codec == Codec::Av1 => {
@@ -203,6 +211,7 @@ impl Sink {
         };
         self.codec_api = codec_api(&writer, self.stream);
         self.writer = Some(writer);
+        self.path = Some(path.to_path_buf());
         if !self.rate_logged {
             self.rate_logged = true;
             log::write(&rate_control_line(
@@ -289,12 +298,12 @@ impl Sink {
 
     /// Writes one capture texture (B8G8R8A8, capture size, this sink's device) at the
     /// 100 ns tick `now`. The caller holds its lock and drops it before acting on an
-    /// `Err(stage, message)`.
+    /// `Err(stage, error)`.
     pub fn write_frame(
         &mut self,
         src: &ID3D11Texture2D,
         now: i64,
-    ) -> std::result::Result<(), (&'static str, String)> {
+    ) -> std::result::Result<(), (&'static str, windows::core::Error)> {
         let Some(writer) = &self.writer else {
             return Ok(());
         };
@@ -308,7 +317,7 @@ impl Sink {
         let Ok(sample) = (unsafe { self.allocator.AllocateSample() }) else {
             return Ok(());
         };
-        let at = |stage: &'static str| move |e: windows::core::Error| (stage, hr_text(e));
+        let at = |stage: &'static str| move |e: windows::core::Error| (stage, e);
         unsafe {
             let buffer = sample.GetBufferByIndex(0).map_err(at("sample-buffer"))?;
             let dxgi: IMFDXGIBuffer = buffer.cast().map_err(at("sample-buffer"))?;
@@ -373,18 +382,30 @@ impl Sink {
         self.flush_held();
         // The encoder goes with its writer; nothing may hold it past Finalize.
         self.codec_api = None;
+        self.path = None;
         self.writer.take()
     }
 
-    /// Puts back a writer taken for a rotation whose replacement failed.
-    pub(crate) fn restore_writer(&mut self, w: Option<IMFSinkWriter>) {
+    /// The file the current writer writes; `None` without a writer.
+    pub fn current_path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Puts back a writer taken for a rotation whose replacement failed, with its file.
+    pub(crate) fn restore_writer(&mut self, w: Option<IMFSinkWriter>, path: Option<PathBuf>) {
+        self.path = path;
         self.codec_api = w.as_ref().and_then(|w| codec_api(w, self.stream));
         self.writer = w;
     }
 
     /// Finalizes and releases a writer; a failing Finalize is ignored.
     pub fn finalize(w: IMFSinkWriter) {
-        let _ = unsafe { w.Finalize() };
+        let _ = Self::try_finalize(w);
+    }
+
+    /// Finalizes and releases a writer, reporting a failing Finalize.
+    pub fn try_finalize(w: IMFSinkWriter) -> Result<()> {
+        unsafe { w.Finalize() }
     }
 
     /// A new segment: sample times restart at zero. The pacer carries on.

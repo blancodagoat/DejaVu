@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use dejavu_core::capture_math::{
-    Codec, KEYFRAME_SECONDS, RateControl, bitrate_for, frame_ticks, pick_codec, rate_control_line,
+    AV1_SELF_TEST_TIMEOUT, Codec, KEYFRAME_SECONDS, RateControl, bitrate_for, frame_ticks,
+    pick_codec, rate_control_line,
 };
 use dejavu_core::log;
 use dejavu_core::mp4::{Detail, MediaInfo, read_info_path};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::device::GpuDevice;
 use dejavu_win::engine::sink::{self, Sink, Step};
-use dejavu_win::engine::{av1_available, av1_rejected};
+use dejavu_win::engine::{self, Av1Fail, av1_available, av1_rejected};
 use dejavu_win::mf::probe_video;
 use dejavu_win::remux::concat;
 use windows::Win32::Graphics::Direct3D11::{
@@ -655,4 +656,83 @@ fn keyframe_interval_cost() {
             (sizes[1] / sizes[0] - 1.0) * 100.0
         );
     }
+}
+
+/// Clears the AV1 verdict and the forced failure, also when a test fails: the gate is
+/// process-global, and `cargo test --test-threads=1` runs these in one process.
+struct Av1Reset;
+
+impl Drop for Av1Reset {
+    fn drop(&mut self) {
+        engine::force_av1_failure(None);
+        engine::reset_av1_gate();
+    }
+}
+
+/// 1.5's startup self-test (#9, #10) on this PC's real AV1 path, at 2560x1440: it passes, keeps AV1 on, leaves no temp file, and answers well inside
+/// its 1 s budget (1.5 measured 260-400 ms on an RTX 4070 SUPER at 2560x1440).
+#[test]
+#[ignore = "desktop"]
+fn av1_self_test_passes_quickly() {
+    let _com = ComGuard::mta();
+    if !av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    log_file();
+    let _reset = Av1Reset;
+    engine::reset_av1_gate();
+    // 1.5's measured size; the encoder input is the capture size, not the encode size.
+    let (w, h) = (2560, 1440);
+    let started = std::time::Instant::now();
+    let passed = engine::self_test_av1(w, h, 60, 70, AV1_SELF_TEST_TIMEOUT);
+    let took = started.elapsed();
+    println!(
+        "AV1 self-test at {w}x{h}: {passed} in {} ms",
+        took.as_millis()
+    );
+    assert!(passed, "self-test failed: see the log");
+    assert!(!av1_rejected());
+    assert!(took < AV1_SELF_TEST_TIMEOUT);
+    assert_eq!(log_count("AV1 self-test passed in "), 1);
+    let leftover = std::env::temp_dir().join(format!("dejavu_av1test_{}.mp4", std::process::id()));
+    assert!(!leftover.exists(), "the test file is deleted");
+}
+
+/// The forced self-test failure (three frames, then MF_E_SINK_HEADERS_NOT_FOUND) rules
+/// AV1 out for the session, and the next sink comes back on H.264.
+#[test]
+#[ignore = "desktop"]
+fn a_failed_av1_self_test_means_h264() {
+    let _com = ComGuard::mta();
+    if !av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    let Some(gpu) = gpu() else { return };
+    log_file();
+    let _reset = Av1Reset;
+    engine::reset_av1_gate();
+    engine::force_av1_failure(Some(Av1Fail::SelfTest));
+    assert!(!engine::self_test_av1(
+        640,
+        360,
+        60,
+        70,
+        AV1_SELF_TEST_TIMEOUT
+    ));
+    assert!(av1_rejected());
+    assert!(log_count("AV1 self-test failed: ") >= 1);
+    assert!(
+        log_count("C00D4A45") >= 1,
+        "the header error is named in the log"
+    );
+    assert_eq!(pick_codec(av1_available(), av1_rejected()), Codec::H264);
+    // A sink made for AV1 before the verdict switches at its first writer.
+    let tex = texture(&gpu, 640, 360, 0x80);
+    let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::Av1).unwrap();
+    let out = dir("selftest-fail").join("a.mp4");
+    encode(&mut sink, &tex, 30, frame_ticks(60), &out);
+    assert_eq!(sink.codec(), Codec::H264);
+    assert!(probe_video(&out, 10).unwrap().frames > 0);
 }

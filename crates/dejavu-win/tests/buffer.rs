@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dejavu_core::capture_math::frame_ticks;
+use dejavu_core::capture_math::{Codec, frame_ticks};
 use dejavu_core::config::Config;
 use dejavu_core::exit::ExitReason;
 use dejavu_core::log;
@@ -1075,4 +1075,154 @@ fn status_is_lock_free_and_true() {
     );
     b.shutdown();
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Clears the AV1 verdict, the forced failure and the colour-tag refusal, also when a
+/// test fails: all three are process-global.
+struct Av1Reset;
+
+impl Drop for Av1Reset {
+    fn drop(&mut self) {
+        dejavu_win::engine::force_av1_failure(None);
+        dejavu_win::engine::reset_av1_gate();
+        dejavu_win::engine::sink::reset_colour_tags();
+    }
+}
+
+/// An undecodable video (the AV1 header failure leaves one behind) never enters the
+/// segment ring: prune keeps segments by count, so a junk segment per restart pushed
+/// the good footage out (1.5, #9 #10). No GPU or desktop needed.
+#[test]
+fn junk_video_never_becomes_a_segment() {
+    let d = dir("junk-join");
+    let (vid, aud, seg) = (
+        d.join("vid_x.mp4"),
+        d.join("aud_x.mp4"),
+        d.join("seg_x.mp4"),
+    );
+    let junk: Vec<u8> = (0..4096u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+
+    std::fs::write(&vid, &junk).unwrap();
+    std::fs::write(&aud, &junk).unwrap();
+    dejavu_win::buffer::join_segment(&vid, &aud, &seg);
+    assert!(!seg.exists(), "junk video with audio is not a segment");
+    assert!(!vid.exists() && !aud.exists(), "both parts are removed");
+
+    std::fs::write(&vid, &junk).unwrap();
+    dejavu_win::buffer::join_segment(&vid, &aud, &seg);
+    assert!(!seg.exists(), "junk silent video is not a segment");
+    assert!(!vid.exists(), "it is removed");
+}
+
+/// Waits up to `limit` for `f`.
+fn wait_for(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while Instant::now() < end {
+        if f() {
+            return true;
+        }
+        thread::sleep(ms(100));
+    }
+    f()
+}
+
+/// The end-to-end #9/#10 check with the forced failure: AV1 writers take three frames
+/// and then fail with MF_E_SINK_HEADERS_NOT_FOUND. The self-test (its own path) passes,
+/// the engine starts on AV1, the failure rebuilds it on H.264 with no balloon and no
+/// failure count, and a save then produces a playable clip.
+#[test]
+#[ignore = "desktop"]
+fn av1_header_failure_falls_back_to_h264_and_saves() {
+    let _com = ComGuard::mta();
+    if !dejavu_win::engine::av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    if !desktop_ok() {
+        return;
+    }
+    let _reset = Av1Reset;
+    dejavu_win::engine::reset_av1_gate();
+    dejavu_win::engine::sink::reset_colour_tags();
+    dejavu_win::engine::force_av1_failure(Some(dejavu_win::engine::Av1Fail::Write));
+    let _activity = Activity::start();
+    let d = dir("av1-fallback");
+    let (b, failures, buffer_dir) = buffer(&d, 4);
+    let before = log_text().matches("buffering started: codec AV1").count();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    assert_eq!(
+        log_text().matches("buffering started: codec AV1").count(),
+        before + 1,
+        "the first engine is AV1: the forced failure must not hit the self-test"
+    );
+    assert!(
+        wait_for(secs(15), || b.status().codec == Some(Codec::H264)),
+        "never rebuilt on H.264; status {:?}",
+        b.status()
+    );
+    assert!(dejavu_win::engine::av1_rejected());
+    let log = log_text();
+    assert!(
+        log.contains("AV1 cannot write MP4 on this PC"),
+        "rejection logged"
+    );
+    assert!(log.contains("C00D4A45"), "the header error is named");
+    // H.264 for a while, so the save has real footage.
+    thread::sleep(secs(10));
+    assert!(!segments(&buffer_dir).is_empty());
+    let saved = b.save("av1fallback").expect("save");
+    let out = saved.newest().expect("a clip").to_path_buf();
+    let probe = dejavu_win::mf::probe_video(&out, 30).expect("probe");
+    assert!(probe.frames > 0, "the clip plays");
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "no balloon for a codec fallback: {:?}",
+        failures.lock().unwrap()
+    );
+    assert!(
+        !log_text().contains("buffering paused after repeated failures"),
+        "no give-up"
+    );
+    b.shutdown();
+}
+
+/// The forced self-test failure: the first start comes up on H.264 straight away, and a
+/// save produces a playable clip.
+#[test]
+#[ignore = "desktop"]
+fn a_failed_av1_self_test_starts_on_h264_and_saves() {
+    let _com = ComGuard::mta();
+    if !dejavu_win::engine::av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    if !desktop_ok() {
+        return;
+    }
+    let _reset = Av1Reset;
+    dejavu_win::engine::reset_av1_gate();
+    dejavu_win::engine::force_av1_failure(Some(dejavu_win::engine::Av1Fail::SelfTest));
+    let _activity = Activity::start();
+    let d = dir("av1-selftest");
+    let (b, failures, _buffer_dir) = buffer(&d, 4);
+    let started = Instant::now();
+    b.start();
+    let took = started.elapsed();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    assert!(took < ENGINE_OP_TIMEOUT, "start took {took:?}");
+    assert_eq!(b.status().codec, Some(Codec::H264));
+    assert!(log_text().contains("AV1 self-test failed: "));
+    thread::sleep(secs(6));
+    let saved = b.save("av1selftest").expect("save");
+    let out = saved.newest().expect("a clip").to_path_buf();
+    assert!(dejavu_win::mf::probe_video(&out, 30).expect("probe").frames > 0);
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+    b.shutdown();
 }

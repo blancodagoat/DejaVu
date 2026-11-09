@@ -25,6 +25,7 @@ pub fn open(context: &str) {
             env!("CARGO_PKG_VERSION"),
             windows_version(),
             dejavu_win::engine::av1_available(),
+            dejavu_win::engine::av1_rejected(),
         );
         let url = issue::build_url(
             &context,

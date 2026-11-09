@@ -134,10 +134,97 @@ pub fn rate_control_line(codec: Codec, rc: RateControl, bitrate: u32, quality: u
     }
 }
 
-/// An AV1 segment that failed before writing a single frame marks AV1 as
-/// rejected for the rest of the process.
-pub fn poisons_av1(c: Codec, frames_in_segment: u32, rejected: bool) -> bool {
-    c == Codec::Av1 && frames_in_segment == 0 && !rejected
+/// `MF_E_SINK_HEADERS_NOT_FOUND`: "Sink could not create valid output file because
+/// required headers were not provided to the sink."
+pub const MF_E_SINK_HEADERS_NOT_FOUND: i32 = 0xC00D_4A45_u32 as i32;
+
+/// Frames the startup AV1 self-test encodes: enough for the encoder's output latency to
+/// reach the sink, which is where the header failure shows up.
+pub const AV1_SELF_TEST_FRAMES: u32 = 12;
+
+/// How long the first start waits for the AV1 self-test; no answer means H.264. Well
+/// inside the 6 s engine op that bounds the whole start.
+pub const AV1_SELF_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether an AV1 writer failing with `hresult` takes AV1 out for the session (#9, #10).
+/// The sink can take the first few AV1 frames and only then fail with the header error,
+/// so "failed before its first frame" never fired and every rebuilt engine chose AV1
+/// again. Until one AV1 segment has been finalized and read back (`verified`), any
+/// failure means this PC's AV1 path cannot write MP4. After that a failure is a device
+/// loss H.264 would not have survived either, except the header error, which is the sink
+/// rejecting this encoder's output and never a device loss.
+pub fn poisons_av1(c: Codec, hresult: i32, verified: bool, rejected: bool) -> bool {
+    c == Codec::Av1 && !rejected && (!verified || hresult == MF_E_SINK_HEADERS_NOT_FOUND)
+}
+
+/// The session's AV1 verdict (1.5's `Av1Gate`). The hardware probe proves an AV1
+/// encoder and decoder exist, not that the fragmented-MP4 sink can write what the
+/// encoder produces. Rejection is sticky: every later segment is H.264, so the save mux
+/// never sees mixed codecs. The caller keeps it behind a lock.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Av1Gate {
+    rejected: bool,
+    verified: bool,
+    self_test_claimed: bool,
+}
+
+impl Av1Gate {
+    /// No verdict yet; the same as `default()`, usable in a `static`.
+    pub const NEW: Av1Gate = Av1Gate {
+        rejected: false,
+        verified: false,
+        self_test_claimed: false,
+    };
+
+    pub fn allows(&self, hardware_available: bool) -> bool {
+        hardware_available && !self.rejected
+    }
+
+    pub fn rejected(&self) -> bool {
+        self.rejected
+    }
+
+    /// An AV1 segment has been read back this session.
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+
+    /// An AV1 segment was finalized and decoded back: later failures are device losses.
+    pub fn on_segment_verified(&mut self) {
+        self.verified = true;
+    }
+
+    /// An AV1 writer failed with `hresult`. True only for the call that rejects AV1, so
+    /// the caller logs and rebuilds exactly once.
+    pub fn on_failure(&mut self, hresult: i32) -> bool {
+        if !poisons_av1(Codec::Av1, hresult, self.verified, self.rejected) {
+            return false;
+        }
+        self.rejected = true;
+        true
+    }
+
+    /// AV1 is out for the session (a failed self-test, an encoder that refused the
+    /// stream). True only for the call that rejected it.
+    pub fn reject(&mut self) -> bool {
+        !std::mem::replace(&mut self.rejected, true)
+    }
+
+    /// True for the one caller that should run the startup self-test; false once it was
+    /// claimed, or when AV1 is already out and there is nothing to test.
+    pub fn try_claim_self_test(&mut self) -> bool {
+        if self.self_test_claimed || self.rejected {
+            return false;
+        }
+        self.self_test_claimed = true;
+        true
+    }
+
+    /// Whether a finalized segment should be decoded back as the session's evidence:
+    /// only the first AV1 segment with frames, while there is no verdict yet.
+    pub fn needs_verify(&self, codec: Codec, frames: u32) -> bool {
+        codec == Codec::Av1 && frames > 0 && !self.verified && !self.rejected
+    }
 }
 
 /// Reports an error once until reset.
@@ -305,10 +392,98 @@ mod tests {
         assert_eq!(pick_codec(true, false), Av1);
         assert_eq!(pick_codec(true, true), H264);
         assert_eq!(pick_codec(false, false), H264);
-        assert!(poisons_av1(Av1, 0, false));
-        assert!(!poisons_av1(Av1, 1, false));
-        assert!(!poisons_av1(H264, 0, false));
-        assert!(!poisons_av1(Av1, 0, true));
+    }
+
+    const HEADERS: i32 = MF_E_SINK_HEADERS_NOT_FOUND;
+    const DEVICE_REMOVED: i32 = 0x887A_0005_u32 as i32;
+
+    #[test]
+    fn poison_rule() {
+        // #9, #10: the sink takes a few AV1 frames, then fails with the header error.
+        assert_eq!(MF_E_SINK_HEADERS_NOT_FOUND as u32, 0xC00D_4A45);
+        assert!(poisons_av1(Av1, HEADERS, false, false));
+        assert!(
+            poisons_av1(Av1, HEADERS, true, false),
+            "headers error after a good segment"
+        );
+        assert!(
+            poisons_av1(Av1, DEVICE_REMOVED, false, false),
+            "anything before a good segment"
+        );
+        assert!(
+            !poisons_av1(Av1, DEVICE_REMOVED, true, false),
+            "a device loss keeps AV1"
+        );
+        assert!(!poisons_av1(H264, HEADERS, false, false));
+        assert!(!poisons_av1(Av1, HEADERS, false, true), "already rejected");
+    }
+
+    #[test]
+    fn av1_gate() {
+        let mut gate = Av1Gate::default();
+        assert!(gate.allows(true), "hardware and no verdict");
+        assert!(!gate.allows(false), "never without hardware");
+        assert!(gate.on_failure(HEADERS), "headers error a few frames in");
+        assert!(!gate.allows(true));
+        assert!(!gate.on_failure(HEADERS), "reported once");
+        assert!(!gate.on_failure(DEVICE_REMOVED));
+
+        let mut early = Av1Gate::default();
+        assert!(
+            early.on_failure(DEVICE_REMOVED),
+            "any failure before a good segment"
+        );
+
+        let mut proven = Av1Gate::default();
+        assert!(!proven.verified());
+        proven.on_segment_verified();
+        assert!(proven.verified());
+        assert!(!proven.on_failure(DEVICE_REMOVED), "device loss keeps AV1");
+        assert!(proven.allows(true));
+        assert!(
+            proven.on_failure(HEADERS),
+            "headers error even after a good segment"
+        );
+        assert!(!proven.allows(true));
+
+        let mut rejected = Av1Gate::default();
+        assert!(rejected.reject());
+        assert!(!rejected.reject(), "idempotent");
+        rejected.on_segment_verified();
+        assert!(
+            !rejected.allows(true),
+            "a verified segment cannot revive AV1"
+        );
+        assert!(rejected.rejected());
+
+        let mut test = Av1Gate::default();
+        assert!(test.try_claim_self_test(), "first start claims it");
+        assert!(!test.try_claim_self_test(), "once per session");
+        let mut none = Av1Gate::default();
+        none.reject();
+        assert!(!none.try_claim_self_test(), "nothing to test once rejected");
+    }
+
+    #[test]
+    fn av1_verify_only_the_first_segment() {
+        let mut gate = Av1Gate::default();
+        assert!(gate.needs_verify(Av1, 5));
+        assert!(
+            !gate.needs_verify(Av1, 0),
+            "an empty segment proves nothing"
+        );
+        assert!(!gate.needs_verify(H264, 5));
+        gate.on_segment_verified();
+        assert!(!gate.needs_verify(Av1, 5));
+        let mut out = Av1Gate::default();
+        out.reject();
+        assert!(!out.needs_verify(Av1, 5));
+    }
+
+    #[test]
+    fn av1_self_test_fits_the_engine_op() {
+        assert_eq!(AV1_SELF_TEST_FRAMES, 12);
+        assert_eq!(AV1_SELF_TEST_TIMEOUT, std::time::Duration::from_secs(1));
     }
 
     #[test]

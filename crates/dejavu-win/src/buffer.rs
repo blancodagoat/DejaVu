@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, NaiveDateTime};
 use dejavu_core::buffer_logic::{FailureState, buffered_secs, parse_test_fill, status_window_secs};
-use dejavu_core::capture_math::Codec;
+use dejavu_core::capture_math::{AV1_SELF_TEST_TIMEOUT, Codec};
 use dejavu_core::config::Config;
 use dejavu_core::exit::{ExitReason, emergency_save_wanted};
 use dejavu_core::log;
@@ -30,7 +30,7 @@ use windows::core::HSTRING;
 
 use crate::audio::AudioLoopback;
 use crate::com::{MtaSend, lock, spawn_mta};
-use crate::engine::{CaptureEngine, Target};
+use crate::engine::{self, CaptureEngine, Target};
 use crate::remux::Saved;
 use crate::{mf, native, paths, recovery, remux};
 
@@ -787,8 +787,24 @@ impl ReplayBuffer {
             // Inside the guard on purpose: encoder negotiation happens in `start`, not
             // in `new`, and an unguarded failure there is a silently dead buffer with
             // the red dot still lit.
-            let started = CaptureEngine::new(target, fps, quality, duplicate, on_error)
-                .and_then(|engine| engine.start(&paths.video).map(|()| engine));
+            let started =
+                CaptureEngine::new(target, fps, quality, duplicate, on_error).and_then(|engine| {
+                    let weak = Arc::downgrade(&self.inner);
+                    engine.on_codec_rejected(Arc::new(move || {
+                        if let Some(inner) = weak.upgrade() {
+                            ReplayBuffer { inner }.on_codec_rejected();
+                        }
+                    }));
+                    // Once per session, before AV1's first writer and at this engine's
+                    // size, fps and quality (#9, #10). Bounded, so the first start waits
+                    // about a second at most, inside the engine op; a failure or no
+                    // answer means H.264, which `start` then picks up.
+                    if engine.codec() == Codec::Av1 && engine::claim_av1_self_test() {
+                        let (w, h) = engine.size();
+                        engine::self_test_av1(w, h, fps, quality, AV1_SELF_TEST_TIMEOUT);
+                    }
+                    engine.start(&paths.video).map(|()| engine)
+                });
             let engine = match started {
                 Ok(engine) => engine,
                 Err(msg) => {
@@ -1048,6 +1064,16 @@ impl ReplayBuffer {
         self.prune();
     }
 
+    /// The engine's AV1 path (or its colour tags) can't write MP4 on this PC. Not a
+    /// failure to count or report: rebuild, and the new engine runs without it.
+    fn on_codec_rejected(&self) {
+        if self.running() {
+            log::write("rebuilding the capture engine without what AV1 failed on");
+            let me = self.clone();
+            spawn_mta("DejaVu restart", move || me.restart());
+        }
+    }
+
     fn on_engine_error(&self, message: String) {
         log::write(&format!("engine error: {message}"));
         let give_up = {
@@ -1200,7 +1226,11 @@ fn list_buffer_starts(dir: &Path) -> Vec<NaiveDateTime> {
 
 /// Turns a finished video (and its audio chunk, when one exists) into the final segment
 /// file. A failed mux degrades to silent video: a replay without audio beats no replay.
-pub(crate) fn join_segment(video: &Path, audio: &Path, segment: &Path) {
+/// A video that does not decode is dropped rather than kept: the ring is pruned by
+/// count, so junk segments (one per restart while a broken AV1 path failed every second,
+/// #9 #10) pushed every good segment out of the buffer.
+#[doc(hidden)]
+pub fn join_segment(video: &Path, audio: &Path, segment: &Path) {
     let name = segment
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1228,6 +1258,11 @@ pub(crate) fn join_segment(video: &Path, audio: &Path, segment: &Path) {
                 try_delete(audio);
             }
         }
+    }
+    if !mf::probe_video(video, 1).is_ok_and(|p| p.frames > 0) {
+        log::write(&format!("segment video did not decode; dropped ({name})"));
+        try_delete(video);
+        return;
     }
     // Replaces an existing segment. The video gone or locked means the segment is lost.
     let _ = fs::rename(video, segment);

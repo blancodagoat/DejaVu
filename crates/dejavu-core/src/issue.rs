@@ -12,12 +12,18 @@ pub const MAX_LOG: usize = 1800;
 /// `AppInfo.GitHubUrl`.
 pub const GITHUB_URL: &str = "https://github.com/blancodagoat/dejavu";
 
-/// The issue's environment line: `v{pkg} · Windows {maj.min.build.rev} · AV1 hw: {yes|no}`.
-pub fn environment(pkg: &str, windows: [u32; 4], av1: bool) -> String {
+/// The issue's environment line: `v{pkg} · Windows {maj.min.build.rev} · AV1 hw: {yes|no}`,
+/// plus ` (off this session)` when the hardware is there but AV1 was ruled out (1.5).
+pub fn environment(pkg: &str, windows: [u32; 4], av1: bool, av1_off: bool) -> String {
     let [major, minor, build, revision] = windows;
     format!(
-        "v{pkg} \u{b7} Windows {major}.{minor}.{build}.{revision} \u{b7} AV1 hw: {}",
-        if av1 { "yes" } else { "no" }
+        "v{pkg} \u{b7} Windows {major}.{minor}.{build}.{revision} \u{b7} AV1 hw: {}{}",
+        if av1 { "yes" } else { "no" },
+        if av1 && av1_off {
+            " (off this session)"
+        } else {
+            ""
+        }
     )
 }
 
@@ -213,12 +219,21 @@ mod tests {
     #[test]
     fn environment_line() {
         assert_eq!(
-            environment("2.0.0-beta.1", [10, 0, 26100, 0], false),
+            environment("2.0.0-beta.1", [10, 0, 26100, 0], false, false),
             "v2.0.0-beta.1 \u{b7} Windows 10.0.26100.0 \u{b7} AV1 hw: no"
         );
         assert_eq!(
-            environment("2.0.0", [10, 0, 19045, 0], true),
+            environment("2.0.0", [10, 0, 19045, 0], true, false),
             "v2.0.0 \u{b7} Windows 10.0.19045.0 \u{b7} AV1 hw: yes"
+        );
+        assert_eq!(
+            environment("2.0.0", [10, 0, 19045, 0], true, true),
+            "v2.0.0 \u{b7} Windows 10.0.19045.0 \u{b7} AV1 hw: yes (off this session)"
+        );
+        assert_eq!(
+            environment("2.0.0", [10, 0, 19045, 0], false, true),
+            "v2.0.0 \u{b7} Windows 10.0.19045.0 \u{b7} AV1 hw: no",
+            "no hardware: nothing to turn off"
         );
     }
 }
