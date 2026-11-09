@@ -706,7 +706,7 @@ fn av1_self_test_passes_quickly() {
     let (w, h) = (2560, 1440);
     let passes = log_count("AV1 self-test passed in ");
     let started = std::time::Instant::now();
-    let answer = engine::self_test_av1(w, h, 60, 70, ENGINE_OP_TIMEOUT);
+    let answer = engine::self_test_av1(w, h, 60, 70, ENGINE_OP_TIMEOUT, || {});
     let took = started.elapsed();
     println!(
         "AV1 self-test at {w}x{h}: {answer:?} in {} ms (the {} ms bar is checked alone)",
@@ -734,7 +734,7 @@ fn av1_self_test_answers_within_its_timeout() {
     let _reset = Av1Reset;
     engine::reset_av1_gate();
     let started = std::time::Instant::now();
-    let answer = engine::self_test_av1(2560, 1440, 60, 70, AV1_SELF_TEST_TIMEOUT);
+    let answer = engine::self_test_av1(2560, 1440, 60, 70, AV1_SELF_TEST_TIMEOUT, || {});
     let took = started.elapsed();
     println!("AV1 self-test alone: {answer:?} in {} ms", took.as_millis());
     assert_eq!(answer, SelfTestAnswer::Passed, "see the log");
@@ -763,7 +763,7 @@ fn a_timed_out_self_test_keeps_av1() {
     let no_answer_line = "AV1 self-test inconclusive: no answer within 200 ms";
     let (late, inconclusive) = (log_count(late_line), log_count(no_answer_line));
     let started = std::time::Instant::now();
-    let answer = engine::self_test_av1(640, 360, 60, 70, timeout);
+    let answer = engine::self_test_av1(640, 360, 60, 70, timeout, || {});
     let took = started.elapsed();
     println!("stalled self-test: {answer:?} in {} ms", took.as_millis());
     assert_eq!(answer, SelfTestAnswer::NoAnswer);
@@ -789,6 +789,83 @@ fn a_timed_out_self_test_keeps_av1() {
     );
 }
 
+/// A self-test that fails after its timeout (forced: it stalls past the timeout, then
+/// hits the header error) is not thrown away. A late tagged failure drops the colour
+/// tags, as the capture path does; a late untagged one rules AV1 out and calls back
+/// once, so the owner rebuilds the AV1 engine it started meanwhile. On a PC whose
+/// writer takes the tags both branches run, in that order.
+#[test]
+#[ignore = "desktop"]
+fn a_late_self_test_failure_still_rules_av1_out() {
+    let _com = ComGuard::mta();
+    if !av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    log_file();
+    let _reset = Av1Reset;
+    engine::reset_av1_gate();
+    sink::reset_colour_tags();
+    let timeout = std::time::Duration::from_millis(200);
+    engine::stall_av1_self_test(Some(timeout * 2));
+    engine::force_av1_failure(Some(Av1Fail::SelfTest));
+    let tagged_line = "AV1 self-test failed late with colour tags";
+    let mut tagged_rounds = 0;
+    for round in 0..2 {
+        let before = log_count(tagged_line);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let answer = engine::self_test_av1(640, 360, 60, 70, timeout, move || {
+            let _ = tx.send(());
+        });
+        assert_eq!(answer, SelfTestAnswer::NoAnswer, "round {round}");
+        assert!(
+            !av1_rejected(),
+            "round {round}: nothing is known at the timeout"
+        );
+        let end = std::time::Instant::now() + ENGINE_OP_TIMEOUT;
+        let mut called = false;
+        while std::time::Instant::now() < end {
+            if rx.try_recv().is_ok() {
+                called = true;
+                break;
+            }
+            if log_count(tagged_line) > before {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if called {
+            assert!(av1_rejected(), "the late untagged failure ruled AV1 out");
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "one callback"
+            );
+            break;
+        }
+        assert_eq!(
+            log_count(tagged_line),
+            before + 1,
+            "round {round}: a late answer arrived"
+        );
+        assert!(
+            !sink::colour_tags_on(),
+            "the late tagged failure drops the tags"
+        );
+        assert!(!av1_rejected(), "a tagged failure alone keeps AV1");
+        tagged_rounds += 1;
+    }
+    println!("late self-test failure: {tagged_rounds} tagged round(s) first");
+    assert!(av1_rejected(), "an untagged late failure followed");
+    // The abandoned test's own thread deletes the file just after it answers.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(
+        self_test_leftovers(),
+        0,
+        "the abandoned test deletes its file"
+    );
+}
+
 /// The forced self-test failure (three frames, then MF_E_SINK_HEADERS_NOT_FOUND) rules
 /// AV1 out for the session, and the next sink comes back on H.264.
 #[test]
@@ -805,7 +882,7 @@ fn a_failed_av1_self_test_means_h264() {
     engine::reset_av1_gate();
     engine::force_av1_failure(Some(Av1Fail::SelfTest));
     assert_eq!(
-        engine::self_test_av1(640, 360, 60, 70, ENGINE_OP_TIMEOUT),
+        engine::self_test_av1(640, 360, 60, 70, ENGINE_OP_TIMEOUT, || {}),
         SelfTestAnswer::Failed
     );
     assert!(av1_rejected());
@@ -846,7 +923,7 @@ fn a_tagged_self_test_failure_retries_untagged() {
         log_count("AV1 self-test passed in "),
     );
     let started = std::time::Instant::now();
-    let answer = engine::self_test_av1(2560, 1440, 60, 70, ENGINE_OP_TIMEOUT);
+    let answer = engine::self_test_av1(2560, 1440, 60, 70, ENGINE_OP_TIMEOUT, || {});
     let took = started.elapsed();
     println!(
         "tagged-failure self-test: {answer:?} in {} ms",

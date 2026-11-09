@@ -805,10 +805,23 @@ impl ReplayBuffer {
                     // size, fps and quality (#9, #10). Bounded by
                     // `AV1_SELF_TEST_WORST_CASE`, inside the engine op. An explicit
                     // failure means H.264, which `start` then picks up; no answer keeps
-                    // AV1 and leaves the verdict to the runtime gate.
+                    // AV1 and leaves the verdict to the runtime gate, except that a
+                    // failure arriving late still rebuilds this engine on H.264.
                     if engine.codec() == Codec::Av1 && engine::claim_av1_self_test() {
                         let (w, h) = engine.size();
-                        let _ = engine::self_test_av1(w, h, fps, quality, AV1_SELF_TEST_TIMEOUT);
+                        let weak = Arc::downgrade(&self.inner);
+                        let _ = engine::self_test_av1(
+                            w,
+                            h,
+                            fps,
+                            quality,
+                            AV1_SELF_TEST_TIMEOUT,
+                            move || {
+                                if let Some(inner) = weak.upgrade() {
+                                    ReplayBuffer { inner }.on_codec_rejected();
+                                }
+                            },
+                        );
                     }
                     engine.start(&paths.video).map(|()| engine)
                 });
@@ -987,7 +1000,16 @@ impl ReplayBuffer {
                     .ok()
                     .and_then(|m| m.into_inner().unwrap_or_else(PoisonError::into_inner));
                 match rotate {
-                    Some(Err(e)) => {
+                    Some(Err(engine::RotateError::CodecRejected(e))) => {
+                        st.current_audio = unrun;
+                        // A stalled AV1 writer ruled AV1 out: a silent rebuild on H.264,
+                        // not a failure to count or report.
+                        log::write(&format!("rotate failed: {e}"));
+                        let me = self.clone();
+                        spawn_mta("DejaVu rotate error", move || me.on_codec_rejected());
+                        return;
+                    }
+                    Some(Err(engine::RotateError::Failed(e))) => {
                         st.current_audio = unrun;
                         // A writer that cannot be created mid-rotation is an engine
                         // death, not a process death: route it into the restart

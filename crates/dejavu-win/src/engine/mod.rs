@@ -193,6 +193,39 @@ fn verify_first_av1_segment(path: Option<&Path>, frames: u32, codec: Codec, tagg
 /// Rotation blocks on the previous segment's finalize, normally ~250 ms.
 const ROTATE_WAIT: Duration = Duration::from_secs(3);
 
+/// Why a rotation did not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RotateError {
+    /// An engine error for the restart machinery: counted, may show a balloon.
+    Failed(String),
+    /// The AV1 writer stopped answering before the session's first verified AV1
+    /// segment, which ruled AV1 out (`Av1Gate::on_writer_hang`). Not an error to report:
+    /// rebuild silently, and the new engine is H.264. The engine's codec-rejected
+    /// callback does not fire for it as well.
+    CodecRejected(String),
+}
+
+impl std::fmt::Display for RotateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RotateError::Failed(e) | RotateError::CodecRejected(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Holds the next AV1 write (from its fourth frame) for this long with the writer lock
+/// taken, once (test-hooks only: tests set it to force a stalling AV1 writer on a PC
+/// whose AV1 works). 0 is off.
+static HANG_AV1_WRITE_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Makes the next AV1 write hang for `hold` under the writer lock (`None` turns it
+/// off). Only tests call it; shipped code never does.
+#[doc(hidden)]
+pub fn hang_next_av1_write(hold: Option<Duration>) {
+    let ms = hold.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX));
+    HANG_AV1_WRITE_MS.store(ms, Ordering::SeqCst);
+}
+
 /// What to capture: a monitor (`HMONITOR`) or a window (`HWND`), as `isize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -262,6 +295,13 @@ impl Inner {
     fn write(&self, texture: &ID3D11Texture2D, now: i64) {
         let result = {
             let mut g = lock(&self.sink);
+            if g.0.codec() == Codec::Av1
+                && g.0.frames_in_segment() >= 3
+                && HANG_AV1_WRITE_MS.load(Ordering::SeqCst) > 0
+            {
+                let ms = HANG_AV1_WRITE_MS.swap(0, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(u64::from(ms)));
+            }
             // The #9/#10 failure, forced on the capture path only (the self-test has its
             // own hook): a few AV1 frames accepted, then the header error.
             let r = if g.0.codec() == Codec::Av1
@@ -455,13 +495,30 @@ impl CaptureEngine {
         &self,
         next: &Path,
         on_finalized: Box<dyn FnOnce(u32) + Send>,
-    ) -> Result<(), String> {
+    ) -> Result<(), RotateError> {
         // Bounded, unlike the other holders of this lock: a WriteSample that never
         // returns keeps it forever, and rotation runs while the buffer's own lock is
         // held, so an unbounded wait froze the whole buffer, save and exit included
         // (#5). Failing hands the engine to the caller's restart machinery.
         let Some(mut g) = lock_for(&self.inner.sink, ROTATE_WAIT) else {
-            return Err("the encoder stopped responding".into());
+            let why = "the encoder stopped responding".to_owned();
+            // An AV1 path that stalls instead of failing: before the first verified AV1
+            // segment it rules AV1 out, or every rebuilt engine would be AV1 and wedge
+            // again (1.5's guard was its self-test timeout).
+            let verdict = lock(&AV1).on_writer_hang(self.inner.codec());
+            return match verdict {
+                Av1Failure::Engine => Err(RotateError::Failed(why)),
+                Av1Failure::Rejected | Av1Failure::AlreadyOut | Av1Failure::DropTags => {
+                    if verdict == Av1Failure::Rejected {
+                        log::write(&format!(
+                            "AV1 writer hung ({why}); H264 for the rest of this session"
+                        ));
+                    }
+                    // The caller rebuilds; a late frame failure must not raise it again.
+                    self.inner.rejected_raised.store(true, Ordering::SeqCst);
+                    Err(RotateError::CodecRejected(why))
+                }
+            };
         };
         let sink = &mut g.0;
         let frames = sink.frames_in_segment();
@@ -472,7 +529,7 @@ impl CaptureEngine {
         if let Err(e) = sink.create_writer(next) {
             sink.restore_writer(old, old_path);
             self.inner.sync(sink);
-            return Err(e);
+            return Err(RotateError::Failed(e));
         }
         sink.reset_segment();
         self.inner.sync(sink);
@@ -612,13 +669,19 @@ pub fn av1_self_test_path() -> std::path::PathBuf {
 /// with a game at startup). A colour-tagged attempt that fails is retried untagged with
 /// a `timeout` of its own, so this blocks for at most twice `timeout`
 /// (`AV1_SELF_TEST_WORST_CASE` with the real timeout). An abandoned test logs its late
-/// answer, deletes its file and changes nothing.
+/// answer and deletes its file. A late untagged failure is still evidence: it rules AV1
+/// out and calls `on_late_reject` (once, on the test's thread), so the owner rebuilds
+/// the AV1 engine it started meanwhile. A late tagged failure drops the colour tags, as
+/// the capture path would, and a late pass changes nothing. A stall that never answers is
+/// covered by `rotate` (`Av1Gate::on_writer_hang`). The thread of a test that never
+/// returns cannot be stopped and is never joined, as with an abandoned engine op.
 pub fn self_test_av1(
     width: u32,
     height: u32,
     fps: u32,
     quality: u32,
     timeout: Duration,
+    on_late_reject: impl FnOnce() + Send + 'static,
 ) -> SelfTestAnswer {
     let clock = Instant::now();
     let path = av1_self_test_path();
@@ -644,20 +707,37 @@ pub fn self_test_av1(
                 let _ = std::fs::remove_file(&path);
                 (result, tagged)
             };
-        let answer = |result: (Result<(), String>, bool)| -> bool {
-            // Sent under the lock: the waiting side sets the flag under it too, then
-            // drains the channel once, so an answer is either taken or logged as late.
+        let mut on_late_reject = Some(on_late_reject);
+        let mut answer = |result: (Result<(), String>, bool)| -> bool {
+            // Sent under the lock: the waiting side drains the channel once under it and
+            // sets the flag only when that finds nothing, so an answer is either taken or
+            // handled here as late.
             let late = lock(&gave_up);
             if *late {
                 drop(late);
-                let what = match &result.0 {
-                    Ok(()) => "passed".to_owned(),
-                    Err(e) => format!("failed ({e})"),
-                };
-                log::write(&format!(
-                    "AV1 self-test answered late, after {} ms: {what}; the runtime check decides",
-                    clock.elapsed().as_millis()
-                ));
+                let ms = clock.elapsed().as_millis();
+                match &result {
+                    (Err(e), false) => {
+                        if reject_av1() {
+                            log::write(&format!(
+                                "AV1 self-test failed late, after {ms} ms: {e}; H264 for the rest of this session"
+                            ));
+                            if let Some(f) = on_late_reject.take() {
+                                f();
+                            }
+                        }
+                    }
+                    (Err(e), true) => {
+                        // As the capture path does: the next writer goes untagged.
+                        sink::colour_tags_refused();
+                        log::write(&format!(
+                            "AV1 self-test failed late with colour tags, after {ms} ms ({e}); retrying without them is left to the runtime check"
+                        ));
+                    }
+                    (Ok(()), _) => log::write(&format!(
+                        "AV1 self-test answered late, after {ms} ms: passed; the runtime check decides"
+                    )),
+                }
                 return false;
             }
             let sent = tx.send(result).is_ok();
@@ -681,11 +761,15 @@ pub fn self_test_av1(
         Ok(r) => Ok(r),
         Err(e) => {
             let mut gone = lock(&abandoned);
-            *gone = true;
-            // An answer sent just before the flag went up still counts.
+            // An answer sent just before the timeout still counts, and then the test is
+            // not abandoned: a tagged failure taken here still gets its untagged retry,
+            // with the tags dropped, instead of reading as a panic.
             match rx.try_recv() {
                 Ok(r) => Ok(r),
-                Err(_) => Err(e),
+                Err(_) => {
+                    *gone = true;
+                    Err(e)
+                }
             }
         }
     };

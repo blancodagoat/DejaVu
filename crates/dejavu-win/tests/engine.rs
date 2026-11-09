@@ -231,6 +231,7 @@ struct Av1Reset;
 impl Drop for Av1Reset {
     fn drop(&mut self) {
         dejavu_win::engine::force_av1_failure(None);
+        dejavu_win::engine::hang_next_av1_write(None);
         dejavu_win::engine::reset_av1_gate();
         dejavu_win::engine::sink::reset_colour_tags();
     }
@@ -305,6 +306,73 @@ fn header_error_after_a_few_frames_rejects_av1_without_an_error() {
         errors.lock().unwrap()
     );
     assert!(dejavu_win::mf::probe_video(&out, 10).unwrap().frames > 0);
+}
+
+/// An AV1 writer that stalls inside a write (the #5 class, forced: one write holds the
+/// writer lock for 5 s) before the first verified AV1 segment rules AV1 out at the
+/// rotation that times out on it. 1.5 had this guard in its self-test timeout; here a
+/// self-test with no answer keeps AV1, so without it every rebuilt engine would be AV1
+/// and wedge again. The rotate says so instead of reporting an engine error, so the
+/// owner rebuilds silently, and the next engine is H.264.
+#[test]
+#[ignore = "desktop"]
+fn an_av1_writer_that_hangs_rules_av1_out_at_the_rotate() {
+    let _com = ComGuard::mta();
+    if !dejavu_win::engine::av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    let _reset = Av1Reset;
+    dejavu_win::engine::reset_av1_gate();
+    let _activity = Activity::start();
+    let d = dir("av1-hang");
+    let Some((eng, errors)) = engine(60, 70) else {
+        return;
+    };
+    assert_eq!(eng.codec(), dejavu_core::capture_math::Codec::Av1);
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = calls.clone();
+    eng.on_codec_rejected(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    }));
+    dejavu_win::engine::hang_next_av1_write(Some(Duration::from_secs(5)));
+    eng.start(&d.join("a.mp4")).unwrap();
+    thread::sleep(Duration::from_millis(1000));
+    let started = Instant::now();
+    let rotated = eng.rotate(&d.join("b.mp4"), Box::new(|_| {}));
+    let took = started.elapsed();
+    println!(
+        "rotate against a hung AV1 writer: {rotated:?} in {} ms",
+        took.as_millis()
+    );
+    assert!(
+        matches!(
+            rotated,
+            Err(dejavu_win::engine::RotateError::CodecRejected(_))
+        ),
+        "{rotated:?}"
+    );
+    assert!(
+        took < Duration::from_millis(4500),
+        "bounded by the rotate wait"
+    );
+    assert!(dejavu_win::engine::av1_rejected(), "the hang ruled AV1 out");
+    // Returns once the forced hang ends.
+    drop(eng);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the rotate's caller rebuilds; the callback does not fire as well"
+    );
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "no engine error: {:?}",
+        errors.lock().unwrap()
+    );
+    let Some((next, _)) = engine(60, 70) else {
+        return;
+    };
+    assert_eq!(next.codec(), dejavu_core::capture_math::Codec::H264);
 }
 
 /// The first finalized AV1 segment is decoded back once; a good one keeps AV1 on, and

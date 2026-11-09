@@ -168,8 +168,10 @@ pub enum SelfTestAnswer {
 impl SelfTestAnswer {
     /// Only an explicit failure means H.264 for the session. A timeout or a panic proves
     /// nothing about the sink: AV1 stays on, and the runtime gate still rules it out on the
-    /// header error, or on any failure before the first verified AV1 segment (#9, #10).
-    /// A deliberate difference from 1.5, where no answer meant H.264.
+    /// header error, on any failure before the first verified AV1 segment (#9, #10), on a
+    /// writer that hangs before then (`Av1Gate::on_writer_hang`), and on the abandoned
+    /// test's own failure if it arrives late. A difference from 1.5, where no answer
+    /// meant H.264; the hang guard keeps 1.5's protection against a stalling AV1 path.
     pub fn rules_av1_out(self) -> bool {
         self == SelfTestAnswer::Failed
     }
@@ -255,6 +257,26 @@ impl Av1Gate {
         // The tags may be what the sink refused: retry AV1 without them first.
         if tagged {
             return Av1Failure::DropTags;
+        }
+        self.rejected = true;
+        Av1Failure::Rejected
+    }
+
+    /// A writer for `codec` stopped answering (a rotation timed out on its lock). Before
+    /// the first verified AV1 segment that rules AV1 out, straight away and whatever the
+    /// tags: a stall is not the header error the tags can cause. This is the guard 1.5's
+    /// self-test timeout gave against a stalling AV1 path (#5 class), now that a
+    /// self-test with no answer keeps AV1. After a verified segment it is an ordinary
+    /// engine error.
+    pub fn on_writer_hang(&mut self, codec: Codec) -> Av1Failure {
+        if codec != Codec::Av1 {
+            return Av1Failure::Engine;
+        }
+        if self.rejected {
+            return Av1Failure::AlreadyOut;
+        }
+        if self.verified {
+            return Av1Failure::Engine;
         }
         self.rejected = true;
         Av1Failure::Rejected
@@ -620,6 +642,23 @@ mod tests {
             gate.on_writer_failure(Av1, MF_E_SINK_HEADERS_NOT_FOUND, false),
             Av1Failure::Rejected
         );
+    }
+
+    #[test]
+    fn an_av1_writer_that_hangs_before_its_first_verified_segment_rules_av1_out() {
+        // 1.5's guard against a stalling AV1 path was its self-test timeout. Here the
+        // self-test's no answer keeps AV1, so a hang at runtime has to rule it out.
+        let mut gate = Av1Gate::default();
+        assert_eq!(gate.on_writer_hang(Av1), Av1Failure::Rejected);
+        assert!(gate.rejected());
+        assert_eq!(gate.on_writer_hang(Av1), Av1Failure::AlreadyOut);
+        // A hang has nothing to do with the colour tags: no DropTags round first.
+        // After a verified segment it is a device loss H.264 would not survive either.
+        let mut proven = Av1Gate::default();
+        proven.on_segment_verified();
+        assert_eq!(proven.on_writer_hang(Av1), Av1Failure::Engine);
+        assert!(!proven.rejected());
+        assert_eq!(Av1Gate::default().on_writer_hang(H264), Av1Failure::Engine);
     }
 
     #[test]
