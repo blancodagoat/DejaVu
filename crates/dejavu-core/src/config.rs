@@ -285,12 +285,11 @@ fn parse_object(
     c.update_notify = update_notify.unwrap_or(false);
     // Optional, as in 1.5: a config without it loads exactly as it is, no rewrite.
     c.extra_audio_devices = clean_device_ids(extra_devices.unwrap_or_default());
-    c.other_keys = k
-        .0
-        .iter()
-        .filter(|(key, _)| !KNOWN_KEYS.contains(&key.as_str()))
-        .map(|(key, v)| (key.clone(), v.clone()))
-        .collect();
+    c.other_keys =
+        k.0.iter()
+            .filter(|(key, _)| !KNOWN_KEYS.contains(&key.as_str()))
+            .map(|(key, v)| (key.clone(), v.clone()))
+            .collect();
 
     let rewrite = minutes.is_none()
         || quality.is_none()
@@ -393,9 +392,8 @@ pub fn load(
     expand: &dyn Fn(&str) -> String,
     default_save_root: &Path,
 ) -> (Config, bool) {
-    try_load(path, expand, default_save_root).unwrap_or_else(|_| {
-        (Config::defaults(default_save_root.to_path_buf()), false)
-    })
+    try_load(path, expand, default_save_root)
+        .unwrap_or_else(|_| (Config::defaults(default_save_root.to_path_buf()), false))
 }
 
 /// `load`, except that an existing file that cannot be read is an error rather than
