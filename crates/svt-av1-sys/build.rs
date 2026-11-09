@@ -441,10 +441,10 @@ fn lock_versions(names: &[&str]) -> String {
     for l in text.lines() {
         if let Some(n) = l.strip_prefix("name = \"") {
             cur = Some(n.trim_end_matches('"').to_string());
-        } else if let Some(v) = l.strip_prefix("version = \"") {
-            if let Some(n) = cur.take().filter(|n| names.contains(&n.as_str())) {
-                out.push(format!("{n}@{}", v.trim_end_matches('"')));
-            }
+        } else if let Some(v) = l.strip_prefix("version = \"")
+            && let Some(n) = cur.take().filter(|n| names.contains(&n.as_str()))
+        {
+            out.push(format!("{n}@{}", v.trim_end_matches('"')));
         }
     }
     out.join(",")
