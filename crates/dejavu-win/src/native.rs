@@ -67,6 +67,32 @@ fn snapshot() -> Vec<(u32, String)> {
     out
 }
 
+/// Every pid of the excluded apps' process trees (`procs::excluded_tree`).
+pub fn excluded_pids(names: &[String]) -> Vec<u32> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
+    while ok {
+        rows.push((
+            entry.th32ProcessID,
+            entry.th32ParentProcessID,
+            strip_exe(wide(&entry.szExeFile)),
+        ));
+        ok = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snap) };
+    dejavu_core::procs::excluded_tree(names, &rows)
+}
+
 fn start_time(pid: u32) -> Option<u64> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let (mut c, mut e, mut k, mut u) = Default::default();

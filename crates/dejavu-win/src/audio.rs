@@ -8,7 +8,9 @@
 //! encoded to AAC on the fly through a Media Foundation sink writer, one file per
 //! buffer segment; silence is synthesized whenever the system renders nothing,
 //! because loopback delivers no packets then and the AAC timeline must stay
-//! continuous. The default microphone, when opted in, is mixed into that same stream.
+//! continuous. The default microphone, when opted in, is mixed into that same stream,
+//! and so is every extra output device ticked in settings (1.5, #11), each through its
+//! own drift corrector because each device runs on its own clock.
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -22,22 +24,26 @@ use dejavu_core::audio_math::{
     self as am, AUDCLNT_BUFFERFLAGS_SILENT, BITS_PER_SAMPLE, BLOCK_ALIGN, BYTES_PER_SEC, CHANNELS,
     MicRing, PaceAction, RATE,
 };
+use dejavu_core::audio_devices::{self as ad, MainHears, OutputDevice, SessionSeen};
+use dejavu_core::drift_mixer::DriftMixer;
 use dejavu_core::log;
 use windows::Win32::Foundation::{E_POINTER, ERROR_TIMEOUT, HMODULE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, EDataFlow,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
+    AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
+    eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateSinkWriterFromURL,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IAgileObject, IAgileObject_Impl,
+    BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IAgileObject, IAgileObject_Impl, STGM_READ,
 };
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{
@@ -54,6 +60,16 @@ const PUMP_JOIN: Duration = Duration::from_secs(2);
 /// Shared-mode buffer: 200 ms in 100 ns units.
 const BUFFER_100NS: i64 = 2_000_000;
 
+/// `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`: the packet's QPC position is not to be trusted.
+const TIMESTAMP_ERROR: u32 = 0x4;
+/// How often the pump checks the default output while an extra could double up.
+const DEFAULT_POLL: Duration = Duration::from_secs(1);
+/// `PKEY_Device_FriendlyName`.
+const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+    pid: 14,
+};
+
 /// The code carried by the activation-timeout error, so its text is reported alone.
 const TIMEOUT_HR: HRESULT = ERROR_TIMEOUT.to_hresult();
 
@@ -64,6 +80,25 @@ fn error_text(e: Error) -> String {
         e.message()
     } else {
         hr_text(e)
+    }
+}
+
+/// Extra output devices for one capture (1.5, #11).
+#[derive(Debug, Clone, Default)]
+pub struct Extras {
+    /// Endpoint IDs ticked in settings (`extraAudioDevices`).
+    pub devices: Vec<String>,
+    /// Exe names kept out of clips (`audioExclude`): a ticked device where one of them
+    /// has an audio session is not captured whole, since that would carry it in.
+    pub keep_out: Vec<String>,
+}
+
+/// A packet's QPC position in seconds, or NaN when WASAPI flags it unusable.
+fn stamp(qpc: u64, flags: u32) -> f64 {
+    if qpc > 0 && flags & TIMESTAMP_ERROR == 0 {
+        qpc as f64 / 1e7
+    } else {
+        f64::NAN
     }
 }
 
@@ -91,8 +126,20 @@ impl AudioLoopback {
         system: bool,
         mic: bool,
     ) -> Option<AudioLoopback> {
+        Self::try_start_with(path, pid, include_only, system, mic, &Extras::default())
+    }
+
+    /// `try_start`, with extra output devices mixed in (see `Extras`).
+    pub fn try_start_with(
+        path: &Path,
+        pid: u32,
+        include_only: bool,
+        system: bool,
+        mic: bool,
+        extras: &Extras,
+    ) -> Option<AudioLoopback> {
         match dejavu_core::panic::contained("audio start", || {
-            Self::start(path, pid, include_only, system, mic)
+            Self::start(path, pid, include_only, system, mic, extras)
         }) {
             Some(Ok(a)) => Some(a),
             Some(Err(e)) => {
@@ -111,12 +158,23 @@ impl AudioLoopback {
         &self.route
     }
 
+    /// The extra devices this capture opened, by name, for the log and the tests.
+    pub fn extra_names(&self) -> Vec<String> {
+        com::lock(&self.state)
+            .0
+            .extras
+            .iter()
+            .map(|e| e.name.clone())
+            .collect()
+    }
+
     fn start(
         path: &Path,
         pid: u32,
         include_only: bool,
         system: bool,
         mic: bool,
+        wanted: &Extras,
     ) -> Result<AudioLoopback> {
         mf::ensure_started()?;
 
@@ -126,6 +184,8 @@ impl AudioLoopback {
         let mut route;
         let mut client = None;
         let mut capture = None;
+        let mut extras = Vec::new();
+        let mut main_hears = MainHears::Endpoint;
         if system {
             // Per-app routing (SteelSeries Sonar/GG, Windows' per-app output devices)
             // moves the app's session to its own endpoint, where the process-loopback
@@ -138,9 +198,24 @@ impl AudioLoopback {
                 None
             };
             let chosen = am::choose_route(pid, include_only, true, session.as_ref().map(|s| s.1));
+            // The endpoint the main stream hears, so an extra that is the same one is not
+            // mixed in twice.
+            let mut main_device_id = default_render_id();
+            main_hears = match chosen.path {
+                Some(am::Path::ProcessLoopback { include: true, .. }) => {
+                    MainHears::AppOnEveryDevice
+                }
+                Some(am::Path::ProcessLoopback { include: false, .. }) => {
+                    MainHears::EveryDeviceMinusExcluded
+                }
+                _ => MainHears::Endpoint,
+            };
             let c = match chosen.path {
                 Some(am::Path::RoutedDevice) => match &session {
-                    Some((device, _)) => activate_device(device)?,
+                    Some((device, _)) => {
+                        main_device_id = device_id(device);
+                        activate_device(device)?
+                    }
                     None => return Err(E_POINTER.into()),
                 },
                 Some(am::Path::ProcessLoopback { pid, include }) => {
@@ -152,6 +227,9 @@ impl AudioLoopback {
             capture = Some(initialize_capture(&c, chosen.flags)?);
             client = Some(c);
             route = chosen.label;
+            let (opened, suffix) = open_extras(wanted, main_device_id.as_deref(), main_hears);
+            extras = opened;
+            route.push_str(&suffix);
         } else {
             route = am::choose_route(pid, include_only, false, None).label;
         }
@@ -210,6 +288,27 @@ impl AudioLoopback {
         if let Some(c) = &mic_client {
             unsafe { c.Start()? };
         }
+        for e in &mut extras {
+            if let Err(err) = unsafe { e.client.Start() } {
+                // An extra never costs the clip its main audio.
+                e.dead = true;
+                log::write(&format!(
+                    "extra audio device {} would not start: {}",
+                    e.name,
+                    error_text(err)
+                ));
+            }
+        }
+        // Process loopback hears every device: a default switch to a ticked device moves
+        // sound the extra already records into the main stream too.
+        let watch = (main_hears.every_device() && !extras.is_empty())
+            .then(|| enumerator().ok())
+            .flatten()
+            .map(|e| DefaultWatch {
+                last: default_id_of(&e),
+                enumerator: e,
+                checked: Instant::now(),
+            });
 
         let state = Arc::new(Mutex::new(MtaSend(Pump {
             writer,
@@ -225,6 +324,10 @@ impl AudioLoopback {
             device_error_logged: false,
             mic_error_logged: false,
             clock: Instant::now(),
+            extras,
+            main_next_time: f64::NAN,
+            main_hears,
+            watch,
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -295,6 +398,17 @@ impl Drop for AudioLoopback {
             if let Some(c) = &self.mic_client {
                 let _ = unsafe { c.0.Stop() };
             }
+            for e in &p.extras {
+                // HRESULT only; a vanished device just reports an error.
+                let _ = unsafe { e.client.Stop() };
+                if e.mixer.dropped_frames() > 0 {
+                    log::write(&format!(
+                        "extra audio device {}: {} ms trimmed this segment",
+                        e.name,
+                        e.mixer.dropped_frames() * 1000 / RATE as u64
+                    ));
+                }
+            }
             p.drain(true)?;
             p.drain(false)?;
             unsafe { p.writer.Finalize() }
@@ -323,6 +437,34 @@ struct Pump {
     device_error_logged: bool,
     mic_error_logged: bool,
     clock: Instant,
+    /// Extra output devices, each drift-corrected to this stream (1.5, #11).
+    extras: Vec<Extra>,
+    /// Capture time (QPC seconds) of the next main-stream frame written, from the main
+    /// packets' own stamps; NaN when the route gives none. Extras are held a fixed
+    /// delay behind it.
+    main_next_time: f64,
+    main_hears: MainHears,
+    watch: Option<DefaultWatch>,
+}
+
+/// One extra render endpoint, loopback-captured whole and mixed in through its own
+/// drift corrector. Pump thread only after construction.
+struct Extra {
+    id: String,
+    name: String,
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    mixer: DriftMixer,
+    /// Unplugged or restarted mid-segment: its calls only fail from here on, and the
+    /// next segment looks for it afresh.
+    dead: bool,
+}
+
+/// Polls the default output device while an extra could end up doubled.
+struct DefaultWatch {
+    enumerator: IMMDeviceEnumerator,
+    last: Option<String>,
+    checked: Instant,
 }
 
 fn run_pump(state: &Mutex<MtaSend<Pump>>, stopping: &AtomicBool) {
@@ -340,8 +482,13 @@ fn run_pump(state: &Mutex<MtaSend<Pump>>, stopping: &AtomicBool) {
 
 impl Pump {
     fn tick(&mut self) -> Result<()> {
-        // Mic first, so the frames written next have its newest samples to mix.
+        self.check_default();
+        // Mic first, so the frames written next have its newest samples to mix; extras
+        // likewise queue ahead of the main stream that pulls them.
         self.drain(true)?;
+        for i in 0..self.extras.len() {
+            self.drain_extra(i);
+        }
         self.drain(false)?;
 
         // Loopback goes quiet when nothing renders; keep the timeline continuous.
@@ -364,6 +511,97 @@ impl Pump {
             PaceAction::None => {}
         }
         Ok(())
+    }
+
+    /// The default output changed to a ticked device: on routes that hear every device,
+    /// the main stream now carries that device's sound, so its own stream fades out
+    /// until the next segment (1.5 `07ff2e7`).
+    fn check_default(&mut self) {
+        let Some(w) = self.watch.as_mut() else {
+            return;
+        };
+        if w.checked.elapsed() < DEFAULT_POLL {
+            return;
+        }
+        w.checked = Instant::now();
+        let now = default_id_of(&w.enumerator);
+        if now == w.last {
+            return;
+        }
+        w.last = now.clone();
+        let Some(new_default) = now else {
+            return;
+        };
+        for e in &mut self.extras {
+            if !e.mixer.muted() && ad::mute_on_default_change(&e.id, &new_default, self.main_hears)
+            {
+                e.mixer.mute();
+                log::write(&format!(
+                    "extra audio device {}: now the default device; its own stream is left out until the next segment, so it isn't recorded twice",
+                    e.name
+                ));
+            }
+        }
+    }
+
+    /// Queues an extra device's packets into its drift corrector. A failing device
+    /// (unplugged, Sonar restarting) drops out for the rest of this segment; the main
+    /// stream and the buffer carry on, and the next segment retries it.
+    fn drain_extra(&mut self, i: usize) {
+        let e = &mut self.extras[i];
+        if e.dead {
+            return;
+        }
+        loop {
+            let packet = unsafe { e.capture.GetNextPacketSize() };
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let mut qpc = 0u64;
+            let got = packet.and_then(|p| {
+                if p == 0 {
+                    return Ok(false);
+                }
+                unsafe {
+                    e.capture
+                        .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))
+                }
+                .map(|()| true)
+            });
+            match got {
+                Ok(false) => return,
+                Ok(true) => {}
+                Err(err) => {
+                    e.dead = true;
+                    log::write(&format!(
+                        "extra audio device lost: {} ({}); recording carries on without it",
+                        e.name,
+                        hr_text(err)
+                    ));
+                    return;
+                }
+            }
+            if frames == 0 {
+                // Phantom packet: see `drain`.
+                let _ = unsafe { e.capture.ReleaseBuffer(0) };
+                return;
+            }
+            let time = stamp(qpc, flags);
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null() {
+                e.mixer.queue_silence(frames as usize, time);
+            } else {
+                // SAFETY: WASAPI hands over `frames` frames of our 16-bit stereo format,
+                // valid until ReleaseBuffer; its buffers are at least 2-byte aligned.
+                let pcm = unsafe {
+                    std::slice::from_raw_parts(
+                        data as *const i16,
+                        frames as usize * CHANNELS as usize,
+                    )
+                };
+                e.mixer.queue(pcm, time);
+            }
+            let _ = unsafe { e.capture.ReleaseBuffer(frames) };
+        }
     }
 
     /// Reads every pending packet from one source. Device failures are logged once
@@ -392,11 +630,18 @@ impl Pump {
             let mut data = std::ptr::null_mut();
             let mut frames = 0u32;
             let mut flags = 0u32;
-            if let Err(e) =
-                unsafe { source.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
-            {
+            let mut qpc = 0u64;
+            if let Err(e) = unsafe {
+                source.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))
+            } {
                 self.device_error("GetBuffer", e.code(), mic);
                 return Ok(());
+            }
+            if !mic {
+                let t = stamp(qpc, flags);
+                if !t.is_nan() {
+                    self.main_next_time = t;
+                }
             }
 
             if frames == 0 {
@@ -459,9 +704,14 @@ impl Pump {
         if frames <= 0 {
             return Ok(());
         }
-        let Some(ring) = self.ring.as_mut() else {
+        // Synthesized silence carries on the main stream's timeline from its last packet.
+        let time = self.main_next_time;
+        if !time.is_nan() {
+            self.main_next_time += frames as f64 / RATE as f64;
+        }
+        if self.ring.is_none() && self.extras.is_empty() {
             return self.emit(bytes, frames);
-        };
+        }
 
         let samples = frames as usize * CHANNELS as usize;
         self.mix.clear();
@@ -475,7 +725,14 @@ impl Pump {
                     .map(|c| i16::from_le_bytes(*c)),
             ),
         }
-        ring.mix_into(&mut self.mix);
+        if let Some(ring) = self.ring.as_mut() {
+            ring.mix_into(&mut self.mix);
+        }
+        // A dead extra is still drained of what it buffered before it went: its mixer
+        // just runs dry into silence.
+        for e in &mut self.extras {
+            e.mixer.mix_into(&mut self.mix, time);
+        }
 
         let mix = std::mem::take(&mut self.mix);
         // SAFETY: an i16 slice viewed as its little-endian bytes (x64 only).
@@ -645,9 +902,10 @@ fn device_id(device: &IMMDevice) -> Option<String> {
     }
 }
 
-/// Every session owner pid on `device`. An activation or enumerator failure is an
-/// empty list; a failed count is an error (as 1.4's `Mf.Check`).
-fn session_pids(device: &IMMDevice) -> Result<Vec<u32>> {
+/// Every session owner pid on `device`, and whether that session is playing now. An
+/// activation or enumerator failure is an empty list; a failed count is an error (as
+/// 1.4's `Mf.Check`).
+fn session_pids(device: &IMMDevice) -> Result<Vec<(u32, bool)>> {
     let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
     else {
         return Ok(Vec::new());
@@ -664,41 +922,246 @@ fn session_pids(device: &IMMDevice) -> Result<Vec<u32>> {
         if let Ok(details) = session.cast::<IAudioSessionControl2>()
             && let Ok(owner) = unsafe { details.GetProcessId() }
         {
-            pids.push(owner);
+            let active =
+                unsafe { session.GetState() }.is_ok_and(|st| st == AudioSessionStateActive);
+            pids.push((owner, active));
         }
     }
     Ok(pids)
 }
 
-/// The active render device hosting an audio session owned by `pid` (in any session
-/// state), and whether it is the default device; `None` when no live session exists
-/// or enumeration fails. Virtual mixers assign apps their own endpoints; the session
-/// table is the only place that routing is visible. Only a failure to create the
-/// device enumerator is an error, as in 1.4.
+/// The active render device where `pid` plays, and whether it is the default device;
+/// `None` when it has no session anywhere or enumeration fails. Virtual mixers assign
+/// apps their own endpoints; the session table is the only place that routing is
+/// visible. A device where the app's session is playing wins over one where it sits
+/// idle (1.5 `41e5f04`, `audio_devices::pick_session_device`). Only a failure to create
+/// the device enumerator is an error, as in 1.4. Every device looked at and not picked
+/// is released as the loop moves on (1.5 `3de6f3c`; here by `Drop`).
 fn find_session_device(pid: u32) -> Result<Option<(IMMDevice, bool)>> {
     let enumerator = enumerator()?;
     let search = || -> Result<Option<(IMMDevice, bool)>> {
-        let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-            .ok()
-            .and_then(|d| device_id(&d));
+        let default_id = default_id_of(&enumerator);
         let Ok(devices) = (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
         else {
             return Ok(None);
         };
         let count = unsafe { devices.GetCount()? };
+        let mut seen = Vec::new();
+        let mut held = Vec::new();
         for i in 0..count {
             let Ok(device) = (unsafe { devices.Item(i) }) else {
                 continue;
             };
-            if session_pids(&device)?.contains(&pid) {
-                let is_default = device_id(&device) == default_id;
-                return Ok(Some((device, is_default)));
+            let sessions: Vec<bool> = session_pids(&device)?
+                .into_iter()
+                .filter(|s| s.0 == pid)
+                .map(|s| s.1)
+                .collect();
+            if sessions.is_empty() {
+                continue;
             }
+            seen.push(SessionSeen {
+                has: true,
+                active: sessions.contains(&true),
+                is_default: device_id(&device) == default_id,
+            });
+            held.push(device);
         }
-        Ok(None)
+        Ok(ad::pick_session_device(&seen).map(|i| {
+            let is_default = seen[i].is_default;
+            (held.swap_remove(i), is_default)
+        }))
     };
     // Enumeration is best-effort; the caller falls back to process loopback.
     Ok(search().unwrap_or(None))
+}
+
+/// The default render device's endpoint ID.
+fn default_render_id() -> Option<String> {
+    enumerator().ok().and_then(|e| default_id_of(&e))
+}
+
+fn default_id_of(enumerator: &IMMDeviceEnumerator) -> Option<String> {
+    unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .ok()
+        .and_then(|d| device_id(&d))
+}
+
+fn friendly_name(device: &IMMDevice) -> Option<String> {
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    let value = unsafe { store.GetValue(&FRIENDLY_NAME) }.ok()?;
+    let name = value.to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+fn is_render(device: &IMMDevice) -> bool {
+    device
+        .cast::<IMMEndpoint>()
+        .and_then(|e| unsafe { e.GetDataFlow() })
+        .is_ok_and(|f| f == eRender)
+}
+
+/// Every active output device, the default flagged, for the settings list.
+pub fn output_devices() -> Vec<OutputDevice> {
+    let run = || -> Result<Vec<OutputDevice>> {
+        let enumerator = enumerator()?;
+        let default_id = default_id_of(&enumerator);
+        let devices = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
+        let count = unsafe { devices.GetCount()? };
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Ok(device) = (unsafe { devices.Item(i) }) else {
+                continue;
+            };
+            let Some(id) = device_id(&device) else {
+                continue;
+            };
+            out.push(OutputDevice {
+                name: friendly_name(&device).unwrap_or_else(|| id.clone()),
+                is_default: Some(&id) == default_id.as_ref(),
+                id,
+            });
+        }
+        Ok(out)
+    };
+    run().unwrap_or_default()
+}
+
+/// Active output devices where any pid of `tree` has an audio session, playing or idle.
+fn session_devices(enumerator: &IMMDeviceEnumerator, tree: &[u32]) -> Vec<String> {
+    if tree.is_empty() {
+        return Vec::new();
+    }
+    let run = || -> Result<Vec<String>> {
+        let devices = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
+        let count = unsafe { devices.GetCount()? };
+        let mut out = Vec::new();
+        for i in 0..count {
+            let Ok(device) = (unsafe { devices.Item(i) }) else {
+                continue;
+            };
+            if session_pids(&device)?.iter().any(|s| tree.contains(&s.0))
+                && let Some(id) = device_id(&device)
+            {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    };
+    run().unwrap_or_default()
+}
+
+/// Extra device IDs already reported as skipped, so a ticked device that stays
+/// unplugged costs one log line, not one per segment.
+static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn report_missing(id: &str, why: &str) {
+    let key = format!("{why}|{id}");
+    let mut r = com::lock(&REPORTED);
+    if !r.contains(&key) {
+        r.push(key);
+        drop(r);
+        log::write(&format!("extra audio device skipped ({why}): {id}"));
+    }
+}
+
+fn report_present(id: &str, name: &str) {
+    let mut r = com::lock(&REPORTED);
+    let before = r.len();
+    r.retain(|k| !k.ends_with(&format!("|{id}")));
+    let back = r.len() != before;
+    drop(r);
+    if back {
+        log::write(&format!("extra audio device back: {name}"));
+    }
+}
+
+/// Opens what `audio_devices::plan_extras` decides; returns the streams and the route
+/// suffix. Any failure costs only that device, never the main stream.
+fn open_extras(
+    wanted: &Extras,
+    main_device_id: Option<&str>,
+    main: MainHears,
+) -> (Vec<Extra>, String) {
+    let mut out = Vec::new();
+    if wanted.devices.is_empty() {
+        return (out, String::new());
+    }
+    let enumerator = match enumerator() {
+        Ok(e) => e,
+        Err(e) => {
+            log::write(&format!("extra audio devices unavailable: {}", error_text(e)));
+            return (out, String::new());
+        }
+    };
+    let default_id = default_id_of(&enumerator);
+    let excluded = if main == MainHears::EveryDeviceMinusExcluded {
+        Vec::new()
+    } else {
+        session_devices(&enumerator, &crate::native::excluded_pids(&wanted.keep_out))
+    };
+    let plan = ad::plan_extras(
+        &wanted.devices,
+        default_id.as_deref(),
+        main_device_id,
+        main,
+        &excluded,
+    );
+    let name_of = |id: &str| {
+        let wide = HSTRING::from(id);
+        unsafe { enumerator.GetDevice(&wide) }
+            .ok()
+            .and_then(|d| friendly_name(&d))
+            .unwrap_or_else(|| id.to_string())
+    };
+    let mut suffix = String::new();
+    if !plan.heard_by_main.is_empty() {
+        let names: Vec<String> = plan.heard_by_main.iter().map(|id| name_of(id)).collect();
+        suffix.push_str(&format!(" (already hears {})", names.join(", ")));
+    }
+    for id in &plan.kept_out {
+        report_missing(id, "an excluded app plays there");
+    }
+    for id in &plan.open {
+        let wide = HSTRING::from(id.as_str());
+        let Ok(device) = (unsafe { enumerator.GetDevice(&wide) }) else {
+            report_missing(id, "unknown device");
+            continue;
+        };
+        if !unsafe { device.GetState() }.is_ok_and(|st| st == DEVICE_STATE_ACTIVE) {
+            report_missing(id, "not connected");
+            continue;
+        }
+        if !is_render(&device) {
+            report_missing(id, "not an output device");
+            continue;
+        }
+        let name = friendly_name(&device).unwrap_or_else(|| id.clone());
+        let flags = am::AUDCLNT_STREAMFLAGS_LOOPBACK
+            | am::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | am::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let opened = activate_device(&device)
+            .and_then(|c| initialize_capture(&c, flags).map(|cap| (c, cap)));
+        match opened {
+            Ok((client, capture)) => {
+                report_present(id, &name);
+                out.push(Extra {
+                    id: id.clone(),
+                    name,
+                    client,
+                    capture,
+                    mixer: DriftMixer::new(CHANNELS as usize, RATE),
+                    dead: false,
+                });
+            }
+            Err(e) => report_missing(id, &error_text(e)),
+        }
+    }
+    for e in &out {
+        suffix.push_str(" + ");
+        suffix.push_str(&e.name);
+    }
+    (out, suffix)
 }
 
 /// Diagnostic: every active render device and the pids with sessions on it, one
@@ -720,7 +1183,7 @@ pub fn dump_audio_sessions() -> String {
             let id = device_id(&device);
             let pids: Vec<(u32, Option<String>)> = session_pids(&device)?
                 .into_iter()
-                .map(|pid| (pid, crate::native::process_name(pid)))
+                .map(|(pid, _)| (pid, crate::native::process_name(pid)))
                 .collect();
             lines.push(am::dump_line(id.as_deref(), id == default_id, &pids));
         }

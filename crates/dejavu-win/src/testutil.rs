@@ -539,6 +539,104 @@ impl Drop for Tone {
     }
 }
 
+/// Plays the loopback test tone (`TONE_HZ` at `TONE_PEAK`, the level `Tone` plays at)
+/// on one output device, through a shared-mode WASAPI render stream, until dropped.
+pub struct DeviceTone {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeviceTone {
+    /// `None` when the device cannot be opened for rendering.
+    pub fn play(device_id: &str) -> Option<DeviceTone> {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, mpsc};
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let id = device_id.to_string();
+        let flag = Arc::clone(&stop);
+        let thread = crate::com::spawn_mta("DejaVu test tone", move || {
+            let started = render_tone(&id, &flag, &tx);
+            if let Err(e) = started {
+                let _ = tx.send(Err(hr_text(e)));
+            }
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(())) => Some(DeviceTone {
+                stop,
+                thread: Some(thread),
+            }),
+            other => {
+                println!("device tone did not start: {other:?}");
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = thread.join();
+                None
+            }
+        }
+    }
+}
+
+impl Drop for DeviceTone {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn render_tone(
+    id: &str,
+    stop: &std::sync::atomic::AtomicBool,
+    started: &std::sync::mpsc::Sender<std::result::Result<(), String>>,
+) -> Result<()> {
+    use dejavu_core::audio_math::{
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, waveformatex,
+    };
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, WAVEFORMATEX,
+    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+    #[repr(C, align(8))]
+    struct Format([u8; 18]);
+    let format = Format(waveformatex());
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = enumerator.GetDevice(&HSTRING::from(id))?;
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            2_000_000,
+            0,
+            format.0.as_ptr() as *const WAVEFORMATEX,
+            None,
+        )?;
+        let render: IAudioRenderClient = client.GetService()?;
+        let size = client.GetBufferSize()?;
+        client.Start()?;
+        let _ = started.send(Ok(()));
+        let mut n: u64 = 0;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let free = size - client.GetCurrentPadding()?;
+            if free > 0 {
+                let data = render.GetBuffer(free)? as *mut i16;
+                for f in 0..free as usize {
+                    let v = ((TAU * TONE_HZ * n as f64 / RATE as f64).sin() * TONE_PEAK) as i16;
+                    *data.add(2 * f) = v;
+                    *data.add(2 * f + 1) = v;
+                    n += 1;
+                }
+                render.ReleaseBuffer(free, 0)?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = client.Stop();
+    }
+    Ok(())
+}
+
 /// The display the soak and smoke tests capture, shared by the test process and
 /// `dejavu-probe soakrecord`: the primary one, where the tests' activity window moves
 /// (it sits near 0,0). Not the first enumerated display: with two monitors that can be

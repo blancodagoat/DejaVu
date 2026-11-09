@@ -28,9 +28,48 @@ pub fn pick_exclude_pid(names: &[String], procs: &[(u32, String, Option<u64>)]) 
     0
 }
 
+/// Every pid that belongs to an excluded app: each process named like one of `names`
+/// (any case) and all of their descendants, from `(pid, parent pid, name)` rows. Used
+/// to find the output devices where Discord has audio sessions.
+pub fn excluded_tree(names: &[String], procs: &[(u32, u32, String)]) -> Vec<u32> {
+    let mut tree: Vec<u32> = procs
+        .iter()
+        .filter(|(_, _, n)| names.iter().any(|x| x.eq_ignore_ascii_case(n)))
+        .map(|p| p.0)
+        .collect();
+    // Grow by parent links until nothing new joins; a pid is its own parent for 0/4.
+    loop {
+        let before = tree.len();
+        for (pid, parent, _) in procs {
+            if pid != parent && tree.contains(parent) && !tree.contains(pid) {
+                tree.push(*pid);
+            }
+        }
+        if tree.len() == before {
+            return tree;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_tree_takes_named_processes_and_their_children() {
+        let rows: Vec<(u32, u32, String)> = vec![
+            (10, 1, "Discord".into()),
+            (11, 10, "Discord".into()),
+            (12, 11, "voice_helper".into()),
+            (20, 1, "game".into()),
+            (21, 20, "Discord".into()),
+            (4, 4, "System".into()),
+        ];
+        let mut t = excluded_tree(&["discord".to_string()], &rows);
+        t.sort();
+        assert_eq!(t, [10, 11, 12, 21]);
+        assert!(excluded_tree(&[], &rows).is_empty());
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()

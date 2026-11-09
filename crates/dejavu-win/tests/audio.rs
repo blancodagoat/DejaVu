@@ -6,10 +6,11 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use dejavu_win::audio::{AudioLoopback, dump_audio_sessions};
+use dejavu_core::audio_devices::OutputDevice;
+use dejavu_win::audio::{AudioLoopback, Extras, dump_audio_sessions, output_devices};
 use dejavu_win::com::ComGuard;
 use dejavu_win::mf::{audio_duration_100ns, measure_tone_level};
-use dejavu_win::testutil::{TONE_HZ, Tone};
+use dejavu_win::testutil::{DeviceTone, TONE_HZ, Tone};
 
 fn tmp(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dejavu-audio-{}", std::process::id()));
@@ -168,4 +169,107 @@ fn dump_lists_default_device() {
         );
         assert_eq!(line.find(": "), Some(20), "{line}");
     }
+}
+
+/// A non-default active output to play on: Sonar's Chat endpoint when present (this
+/// PC), else any other output.
+fn second_output() -> Option<OutputDevice> {
+    let all = output_devices();
+    let others: Vec<OutputDevice> = all.into_iter().filter(|d| !d.is_default).collect();
+    others
+        .iter()
+        .find(|d| d.name.to_lowercase().contains("chat"))
+        .or(others.first())
+        .cloned()
+}
+
+/// Tone level in a 1 s capture of the default device with `extras` ticked, the route,
+/// and the extras opened.
+fn capture_with(name: &str, extras: &Extras) -> (f64, String, Vec<String>) {
+    let path = tmp(name);
+    let capture = AudioLoopback::try_start_with(&path, 0, false, true, false, extras)
+        .expect("capture starts on the default device");
+    let route = capture.route().to_string();
+    let opened = capture.extra_names();
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(capture);
+    let level = measure_tone_level(&path, TONE_HZ).unwrap();
+    let _ = std::fs::remove_file(&path);
+    (level, route, opened)
+}
+
+#[test]
+#[ignore = "desktop"]
+fn extra_device_lands_in_the_clip_once() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP extras: no default render device");
+        return;
+    }
+    let Some(chat) = second_output() else {
+        println!("SKIP extras: only one output device");
+        return;
+    };
+    let default_id = output_devices()
+        .into_iter()
+        .find(|d| d.is_default)
+        .map(|d| d.id)
+        .unwrap();
+    let none = Extras::default();
+    let ticked = Extras {
+        devices: vec![chat.id.clone()],
+        keep_out: vec![],
+    };
+    let ambient = capture_with("extra_ambient.mp4", &ticked).0;
+    let Some(tone) = DeviceTone::play(&chat.id) else {
+        println!("SKIP extras: cannot render on {}", chat.name);
+        return;
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let (without, route_without, _) = capture_with("extra_without.mp4", &none);
+    let (with, route, opened) = capture_with("extra_with.mp4", &ticked);
+    // Ticked twice (another spelling) and with the default ticked too: still one stream.
+    let twice = Extras {
+        devices: vec![chat.id.clone(), chat.id.to_uppercase(), default_id.clone()],
+        keep_out: vec![],
+    };
+    let (doubled, _, opened_twice) = capture_with("extra_twice.mp4", &twice);
+    // Our own process stands in for Discord: it now has a session on that device, so
+    // keeping our exe name out keeps the whole device out.
+    let own = std::env::current_exe()
+        .unwrap()
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let kept = Extras {
+        devices: vec![chat.id.clone()],
+        keep_out: vec![own],
+    };
+    let (kept_level, kept_route, opened_kept) = capture_with("extra_kept.mp4", &kept);
+    drop(tone);
+    println!(
+        "extras on {}: ambient {ambient:.5}, unticked {without:.5}, ticked {with:.5}, twice {doubled:.5}, kept out {kept_level:.5}; route {route}",
+        chat.name
+    );
+    assert_eq!(route_without, "full system mix (default device)");
+    assert_eq!(opened, [chat.name.clone()], "{route}");
+    assert!(route.ends_with(&format!(" + {}", chat.name)), "{route}");
+    let heard = with - without;
+    assert!(
+        heard > 0.0005,
+        "the tone on {} reaches the clip only when ticked: unticked {without:.5}, ticked {with:.5}",
+        chat.name
+    );
+    assert_eq!(opened_twice, [chat.name.clone()], "never mixed twice");
+    // Mixed twice would read about double.
+    assert!(
+        doubled < with * 1.5 && doubled > with * 0.5,
+        "twice {doubled:.5} vs once {with:.5}"
+    );
+    assert!(opened_kept.is_empty(), "kept out: {kept_route}");
+    assert!(
+        kept_level < without + heard / 4.0,
+        "kept out level {kept_level:.5}"
+    );
 }

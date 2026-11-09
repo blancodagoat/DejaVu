@@ -28,7 +28,7 @@ use dejavu_core::naming::{
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
 
-use crate::audio::AudioLoopback;
+use crate::audio::{AudioLoopback, Extras};
 use crate::com::{MtaSend, lock, spawn_mta};
 use crate::engine::{self, CaptureEngine, Target};
 use crate::remux::Saved;
@@ -388,30 +388,36 @@ impl ReplayBuffer {
 
             // App-only mode needs a single process: the captured window's. Monitor and
             // auto targets fall back to the usual mix-minus-exclusions.
-            let (app_only, exclude, system, mic) = {
+            let (app_only, exclude, system, mic, extras) = {
                 let c = self.config();
                 (
                     c.app_audio_only,
                     c.audio_exclude.clone(),
                     c.system_audio,
                     c.microphone,
+                    Extras {
+                        devices: c.extra_audio_devices.clone(),
+                        keep_out: c.audio_exclude.clone(),
+                    },
                 )
             };
             let audio = if app_only && window != 0 {
-                AudioLoopback::try_start(
+                AudioLoopback::try_start_with(
                     &path,
                     native::resolve_audio_pid(window),
                     true,
                     system,
                     mic,
+                    &extras,
                 )
             } else {
-                AudioLoopback::try_start(
+                AudioLoopback::try_start_with(
                     &path,
                     native::find_exclude_pid(&exclude),
                     false,
                     system,
                     mic,
+                    &extras,
                 )
             };
             let route = audio
