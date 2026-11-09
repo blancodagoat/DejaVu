@@ -703,7 +703,7 @@ export component SettingsPage {
                     }
                     Row {
                         label: "Notify about new versions";
-                        description: "Checks GitHub a few times a day, which means GitHub sees your IP. Off (the default), the app never phones home.";
+                        description: "Checks git.blancodagoat.dev a few times a day, which means that server sees your IP. Off (the default), the app never phones home.";
                         notify := Switch {
                             label: "Notify about new versions";
                             controlled: true;
@@ -713,7 +713,7 @@ export component SettingsPage {
                     }
                     Row {
                         label: "Check for updates";
-                        description: "Asks GitHub once, now.";
+                        description: "Asks git.blancodagoat.dev once, now.";
                         updates := Button {
                             text: root.startup.checking ? "Checking\u{2026}" : "Check for updates";
                             enabled: !root.startup.checking;

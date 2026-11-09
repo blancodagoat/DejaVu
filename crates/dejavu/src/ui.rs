@@ -480,8 +480,8 @@ pub fn balloon(title: &str, text: &str, icon: Icon) {
     post(move || show_balloon(&title, &text, icon));
 }
 
-/// A failure balloon whose click opens a prefilled GitHub issue in the browser: the
-/// user reviews and submits it there, or closes the tab; the app sends nothing.
+/// A failure balloon whose click copies a report to the clipboard and opens the DejaVu
+/// Discord: the user pastes it in #support, or doesn't; the app sends nothing.
 pub fn failure_balloon(title: &str, text: &str, icon: Icon) {
     let (title, text) = (title.to_owned(), text.to_owned());
     post(move || show_failure_balloon(&title, &text, icon));
@@ -1296,7 +1296,7 @@ fn show_balloon(title: &str, text: &str, icon: Icon) {
 fn show_failure_balloon(title: &str, text: &str, icon: Icon) {
     show_info(
         title,
-        &format!("{text} Click to report this on GitHub."),
+        &format!("{text} Click to report this on Discord."),
         icon,
     );
     BALLOON.with(|b| b.borrow_mut().failure(title));
@@ -1352,7 +1352,7 @@ fn balloon_clicked() {
 
 /// One update balloon, aimed at how this copy is actually managed (`AnnounceUpdate`): a
 /// scoop install must update through scoop (a raw exe would orphan the package), and a
-/// loose exe gets the download link plus a nudge toward being properly installed. The
+/// loose exe gets the download link. The
 /// click action is set after the balloon, which clears any older one.
 fn announce_update(version: (u32, u32, u32), url: &str) {
     let (a, b, c) = version;
@@ -1374,15 +1374,49 @@ fn announce_update(version: (u32, u32, u32), url: &str) {
     } else {
         show_balloon(
             "Update available",
-            &format!(
-                "DejaVu v{a}.{b}.{c} is out \u{2014} click to download. Tip: \"scoop install dejavu\" makes updates one command."
-            ),
+            &format!("DejaVu v{a}.{b}.{c} is out \u{2014} click to download."),
             Icon::Info,
         );
         let url = url.to_owned();
         Box::new(move || shell_open(&url))
     };
     BALLOON.with(|bs| bs.borrow_mut().set_update(action));
+}
+
+/// The report is built: copies it, opens the Discord invite and shows the follow-up
+/// balloon. On the shell thread, which is STA and owns the clipboard window. A busy
+/// clipboard still opens the invite. `show_balloon` just cleared both pending actions,
+/// so the click action is set after it: a click reopens the invite instead of falling
+/// through to the last saved clip (1.5's 983f9d3).
+pub(crate) fn report_ready(report: &str) {
+    let copied = match dejavu_win::shellops::copy_text_to_clipboard(
+        report,
+        SHELL_HWND.load(Ordering::SeqCst),
+    ) {
+        Ok(()) => true,
+        Err(e) => {
+            log::write(&format!("issue report could not reach the clipboard: {e}"));
+            false
+        }
+    };
+    shell_open(dejavu_core::issue::SUPPORT_INVITE);
+    let (title, lead) = if copied {
+        ("Log copied", "Paste it in #support on the DejaVu Discord")
+    } else {
+        (
+            "Report it on Discord",
+            "Describe what happened in #support on the DejaVu Discord",
+        )
+    };
+    show_balloon(
+        title,
+        &format!("{lead} (discord.gg/NHke2BwRA6). Click to open it again."),
+        Icon::Info,
+    );
+    BALLOON.with(|b| {
+        b.borrow_mut()
+            .set_update(Box::new(|| shell_open(dejavu_core::issue::SUPPORT_INVITE)))
+    });
 }
 
 /// Opens `target` (a URL) with its default handler.
@@ -1433,7 +1467,7 @@ fn check_for_updates() {
             // actual reason beats a generic "try again later".
             Err(e) => show_balloon(
                 "Update check failed",
-                &format!("Couldn't reach GitHub: {e}"),
+                &format!("Couldn't reach git.blancodagoat.dev: {e}"),
                 Icon::Warning,
             ),
         });

@@ -60,9 +60,16 @@ impl NetVersion {
 pub type Release = ((u32, u32, u32), String);
 
 /// Where an update balloon leads when a release carries no `html_url`.
-pub const RELEASES_URL: &str = "https://github.com/blancodagoat/DejaVu/releases";
+pub const RELEASES_URL: &str = "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases";
 
-/// The newest stable release above `current` in a GitHub releases-API response, with
+/// The host of the project's Forgejo (`AppInfo.ProjectUrl`), where releases live.
+pub const RELEASES_HOST: &str = "git.blancodagoat.dev";
+
+/// Forgejo's releases list, newest first; `limit` is Forgejo's name for GitHub's
+/// `per_page` (`UpdateCheck.cs`).
+pub const RELEASES_API_PATH: &str = "/api/v1/repos/blancodagoat/DejaVu/releases?limit=10";
+
+/// The newest stable release above `current` in a Forgejo releases-API response (GitHub's field names), with
 /// its page URL (`UpdateCheck.ParseNewest`). Prereleases (every 2.0 beta) never count;
 /// only lowercase `v` + a 2-4 part version does, so the rolling `latest` tag and
 /// `v2.0.0-beta.N` are skipped. Versions compare on three parts. Malformed JSON fails
@@ -82,9 +89,14 @@ pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Relea
         let fields = release
             .as_object()
             .ok_or_else(|| wrong_kind("Object", release))?;
-        if let Some(pre) = fields.get("prerelease")
-            && pre.as_bool().ok_or_else(|| wrong_kind("Boolean", pre))?
-        {
+        // Prereleases and drafts never count (a draft is unpublished work).
+        let flagged = |name: &str| -> Result<bool, String> {
+            match fields.get(name) {
+                Some(v) => v.as_bool().ok_or_else(|| wrong_kind("Boolean", v)),
+                None => Ok(false),
+            }
+        };
+        if flagged("prerelease")? || flagged("draft")? {
             continue;
         }
         let tag = fields
@@ -167,7 +179,7 @@ mod tests {
     }
 
     const RELEASES: &str = r#"[{"tag_name":"latest","html_url":"x"},{"tag_name":"v2.0.0","prerelease":true},{"tag_name":"v1.2.0","html_url":"https://example/v120"},{"tag_name":"v1.0.0"}]"#;
-    const FALLBACK: &str = "https://github.com/blancodagoat/DejaVu/releases";
+    const FALLBACK: &str = "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases";
 
     fn newest(json: &str, current: (u32, u32, u32)) -> Option<((u32, u32, u32), String)> {
         parse_newest(json, current).unwrap()
@@ -279,9 +291,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_newest_reads_a_forgejo_release_and_skips_drafts() {
+        // Forgejo's releases API uses GitHub's field names.
+        let forgejo = r#"[{"id":96,"tag_name":"v1.5.0","name":"v1.5.0","draft":false,"prerelease":false,"html_url":"https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v1.5.0"}]"#;
+        let (v, url) = newest(forgejo, (1, 4, 0)).unwrap();
+        assert_eq!(v, (1, 5, 0));
+        assert!(url.starts_with(&format!(
+            "https://{RELEASES_HOST}/blancodagoat/DejaVu/releases/"
+        )));
+        assert!(RELEASES_API_PATH.starts_with("/api/v1/repos/blancodagoat/DejaVu/releases?limit="));
+        // A draft never counts, even above the running version; a later published one does.
+        let draft = r#"[{"tag_name":"v9.0.0","draft":true,"prerelease":false,"html_url":"x"}]"#;
+        assert_eq!(newest(draft, (1, 0, 0)), None);
+        let mixed = r#"[{"tag_name":"v9.0.0","draft":true},{"tag_name":"v2.0.0","draft":false,"html_url":"y"}]"#;
+        assert_eq!(newest(mixed, (1, 0, 0)), Some(((2, 0, 0), "y".into())));
+        // No html_url: the Forgejo releases page.
+        assert_eq!(
+            newest(r#"[{"tag_name":"v3.0.0"}]"#, (1, 0, 0)).unwrap().1,
+            FALLBACK
+        );
+        // A non-boolean draft fails like GetBoolean would.
+        assert!(parse_newest(r#"[{"tag_name":"v3.0.0","draft":"no"}]"#, (1, 0, 0)).is_err());
+    }
+
+    #[test]
     fn parse_newest_from_a_beta() {
         // A beta (1.99.N) sees a final 2.0 as newer and 1.4 as older; other betas are
-        // GitHub prereleases and never count.
+        // prereleases and never count.
         let beta = current("2.0.0-beta.1");
         assert_eq!(
             newest(r#"[{"tag_name":"v2.0.0"}]"#, beta).unwrap().0,

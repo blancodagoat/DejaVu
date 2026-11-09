@@ -1,8 +1,8 @@
-//! Opens the prefilled GitHub issue for a failure balloon (`IssueReport.Open`).
+//! Builds the failure report for a failure balloon's click (`IssueReport.Open`).
 //!
 //! Offered only from failure balloons, never on a timer and never on first run. The app
-//! builds the URL and hands it to the browser; the user reviews and submits it there,
-//! or closes the tab.
+//! builds a short scrubbed report; the shell thread copies it to the clipboard and opens
+//! the DejaVu Discord, where the user pastes it in #support, or doesn't.
 
 use dejavu_core::{issue, log};
 use dejavu_win::com::spawn_mta;
@@ -10,14 +10,11 @@ use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::{OSVERSIONINFOEXW, OSVERSIONINFOW};
 use windows::Win32::System::WindowsProgramming::GetUserNameW;
-use windows::Win32::UI::Shell::{
-    FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
-};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::UI::Shell::{FOLDERID_Profile, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+use windows::core::PWSTR;
 
-/// Builds the report off the UI thread (the log read and the AV1 probe), then opens it
-/// from the shell thread. Reporting must never hurt the app: every failure is dropped.
+/// Builds the report off the UI thread (the log read and the AV1 probe), then hands
+/// it to the shell thread. Reporting must never hurt the app: every failure is dropped.
 pub fn open(context: &str) {
     let context = context.to_owned();
     spawn_mta("DejaVu issue report", move || {
@@ -27,28 +24,14 @@ pub fn open(context: &str) {
             dejavu_win::engine::av1_available(),
             dejavu_win::engine::av1_rejected(),
         );
-        let url = issue::build_url(
+        let report = issue::build_report(
             &context,
             &environment,
             &log::tail(issue::MAX_LOG),
             &profile_dir(),
             &user_name(),
         );
-        crate::ui::post(move || {
-            let r = unsafe {
-                ShellExecuteW(
-                    None,
-                    PCWSTR::null(),
-                    &HSTRING::from(url),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
-            if r.0 as isize <= 32 {
-                log::write("issue report could not open the browser");
-            }
-        });
+        crate::ui::post(move || crate::ui::report_ready(&report));
     });
 }
 

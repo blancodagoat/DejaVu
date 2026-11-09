@@ -2,7 +2,7 @@
 //! (UpdateCheck.cs, UpdateNotifier.cs with ScoopInstall).
 //!
 //! User-initiated by default: the app never phones home on its own. With "Notify about
-//! new versions" on, one releases-API request shortly after launch and every six hours
+//! new versions" on, one request to the project's Forgejo releases API shortly after launch and every six hours
 //! after.
 
 use std::ffi::c_void;
@@ -26,11 +26,11 @@ use windows::core::{HSTRING, PCWSTR, w};
 /// A version and the release page it was found on.
 pub type Found = version::Release;
 
-const HOST: &str = "api.github.com";
-const PATH: &str = "/repos/blancodagoat/DejaVu/releases?per_page=10";
+const HOST: &str = version::RELEASES_HOST;
+const PATH: &str = version::RELEASES_API_PATH;
 /// HttpClient's 10 s, applied to each WinHTTP phase.
 const HTTP_TIMEOUT_MS: i32 = 10_000;
-/// Ten releases are a few hundred KB; anything near this is not the API answering.
+/// Ten releases are at most a few hundred KB; anything near this is not the API answering.
 const MAX_BODY: usize = 16 << 20;
 const FIRST_CHECK: Duration = Duration::from_secs(2 * 60);
 const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -409,6 +409,13 @@ mod tests {
         drop(n);
     }
 
+    /// The request targets the Forgejo API with the 10-release limit 1.5 asks for.
+    #[test]
+    fn requests_the_forgejo_releases_list() {
+        assert_eq!(HOST, "git.blancodagoat.dev");
+        assert_eq!(PATH, "/api/v1/repos/blancodagoat/DejaVu/releases?limit=10");
+    }
+
     /// Live, read-only: one GET of the public releases list, never a write.
     #[test]
     #[ignore = "network"]
@@ -423,7 +430,7 @@ mod tests {
     #[test]
     #[ignore = "network"]
     fn live_status_error() {
-        match get(HOST, "/repos/blancodagoat/DejaVu/no-such-endpoint") {
+        match get(HOST, "/api/v1/repos/blancodagoat/DejaVu/no-such-endpoint") {
             Err(e) if e.contains("does not indicate success") => {
                 assert!(
                     e.starts_with("Response status code does not indicate success: 404"),

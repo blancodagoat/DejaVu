@@ -28,7 +28,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::{
     CFSTR_PREFERREDDROPEFFECT, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_FORCE_NUKE,
@@ -343,6 +343,30 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf], owner: isize) -> Result<(), St
     result
 }
 
+/// Puts `text` on the clipboard as `CF_UNICODETEXT`. `owner` is the window that owns the
+/// clipboard. The failure-report copy; the caller treats an error as "not copied".
+pub fn copy_text_to_clipboard(text: &str, owner: isize) -> Result<(), String> {
+    if owner == 0 {
+        return Err("no clipboard owner window".into());
+    }
+    let bytes = unicode_text_bytes(text);
+    open_clipboard(HWND(owner as *mut _))?;
+    let result = (|| {
+        unsafe { EmptyClipboard() }.map_err(|e| format!("empty the clipboard: {e}"))?;
+        set_clipboard(u32::from(CF_UNICODETEXT.0), &bytes)
+    })();
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
+/// `text` as NUL-terminated little-endian UTF-16, the `CF_UNICODETEXT` layout.
+fn unicode_text_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
 /// `DROPFILES` followed by each path as wide text with its NUL, then a final NUL.
 fn hdrop_bytes(paths: &[PathBuf]) -> Vec<u8> {
     let header = DROPFILES {
@@ -463,6 +487,15 @@ mod tests {
     use windows::Win32::Foundation::{
         E_ACCESSDENIED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
     };
+
+    #[test]
+    fn clipboard_text_is_nul_terminated_utf16() {
+        assert_eq!(unicode_text_bytes(""), [0, 0]);
+        assert_eq!(
+            unicode_text_bytes("a\u{1F600}"),
+            [0x61, 0, 0x3D, 0xD8, 0x00, 0xDE, 0, 0]
+        );
+    }
 
     #[test]
     fn recycle_specific_codes_mean_no_recycle_bin() {

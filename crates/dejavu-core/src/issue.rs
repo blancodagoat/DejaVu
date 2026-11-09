@@ -1,16 +1,19 @@
-//! The prefilled GitHub issue a failure balloon opens (port of `IssueReport.cs`).
+//! The failure report a balloon click copies (port of `IssueReport.cs`, 1.5.1).
 //!
-//! Failure reporting keeps "never phones home" literally true: the app only builds a
-//! prefilled new-issue URL and hands it to the browser, where the user reads exactly
-//! what would be sent and submits it themselves, or closes the tab.
+//! Failure reporting keeps "never phones home" literally true: the app copies a short
+//! report (what happened, the environment, a scrubbed log tail) to the clipboard and opens
+//! the DejaVu Discord, where the user reads it and pastes it in #support, or doesn't.
 
-use crate::text::{ordinal_upper, tail_utf16, utf16_len};
+use crate::text::{fit_utf16, ordinal_upper, tail_utf16, utf16_len};
 
-/// GitHub 414s somewhere past 8 KB of URL; the encoded log tail is the bulk of it.
-pub const MAX_LOG: usize = 1800;
+/// A Discord message holds 2000 characters; the report around the log tail takes ~250.
+pub const MAX_LOG: usize = 1400;
 
-/// `AppInfo.GitHubUrl`.
-pub const GITHUB_URL: &str = "https://github.com/blancodagoat/dejavu";
+/// One Discord message, in UTF-16 units (`IssueReport.MaxReportChars`).
+pub const MAX_REPORT: usize = 2000;
+
+/// `AppInfo.SupportInvite`: the DejaVu Discord, a permanent invite.
+pub const SUPPORT_INVITE: &str = "https://discord.gg/NHke2BwRA6";
 
 /// The issue's environment line: `v{pkg} · Windows {maj.min.build.rev} · AV1 hw: {yes|no}`,
 /// plus ` (off this session)` when the hardware is there but AV1 was ruled out (1.5).
@@ -27,9 +30,10 @@ pub fn environment(pkg: &str, windows: [u32; 4], av1: bool, av1_off: bool) -> St
     )
 }
 
-/// The new-issue URL: title and body prefilled, the log tail scrubbed of identity and
-/// cut to `MAX_LOG` UTF-16 units (never splitting a surrogate pair).
-pub fn build_url(
+/// The clipboard report: what happened, the environment and the log tail scrubbed of
+/// identity and cut to `MAX_LOG` UTF-16 units (never splitting a surrogate pair). The
+/// whole report is cut to `MAX_REPORT` and a cut report still closes its code block.
+pub fn build_report(
     context: &str,
     environment: &str,
     log_tail: &str,
@@ -37,15 +41,15 @@ pub fn build_url(
     user: &str,
 ) -> String {
     let log_tail = tail_utf16(log_tail, MAX_LOG);
-    let body = format!(
-        "**What happened:** {context}\n\n**Environment:** {environment}\n\n**Log tail:**\n```\n{}\n```\n",
+    let report = format!(
+        "**What happened:** {context}\n**Environment:** {environment}\n**Log tail:**\n```\n{}\n```",
         scrub(log_tail, profile, user)
     );
-    format!(
-        "{GITHUB_URL}/issues/new?title={}&body={}",
-        escape_data_string(&format!("{context} (from the app)")),
-        escape_data_string(&body)
-    )
+    if utf16_len(&report) <= MAX_REPORT {
+        report
+    } else {
+        format!("{}\n```", fit_utf16(&report, MAX_REPORT - 4))
+    }
 }
 
 /// Log lines carry paths; paths carry the username. Neither belongs in a public issue.
@@ -61,20 +65,6 @@ pub fn scrub(text: &str, profile: &str, user: &str) -> String {
         text = replace_ignore_case(&text, user, "<user>", true);
     }
     text
-}
-
-/// .NET `Uri.EscapeDataString`: RFC 3986 unreserved characters stay, everything else
-/// is percent-encoded as UTF-8 with uppercase hex.
-pub fn escape_data_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 /// .NET regex `\w`: letters, digits, marks, connector punctuation, ZWNJ and ZWJ.
@@ -154,66 +144,44 @@ mod tests {
     }
 
     #[test]
-    fn issue_url_scrubs_and_targets_the_repo() {
-        let u = build_url(
-            "Save failed",
-            "v2 \u{b7} Windows 10.0.26100.0 \u{b7} AV1 hw: no",
-            "saved clip.mp4 for casey",
-            "C:\\Users\\casey",
-            "casey",
-        );
-        assert!(u.starts_with("https://github.com/blancodagoat/dejavu/issues/new?title="));
-        assert!(u.contains("clip.mp4"));
-        assert!(!u.to_lowercase().contains("casey"));
-        assert!(u.starts_with(&format!(
-            "{GITHUB_URL}/issues/new?title=Save%20failed%20%28from%20the%20app%29&body="
-        )));
-        // Tests.cs: the log reaches the URL with its path scrubbed.
-        let u = build_url(
+    fn report_scrubs_and_carries_the_log() {
+        let r = build_report(
             "Recording failed",
-            "e",
+            "v2 \u{b7} Windows 10.0.26100.0 \u{b7} AV1 hw: no",
             "2026-08-12 saved C:\\Users\\casey\\Videos\\DejaVu\\clip.mp4",
             "C:\\Users\\casey",
             "casey",
         );
-        assert!(u.contains(&escape_data_string("~\\Videos\\DejaVu\\clip.mp4")));
-        assert!(!u.to_lowercase().contains("casey"));
+        assert!(r.starts_with("**What happened:** Recording failed"));
+        assert!(r.contains("AV1 hw: no"));
+        assert!(r.contains("~\\Videos\\DejaVu\\clip.mp4"));
+        assert!(!r.to_lowercase().contains("casey"));
+        assert_eq!(SUPPORT_INVITE, "https://discord.gg/NHke2BwRA6");
     }
 
     #[test]
-    fn issue_body_layout() {
-        let u = build_url("ctx", "env", "log", "", "");
-        let body =
-            "**What happened:** ctx\n\n**Environment:** env\n\n**Log tail:**\n```\nlog\n```\n";
+    fn report_layout() {
         assert_eq!(
-            u,
-            format!(
-                "{GITHUB_URL}/issues/new?title=ctx%20%28from%20the%20app%29&body={}",
-                escape_data_string(body)
-            )
+            build_report("ctx", "env", "log", "", ""),
+            "**What happened:** ctx\n**Environment:** env\n**Log tail:**\n```\nlog\n```"
         );
     }
 
     #[test]
-    fn huge_log_tail_stays_under_the_url_limit() {
-        assert!(build_url("x", "e", &"x".repeat(100_000), "", "").len() < 8000);
-        assert!(
-            build_url("t", "e", &"x".repeat(100_000), "C:\\Users\\casey", "casey").len() < 8000
-        );
-        // The cut keeps the newest end and never splits a surrogate pair.
+    fn huge_log_tail_fits_one_discord_message() {
+        for (user, profile) in [("", ""), ("casey", "C:\\Users\\casey")] {
+            let r = build_report("t", "e", &"x".repeat(100_000), profile, user);
+            assert!(utf16_len(&r) <= MAX_REPORT, "{}", utf16_len(&r));
+            assert!(r.ends_with("```"));
+        }
+        // A long context pushes the report over the cap: it is cut, still closed, and
+        // never splits a surrogate pair.
+        let r = build_report(&"\u{1F600}".repeat(900), "e", &"y".repeat(5000), "", "");
+        assert!(utf16_len(&r) <= MAX_REPORT);
+        assert!(r.ends_with("\n```"));
+        // The log cut keeps the newest end.
         let tail = format!("{}{}", "a".repeat(10), "\u{1F600}".repeat(1000));
-        let u = build_url("t", "e", &tail, "", "");
-        assert!(!u.contains("aaa"));
-    }
-
-    #[test]
-    fn escape_data_string_matches_dotnet() {
-        assert_eq!(escape_data_string("a b\u{b7}~"), "a%20b%C2%B7~");
-        assert_eq!(escape_data_string("AZaz09-._~"), "AZaz09-._~");
-        assert_eq!(
-            escape_data_string("!*'()&=+/?#\n\u{1F600}"),
-            "%21%2A%27%28%29%26%3D%2B%2F%3F%23%0A%F0%9F%98%80"
-        );
+        assert!(!build_report("t", "e", &tail, "", "").contains("aaa"));
     }
 
     #[test]
