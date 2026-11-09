@@ -204,4 +204,12 @@ mod tests {
             "no hardware: nothing to turn off"
         );
     }
+
+    #[test]
+    fn environment_line_for_the_final_version() {
+        assert_eq!(
+            environment("2.0.0", [10, 0, 26100, 0], true, false),
+            "v2.0.0 \u{b7} Windows 10.0.26100.0 \u{b7} AV1 hw: yes"
+        );
+    }
 }

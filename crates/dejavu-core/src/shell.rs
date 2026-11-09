@@ -218,4 +218,12 @@ mod tests {
             format!("Local\\DejaVu.Quit.{}", "x".repeat(64))
         );
     }
+
+    #[test]
+    fn startup_line_for_the_final_version() {
+        assert_eq!(
+            startup_line("2.0.0", false, Path::new("C:\\d\\DejaVu.exe")),
+            "startup: v2.0.0 not elevated from C:\\d\\DejaVu.exe"
+        );
+    }
 }
