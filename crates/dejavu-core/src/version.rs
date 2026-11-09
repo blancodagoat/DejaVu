@@ -332,4 +332,20 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn final_two_oh_versions() {
+        assert_eq!(current("2.0.0"), (2, 0, 0));
+        assert_eq!(file_version("2.0.1"), [2, 0, 1, 0]);
+        let order =
+            ["2.0.0.0", "1.99.9.0", "1.5.2.0", "1.4.0.0"].map(|s| NetVersion::parse(s).unwrap());
+        assert!(order.windows(2).all(|w| w[0] > w[1]), "{order:?}");
+    }
+
+    #[test]
+    fn later_prereleases_collapse_below_the_final() {
+        // Known limit: only v2.0.0-* prereleases are supported (release.ps1 refuses the rest).
+        assert_eq!(file_version("2.1.0-beta.1"), [1, 99, 1, 0]);
+        assert!(NetVersion::parse("1.99.1.0") < NetVersion::parse("2.0.0.0"));
+    }
 }

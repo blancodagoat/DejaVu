@@ -1,0 +1,196 @@
+[
+  {
+    "id": 129,
+    "tag_name": "v2.0.0",
+    "name": "DejaVu 2.0.0",
+    "draft": false,
+    "prerelease": false,
+    "html_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v2.0.0",
+    "assets": [
+      {
+        "id": 1290,
+        "name": "DejaVu-Setup-2.0.0.exe",
+        "size": 41000000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0/DejaVu-Setup-2.0.0.exe"
+      },
+      {
+        "id": 1291,
+        "name": "DejaVu-Setup-2.0.0.exe.sha256",
+        "size": 87,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0/DejaVu-Setup-2.0.0.exe.sha256"
+      },
+      {
+        "id": 1292,
+        "name": "THIRD-PARTY-NOTICES.txt",
+        "size": 180000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0/THIRD-PARTY-NOTICES.txt"
+      }
+    ]
+  },
+  {
+    "id": 128,
+    "tag_name": "v2.0.0-beta.2",
+    "name": "DejaVu 2.0.0-beta.2",
+    "draft": false,
+    "prerelease": true,
+    "html_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v2.0.0-beta.2",
+    "assets": [
+      {
+        "id": 1280,
+        "name": "DejaVu-Setup-2.0.0-beta.2.exe",
+        "size": 41000000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0-beta.2/DejaVu-Setup-2.0.0-beta.2.exe"
+      },
+      {
+        "id": 1281,
+        "name": "DejaVu-Setup-2.0.0-beta.2.exe.sha256",
+        "size": 87,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0-beta.2/DejaVu-Setup-2.0.0-beta.2.exe.sha256"
+      },
+      {
+        "id": 1282,
+        "name": "THIRD-PARTY-NOTICES.txt",
+        "size": 180000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0-beta.2/THIRD-PARTY-NOTICES.txt"
+      }
+    ]
+  },
+  {
+    "id": 127,
+    "tag_name": "v2.0.0-beta.1",
+    "name": "DejaVu 2.0.0-beta.1",
+    "draft": false,
+    "prerelease": true,
+    "html_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v2.0.0-beta.1",
+    "assets": [
+      {
+        "id": 1270,
+        "name": "DejaVu-Setup-2.0.0-beta.1.exe",
+        "size": 41000000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0-beta.1/DejaVu-Setup-2.0.0-beta.1.exe"
+      },
+      {
+        "id": 1271,
+        "name": "DejaVu-Setup-2.0.0-beta.1.exe.sha256",
+        "size": 87,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0-beta.1/DejaVu-Setup-2.0.0-beta.1.exe.sha256"
+      },
+      {
+        "id": 1272,
+        "name": "THIRD-PARTY-NOTICES.txt",
+        "size": 180000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.0-beta.1/THIRD-PARTY-NOTICES.txt"
+      }
+    ]
+  },
+  {
+    "id": 126,
+    "tag_name": "v2.0.1",
+    "name": "DejaVu 2.0.1",
+    "draft": true,
+    "prerelease": false,
+    "html_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v2.0.1",
+    "assets": [
+      {
+        "id": 1260,
+        "name": "DejaVu-Setup-2.0.1.exe",
+        "size": 41000000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.1/DejaVu-Setup-2.0.1.exe"
+      },
+      {
+        "id": 1261,
+        "name": "DejaVu-Setup-2.0.1.exe.sha256",
+        "size": 87,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.1/DejaVu-Setup-2.0.1.exe.sha256"
+      },
+      {
+        "id": 1262,
+        "name": "THIRD-PARTY-NOTICES.txt",
+        "size": 180000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v2.0.1/THIRD-PARTY-NOTICES.txt"
+      }
+    ]
+  },
+  {
+    "id": 125,
+    "tag_name": "v1.5.2",
+    "name": "v1.5.2",
+    "draft": false,
+    "prerelease": false,
+    "html_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v1.5.2",
+    "assets": [
+      {
+        "id": 1250,
+        "name": "DejaVu-self-contained.zip",
+        "size": 50017662,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v1.5.2/DejaVu-self-contained.zip"
+      },
+      {
+        "id": 1251,
+        "name": "DejaVu.exe",
+        "size": 27006906,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v1.5.2/DejaVu.exe"
+      }
+    ]
+  },
+  {
+    "id": 124,
+    "tag_name": "v1.5.1",
+    "name": "v1.5.1",
+    "draft": false,
+    "prerelease": false,
+    "html_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v1.5.1",
+    "assets": [
+      {
+        "id": 1240,
+        "name": "DejaVu-self-contained.zip",
+        "size": 50017662,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v1.5.1/DejaVu-self-contained.zip"
+      },
+      {
+        "id": 1241,
+        "name": "DejaVu.exe",
+        "size": 27006906,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v1.5.1/DejaVu.exe"
+      }
+    ]
+  },
+  {
+    "id": 123,
+    "tag_name": "v1.5.0",
+    "name": "v1.5.0",
+    "draft": false,
+    "prerelease": false,
+    "html_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v1.5.0",
+    "assets": [
+      {
+        "id": 1230,
+        "name": "DejaVu-self-contained.zip",
+        "size": 50017662,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v1.5.0/DejaVu-self-contained.zip"
+      },
+      {
+        "id": 1231,
+        "name": "DejaVu.exe",
+        "size": 27006906,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/v1.5.0/DejaVu.exe"
+      }
+    ]
+  },
+  {
+    "id": 122,
+    "tag_name": "latest",
+    "name": "latest",
+    "draft": false,
+    "prerelease": false,
+    "html_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/latest",
+    "assets": [
+      {
+        "id": 1220,
+        "name": "DejaVu.exe",
+        "size": 27000000,
+        "browser_download_url": "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/download/latest/DejaVu.exe"
+      }
+    ]
+  }
+]

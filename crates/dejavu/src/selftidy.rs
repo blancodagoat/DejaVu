@@ -389,4 +389,69 @@ mod tests {
             fs::metadata(&bin).unwrap().len()
         );
     }
+
+    #[test]
+    fn final_copy_replaces_a_beta_and_renames() {
+        let t = TempDir::new("final-over-beta");
+        t.put("DejaVu.exe", "1.99.2.0");
+        let me = t.put("DejaVu (1).exe", "2.0.0.0");
+
+        assert_eq!(tidy(&me, fake), Some(t.0.join("DejaVu.exe")));
+        assert_eq!(t.names(), ["DejaVu.exe"]);
+        assert_eq!(
+            fs::read_to_string(t.0.join("DejaVu.exe")).unwrap(),
+            "2.0.0.0"
+        );
+    }
+
+    #[test]
+    fn final_deletes_a_1_5_copy() {
+        let t = TempDir::new("final-over-1-5");
+        let me = t.put("DejaVu.exe", "2.0.0.0");
+        t.put("DejaVu (1).exe", "1.5.2.0");
+        t.put("DejaVu (2).exe", "1.4.0.0");
+
+        assert_eq!(tidy(&me, fake), None);
+        assert_eq!(t.names(), ["DejaVu.exe"]);
+    }
+
+    #[test]
+    fn beta_never_deletes_a_final() {
+        // Two orders: the beta is the clean name, or the beta is the numbered copy.
+        let t = TempDir::new("beta-vs-final");
+        let me = t.put("DejaVu.exe", "1.99.2.0");
+        t.put("DejaVu (1).exe", "2.0.0.0");
+        assert_eq!(tidy(&me, fake), None);
+        assert_eq!(t.names(), ["DejaVu (1).exe", "DejaVu.exe"]);
+
+        let t = TempDir::new("beta-copy-vs-final");
+        t.put("DejaVu.exe", "2.0.0.0");
+        let me = t.put("DejaVu (1).exe", "1.99.2.0");
+        assert_eq!(tidy(&me, fake), None);
+        assert_eq!(t.names(), ["DejaVu (1).exe", "DejaVu.exe"]);
+    }
+
+    #[test]
+    fn a_downloaded_setup_beside_the_exe_is_left_alone() {
+        assert!(!is_duplicate("DejaVu-Setup-2.0.0", "DejaVu"));
+        let t = TempDir::new("setup-beside");
+        let me = t.put("DejaVu.exe", "2.0.0.0");
+        t.put("DejaVu-Setup-2.0.0.exe", "1.0.0.0");
+        t.put("DejaVu-Setup-2.0.0.exe.sha256", "x");
+        assert_eq!(tidy(&me, fake), None);
+        assert_eq!(
+            t.names(),
+            [
+                "DejaVu-Setup-2.0.0.exe",
+                "DejaVu-Setup-2.0.0.exe.sha256",
+                "DejaVu.exe"
+            ]
+        );
+        // Run from a numbered copy: the setup still survives.
+        let t = TempDir::new("setup-beside-copy");
+        let me = t.put("DejaVu (1).exe", "2.0.0.0");
+        t.put("DejaVu-Setup-2.0.0.exe", "1.0.0.0");
+        assert_eq!(tidy(&me, fake), Some(t.0.join("DejaVu.exe")));
+        assert_eq!(t.names(), ["DejaVu-Setup-2.0.0.exe", "DejaVu.exe"]);
+    }
 }

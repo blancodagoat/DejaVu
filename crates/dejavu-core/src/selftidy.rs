@@ -143,4 +143,13 @@ mod tests {
         assert!(!should_delete(v("1.4.0.0"), None));
         assert!(should_delete(v("0.0"), None));
     }
+
+    #[test]
+    fn final_two_oh_delete_decisions() {
+        // Existing cases cover 1.99.1.0 against 1.4 and 1.99.1; these add the final 2.0.
+        assert!(should_delete(v("1.99.2.0"), v("2.0.0.0")));
+        assert!(should_delete(v("1.5.2.0"), v("2.0.0.0")));
+        assert!(!should_delete(v("2.0.0.0"), v("1.99.2.0")));
+        assert!(!should_delete(v("2.0.1.0"), v("2.0.0.0")));
+    }
 }
