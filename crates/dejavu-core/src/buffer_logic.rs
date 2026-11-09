@@ -28,6 +28,20 @@ pub fn buffered_secs(
     secs as u32
 }
 
+/// The window the title bar's fill counts up to: the whole buffer
+/// (`buffer_minutes * 60`), or, under the test hooks' `DEJAVU_TEST_BUFFER_FILL_S`, a
+/// shorter one (at least 1 s, at most the buffer) so a test of the full buffer's idle
+/// title bar does not sit through a real minute. Saves and pruning never read it.
+pub fn status_window_secs(buffer_minutes: u32, test_fill_s: Option<u32>) -> u32 {
+    let real = buffer_minutes * 60;
+    test_fill_s.map_or(real, |s| s.clamp(1, real.max(1)))
+}
+
+/// `DEJAVU_TEST_BUFFER_FILL_S`'s value: whole seconds, at least 1.
+pub fn parse_test_fill(v: &str) -> Option<u32> {
+    v.trim().parse::<u32>().ok().filter(|s| *s >= 1)
+}
+
 /// Counters guarded by the buffer's gate in 1.4.
 #[derive(Debug, Default)]
 pub struct FailureState {
@@ -105,6 +119,25 @@ mod tests {
             .unwrap()
             .and_hms_opt(20, 0, 0)
             .unwrap()
+    }
+
+    #[test]
+    fn status_window_is_the_buffer_unless_a_test_asks() {
+        assert_eq!(status_window_secs(1, None), 60);
+        assert_eq!(status_window_secs(15, None), 900);
+        assert_eq!(status_window_secs(1, Some(10)), 10);
+        // Never past the real buffer, never zero.
+        assert_eq!(status_window_secs(1, Some(600)), 60);
+        assert_eq!(status_window_secs(1, Some(0)), 1);
+    }
+
+    #[test]
+    fn test_fill_parses_whole_seconds_of_at_least_one() {
+        assert_eq!(parse_test_fill("10"), Some(10));
+        assert_eq!(parse_test_fill(" 3 "), Some(3));
+        for bad in ["", "0", "-1", "1.5", "ten", "10s"] {
+            assert_eq!(parse_test_fill(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

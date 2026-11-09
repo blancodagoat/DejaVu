@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, NaiveDateTime};
-use dejavu_core::buffer_logic::{FailureState, buffered_secs};
+use dejavu_core::buffer_logic::{FailureState, buffered_secs, parse_test_fill, status_window_secs};
 use dejavu_core::capture_math::Codec;
 use dejavu_core::config::Config;
 use dejavu_core::exit::{ExitReason, emergency_save_wanted};
@@ -108,6 +108,26 @@ pub struct BufferStatus {
 const CODEC_NONE: u8 = 0;
 const CODEC_H264: u8 = 1;
 const CODEC_AV1: u8 = 2;
+
+/// `DEJAVU_TEST_BUFFER_FILL_S=<seconds>` (test-hooks builds only: debug, or `--features
+/// test-hooks`): the title bar's fill counts up to this instead of the whole buffer, so
+/// an exe test of the full buffer's idle title bar waits seconds, not a minute. Only
+/// `status` reads it; saves and pruning keep the real buffer. Read once per process.
+fn test_buffer_fill() -> Option<u32> {
+    static FILL: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *FILL.get_or_init(|| {
+        if !cfg!(any(debug_assertions, feature = "test-hooks")) {
+            return None;
+        }
+        let v = std::env::var("DEJAVU_TEST_BUFFER_FILL_S").ok()?;
+        let fill = parse_test_fill(&v);
+        match fill {
+            Some(s) => log::write(&format!("test hook: the title bar's fill stops at {s} s")),
+            None => log::write(&format!("test: DEJAVU_TEST_BUFFER_FILL_S={v} ignored")),
+        }
+        fill
+    })
+}
 
 fn codec_code(c: Codec) -> u8 {
     match c {
@@ -250,7 +270,7 @@ impl ReplayBuffer {
     /// The title bar's snapshot. Never takes the state lock, so it never waits behind
     /// a 6 s engine op: atomics, one directory listing and the config read lock.
     pub fn status(&self) -> BufferStatus {
-        let window_secs = self.config().buffer_minutes * 60;
+        let window_secs = status_window_secs(self.config().buffer_minutes, test_buffer_fill());
         let starts = list_buffer_starts(&self.inner.buffer_dir);
         BufferStatus {
             running: self.running(),

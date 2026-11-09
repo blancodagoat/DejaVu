@@ -1747,15 +1747,25 @@ fn idle_cpu_with_the_window_hidden() {
 }
 
 /// Idle on Home, the Slint thread draws nothing. The title bar's fill counts up once a
-/// second until the buffer is full, so the count starts once a 1-minute buffer is full.
+/// second until the buffer is full, so the count starts once the fill has stopped: at
+/// `FAST_FILL_S` (`DEJAVU_TEST_BUFFER_FILL_S`) instead of the 1-minute buffer's 60 s.
+/// The real window (`bufferMinutes * 60`) is asserted by the app's
+/// `app_link_reads_without_the_shell` and dejavu-core's
+/// `status_window_is_the_buffer_unless_a_test_asks`.
 #[test]
 #[ignore = "desktop"]
 fn idle_home_does_not_redraw() {
+    const FAST_FILL_S: u64 = 10;
     if own_desktop("idle_home_does_not_redraw") {
         return;
     }
     let mut home = TestHome::with_config("idle-home", serde_json::json!({ "bufferMinutes": 1 }));
-    let Some(pid) = start(&mut home, &[("DEJAVU_TEST_OPEN", "home")]) else {
+    let fill = FAST_FILL_S.to_string();
+    let env = [
+        ("DEJAVU_TEST_OPEN", "home"),
+        ("DEJAVU_TEST_BUFFER_FILL_S", fill.as_str()),
+    ];
+    let Some(pid) = start(&mut home, &env) else {
         return;
     };
     assert!(
@@ -1763,9 +1773,15 @@ fn idle_home_does_not_redraw() {
         "no window:\n{}",
         home.log()
     );
-    // The buffer fills (60 s) and the last tick's frame is drawn.
-    std::thread::sleep(secs(70));
+    // The fill stops (FAST_FILL_S) and the last tick's frame is drawn.
+    std::thread::sleep(secs(FAST_FILL_S + 10));
     let log = home.log();
+    assert!(
+        log.contains(&format!(
+            "test hook: the title bar's fill stops at {FAST_FILL_S} s"
+        )),
+        "the fill hook is off:\n{log}"
+    );
     assert!(!log.contains("test: frames not counted"), "{log}");
     let before = last_frames(&log);
     assert!(before > 0, "no frame counted:\n{log}");
