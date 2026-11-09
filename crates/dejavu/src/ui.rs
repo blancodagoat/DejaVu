@@ -645,10 +645,11 @@ impl App {
         // schtasks can take up to 10 s.
         let first_run = self.first_run;
         spawn_mta("DejaVu autostart", move || {
+            if test_no_autostart() {
+                return;
+            }
             if first_run {
-                if !test_no_autostart() {
-                    autostart::try_set(true);
-                }
+                autostart::try_set(true);
             } else {
                 autostart::repair();
             }
@@ -868,10 +869,13 @@ pub fn test_hooks_enabled() -> bool {
     cfg!(any(debug_assertions, feature = "test-hooks"))
 }
 
-/// `DEJAVU_TEST_NO_AUTOSTART=1` (test hooks only): the first-run exe test must not
-/// write HKCU Run with the test exe's path.
+/// `DEJAVU_TEST_NO_AUTOSTART=1` or any `DEJAVU_TEST_INSTANCE` (test hooks only): an exe test
+/// must never write HKCU Run with the test exe's path, neither the first run's enable nor a
+/// later launch's repair (which re-points an existing value at the running exe).
 fn test_no_autostart() -> bool {
-    test_hooks_enabled() && std::env::var_os("DEJAVU_TEST_NO_AUTOSTART").is_some_and(|v| v == "1")
+    test_hooks_enabled()
+        && (std::env::var_os("DEJAVU_TEST_NO_AUTOSTART").is_some_and(|v| v == "1")
+            || std::env::var_os("DEJAVU_TEST_INSTANCE").is_some())
 }
 
 /// `DEJAVU_TEST_PANIC_SHELL=1` (test hooks only): the shell thread panics right after

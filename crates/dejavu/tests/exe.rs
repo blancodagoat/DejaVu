@@ -1,7 +1,8 @@
 //! Whole-exe tests: the debug `DejaVu.exe` against temp data dirs. All gated:
 //! `cargo test -p dejavu --test exe --locked -- --ignored --test-threads=1`.
 //!
-//! Every test uses `TestHome`: a pre-written config (no first run, so no HKCU Run write;
+//! Every test uses `TestHome`: a pre-written config (no first run; and a test instance never
+//! writes HKCU Run, neither the first run's enable nor the repair of a later launch;
 //! no save chime, mic, system audio, indicator or update check), its own data and
 //! buffer dirs, the Run value checked before and after, and the child killed on drop.
 //! A real DejaVu (1.4's mutex) makes every test SKIP.
@@ -41,6 +42,13 @@ fn run_value() -> Option<String> {
         .ok()?
         .get_string("DejaVu")
         .ok()
+}
+
+/// The Run value as this test process first saw it, read once: a test that fails before
+/// its own check must not hand a changed value to the next test as its "before".
+fn run_value_at_start() -> Option<String> {
+    static AT_START: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    AT_START.get_or_init(run_value).clone()
 }
 
 /// A real DejaVu (1.4 or a dev build without a test instance) holds
@@ -147,7 +155,7 @@ impl TestHome {
             data,
             buffer,
             clips,
-            run_before: run_value(),
+            run_before: run_value_at_start(),
             instance: format!("exe-{}-{test}", std::process::id()),
             children: Vec::new(),
             activate: false,
@@ -258,7 +266,7 @@ impl TestHome {
         )))
     }
 
-    /// The Run value is what it was before the test (absent on this PC).
+    /// The Run value is what it was when this test process started.
     fn assert_run_value_unchanged(&self) {
         assert_eq!(run_value(), self.run_before, "HKCU Run DejaVu changed");
     }
