@@ -1,0 +1,243 @@
+//! Checks that the repo's public documents describe 2.0 and that the shipped tree stays clean.
+//! Pure: it reads files from the workspace root and runs `git ls-files`; no window, no sound.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+}
+
+fn read(rel: &str) -> String {
+    std::fs::read_to_string(root().join(rel)).unwrap_or_else(|e| panic!("cannot read {rel}: {e}"))
+}
+
+fn exists(rel: &str) -> bool {
+    root().join(rel).exists()
+}
+
+/// Names that must never appear in a public file. They are stored hex-encoded so this source
+/// file does not contain them itself. Entries: the assistant's name and its vendor's name.
+const FORBIDDEN_HEX: [&str; 2] = ["636c61756465", "616e7468726f706963"];
+
+/// Paths that stay private (not part of the public tree). Hex-encoded for the same reason:
+/// the root working-rules file name and the assistant settings folder prefix.
+const PRIVATE_HEX: [&str; 2] = ["434c415544452e6d64", "2e636c617564652f"];
+
+/// Plain private prefixes (no vendor name in them).
+const PRIVATE_PREFIXES: [&str; 2] = ["docs/superpowers/", ".superpowers/"];
+
+fn unhex(s: &str) -> String {
+    let bytes: Vec<u8> = (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect();
+    String::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn contributing_is_rust_first() {
+    let text = read("CONTRIBUTING.md");
+    let first_block = text
+        .split("```")
+        .nth(1)
+        .expect("CONTRIBUTING.md has a code block");
+    assert!(
+        first_block.contains("cargo"),
+        "first code block: {first_block}"
+    );
+    for needle in [
+        "release.ps1",
+        "-DryRun",
+        "docs/release-notes/",
+        "v2.0.0-*",
+        "third-party-notices.ps1",
+        "Inno Setup",
+    ] {
+        assert!(text.contains(needle), "CONTRIBUTING.md lacks {needle}");
+    }
+    for banned in ["~8 MB", "under 1 MB", "github.com"] {
+        assert!(!text.contains(banned), "CONTRIBUTING.md still has {banned}");
+    }
+}
+
+#[test]
+fn security_matches_2_0() {
+    let text = read("SECURITY.md");
+    assert!(!text.contains("There is no auto-updater"));
+    assert!(!text.contains("github.com"));
+    assert!(text.contains("update check"));
+}
+
+#[test]
+fn templates_match_2_0() {
+    for f in [
+        ".forgejo/ISSUE_TEMPLATE/bug_report.md",
+        ".forgejo/ISSUE_TEMPLATE/feature_request.md",
+        ".forgejo/ISSUE_TEMPLATE/config.yml",
+        ".forgejo/PULL_REQUEST_TEMPLATE.md",
+    ] {
+        assert!(exists(f), "{f} is missing");
+        let t = read(f).to_lowercase();
+        assert!(!t.contains("dotnet"), "{f} mentions dotnet");
+        assert!(!t.contains("self-contained"), "{f} mentions self-contained");
+    }
+    let pr = read(".forgejo/PULL_REQUEST_TEMPLATE.md");
+    assert!(pr.contains("cargo test --workspace --locked"));
+    assert!(pr.contains("cargo clippy"));
+    assert!(!exists(".github/ISSUE_TEMPLATE"));
+    assert!(!exists(".github/PULL_REQUEST_TEMPLATE.md"));
+}
+
+/// `(name, version)` of every locked package that has a `source` line (so not workspace
+/// members), read from Cargo.lock without a TOML parser.
+fn locked_registry_packages() -> BTreeSet<(String, String)> {
+    let lock = read("Cargo.lock");
+    let mut out = BTreeSet::new();
+    for block in lock.split("[[package]]").skip(1) {
+        let (mut name, mut version, mut source) = (None, None, false);
+        for line in block.lines() {
+            if let Some(v) = line.strip_prefix("name = ") {
+                name = Some(v.trim_matches('"').to_string());
+            } else if let Some(v) = line.strip_prefix("version = ") {
+                version = Some(v.trim_matches('"').to_string());
+            } else if line.starts_with("source = ") {
+                source = true;
+            }
+        }
+        if source {
+            out.insert((name.unwrap(), version.unwrap()));
+        }
+    }
+    out
+}
+
+#[test]
+fn notices_cover_every_locked_crate() {
+    let notices = read("THIRD-PARTY-NOTICES.txt");
+    let headings: BTreeSet<&str> = notices.lines().collect();
+    // Packages the generator leaves out because they are not built for the Windows target.
+    // Keep this empty unless the script filters by platform; then list them here by name.
+    let platform_filtered: BTreeSet<&str> = BTreeSet::new();
+    let mut missing = Vec::new();
+    for (name, version) in locked_registry_packages() {
+        if platform_filtered.contains(name.as_str()) {
+            continue;
+        }
+        let heading = format!("{name} {version}");
+        if !headings.contains(heading.as_str()) {
+            missing.push(heading);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "not in THIRD-PARTY-NOTICES.txt: {missing:?}"
+    );
+}
+
+/// Files outside our ownership that currently hold a hit. Each entry is a path prefix and why.
+/// Nothing is skipped silently: add a line here and report it.
+const ALLOW_LIST: [(&str, &str); 3] = [
+    (
+        "crates/dejavu-core/src/config.rs",
+        "unit-test fixture path with the made-up user name a",
+    ),
+    (
+        "crates/dejavu/src/window/settings.rs",
+        "unit-test fixture path with the made-up user name Player",
+    ),
+    (
+        "tests/DejaVu.Tests/Tests.cs",
+        "1.x test fixture path with a made-up user name",
+    ),
+];
+
+fn is_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&0)
+}
+
+/// True when a `<drive>:\Users\<name>\` path with a real-looking name is in `text`.
+fn has_user_path(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let b = lower.as_bytes();
+    let pat = ":\\users\\";
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(pat) {
+        let at = from + i;
+        from = at + pat.len();
+        if at == 0 || !b[at - 1].is_ascii_alphabetic() {
+            continue;
+        }
+        let rest = &text[from..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| *c != '\\' && *c != '/' && !c.is_whitespace() && *c != '`' && *c != '"')
+            .collect();
+        let n = name.to_lowercase();
+        let placeholder = n.starts_with('%')
+            || n.starts_with('<')
+            || n.starts_with('$')
+            || ["you", "user", "username", "name", "public", "default", "x"].contains(&n.as_str());
+        if !placeholder {
+            return Some(format!("{}{}", &text[at - 1..from], name));
+        }
+    }
+    None
+}
+
+#[test]
+fn public_tree_is_clean() {
+    let out = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(root())
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git ls-files failed");
+    let listing = String::from_utf8(out.stdout).unwrap();
+
+    let forbidden: Vec<String> = FORBIDDEN_HEX.iter().map(|h| unhex(h)).collect();
+    let mut private: Vec<String> = PRIVATE_HEX.iter().map(|h| unhex(h)).collect();
+    private.extend(PRIVATE_PREFIXES.iter().map(|s| s.to_string()));
+
+    let mut hits = Vec::new();
+    for rel in listing.split('\0').filter(|s| !s.is_empty()) {
+        let is_private = private.iter().any(|p| {
+            if p.ends_with('/') {
+                rel.starts_with(p.as_str())
+            } else {
+                rel == p
+            }
+        });
+        if is_private {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(root().join(rel)) else {
+            continue; // a submodule path or a file deleted in the working tree
+        };
+        if !is_text(&bytes) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let lower = text.to_lowercase();
+        let mut found = Vec::new();
+        if forbidden.iter().any(|w| lower.contains(w.as_str())) {
+            found.push("assistant or vendor name".to_string());
+        }
+        if let Some(p) = has_user_path(&text) {
+            found.push(format!("user path {p}"));
+        }
+        if found.is_empty() {
+            continue;
+        }
+        if ALLOW_LIST.iter().any(|(prefix, _)| rel.starts_with(prefix)) {
+            continue;
+        }
+        hits.push(format!("{rel}: {}", found.join(", ")));
+    }
+    assert!(
+        hits.is_empty(),
+        "public tree has private content:\n{}",
+        hits.join("\n")
+    );
+}

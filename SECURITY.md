@@ -2,12 +2,26 @@
 
 ## Supported versions
 
-Only the [latest release](https://github.com/blancodagoat/DejaVu/releases/latest) is supported. There is no auto-updater, so please update manually before reporting.
+Only the [latest release](https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/latest) is
+supported. Update to it before reporting.
+
+DejaVu does not update itself. The optional update check (Settings, off by default) makes one GET
+to the Forgejo releases API and tells you when a newer version exists. To update, run the newer
+installer; it replaces the installed version and keeps your settings.
 
 ## Reporting a vulnerability
 
 Please **do not open a public issue** for security problems.
 
-Report privately via [GitHub private vulnerability reporting](https://github.com/blancodagoat/DejaVu/security/advisories/new), or email **blancoleodagoat@gmail.com**.
+Report privately by email to **blancoleodagoat@gmail.com**.
 
-You can expect an acknowledgement within a few days. Since DejaVu runs entirely locally (no network access, no uploads, no telemetry), the interesting surface is file handling, the recorded video on disk, and Win32/COM interop.
+You can expect an acknowledgement within a few days. DejaVu runs locally: no uploads and no
+telemetry, and the only network traffic is that update check, when you turn it on. The surface
+that matters is:
+
+- file handling, and the recorded video on disk;
+- Win32 and COM interop;
+- MP4 box reading;
+- WIC image decoding;
+- the update check's network GET (over WinHTTP);
+- the installer.
