@@ -33,8 +33,9 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, IMMEndpoint,
-    MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
+    IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
+    eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateSinkWriterFromURL,
@@ -61,7 +62,10 @@ const BUFFER_100NS: i64 = 2_000_000;
 
 /// `AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`: the packet's QPC position is not to be trusted.
 const TIMESTAMP_ERROR: u32 = 0x4;
-/// How often the pump checks the default output while an extra could double up.
+/// How often the pump checks the default output while an extra could double up, and
+/// re-checks keep-out on the opened extras. Known difference from 1.5, which reacts to
+/// the default-device notification at once: after a switch to a ticked device that
+/// device can be mixed twice for up to this long before its extra fades out.
 const DEFAULT_POLL: Duration = Duration::from_secs(1);
 /// `PKEY_Device_FriendlyName`.
 const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -167,6 +171,18 @@ impl AudioLoopback {
             .collect()
     }
 
+    /// The opened extras that have since fallen silent for the rest of the segment
+    /// (keep-out recheck, default switch), by name, for the tests.
+    pub fn muted_extras(&self) -> Vec<String> {
+        com::lock(&self.state)
+            .0
+            .extras
+            .iter()
+            .filter(|e| e.mixer.muted())
+            .map(|e| e.name.clone())
+            .collect()
+    }
+
     fn start(
         path: &Path,
         pid: u32,
@@ -184,6 +200,7 @@ impl AudioLoopback {
         let mut client = None;
         let mut capture = None;
         let mut extras = Vec::new();
+        let mut guard = None;
         let mut main_hears = MainHears::Endpoint;
         if system {
             // Per-app routing (SteelSeries Sonar/GG, Windows' per-app output devices)
@@ -226,8 +243,10 @@ impl AudioLoopback {
             capture = Some(initialize_capture(&c, chosen.flags)?);
             client = Some(c);
             route = chosen.label;
-            let (opened, suffix) = open_extras(wanted, main_device_id.as_deref(), main_hears);
+            let (opened, suffix, watching) =
+                open_extras(wanted, main_device_id.as_deref(), main_hears, pid);
             extras = opened;
+            guard = watching;
             route.push_str(&suffix);
         } else {
             route = am::choose_route(pid, include_only, false, None).label;
@@ -327,6 +346,7 @@ impl AudioLoopback {
             main_next_time: f64::NAN,
             main_hears,
             watch,
+            guard,
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -444,6 +464,7 @@ struct Pump {
     main_next_time: f64,
     main_hears: MainHears,
     watch: Option<DefaultWatch>,
+    guard: Option<ExtraGuard>,
 }
 
 /// One extra render endpoint, loopback-captured whole and mixed in through its own
@@ -457,6 +478,8 @@ struct Extra {
     /// Unplugged or restarted mid-segment: its calls only fail from here on, and the
     /// next segment looks for it afresh.
     dead: bool,
+    /// Its session table, for `ExtraGuard`; `None` when no guard runs.
+    sessions: Option<IAudioSessionManager2>,
 }
 
 /// Polls the default output device while an extra could end up doubled.
@@ -482,6 +505,7 @@ fn run_pump(state: &Mutex<MtaSend<Pump>>, stopping: &AtomicBool) {
 impl Pump {
     fn tick(&mut self) -> Result<()> {
         self.check_default();
+        self.check_extras();
         // Mic first, so the frames written next have its newest samples to mix; extras
         // likewise queue ahead of the main stream that pulls them.
         self.drain(true)?;
@@ -540,6 +564,56 @@ impl Pump {
                     e.name
                 ));
             }
+        }
+    }
+
+    /// Once a second while keep-out is on, mutes an opened extra that an excluded app
+    /// (Discord) now has a session on, or whose sessions or process tree cannot be read
+    /// (fails closed). The start-of-segment plan saw no Discord there; the device stays
+    /// out until the next segment, whose plan keeps it out.
+    fn check_extras(&mut self) {
+        let Some(g) = self.guard.as_mut() else {
+            return;
+        };
+        if g.checked.elapsed() < DEFAULT_POLL {
+            return;
+        }
+        g.checked = Instant::now();
+        let tables: Vec<Option<Option<Sessions>>> = self
+            .extras
+            .iter()
+            .map(|e| {
+                (!e.dead && !e.mixer.muted())
+                    .then(|| e.sessions.as_ref().and_then(|m| sessions_of(m).ok()))
+            })
+            .collect();
+        let mut pids: Vec<u32> = tables
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .map(|s| s.0)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        if pids != g.pids {
+            g.pids = pids;
+            g.refresh_tree();
+        }
+        for (e, table) in self.extras.iter_mut().zip(tables) {
+            let Some(table) = table else {
+                continue;
+            };
+            let why = match ad::check_extra(table.as_deref(), g.excluded.as_deref()) {
+                ad::ExtraCheck::Keep => continue,
+                ad::ExtraCheck::ExcludedAppThere => "an excluded app now plays there",
+                ad::ExtraCheck::Unchecked => "its sessions or the excluded apps could not be read",
+            };
+            e.mixer.mute();
+            log::write(&format!(
+                "extra audio device {}: left out until the next segment ({why})",
+                e.name
+            ));
         }
     }
 
@@ -905,25 +979,40 @@ fn device_id(device: &IMMDevice) -> Option<String> {
 /// activation or enumerator failure is an empty list; a failed count is an error (as
 /// 1.4's `Mf.Check`).
 fn session_pids(device: &IMMDevice) -> Result<Vec<(u32, bool)>> {
-    let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
-    else {
+    let Ok(manager) = session_manager(device) else {
         return Ok(Vec::new());
     };
     let Ok(sessions) = (unsafe { manager.GetSessionEnumerator() }) else {
         return Ok(Vec::new());
     };
+    list_sessions(&sessions, false)
+}
+
+/// `(pid, playing)` for every session in `manager`'s table right now. Any failure,
+/// down to one unreadable session, is an error: the extra-device keep-out fails closed
+/// on it.
+fn sessions_of(manager: &IAudioSessionManager2) -> Result<Vec<(u32, bool)>> {
+    let sessions = unsafe { manager.GetSessionEnumerator()? };
+    list_sessions(&sessions, true)
+}
+
+/// A failed count is always an error (as 1.4's `Mf.Check`); a session that cannot be
+/// read is skipped, or with `strict` an error.
+fn list_sessions(sessions: &IAudioSessionEnumerator, strict: bool) -> Result<Vec<(u32, bool)>> {
     let count = unsafe { sessions.GetCount()? };
     let mut pids = Vec::new();
     for i in 0..count {
-        let Ok(session) = (unsafe { sessions.GetSession(i) }) else {
-            continue;
-        };
-        if let Ok(details) = session.cast::<IAudioSessionControl2>()
-            && let Ok(owner) = unsafe { details.GetProcessId() }
-        {
+        let owner = unsafe { sessions.GetSession(i) }.and_then(|session| {
+            let details = session.cast::<IAudioSessionControl2>()?;
+            let owner = unsafe { details.GetProcessId() }?;
             let active =
                 unsafe { session.GetState() }.is_ok_and(|st| st == AudioSessionStateActive);
-            pids.push((owner, active));
+            Ok((owner, active))
+        });
+        match owner {
+            Ok(o) => pids.push(o),
+            Err(e) if strict => return Err(e),
+            Err(_) => {}
         }
     }
     Ok(pids)
@@ -1026,33 +1115,37 @@ pub fn output_devices() -> Vec<OutputDevice> {
     run().unwrap_or_default()
 }
 
-/// Active output devices where any pid of `tree` has an audio session, playing or idle.
-fn session_devices(enumerator: &IMMDeviceEnumerator, tree: &[u32]) -> Vec<String> {
-    if tree.is_empty() {
-        return Vec::new();
-    }
-    let run = || -> Result<Vec<String>> {
+/// A session table: `(owner pid, playing)` per session.
+type Sessions = Vec<(u32, bool)>;
+
+/// Every active output device's ID and session table (`sessions_of`; `None` where that
+/// device's table could not be read); `None` when the devices cannot be listed.
+fn session_tables(enumerator: &IMMDeviceEnumerator) -> Option<Vec<(String, Option<Sessions>)>> {
+    let run = || -> Result<Vec<(String, Option<Sessions>)>> {
         let devices = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
         let count = unsafe { devices.GetCount()? };
         let mut out = Vec::new();
         for i in 0..count {
-            let Ok(device) = (unsafe { devices.Item(i) }) else {
-                continue;
-            };
-            if session_pids(&device)?.iter().any(|s| tree.contains(&s.0))
-                && let Some(id) = device_id(&device)
-            {
-                out.push(id);
-            }
+            let device = unsafe { devices.Item(i)? };
+            // An endpoint with no readable ID could be a ticked one: fail the search.
+            let id = device_id(&device).ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+            let table = session_manager(&device).and_then(|m| sessions_of(&m)).ok();
+            out.push((id, table));
         }
         Ok(out)
     };
-    run().unwrap_or_default()
+    run().ok()
+}
+
+fn session_manager(device: &IMMDevice) -> Result<IAudioSessionManager2> {
+    unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
 }
 
 /// Extra device IDs already reported as skipped, so a ticked device that stays
 /// unplugged costs one log line, not one per segment.
 static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+const KEPT_OUT: &str = "an excluded app plays there, or its sessions could not be read";
 
 fn report_missing(id: &str, why: &str) {
     let key = format!("{why}|{id}");
@@ -1075,16 +1168,51 @@ fn report_present(id: &str, name: &str) {
     }
 }
 
-/// Opens what `audio_devices::plan_extras` decides; returns the streams and the route
-/// suffix. Any failure costs only that device, never the main stream.
+/// The device is no longer kept out (it became the default, or the main stream hears
+/// it): a later keep-out logs again.
+fn forget_kept_out(id: &str) {
+    let key = format!("{KEPT_OUT}|{id}");
+    com::lock(&REPORTED).retain(|k| *k != key);
+}
+
+/// Re-checks the opened extras during a segment while keep-out is on
+/// (`audio_devices::check_extra`): Discord can start, or join voice on a ticked device,
+/// after the segment's plan found it elsewhere. Pump thread only after construction.
+struct ExtraGuard {
+    /// `audioExclude` names, never empty.
+    keep_out: Vec<String>,
+    /// The excluded process tree; `None` when the process snapshot failed.
+    excluded: Option<Vec<u32>>,
+    /// Session owners on the opened extras at the last check; the tree is re-read only
+    /// when this changes, so a steady segment costs one session listing per device a
+    /// second and no process snapshot.
+    pids: Vec<u32>,
+    checked: Instant,
+}
+
+impl ExtraGuard {
+    fn refresh_tree(&mut self) {
+        self.excluded = crate::native::process_rows()
+            .map(|r| dejavu_core::procs::excluded_tree(&self.keep_out, &r));
+    }
+}
+
+/// Opened extras where the captured app also plays, on the include route, logged once
+/// per device (`audio_devices::doubled_by_main`).
+static DOUBLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Opens what `audio_devices::plan_extras` decides; returns the streams, the route
+/// suffix and the keep-out guard that re-checks them. Any failure costs only that
+/// device, never the main stream.
 fn open_extras(
     wanted: &Extras,
     main_device_id: Option<&str>,
     main: MainHears,
-) -> (Vec<Extra>, String) {
+    app_pid: u32,
+) -> (Vec<Extra>, String, Option<ExtraGuard>) {
     let mut out = Vec::new();
     if wanted.devices.is_empty() {
-        return (out, String::new());
+        return (out, String::new(), None);
     }
     let enumerator = match enumerator() {
         Ok(e) => e,
@@ -1093,21 +1221,67 @@ fn open_extras(
                 "extra audio devices unavailable: {}",
                 error_text(e)
             ));
-            return (out, String::new());
+            return (out, String::new(), None);
         }
     };
     let default_id = default_id_of(&enumerator);
-    let excluded = if main == MainHears::EveryDeviceMinusExcluded {
-        Vec::new()
-    } else {
-        session_devices(&enumerator, &crate::native::excluded_pids(&wanted.keep_out))
+    let mut guard = ExtraGuard {
+        keep_out: wanted.keep_out.clone(),
+        excluded: Some(Vec::new()),
+        pids: Vec::new(),
+        checked: Instant::now(),
+    };
+    let watch = main != MainHears::EveryDeviceMinusExcluded && !guard.keep_out.is_empty();
+    let app_tree = (main == MainHears::AppOnEveryDevice && app_pid > 0).then(|| {
+        match crate::native::process_rows() {
+            Some(r) => dejavu_core::procs::pid_tree(app_pid, &r),
+            None => vec![app_pid],
+        }
+    });
+    let tables = (watch || app_tree.is_some())
+        .then(|| session_tables(&enumerator))
+        .flatten();
+    // Fails closed: a failed process snapshot or device listing keeps every ticked
+    // device out, and a device whose sessions cannot be read is kept out.
+    let mut excluded_devices = Some(Vec::new());
+    if watch {
+        guard.refresh_tree();
+        excluded_devices = match (&guard.excluded, &tables) {
+            (Some(tree), Some(tables)) => Some(
+                tables
+                    .iter()
+                    .filter(|(_, t)| {
+                        t.as_ref()
+                            .is_none_or(|t| t.iter().any(|s| tree.contains(&s.0)))
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            ),
+            _ => {
+                log::write(
+                    "extra audio devices: could not check where excluded apps play; ticked devices are left out this segment",
+                );
+                None
+            }
+        };
+    }
+    let app_devices: Vec<String> = match (&app_tree, &tables) {
+        (Some(tree), Some(tables)) => tables
+            .iter()
+            .filter(|(_, t)| {
+                t.as_ref()
+                    .is_some_and(|t| t.iter().any(|s| s.1 && tree.contains(&s.0)))
+            })
+            .map(|(id, _)| id.clone())
+            .collect(),
+        _ => Vec::new(),
     };
     let plan = ad::plan_extras(
         &wanted.devices,
         default_id.as_deref(),
         main_device_id,
         main,
-        &excluded,
+        excluded_devices.as_deref(),
     );
     let name_of = |id: &str| {
         let wide = HSTRING::from(id);
@@ -1121,8 +1295,15 @@ fn open_extras(
         let names: Vec<String> = plan.heard_by_main.iter().map(|id| name_of(id)).collect();
         suffix.push_str(&format!(" (already hears {})", names.join(", ")));
     }
+    for id in &wanted.devices {
+        // Opened ones are cleared, with a log line, by `report_present`.
+        let listed = |l: &[String]| l.iter().any(|k| ad::same_id(k, id));
+        if !listed(&plan.kept_out) && !listed(&plan.open) {
+            forget_kept_out(id);
+        }
+    }
     for id in &plan.kept_out {
-        report_missing(id, "an excluded app plays there");
+        report_missing(id, KEPT_OUT);
     }
     for id in &plan.open {
         let wide = HSTRING::from(id.as_str());
@@ -1139,6 +1320,19 @@ fn open_extras(
             continue;
         }
         let name = friendly_name(&device).unwrap_or_else(|| id.clone());
+        // Watched devices need their session table each second; one that cannot give
+        // it would only be muted at the first check.
+        let sessions = if watch {
+            match session_manager(&device) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    report_missing(id, &error_text(e));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let flags = am::AUDCLNT_STREAMFLAGS_LOOPBACK
             | am::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | am::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -1154,6 +1348,7 @@ fn open_extras(
                     capture,
                     mixer: DriftMixer::new(CHANNELS as usize, RATE),
                     dead: false,
+                    sessions,
                 });
             }
             Err(e) => report_missing(id, &error_text(e)),
@@ -1163,7 +1358,21 @@ fn open_extras(
         suffix.push_str(" + ");
         suffix.push_str(&e.name);
     }
-    (out, suffix)
+    let ids: Vec<String> = out.iter().map(|e| e.id.clone()).collect();
+    for id in ad::doubled_by_main(&ids, &app_devices, main) {
+        let mut d = com::lock(&DOUBLED);
+        if d.iter().any(|x| ad::same_id(x, &id)) {
+            continue;
+        }
+        d.push(id.clone());
+        drop(d);
+        log::write(&format!(
+            "extra audio device {}: the captured app plays there too, so its sound there is in the clip twice (as in 1.5)",
+            name_of(&id)
+        ));
+    }
+    let guard = (watch && !out.is_empty()).then_some(guard);
+    (out, suffix, guard)
 }
 
 /// Diagnostic: every active render device and the pids with sessions on it, one

@@ -67,14 +67,13 @@ fn snapshot() -> Vec<(u32, String)> {
     out
 }
 
-/// Every pid of the excluded apps' process trees (`procs::excluded_tree`).
-pub fn excluded_pids(names: &[String]) -> Vec<u32> {
-    if names.is_empty() {
-        return Vec::new();
-    }
+/// Every running process as `(pid, parent pid, name without .exe)`, for
+/// `procs::excluded_tree` and `procs::pid_tree`; `None` when the snapshot fails, so a
+/// caller keeping Discord out can fail closed.
+pub fn process_rows() -> Option<Vec<(u32, u32, String)>> {
     let mut rows = Vec::new();
     let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return Vec::new();
+        return None;
     };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -90,7 +89,7 @@ pub fn excluded_pids(names: &[String]) -> Vec<u32> {
         ok = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
     }
     let _ = unsafe { CloseHandle(snap) };
-    dejavu_core::procs::excluded_tree(names, &rows)
+    (!rows.is_empty()).then_some(rows)
 }
 
 fn start_time(pid: u32) -> Option<u64> {

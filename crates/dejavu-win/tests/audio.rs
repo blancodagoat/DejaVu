@@ -277,3 +277,54 @@ fn extra_device_lands_in_the_clip_once() {
         "kept out level {kept_level:.5}"
     );
 }
+
+#[test]
+#[ignore = "desktop"]
+fn excluded_app_arriving_mid_segment_mutes_the_extra() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP keep-out recheck: no default render device");
+        return;
+    }
+    let Some(chat) = second_output() else {
+        println!("SKIP keep-out recheck: only one output device");
+        return;
+    };
+    // Our own process stands in for Discord joining voice on that device after the
+    // segment's plan found nothing of it there.
+    let own = std::env::current_exe()
+        .unwrap()
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let extras = Extras {
+        devices: vec![chat.id.clone()],
+        keep_out: vec![own],
+    };
+    let path = tmp("extra_recheck.mp4");
+    let capture = AudioLoopback::try_start_with(&path, 0, false, true, false, &extras)
+        .expect("capture starts on the default device");
+    if capture.extra_names().is_empty() {
+        drop(capture);
+        let _ = std::fs::remove_file(&path);
+        println!(
+            "SKIP keep-out recheck: this process already has a session on {}",
+            chat.name
+        );
+        return;
+    }
+    assert!(capture.muted_extras().is_empty());
+    let Some(tone) = DeviceTone::play(&chat.id) else {
+        drop(capture);
+        let _ = std::fs::remove_file(&path);
+        println!("SKIP keep-out recheck: cannot render on {}", chat.name);
+        return;
+    };
+    std::thread::sleep(Duration::from_millis(2500));
+    let muted = capture.muted_extras();
+    drop(tone);
+    drop(capture);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(muted, std::slice::from_ref(&chat.name));
+}
