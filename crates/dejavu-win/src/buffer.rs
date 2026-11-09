@@ -270,7 +270,9 @@ impl ReplayBuffer {
     /// The title bar's snapshot. Never takes the state lock, so it never waits behind
     /// a 6 s engine op: atomics, one directory listing and the config read lock.
     pub fn status(&self) -> BufferStatus {
-        let window_secs = status_window_secs(self.config().buffer_minutes, test_buffer_fill());
+        // The config read guard ends with this statement, before the test hook can log.
+        let buffer_minutes = self.config().buffer_minutes;
+        let window_secs = status_window_secs(buffer_minutes, test_buffer_fill());
         let starts = list_buffer_starts(&self.inner.buffer_dir);
         BufferStatus {
             running: self.running(),
