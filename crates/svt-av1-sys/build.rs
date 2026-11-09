@@ -98,8 +98,22 @@ fn main() {
         .and_then(|c| build_cache::lookup(&c.root, &c.key))
         .and_then(|d| find_lib_dir(&d).map(|lib| (d, lib)));
     let lib = if let Some((dir, lib)) = hit {
+        // Copy the library dir into OUT_DIR so this target dir never depends on the cache after
+        // the build (deleting the cache must not break later relinks).
+        let local = Path::new(&out).join("svt-lib");
+        let _ = fs::remove_dir_all(&local);
         let _ = fs::write(&status, format!("hit {}\n", dir.display()));
-        lib
+        match build_cache::copy_dir(&lib, &local) {
+            Ok(()) => local,
+            Err(_) => {
+                // Unreadable entry: link from the cache and watch it so a deletion reruns us.
+                println!(
+                    "cargo:rerun-if-changed={}",
+                    dir.join(build_cache::MARKER).display()
+                );
+                lib
+            }
+        }
     } else {
         let mut cfg = cmake::Config::new(&root);
         // A debug SVT is about 50 times slower; always build it optimised.
@@ -197,6 +211,10 @@ fn cache_setup(
     )?;
     let mut parts: Vec<(String, String)> = Vec::new();
     let mut add = |k: &str, v: String| parts.push((k.to_string(), v));
+    // A HEAD that is not a full sha (an unresolved branch ref) cannot key anything: cache off.
+    if head.is_some_and(|h| !is_sha(h)) {
+        return None;
+    }
     // Without a git checkout, the top CMakeLists is the best stand-in for a commit.
     add(
         "svt-commit",
@@ -204,6 +222,10 @@ fn cache_setup(
             .unwrap_or_else(|| fs::read_to_string(root.join("CMakeLists.txt")).unwrap_or_default()),
     );
     add("build.rs", include_str!("build.rs").to_string());
+    // Uncommitted edits inside the submodule change the build without changing HEAD.
+    add("svt-dirty", submodule_status(root));
+    // The cmake and cc crates decide the defines and flags handed to CMake.
+    add("crates", lock_versions(&["cmake", "cc"]));
     add("cmake", tool_banner(Command::new(cmake).arg("--version")));
     add(
         "nasm",
@@ -226,8 +248,10 @@ fn cache_setup(
             // The identity is the compiler's own banner, run without our flags: cl.exe prints it
             // when started with no arguments (it suppresses it under -nologo).
             let mut cmd = Command::new(tool.path());
-            for (k, v) in tool.env() {
-                cmd.env(k, v);
+            for (k, v) in tool.to_command().get_envs() {
+                if let Some(v) = v {
+                    cmd.env(k, v);
+                }
             }
             if !tool.is_like_msvc() {
                 cmd.arg("--version");
@@ -368,8 +392,62 @@ fn submodule_head(root: &Path) -> Option<(PathBuf, String)> {
         if p.is_absolute() { p } else { root.join(p) }
     };
     let head = git_dir.join("HEAD");
-    let sha = fs::read_to_string(&head).ok()?.trim().to_string();
+    let mut sha = fs::read_to_string(&head).ok()?.trim().to_string();
+    if let Some(r) = sha.strip_prefix("ref:").map(|r| r.trim().to_string()) {
+        // A branch checkout: resolve through the loose ref, then packed-refs. Left as the raw
+        // `ref: ...` text when it cannot be resolved (the cache then turns itself off).
+        let loose = fs::read_to_string(git_dir.join(&r))
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| is_sha(t));
+        let packed = || {
+            fs::read_to_string(git_dir.join("packed-refs"))
+                .ok()
+                .and_then(|t| {
+                    t.lines().find_map(|l| {
+                        let (h, name) = l.split_once(' ')?;
+                        (name == r && is_sha(h)).then(|| h.to_string())
+                    })
+                })
+        };
+        if let Some(found) = loose.or_else(packed) {
+            sha = found;
+        }
+    }
     Some((head, sha))
+}
+
+fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `git status --porcelain` of the submodule, or empty when git is unavailable.
+fn submodule_status(root: &Path) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// `name@version` for each wanted package in the workspace Cargo.lock.
+fn lock_versions(names: &[&str]) -> String {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let text = fs::read_to_string(manifest.join("../../Cargo.lock")).unwrap_or_default();
+    let mut out = Vec::new();
+    let mut cur: Option<String> = None;
+    for l in text.lines() {
+        if let Some(n) = l.strip_prefix("name = \"") {
+            cur = Some(n.trim_end_matches('"').to_string());
+        } else if let Some(v) = l.strip_prefix("version = \"") {
+            if let Some(n) = cur.take().filter(|n| names.contains(&n.as_str())) {
+                out.push(format!("{n}@{}", v.trim_end_matches('"')));
+            }
+        }
+    }
+    out.join(",")
 }
 
 /// `[package.metadata.svt-av1] commit` from this crate's Cargo.toml.

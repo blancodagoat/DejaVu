@@ -70,6 +70,7 @@ pub fn lookup(root: &Path, key: &str) -> Option<PathBuf> {
 /// same content). An incomplete leftover at the final path is removed first.
 pub fn store(root: &Path, key: &str, install: &Path, description: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(root)?;
+    sweep_tmp(root);
     let final_dir = root.join(key);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -109,6 +110,24 @@ pub fn store(root: &Path, key: &str, install: &Path, description: &str) -> io::R
     })();
     let _ = fs::remove_dir_all(&tmp);
     result
+}
+
+/// Removes `.tmp-*` directories older than an hour (left by a build killed mid-store).
+fn sweep_tmp(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d.as_secs() > 3600);
+        if old && e.file_name().to_string_lossy().starts_with(".tmp-") {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
