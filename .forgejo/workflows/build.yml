@@ -6,12 +6,17 @@ name: build
 # CI never runs `--ignored` suites or the exe: those need a desktop and a GPU and would touch
 # the real HKCU Run value, %APPDATA%\DejaVu and the screen. Releases go through the stage 5
 # release script, not CI. The 1.x C# build comes from release/1.5, not this branch.
+#
+# Trust: both runners are host mode. The windows job runs as the owner's own Windows account
+# and can read everything that account can (other repos' .env files, tokens, the desktop), so
+# every build.rs and proc macro in Cargo.lock runs with those rights. Only the owner pushes;
+# review dependency bumps before pushing them. There is deliberately no pull_request trigger,
+# so a fork or a contributor's PR never runs here. Never give these jobs secrets.
 
 on:
   push:
     # d1-ci is the branch that brought CI up; drop it once it is merged.
     branches: [v2-rust, d1-ci]
-  pull_request:
 
 jobs:
   rust:
