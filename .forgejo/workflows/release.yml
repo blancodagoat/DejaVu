@@ -1,0 +1,36 @@
+# Publishes a release when a v2* tag is pushed. Nothing here is enabled until the Forgejo
+# Actions runner exists (task D-1) and Actions is switched on for the repository.
+name: release
+
+on:
+  push:
+    tags: ['v2*']
+
+jobs:
+  release:
+    # The label task D-1 registers the Forgejo runner on this PC with.
+    runs-on: dejavu-win-host
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build the app
+        shell: pwsh
+        run: cargo build --release --locked -p dejavu
+
+      - name: Build the installer
+        shell: pwsh
+        run: tools/installer/build.ps1 -Exe target/release/DejaVu.exe
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          FORGEJO_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          tools/release/release.ps1 -Tag ${{ github.ref_name }} -Target ${{ github.sha }}
+          exit $LASTEXITCODE
