@@ -142,9 +142,38 @@ pub const MF_E_SINK_HEADERS_NOT_FOUND: i32 = 0xC00D_4A45_u32 as i32;
 /// reach the sink, which is where the header failure shows up.
 pub const AV1_SELF_TEST_FRAMES: u32 = 12;
 
-/// How long the first start waits for the AV1 self-test; no answer means H.264. Well
-/// inside the 6 s engine op that bounds the whole start.
+/// How long the first start waits for one AV1 self-test attempt. No answer in time is
+/// inconclusive: AV1 stays on and the runtime gate (`Av1Gate`) decides.
 pub const AV1_SELF_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest the first start waits for the self-test: the first attempt, plus the
+/// untagged retry after a colour-tagged writer failed, each with its own timeout. Well
+/// inside the 6 s engine op that bounds the whole start.
+pub const AV1_SELF_TEST_WORST_CASE: std::time::Duration =
+    std::time::Duration::from_millis(2 * AV1_SELF_TEST_TIMEOUT.as_millis() as u64);
+
+/// How the startup AV1 self-test ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfTestAnswer {
+    /// The test clip was written, finalized and decoded back.
+    Passed,
+    /// An explicit failure: an error HRESULT, or a clip that did not decode.
+    Failed,
+    /// No answer within the timeout, typically a GPU busy with a game at startup.
+    NoAnswer,
+    /// The test thread panicked (contained) before it answered.
+    Panicked,
+}
+
+impl SelfTestAnswer {
+    /// Only an explicit failure means H.264 for the session. A timeout or a panic proves
+    /// nothing about the sink: AV1 stays on, and the runtime gate still rules it out on the
+    /// header error, or on any failure before the first verified AV1 segment (#9, #10).
+    /// A deliberate difference from 1.5, where no answer meant H.264.
+    pub fn rules_av1_out(self) -> bool {
+        self == SelfTestAnswer::Failed
+    }
+}
 
 /// Whether an AV1 writer failing with `hresult` takes AV1 out for the session (#9, #10).
 /// The sink can take the first few AV1 frames and only then fail with the header error,
@@ -551,6 +580,46 @@ mod tests {
         // where ENGINE_OP_TIMEOUT lives.
         assert_eq!(AV1_SELF_TEST_FRAMES, 12);
         assert_eq!(AV1_SELF_TEST_TIMEOUT, std::time::Duration::from_secs(1));
+        // The colour-tag retry gets a timeout of its own.
+        assert_eq!(AV1_SELF_TEST_WORST_CASE, AV1_SELF_TEST_TIMEOUT * 2);
+    }
+
+    #[test]
+    fn only_an_explicit_self_test_failure_rules_av1_out() {
+        // Deliberate difference from 1.5: a self-test with no answer in time (a game
+        // loading the GPU at startup) is inconclusive, not a failure.
+        assert!(SelfTestAnswer::Failed.rules_av1_out());
+        assert!(!SelfTestAnswer::Passed.rules_av1_out());
+        assert!(!SelfTestAnswer::NoAnswer.rules_av1_out());
+        assert!(!SelfTestAnswer::Panicked.rules_av1_out());
+    }
+
+    #[test]
+    fn a_timed_out_self_test_leaves_the_runtime_gate_in_charge() {
+        // No answer: the gate is untouched and AV1 stays on.
+        let mut gate = Av1Gate::default();
+        assert!(!SelfTestAnswer::NoAnswer.rules_av1_out());
+        assert!(gate.allows(true));
+        assert_eq!(pick_codec(true, gate.rejected()), Av1);
+        // The first AV1 writer then fails with the header error: AV1 is out (#9, #10).
+        assert_eq!(
+            gate.on_writer_failure(Av1, MF_E_SINK_HEADERS_NOT_FOUND, false),
+            Av1Failure::Rejected
+        );
+        assert!(!gate.allows(true));
+        // Any failure before the first verified AV1 segment does the same.
+        let mut gate = Av1Gate::default();
+        assert_eq!(
+            gate.on_writer_failure(Av1, 0x8000_4005_u32 as i32, false),
+            Av1Failure::Rejected
+        );
+        // The header error still rules AV1 out after a verified segment.
+        let mut gate = Av1Gate::default();
+        gate.on_segment_verified();
+        assert_eq!(
+            gate.on_writer_failure(Av1, MF_E_SINK_HEADERS_NOT_FOUND, false),
+            Av1Failure::Rejected
+        );
     }
 
     #[test]

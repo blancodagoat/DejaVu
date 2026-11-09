@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use dejavu_core::capture_math::{
     AV1_SELF_TEST_FRAMES, Av1Failure, Av1Gate, Codec, ErrorLatch, MF_E_SINK_HEADERS_NOT_FOUND,
-    frame_ticks, pick_codec,
+    SelfTestAnswer, frame_ticks, pick_codec,
 };
 use dejavu_core::log;
 use windows::Win32::Foundation::E_FAIL;
@@ -581,17 +581,57 @@ impl Drop for CaptureEngine {
     }
 }
 
+/// Holds the self-test for this long before its first attempt (test-hooks only: tests
+/// set it to force the no-answer path on a PC whose AV1 works). 0 is off.
+static SELF_TEST_STALL_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Makes the next self-tests wait `stall` before they start (`None` turns it off). Only
+/// tests call it; shipped code never does.
+#[doc(hidden)]
+pub fn stall_av1_self_test(stall: Option<Duration>) {
+    let ms = stall.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX));
+    SELF_TEST_STALL_MS.store(ms, Ordering::SeqCst);
+}
+
+/// The self-test's temp file: unique per call, so an abandoned test still running can
+/// never share a file with a later one in the same process.
+pub fn av1_self_test_path() -> std::path::PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("dejavu_av1test_{}_{n}.mp4", std::process::id()))
+}
+
 /// The startup AV1 self-test (#9, #10): `AV1_SELF_TEST_FRAMES` frames at the capture
 /// size, fps and quality through a real device, sample pool and fragmented-MP4 sink
-/// writer into a temp file, which is finalized, decoded back and deleted. False (and AV1
-/// out for the session) on any failure, or with no answer within `timeout`; a test
-/// still running then is abandoned on its own MTA thread and deletes its file if it
-/// ever returns. Blocks for at most `timeout`.
-pub fn self_test_av1(width: u32, height: u32, fps: u32, quality: u32, timeout: Duration) -> bool {
+/// writer into a temp file, which is finalized, decoded back and deleted. It runs on its
+/// own MTA thread under `panic::contained`.
+///
+/// Only an explicit failure (an error HRESULT, a clip that does not decode) rules AV1
+/// out for the session. No answer within `timeout` is inconclusive: AV1 stays on and the
+/// runtime gate decides (a deliberate difference from 1.5, for a PC whose GPU is busy
+/// with a game at startup). A colour-tagged attempt that fails is retried untagged with
+/// a `timeout` of its own, so this blocks for at most twice `timeout`
+/// (`AV1_SELF_TEST_WORST_CASE` with the real timeout). An abandoned test logs its late
+/// answer, deletes its file and changes nothing.
+pub fn self_test_av1(
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: u32,
+    timeout: Duration,
+) -> SelfTestAnswer {
     let clock = Instant::now();
-    let path = std::env::temp_dir().join(format!("dejavu_av1test_{}.mp4", std::process::id()));
-    let (tx, rx) = mpsc::channel();
+    let path = av1_self_test_path();
+    let (tx, rx) = mpsc::channel::<(Result<(), String>, bool)>();
+    // Set by the waiting side when it stops waiting; read under the same lock before
+    // every answer, so a late answer never changes the verdict or the colour tags.
+    let abandoned = Arc::new(Mutex::new(false));
+    let gave_up = Arc::clone(&abandoned);
     spawn_mta("DejaVu AV1 self-test", move || {
+        let stall = SELF_TEST_STALL_MS.load(Ordering::SeqCst);
+        if stall > 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(stall)));
+        }
         let attempt =
             || {
                 let mut tagged = false;
@@ -604,43 +644,85 @@ pub fn self_test_av1(width: u32, height: u32, fps: u32, quality: u32, timeout: D
                 let _ = std::fs::remove_file(&path);
                 (result, tagged)
             };
-        let mut result = attempt();
+        let answer = |result: (Result<(), String>, bool)| -> bool {
+            // Sent under the lock: the waiting side sets the flag under it too, then
+            // drains the channel once, so an answer is either taken or logged as late.
+            let late = lock(&gave_up);
+            if *late {
+                drop(late);
+                let what = match &result.0 {
+                    Ok(()) => "passed".to_owned(),
+                    Err(e) => format!("failed ({e})"),
+                };
+                log::write(&format!(
+                    "AV1 self-test answered late, after {} ms: {what}; the runtime check decides",
+                    clock.elapsed().as_millis()
+                ));
+                return false;
+            }
+            let sent = tx.send(result).is_ok();
+            drop(late);
+            sent
+        };
+        let first = attempt();
+        let retry = matches!(first, (Err(_), true));
+        if !answer(first) || !retry {
+            return;
+        }
         // The capture path's rule: a tagged writer that dies may have died of the tags,
-        // so drop them and try AV1 once more untagged (still inside `timeout`).
-        if let (Err(e), true) = &result {
-            sink::colour_tags_refused();
-            log::write(&format!(
-                "AV1 self-test failed with colour tags ({e}); retrying without them"
-            ));
-            result = attempt();
+        // so drop them and try AV1 once more untagged, with a timeout of its own.
+        if *lock(&gave_up) {
+            return;
         }
-        let _ = tx.send(result.0);
+        sink::colour_tags_refused();
+        let _ = answer(attempt());
     });
-    let failure = match rx.recv_timeout(timeout) {
-        Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            Some(format!("no answer within {} ms", timeout.as_millis()))
+    let wait = |rx: &mpsc::Receiver<(Result<(), String>, bool)>| match rx.recv_timeout(timeout) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            let mut gone = lock(&abandoned);
+            *gone = true;
+            // An answer sent just before the flag went up still counts.
+            match rx.try_recv() {
+                Ok(r) => Ok(r),
+                Err(_) => Err(e),
+            }
         }
-        // The worker panicked (contained) before it answered.
-        Err(mpsc::RecvTimeoutError::Disconnected) => Some("the test panicked".into()),
     };
-    match failure {
-        None => {
-            log::write(&format!(
-                "AV1 self-test passed in {} ms ({width}x{height}, {fps} fps)",
-                clock.elapsed().as_millis()
-            ));
-            true
-        }
-        Some(why) => {
+    let mut got = wait(&rx);
+    if let Ok((Err(e), true)) = &got {
+        log::write(&format!(
+            "AV1 self-test failed with colour tags ({e}); retrying without them"
+        ));
+        got = wait(&rx);
+    }
+    let answer = match got {
+        Ok((Ok(()), _)) => SelfTestAnswer::Passed,
+        Ok((Err(why), _)) => {
             reject_av1();
             log::write(&format!(
                 "AV1 self-test failed: {why}; H264 for the rest of this session"
             ));
-            false
+            SelfTestAnswer::Failed
         }
+        Err(mpsc::RecvTimeoutError::Timeout) => SelfTestAnswer::NoAnswer,
+        Err(mpsc::RecvTimeoutError::Disconnected) => SelfTestAnswer::Panicked,
+    };
+    match answer {
+        SelfTestAnswer::Passed => log::write(&format!(
+            "AV1 self-test passed in {} ms ({width}x{height}, {fps} fps)",
+            clock.elapsed().as_millis()
+        )),
+        SelfTestAnswer::NoAnswer => log::write(&format!(
+            "AV1 self-test inconclusive: no answer within {} ms; AV1 stays on and the runtime check decides",
+            timeout.as_millis()
+        )),
+        SelfTestAnswer::Panicked => log::write(
+            "AV1 self-test inconclusive: the test panicked; AV1 stays on and the runtime check decides",
+        ),
+        SelfTestAnswer::Failed => {}
     }
+    answer
 }
 
 /// The self-test's encode: an AV1 sink with no capture source behind it.

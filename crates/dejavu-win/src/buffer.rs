@@ -802,12 +802,13 @@ impl ReplayBuffer {
                         }
                     }));
                     // Once per session, before AV1's first writer and at this engine's
-                    // size, fps and quality (#9, #10). Bounded, so the first start waits
-                    // about a second at most, inside the engine op; a failure or no
-                    // answer means H.264, which `start` then picks up.
+                    // size, fps and quality (#9, #10). Bounded by
+                    // `AV1_SELF_TEST_WORST_CASE`, inside the engine op. An explicit
+                    // failure means H.264, which `start` then picks up; no answer keeps
+                    // AV1 and leaves the verdict to the runtime gate.
                     if engine.codec() == Codec::Av1 && engine::claim_av1_self_test() {
                         let (w, h) = engine.size();
-                        engine::self_test_av1(w, h, fps, quality, AV1_SELF_TEST_TIMEOUT);
+                        let _ = engine::self_test_av1(w, h, fps, quality, AV1_SELF_TEST_TIMEOUT);
                     }
                     engine.start(&paths.video).map(|()| engine)
                 });

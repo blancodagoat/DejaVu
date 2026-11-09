@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use dejavu_core::capture_math::{
-    AV1_SELF_TEST_TIMEOUT, Codec, KEYFRAME_SECONDS, RateControl, bitrate_for, frame_ticks,
-    pick_codec, rate_control_line,
+    AV1_SELF_TEST_TIMEOUT, Codec, KEYFRAME_SECONDS, RateControl, SelfTestAnswer, bitrate_for,
+    frame_ticks, pick_codec, rate_control_line,
 };
 use dejavu_core::log;
 use dejavu_core::mp4::{Detail, MediaInfo, read_info_path};
+use dejavu_win::buffer::ENGINE_OP_TIMEOUT;
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::device::GpuDevice;
 use dejavu_win::engine::sink::{self, Sink, Step};
@@ -668,13 +669,28 @@ struct Av1Reset;
 impl Drop for Av1Reset {
     fn drop(&mut self) {
         engine::force_av1_failure(None);
+        engine::stall_av1_self_test(None);
         engine::reset_av1_gate();
         sink::reset_colour_tags();
     }
 }
 
-/// 1.5's startup self-test (#9, #10) on this PC's real AV1 path, at 2560x1440: it passes, keeps AV1 on, leaves no temp file, and answers well inside
-/// its 1 s budget (1.5 measured 260-400 ms on an RTX 4070 SUPER at 2560x1440).
+/// Self-test temp files this process left behind.
+fn self_test_leftovers() -> usize {
+    let prefix = format!("dejavu_av1test_{}_", std::process::id());
+    std::fs::read_dir(std::env::temp_dir())
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// 1.5's startup self-test (#9, #10) on this PC's real AV1 path, at 2560x1440: it
+/// passes, keeps AV1 on and leaves no temp file. Correctness only: it waits up to the
+/// engine op, so a GPU busy with other tests cannot fail it. The time is reported;
+/// `av1_self_test_answers_within_its_timeout` (run alone) holds the timing bar.
 #[test]
 #[ignore = "desktop"]
 fn av1_self_test_passes_quickly() {
@@ -690,18 +706,87 @@ fn av1_self_test_passes_quickly() {
     let (w, h) = (2560, 1440);
     let passes = log_count("AV1 self-test passed in ");
     let started = std::time::Instant::now();
-    let passed = engine::self_test_av1(w, h, 60, 70, AV1_SELF_TEST_TIMEOUT);
+    let answer = engine::self_test_av1(w, h, 60, 70, ENGINE_OP_TIMEOUT);
     let took = started.elapsed();
     println!(
-        "AV1 self-test at {w}x{h}: {passed} in {} ms",
-        took.as_millis()
+        "AV1 self-test at {w}x{h}: {answer:?} in {} ms (the {} ms bar is checked alone)",
+        took.as_millis(),
+        AV1_SELF_TEST_TIMEOUT.as_millis()
     );
-    assert!(passed, "self-test failed: see the log");
+    assert_eq!(answer, SelfTestAnswer::Passed, "see the log");
     assert!(!av1_rejected());
-    assert!(took < AV1_SELF_TEST_TIMEOUT);
     assert_eq!(log_count("AV1 self-test passed in "), passes + 1);
-    let leftover = std::env::temp_dir().join(format!("dejavu_av1test_{}.mp4", std::process::id()));
-    assert!(!leftover.exists(), "the test file is deleted");
+    assert_eq!(self_test_leftovers(), 0, "the test file is deleted");
+}
+
+/// The timing bar: on an otherwise idle GPU the real self-test answers inside its real
+/// timeout (1.5 measured 260-400 ms on an RTX 4070 SUPER at 2560x1440). nextest runs it
+/// alone (.config/nextest.toml).
+#[test]
+#[ignore = "desktop"]
+fn av1_self_test_answers_within_its_timeout() {
+    let _com = ComGuard::mta();
+    if !av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    log_file();
+    let _reset = Av1Reset;
+    engine::reset_av1_gate();
+    let started = std::time::Instant::now();
+    let answer = engine::self_test_av1(2560, 1440, 60, 70, AV1_SELF_TEST_TIMEOUT);
+    let took = started.elapsed();
+    println!("AV1 self-test alone: {answer:?} in {} ms", took.as_millis());
+    assert_eq!(answer, SelfTestAnswer::Passed, "see the log");
+    assert!(took < AV1_SELF_TEST_TIMEOUT);
+}
+
+/// A self-test with no answer in time (forced: it stalls past its timeout) is
+/// inconclusive: AV1 stays on, the gate is untouched and the call returns at the
+/// timeout. The abandoned test later logs its answer, deletes its file and still changes
+/// nothing. The header failure after such a start still falls back to H.264: buffer
+/// `a_timed_out_self_test_keeps_av1_then_a_header_failure_falls_back`.
+#[test]
+#[ignore = "desktop"]
+fn a_timed_out_self_test_keeps_av1() {
+    let _com = ComGuard::mta();
+    if !av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    log_file();
+    let _reset = Av1Reset;
+    engine::reset_av1_gate();
+    let timeout = std::time::Duration::from_millis(200);
+    engine::stall_av1_self_test(Some(timeout * 2));
+    let late_line = "AV1 self-test answered late, after ";
+    let no_answer_line = "AV1 self-test inconclusive: no answer within 200 ms";
+    let (late, inconclusive) = (log_count(late_line), log_count(no_answer_line));
+    let started = std::time::Instant::now();
+    let answer = engine::self_test_av1(640, 360, 60, 70, timeout);
+    let took = started.elapsed();
+    println!("stalled self-test: {answer:?} in {} ms", took.as_millis());
+    assert_eq!(answer, SelfTestAnswer::NoAnswer);
+    assert!(!answer.rules_av1_out());
+    assert!(!av1_rejected(), "no answer keeps AV1");
+    assert!(
+        took < timeout * 2,
+        "the wait ends at the timeout, took {took:?}"
+    );
+    assert_eq!(log_count(no_answer_line), inconclusive + 1);
+    assert_eq!(pick_codec(av1_available(), av1_rejected()), Codec::Av1);
+    // The abandoned test finishes on its own thread and still changes nothing.
+    let end = std::time::Instant::now() + ENGINE_OP_TIMEOUT;
+    while log_count(late_line) == late && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(log_count(late_line), late + 1, "the late answer is logged");
+    assert!(!av1_rejected(), "a late answer changes nothing");
+    assert_eq!(
+        self_test_leftovers(),
+        0,
+        "the abandoned test deletes its file"
+    );
 }
 
 /// The forced self-test failure (three frames, then MF_E_SINK_HEADERS_NOT_FOUND) rules
@@ -719,13 +804,10 @@ fn a_failed_av1_self_test_means_h264() {
     let _reset = Av1Reset;
     engine::reset_av1_gate();
     engine::force_av1_failure(Some(Av1Fail::SelfTest));
-    assert!(!engine::self_test_av1(
-        640,
-        360,
-        60,
-        70,
-        AV1_SELF_TEST_TIMEOUT
-    ));
+    assert_eq!(
+        engine::self_test_av1(640, 360, 60, 70, ENGINE_OP_TIMEOUT),
+        SelfTestAnswer::Failed
+    );
     assert!(av1_rejected());
     assert!(log_count("AV1 self-test failed: ") >= 1);
     assert!(
@@ -743,8 +825,8 @@ fn a_failed_av1_self_test_means_h264() {
 }
 
 /// A self-test that dies only while its writer carries the colour tags drops the tags
-/// and passes untagged, as the capture path does: AV1 stays on, and the retry still
-/// answers inside the 1 s budget.
+/// and passes untagged, as the capture path does: AV1 stays on. The retry has a timeout
+/// of its own; this waits up to the engine op per attempt, so load cannot fail it.
 #[test]
 #[ignore = "desktop"]
 fn a_tagged_self_test_failure_retries_untagged() {
@@ -764,10 +846,10 @@ fn a_tagged_self_test_failure_retries_untagged() {
         log_count("AV1 self-test passed in "),
     );
     let started = std::time::Instant::now();
-    let passed = engine::self_test_av1(2560, 1440, 60, 70, AV1_SELF_TEST_TIMEOUT);
+    let answer = engine::self_test_av1(2560, 1440, 60, 70, ENGINE_OP_TIMEOUT);
     let took = started.elapsed();
     println!(
-        "tagged-failure self-test: {passed} in {} ms",
+        "tagged-failure self-test: {answer:?} in {} ms",
         took.as_millis()
     );
     let tagged_first = log_count("AV1 self-test failed with colour tags (") == retries + 1;
@@ -776,9 +858,12 @@ fn a_tagged_self_test_failure_retries_untagged() {
         println!("SKIP: the first self-test writer was not colour-tagged");
         return;
     }
-    assert!(passed, "the untagged retry passes: see the log");
+    assert_eq!(
+        answer,
+        SelfTestAnswer::Passed,
+        "the untagged retry passes: see the log"
+    );
     assert!(!av1_rejected());
     assert!(!sink::colour_tags_on(), "the tags are off for the process");
-    assert!(took < AV1_SELF_TEST_TIMEOUT);
     assert_eq!(log_count("AV1 self-test passed in "), passes + 1);
 }

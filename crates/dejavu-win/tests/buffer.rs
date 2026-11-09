@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dejavu_core::capture_math::{AV1_SELF_TEST_TIMEOUT, Codec, frame_ticks};
+use dejavu_core::capture_math::{
+    AV1_SELF_TEST_TIMEOUT, AV1_SELF_TEST_WORST_CASE, Codec, frame_ticks,
+};
 use dejavu_core::config::Config;
 use dejavu_core::exit::ExitReason;
 use dejavu_core::log;
@@ -192,9 +194,13 @@ fn engine_op_timeout_is_six_seconds() {
 
 #[test]
 fn av1_self_test_fits_inside_the_engine_op() {
-    // The first start waits for the self-test, then still negotiates the encoder and
-    // builds the engine, all inside one engine op: keep most of the 6 s for that.
-    assert!(AV1_SELF_TEST_TIMEOUT * 4 <= ENGINE_OP_TIMEOUT);
+    // The first start waits for the self-test (its first attempt plus the untagged
+    // retry, each with its own timeout), then still negotiates the encoder and builds
+    // the engine, all inside one engine op: the worst case stays below it, with at least
+    // as much again left for the rest.
+    assert_eq!(AV1_SELF_TEST_WORST_CASE, AV1_SELF_TEST_TIMEOUT * 2);
+    assert!(AV1_SELF_TEST_WORST_CASE < ENGINE_OP_TIMEOUT);
+    assert!(AV1_SELF_TEST_WORST_CASE * 2 <= ENGINE_OP_TIMEOUT);
 }
 
 #[test]
@@ -1091,6 +1097,7 @@ struct Av1Reset;
 impl Drop for Av1Reset {
     fn drop(&mut self) {
         dejavu_win::engine::force_av1_failure(None);
+        dejavu_win::engine::stall_av1_self_test(None);
         dejavu_win::engine::reset_av1_gate();
         dejavu_win::engine::sink::reset_colour_tags();
     }
@@ -1192,6 +1199,72 @@ fn av1_header_failure_falls_back_to_h264_and_saves() {
     assert!(
         !log_text().contains("buffering paused after repeated failures"),
         "no give-up"
+    );
+    b.shutdown();
+}
+
+/// The real case behind the timeout rule: DejaVu starts while a game loads the GPU and
+/// the self-test cannot answer in time (forced: it stalls past its real timeout). The
+/// first start stays inside the engine op and comes up on AV1, not H.264. This PC then
+/// turns out to be a #9/#10 PC (forced header failure on the capture path): the runtime
+/// gate rebuilds on H.264 with no balloon, and a save plays.
+#[test]
+#[ignore = "desktop"]
+fn a_timed_out_self_test_keeps_av1_then_a_header_failure_falls_back() {
+    let _com = ComGuard::mta();
+    if !dejavu_win::engine::av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    if !desktop_ok() {
+        return;
+    }
+    let _reset = Av1Reset;
+    dejavu_win::engine::reset_av1_gate();
+    dejavu_win::engine::sink::reset_colour_tags();
+    dejavu_win::engine::stall_av1_self_test(Some(AV1_SELF_TEST_TIMEOUT + ms(500)));
+    dejavu_win::engine::force_av1_failure(Some(dejavu_win::engine::Av1Fail::Write));
+    let _activity = Activity::start();
+    let d = dir("av1-selftest-timeout");
+    let (b, failures, buffer_dir) = buffer(&d, 4);
+    let (av1_starts, no_answer) = (
+        log_text().matches("buffering started: codec AV1").count(),
+        log_text()
+            .matches("AV1 self-test inconclusive: no answer")
+            .count(),
+    );
+    let started = Instant::now();
+    b.start();
+    let took = started.elapsed();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    assert!(took < ENGINE_OP_TIMEOUT, "start took {took:?}");
+    assert_eq!(
+        log_text()
+            .matches("AV1 self-test inconclusive: no answer")
+            .count(),
+        no_answer + 1
+    );
+    assert_eq!(
+        log_text().matches("buffering started: codec AV1").count(),
+        av1_starts + 1,
+        "no answer keeps AV1 for the first engine"
+    );
+    assert!(
+        wait_for(secs(15), || b.status().codec == Some(Codec::H264)),
+        "never rebuilt on H.264; status {:?}",
+        b.status()
+    );
+    assert!(dejavu_win::engine::av1_rejected());
+    assert!(log_text().contains("C00D4A45"), "the header error is named");
+    thread::sleep(secs(8));
+    assert!(!segments(&buffer_dir).is_empty());
+    let saved = b.save("av1timeout").expect("save");
+    let out = saved.newest().expect("a clip").to_path_buf();
+    assert!(dejavu_win::mf::probe_video(&out, 30).expect("probe").frames > 0);
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "no balloon for a codec fallback: {:?}",
+        failures.lock().unwrap()
     );
     b.shutdown();
 }
