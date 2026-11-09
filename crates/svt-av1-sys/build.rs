@@ -7,12 +7,19 @@
 //!   PC's portable copy.
 //! - `SVT_AV1_ALLOW_NO_ASM=1`: let a release build go ahead without NASM (C-only, much slower).
 //!
+//! - `DEJAVU_SVT_CACHE=1`, `DEJAVU_NO_SVT_CACHE=1`, `DEJAVU_SVT_CACHE_DIR`: the machine-local
+//!   install cache, see `build_cache.rs`. Off unless `%LOCALAPPDATA%\DejaVu-build-cache\svt-av1`
+//!   exists (or `DEJAVU_SVT_CACHE=1` creates it), so CI and other PCs build normally.
+//!
 //! CMake runs again only when the submodule's checked-out commit changes, so normal builds don't
 //! reconfigure.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod build_cache;
 
 const CMAKE_MISSING: &str = "svt-av1-sys: CMake not found. Install the Visual Studio C++ CMake tools or set CMAKE to cmake.exe.";
 const NASM_MISSING: &str =
@@ -30,7 +37,16 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_cache.rs");
     println!("cargo:rerun-if-changed=probe/layout.c");
+    for var in [
+        "DEJAVU_SVT_CACHE",
+        "DEJAVU_NO_SVT_CACHE",
+        "DEJAVU_SVT_CACHE_DIR",
+        "LOCALAPPDATA",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
     println!("cargo:rerun-if-env-changed=CMAKE");
     println!("cargo:rerun-if-env-changed=NASM");
     println!("cargo:rerun-if-env-changed=SVT_AV1_ALLOW_NO_ASM");
@@ -70,44 +86,75 @@ fn main() {
     }
 
     let out = env::var("OUT_DIR").unwrap();
-    let mut cfg = cmake::Config::new(&root);
-    // A debug SVT is about 50 times slower; always build it optimised.
-    cfg.profile("Release")
-        .define("BUILD_SHARED_LIBS", "OFF")
-        .define("BUILD_APPS", "OFF")
-        .define("BUILD_TESTING", "OFF")
-        .define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW")
-        .define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded")
-        // SVT writes its binaries to <source>/Bin by default; keep the submodule clean.
-        .define("CMAKE_OUTPUT_DIRECTORY", format!("{out}/bin"))
-        .define("SVT_AV1_LTO", "OFF");
-    // The cmake crate fills CMAKE_<LANG>_FLAGS_RELEASE from cargo's opt-level (none in a dev
-    // build) unless they are set here, which would leave SVT unoptimised and with asserts on.
-    for lang in ["C", "CXX"] {
-        cfg.define(format!("CMAKE_{lang}_FLAGS_RELEASE"), "/O2 /Ob2 /DNDEBUG");
-    }
-    match &nasm {
-        Some(n) => {
-            cfg.define("COMPILE_C_ONLY", "OFF")
-                .define("CMAKE_ASM_NASM_COMPILER", n);
-            println!("cargo:rustc-env=SVT_AV1_SYS_ASM=1");
+    let cache = cache_setup(
+        &root,
+        head.as_ref().map(|h| h.1.as_str()),
+        &cmake,
+        nasm.as_deref(),
+    );
+    let status = Path::new(&out).join("svt-cache-status.txt");
+    let hit = cache
+        .as_ref()
+        .and_then(|c| build_cache::lookup(&c.root, &c.key))
+        .and_then(|d| find_lib_dir(&d).map(|lib| (d, lib)));
+    let lib = if let Some((dir, lib)) = hit {
+        let _ = fs::write(&status, format!("hit {}\n", dir.display()));
+        lib
+    } else {
+        let mut cfg = cmake::Config::new(&root);
+        // A debug SVT is about 50 times slower; always build it optimised.
+        cfg.profile("Release")
+            .define("BUILD_SHARED_LIBS", "OFF")
+            .define("BUILD_APPS", "OFF")
+            .define("BUILD_TESTING", "OFF")
+            .define("CMAKE_POLICY_DEFAULT_CMP0091", "NEW")
+            .define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreaded")
+            // SVT writes its binaries to <source>/Bin by default; keep the submodule clean.
+            .define("CMAKE_OUTPUT_DIRECTORY", format!("{out}/bin"))
+            .define("SVT_AV1_LTO", "OFF");
+        // The cmake crate fills CMAKE_<LANG>_FLAGS_RELEASE from cargo's opt-level (none in a dev
+        // build) unless they are set here, which would leave SVT unoptimised and with asserts on.
+        for lang in ["C", "CXX"] {
+            cfg.define(format!("CMAKE_{lang}_FLAGS_RELEASE"), "/O2 /Ob2 /DNDEBUG");
         }
-        None => {
-            cfg.define("COMPILE_C_ONLY", "ON");
+        match &nasm {
+            Some(n) => {
+                cfg.define("COMPILE_C_ONLY", "OFF")
+                    .define("CMAKE_ASM_NASM_COMPILER", n);
+            }
+            None => {
+                cfg.define("COMPILE_C_ONLY", "ON");
+            }
         }
-    }
-    drop_stale_generator(Path::new(&out));
-    let dst = cfg.build_target("install").build();
-
-    let lib = [dst.join("lib"), dst.join("lib64")]
-        .into_iter()
-        .find(|d| d.join("SvtAv1Enc.lib").is_file() || d.join("libSvtAv1Enc.a").is_file())
-        .unwrap_or_else(|| {
+        drop_stale_generator(Path::new(&out));
+        let dst = cfg.build_target("install").build();
+        let lib = find_lib_dir(&dst).unwrap_or_else(|| {
             panic!(
                 "svt-av1-sys: SvtAv1Enc.lib not found under {}",
                 dst.display()
             )
         });
+        let mut note = String::from("miss\n");
+        if let Some(c) = &cache {
+            // Stage only what linking needs (the library dir), then publish it atomically.
+            let stage = Path::new(&out).join("svt-cache-stage");
+            let _ = fs::remove_dir_all(&stage);
+            let name = lib.file_name().unwrap();
+            match build_cache::copy_dir(&lib, &stage.join(name))
+                .and_then(|()| build_cache::store(&c.root, &c.key, &stage, &c.description))
+            {
+                Ok(d) => note = format!("miss, stored {}\n", d.display()),
+                // A cache that cannot be written is not a build failure.
+                Err(e) => note = format!("miss, not stored: {e}\n"),
+            }
+            let _ = fs::remove_dir_all(&stage);
+        }
+        let _ = fs::write(&status, note);
+        lib
+    };
+    if nasm.is_some() {
+        println!("cargo:rustc-env=SVT_AV1_SYS_ASM=1");
+    }
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static=SvtAv1Enc");
 
@@ -116,6 +163,152 @@ fn main() {
         .include(&api)
         .warnings(false)
         .compile("svt_layout");
+}
+
+fn find_lib_dir(install: &Path) -> Option<PathBuf> {
+    [install.join("lib"), install.join("lib64")]
+        .into_iter()
+        .find(|d| d.join("SvtAv1Enc.lib").is_file() || d.join("libSvtAv1Enc.a").is_file())
+}
+
+struct CacheSetup {
+    root: PathBuf,
+    key: String,
+    description: String,
+}
+
+/// The cache root and key for this build, or None when the cache is off. The key covers everything
+/// that reaches the SVT build: the submodule commit, build.rs itself (the CMake definitions),
+/// cmake's and NASM's versions, the CMake generator, the C compiler's identity and banner,
+/// cargo's profile, opt-level, debug and target, and every compiler, flag or CMake variable in the
+/// environment.
+fn cache_setup(
+    root: &Path,
+    head: Option<&str>,
+    cmake: &Path,
+    nasm: Option<&Path>,
+) -> Option<CacheSetup> {
+    let var = |n: &str| env::var(n).ok();
+    let cache_root = build_cache::cache_root(
+        var("DEJAVU_NO_SVT_CACHE").as_deref(),
+        var("DEJAVU_SVT_CACHE").as_deref(),
+        env::var_os("DEJAVU_SVT_CACHE_DIR").as_deref(),
+        env::var_os("LOCALAPPDATA").map(PathBuf::from),
+    )?;
+    let mut parts: Vec<(String, String)> = Vec::new();
+    let mut add = |k: &str, v: String| parts.push((k.to_string(), v));
+    // Without a git checkout, the top CMakeLists is the best stand-in for a commit.
+    add(
+        "svt-commit",
+        head.map(str::to_string)
+            .unwrap_or_else(|| fs::read_to_string(root.join("CMakeLists.txt")).unwrap_or_default()),
+    );
+    add("build.rs", include_str!("build.rs").to_string());
+    add("cmake", tool_banner(Command::new(cmake).arg("--version")));
+    add(
+        "nasm",
+        match nasm {
+            Some(n) => tool_banner(Command::new(n).arg("-v")),
+            None => "none".into(),
+        },
+    );
+    add(
+        "generator",
+        wanted_generator().unwrap_or_else(|| "default".into()),
+    );
+    for n in ["PROFILE", "OPT_LEVEL", "DEBUG", "TARGET", "HOST"] {
+        add(n, var(n).unwrap_or_default());
+    }
+    match cc::Build::new().try_get_compiler() {
+        Ok(tool) => {
+            add("cc-path", tool.path().display().to_string());
+            add("cc-args", format!("{:?}", tool.args()));
+            let mut cmd = tool.to_command();
+            if !tool.is_like_msvc() {
+                cmd.arg("--version");
+            }
+            // cl.exe prints its version banner when run without arguments.
+            add("cc-banner", tool_banner(&mut cmd));
+        }
+        Err(e) => add("cc-error", e.to_string()),
+    }
+    let mut envs: Vec<(String, String)> = env::vars()
+        .filter(|(k, _)| affects_build(k))
+        .map(|(k, v)| (k.to_ascii_uppercase(), v))
+        .collect();
+    envs.sort();
+    for (k, v) in envs {
+        println!("cargo:rerun-if-env-changed={k}");
+        add(&format!("env:{k}"), v);
+    }
+    let description = parts
+        .iter()
+        .filter(|(k, _)| k != "build.rs")
+        .map(|(k, v)| format!("{k}={}", v.replace('\n', " | ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let key = build_cache::cache_key(&parts);
+    Some(CacheSetup {
+        root: cache_root,
+        key,
+        description,
+    })
+}
+
+/// Environment variables that can reach the SVT build through the cmake and cc crates, CMake
+/// itself, the compiler or the MSVC environment. Cargo's per-package variables are not here.
+fn affects_build(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    const EXACT: &[&str] = &[
+        "CC",
+        "CXX",
+        "AR",
+        "CFLAGS",
+        "CXXFLAGS",
+        "ASMFLAGS",
+        "RANLIB",
+        "LDFLAGS",
+        "INCLUDE",
+        "LIB",
+        "LIBPATH",
+        "NASM",
+        "CMAKE",
+        "SVT_AV1_ALLOW_NO_ASM",
+        "CARGO_ENCODED_RUSTFLAGS",
+    ];
+    const PREFIX: &[&str] = &[
+        "CMAKE_",
+        "CC_",
+        "CXX_",
+        "CFLAGS_",
+        "CXXFLAGS_",
+        "AR_",
+        "TARGET_",
+        "HOST_",
+        "CRATE_CC",
+        "VSCMD_",
+        "VCINSTALLDIR",
+        "VCTOOLSINSTALLDIR",
+        "WINDOWSSDK",
+        "UCRT",
+        "UNIVERSALCRT",
+        "WINDOWSLIBPATH",
+        "ASM_",
+        "ASMFLAGS_",
+    ];
+    EXACT.contains(&n.as_str()) || PREFIX.iter().any(|p| n.starts_with(p))
+}
+
+/// The first lines a tool prints for a version query, or why it could not run.
+fn tool_banner(cmd: &mut Command) -> String {
+    match cmd.output() {
+        Ok(o) => {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            text.lines().take(3).collect::<Vec<_>>().join("\n")
+        }
+        Err(e) => format!("unavailable: {e}"),
+    }
 }
 
 /// The generator the cmake crate will use: `CMAKE_GENERATOR` (target-specific forms first), or
