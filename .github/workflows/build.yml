@@ -1,3 +1,6 @@
+# NOT RUN: the GitHub account is suspended (2026-11-07). CI for 2.0 is
+# .forgejo/workflows/build.yml. This file stays only as the reference for the release and
+# winget steps that the stage 5 release script replaces. Delete it with that script.
 name: build
 
 on:
