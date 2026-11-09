@@ -1,0 +1,442 @@
+<#
+.SYNOPSIS
+  Publishes a DejaVu 2.x release on Forgejo (Gitea-compatible API), or rehearses it with -DryRun.
+
+.DESCRIPTION
+  Assets: DejaVu-Setup-<v>.exe, DejaVu-Setup-<v>.exe.sha256 and THIRD-PARTY-NOTICES.txt.
+  Every check runs before the first write. A real run creates a draft release, uploads the
+  assets, verifies names and sizes, and only then publishes it. A dry run makes only anonymous
+  GETs (or reads -ReleasesJson, with no network at all), never reads FORGEJO_TOKEN and prints
+  each write it would make as "DRYRUN: <METHOD> <path> <body>".
+
+  Exit codes: 0 ok; 2 bad tag or unsupported prerelease; 3 final without notes; 4 setup missing;
+  5 version mismatch; 6 notices missing; 7 asset over 100 MB; 8 tag already published;
+  9 no FORGEJO_TOKEN (real run); 10 an API call failed.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$Tag,
+    [string]$Setup = '',
+    [string]$NotesDir = '',
+    [string]$Notices = '',
+    [string]$CargoToml = '',
+    [string]$Api = 'https://git.blancodagoat.dev/api/v1',
+    [string]$Repo = 'blancodagoat/DejaVu',
+    [string]$Target = '',
+    [string]$OutDir = '',
+    [string]$ReleasesJson = '',
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 3
+
+$MaxAsset = 104857600
+$RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+$Utf8 = New-Object System.Text.UTF8Encoding($false)
+
+function Say([string]$text) { Write-Host $text }
+
+function Stop-With([int]$code, [string]$text) {
+    Say $text
+    exit $code
+}
+
+function Get-Prop($obj, [string]$name, $default) {
+    $p = $obj.PSObject.Properties[$name]
+    if ($null -eq $p) { return $default }
+    return $p.Value
+}
+
+# JSON string escaping done by hand so PowerShell 5.1 and 7 print the same text.
+function ConvertTo-JsonText([string]$s) {
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    foreach ($c in $s.ToCharArray()) {
+        $n = [int]$c
+        if ($c -eq '"') { [void]$sb.Append('\"') }
+        elseif ($c -eq '\') { [void]$sb.Append('\\') }
+        elseif ($n -eq 10) { [void]$sb.Append('\n') }
+        elseif ($n -eq 13) { [void]$sb.Append('\r') }
+        elseif ($n -eq 9) { [void]$sb.Append('\t') }
+        elseif ($n -lt 32) { [void]$sb.Append(('\u{0:x4}' -f $n)) }
+        else { [void]$sb.Append($c) }
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Get-BoolText([bool]$b) { if ($b) { return 'true' } else { return 'false' } }
+
+function Short([string]$s) {
+    if ($s.Length -gt 80) { return $s.Substring(0, 80) + '...' }
+    return $s
+}
+
+# ---------------------------------------------------------------- checks (no writes)
+
+if ($Tag -cnotmatch '^v2\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$') {
+    Stop-With 2 "bad tag: $Tag (expected v2.X.Y or v2.0.0-<pre>)"
+}
+$Version = $Tag.Substring(1)
+$IsPre = $Version.Contains('-')
+if ($IsPre -and -not $Tag.StartsWith('v2.0.0-')) {
+    Stop-With 2 "prerelease tags other than v2.0.0-* are not supported by the file-version mapping: $Tag"
+}
+
+if ($ReleasesJson -ne '' -and -not $DryRun) {
+    Stop-With 2 '-ReleasesJson is an offline fixture and needs -DryRun'
+}
+
+if ($Setup -eq '') { $Setup = Join-Path $RepoRoot "target\installer\DejaVu-Setup-$Version.exe" }
+if ($NotesDir -eq '') { $NotesDir = Join-Path $RepoRoot 'docs\release-notes' }
+if ($Notices -eq '') { $Notices = Join-Path $RepoRoot 'THIRD-PARTY-NOTICES.txt' }
+if ($CargoToml -eq '') { $CargoToml = Join-Path $RepoRoot 'Cargo.toml' }
+
+$NotesFile = Join-Path $NotesDir "$Tag.md"
+$HasNotes = Test-Path -LiteralPath $NotesFile -PathType Leaf
+if (-not $IsPre -and -not $HasNotes) {
+    Stop-With 3 "no release notes for a final tag: $NotesFile"
+}
+
+if (-not (Test-Path -LiteralPath $Setup -PathType Leaf)) {
+    Stop-With 4 "setup not found: $Setup"
+}
+
+# [workspace.package] version, by line scan; stops at the next [ header.
+if (-not (Test-Path -LiteralPath $CargoToml -PathType Leaf)) {
+    Stop-With 5 "Cargo.toml not found: $CargoToml"
+}
+$CargoVersion = ''
+$inPackage = $false
+foreach ($line in [IO.File]::ReadAllLines($CargoToml)) {
+    $t = $line.Trim()
+    if ($t.StartsWith('[')) {
+        $inPackage = ($t -eq '[workspace.package]')
+        continue
+    }
+    if ($inPackage -and $t -match '^version\s*=\s*"([^"]*)"') {
+        $CargoVersion = $Matches[1]
+        break
+    }
+}
+if ($CargoVersion -ne $Version) {
+    Stop-With 5 "tag version $Version differs from Cargo.toml [workspace.package] version '$CargoVersion'"
+}
+
+$ProductVersion = ''
+$pv = (Get-Item -LiteralPath $Setup).VersionInfo.ProductVersion
+if ($null -ne $pv) { $ProductVersion = ([string]$pv).Trim() }
+if ($ProductVersion -eq '') {
+    if ($DryRun) {
+        Say 'setup has no version resource; checked Cargo.toml only'
+    }
+    else {
+        Stop-With 5 "setup has no version resource: $Setup"
+    }
+}
+elseif ($ProductVersion -ne $Version) {
+    Stop-With 5 "tag version $Version differs from the setup's ProductVersion '$ProductVersion'"
+}
+
+if (-not (Test-Path -LiteralPath $Notices -PathType Leaf)) {
+    Stop-With 6 "notices file not found: $Notices"
+}
+
+$SetupName = "DejaVu-Setup-$Version.exe"
+$ShaName = "$SetupName.sha256"
+$NoticesName = 'THIRD-PARTY-NOTICES.txt'
+
+foreach ($pair in @(@($SetupName, $Setup), @($NoticesName, $Notices))) {
+    if ((Get-Item -LiteralPath $pair[1]).Length -gt $MaxAsset) {
+        Stop-With 7 "asset over Cloudflare's 100 MB cap: $($pair[0]); upload it server-side (see the checklist)"
+    }
+}
+
+$Token = ''
+if (-not $DryRun) {
+    $Token = [string]$env:FORGEJO_TOKEN
+    if ($Token -eq '') { Stop-With 9 'FORGEJO_TOKEN is not set' }
+}
+
+if ($Target -eq '') {
+    $Target = [string]$env:GITHUB_SHA
+}
+if ($Target -eq '') {
+    try {
+        Push-Location $RepoRoot
+        try { $Target = ([string](& git rev-parse HEAD 2>&1)).Trim() } finally { Pop-Location }
+        if ($Target -notmatch '^[0-9a-f]{40}$') { $Target = '' }
+    }
+    catch { $Target = '' }
+}
+if ($Target -eq '') {
+    if ($DryRun) { $Target = 'HEAD' } else { Stop-With 10 'cannot resolve -Target (pass the commit sha)' }
+}
+
+# ---------------------------------------------------------------- assets
+
+if ($OutDir -eq '') {
+    if ($DryRun) { $OutDir = Join-Path ([IO.Path]::GetTempPath()) ('dejavu-release-dryrun-' + [guid]::NewGuid().ToString('N')) }
+    else { $OutDir = '.' }
+}
+[void](New-Item -ItemType Directory -Force -Path $OutDir)
+$OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
+if ($DryRun) { Say "DRYRUN: OutDir $OutDir" }
+
+function Copy-Asset([string]$from, [string]$name) {
+    $to = Join-Path $OutDir $name
+    if ([IO.Path]::GetFullPath($from) -ne [IO.Path]::GetFullPath($to)) {
+        Copy-Item -LiteralPath $from -Destination $to -Force
+    }
+    return $to
+}
+
+$SetupOut = Copy-Asset $Setup $SetupName
+$NoticesOut = Copy-Asset $Notices $NoticesName
+# Not Get-FileHash: Windows PowerShell started from pwsh 7 can resolve the wrong utility module.
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$fs = [IO.File]::OpenRead($SetupOut)
+try { $hash = ([BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '')).ToLowerInvariant() }
+finally { $fs.Dispose(); $sha.Dispose() }
+$ShaOut = Join-Path $OutDir $ShaName
+[IO.File]::WriteAllText($ShaOut, "$hash  $SetupName`n", $Utf8)
+
+$Assets = @(
+    @{ Name = $SetupName; Path = $SetupOut },
+    @{ Name = $ShaName; Path = $ShaOut },
+    @{ Name = $NoticesName; Path = $NoticesOut }
+)
+foreach ($a in $Assets) { $a.Size = (Get-Item -LiteralPath $a.Path).Length }
+
+# ---------------------------------------------------------------- release text
+
+$Title = "DejaVu $Version"
+if ($HasNotes) { $Body = [IO.File]::ReadAllText($NotesFile) }
+else { $Body = "Prerelease $Tag. Betas never show up in the update check." }
+
+$CreateJson = '{"draft":true,"prerelease":' + (Get-BoolText $IsPre) +
+    ',"tag_name":' + (ConvertTo-JsonText $Tag) +
+    ',"name":' + (ConvertTo-JsonText $Title) +
+    ',"target_commitish":' + (ConvertTo-JsonText $Target) +
+    ',"body":' + (ConvertTo-JsonText $Body) + '}'
+$PublishJson = '{"draft":false}'
+
+$RepoPath = "/repos/$Repo"
+
+# ---------------------------------------------------------------- HTTP (curl.exe, token in a temp config)
+
+$TempDir = Join-Path ([IO.Path]::GetTempPath()) ('dejavu-release-' + [guid]::NewGuid().ToString('N'))
+
+function Quote-Curl([string]$s) {
+    return '"' + $s.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+# Returns @{ Status; Body }. Never prints the token; the config file holds it.
+function Invoke-Curl([string]$method, [string]$path, [string]$jsonBody, [string]$attachName, [string]$attachPath, [bool]$auth) {
+    if (-not (Test-Path -LiteralPath $TempDir)) { [void](New-Item -ItemType Directory -Force -Path $TempDir) }
+    $id = [guid]::NewGuid().ToString('N')
+    $cfg = Join-Path $TempDir "$id.cfg"
+    $out = Join-Path $TempDir "$id.out"
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add('url = ' + (Quote-Curl ($Api.TrimEnd('/') + $path)))
+    $lines.Add('request = ' + (Quote-Curl $method))
+    $lines.Add('output = ' + (Quote-Curl $out))
+    $lines.Add('write-out = "%{http_code}"')
+    $lines.Add('silent')
+    $lines.Add('show-error')
+    $lines.Add('max-time = 600')
+    $lines.Add('header = "Accept: application/json"')
+    if ($auth) { $lines.Add('header = ' + (Quote-Curl "Authorization: token $Token")) }
+    if ($jsonBody -ne '') {
+        $bodyFile = Join-Path $TempDir "$id.json"
+        [IO.File]::WriteAllText($bodyFile, $jsonBody, $Utf8)
+        $lines.Add('header = "Content-Type: application/json"')
+        $lines.Add('data-binary = ' + (Quote-Curl ('@' + $bodyFile)))
+    }
+    if ($attachName -ne '') {
+        $lines.Add('form = ' + (Quote-Curl ('attachment=@' + $attachPath + ';filename=' + $attachName)))
+    }
+    [IO.File]::WriteAllText($cfg, ($lines -join "`n") + "`n", $Utf8)
+    $status = ''
+    try {
+        $status = ([string](& curl.exe --config $cfg)).Trim()
+    }
+    finally {
+        Remove-Item -LiteralPath $cfg -Force -ErrorAction SilentlyContinue
+    }
+    $text = ''
+    if (Test-Path -LiteralPath $out) { $text = [IO.File]::ReadAllText($out) }
+    return @{ Status = $status; Body = $text }
+}
+
+function Fail-Write([string]$what, $r) {
+    $b = [string]$r.Body
+    if ($b.Length -gt 500) { $b = $b.Substring(0, 500) + '...' }
+    Say "API write failed: $what -> HTTP $($r.Status) $b"
+    exit 10
+}
+
+function Read-Releases([string]$text) {
+    if ($text.Trim() -eq '') { return @() }
+    $parsed = ConvertFrom-Json $text
+    $items = @($parsed | Where-Object { $null -ne $_ })
+    # PowerShell 7 hands an array back as one object; flatten it.
+    $flat = New-Object System.Collections.Generic.List[object]
+    foreach ($i in $items) {
+        if ($i -is [System.Array]) { foreach ($j in $i) { $flat.Add($j) } } else { $flat.Add($i) }
+    }
+    return @($flat.ToArray())
+}
+
+# ---------------------------------------------------------------- reads (anonymous GETs in a dry run)
+
+$Existing = @()
+$Lookup = $null
+$TagUrlPath = "$RepoPath/releases/tags/$Tag"
+$ListPath = "$RepoPath/releases?limit=10"
+
+try {
+    if ($ReleasesJson -ne '') {
+        Say "DRYRUN: reading releases from $ReleasesJson (no network)"
+        $Existing = Read-Releases ([IO.File]::ReadAllText($ReleasesJson))
+        foreach ($r in $Existing) {
+            if ((Get-Prop $r 'tag_name' '') -ceq $Tag) { $Lookup = $r; break }
+        }
+    }
+    else {
+        $auth = -not $DryRun
+        if ($DryRun) { Say "DRYRUN: GET $Api$TagUrlPath" }
+        $r = Invoke-Curl 'GET' $TagUrlPath '' '' '' $auth
+        if ($r.Status -eq '200') { $Lookup = (Read-Releases $r.Body) | Select-Object -First 1 }
+        elseif ($r.Status -ne '404') {
+            Say "API read failed: GET $TagUrlPath -> HTTP $($r.Status)"
+            exit 10
+        }
+        if ($DryRun) { Say "DRYRUN: GET $Api$ListPath" }
+        $r = Invoke-Curl 'GET' $ListPath '' '' '' $auth
+        if ($r.Status -ne '200') {
+            Say "API read failed: GET $ListPath -> HTTP $($r.Status)"
+            exit 10
+        }
+        $Existing = Read-Releases $r.Body
+        if ($null -eq $Lookup -and -not $DryRun) {
+            # A draft has no tag yet, so the tag lookup may miss it; the authenticated list shows drafts.
+            $r = Invoke-Curl 'GET' "$RepoPath/releases?draft=true&limit=50" '' '' '' $true
+            if ($r.Status -eq '200') {
+                foreach ($d in (Read-Releases $r.Body)) {
+                    if ((Get-Prop $d 'tag_name' '') -ceq $Tag) { $Lookup = $d; break }
+                }
+            }
+        }
+    }
+
+    $ReuseId = $null
+    $Stale = @()
+    if ($null -ne $Lookup) {
+        if (-not (Get-Prop $Lookup 'draft' $false)) {
+            Stop-With 8 "tag $Tag already has a published release: $(Get-Prop $Lookup 'html_url' '')"
+        }
+        $ReuseId = Get-Prop $Lookup 'id' 0
+        $Stale = @(Get-Prop $Lookup 'assets' @())
+        Say "reuse draft release $ReuseId for $Tag"
+    }
+
+    # ------------------------------------------------------------ the update-check window (clients read ?limit=10)
+    $sim = New-Object System.Collections.Generic.List[object]
+    $sim.Add(@{ Tag = $Tag; Final = (-not $IsPre) })
+    foreach ($r in $Existing) {
+        $t = [string](Get-Prop $r 'tag_name' '')
+        if ($t -ceq $Tag) { continue }
+        $final = (-not (Get-Prop $r 'draft' $false)) -and (-not (Get-Prop $r 'prerelease' $false))
+        $sim.Add(@{ Tag = $t; Final = $final })
+    }
+    $bestIndex = -1
+    $bestVer = $null
+    for ($i = 0; $i -lt $sim.Count; $i++) {
+        $e = $sim[$i]
+        if (-not $e.Final) { continue }
+        if ($e.Tag -cnotmatch '^v([0-9]+)\.([0-9]+)(\.([0-9]+))?(\.([0-9]+))?$') { continue }
+        $third = 0
+        if ($Matches[4]) { $third = [int]$Matches[4] }
+        $v = New-Object System.Version ([int]$Matches[1]), ([int]$Matches[2]), $third
+        if ($null -eq $bestVer -or $v -gt $bestVer) { $bestVer = $v; $bestIndex = $i }
+    }
+    $window = ''
+    if ($bestIndex -ge 0) { $window = "DRYRUN: newest final after publish: $($sim[$bestIndex].Tag)" }
+    else { $window = 'DRYRUN: newest final after publish: (none in the list)' }
+    $newer = $sim.Count
+    if ($bestIndex -ge 0) { $newer = $bestIndex }
+
+    # ------------------------------------------------------------ writes
+    if ($DryRun) {
+        $base = "$RepoPath/releases"
+        if ($null -ne $ReuseId) {
+            foreach ($a in $Stale) {
+                Say ("DRYRUN: DELETE {0}/{1}/assets/{2} ({3})" -f $base, $ReuseId, (Get-Prop $a 'id' 0), (Get-Prop $a 'name' ''))
+            }
+            Say ("DRYRUN: PATCH {0}/{1} {2}" -f $base, $ReuseId, (Short $CreateJson))
+            $rid = $ReuseId
+        }
+        else {
+            Say ("DRYRUN: POST {0} {1}" -f $base, (Short $CreateJson))
+            $rid = '<id>'
+        }
+        foreach ($a in $Assets) {
+            Say ("DRYRUN: POST {0}/{1}/assets?name={2} multipart attachment, {3} bytes" -f $base, $rid, $a.Name, $a.Size)
+        }
+        Say ("DRYRUN: GET {0}/{1} (verify every asset name and byte size)" -f $base, $rid)
+        Say ("DRYRUN: PATCH {0}/{1} {2}" -f $base, $rid, $PublishJson)
+        Say $window
+        if ($newer -ge 10) {
+            Say "DRYRUN: WARNING $newer releases would be newer than the newest final; update checks read ?limit=10 and would miss it. Publish a final or remove drafts and prereleases first."
+        }
+        exit 0
+    }
+
+    if ($null -ne $ReuseId) {
+        foreach ($a in $Stale) {
+            $r = Invoke-Curl 'DELETE' ("$RepoPath/releases/$ReuseId/assets/" + (Get-Prop $a 'id' 0)) '' '' '' $true
+            if ($r.Status -ne '204' -and $r.Status -ne '200') { Fail-Write "DELETE stale asset $(Get-Prop $a 'name' '')" $r }
+        }
+        $r = Invoke-Curl 'PATCH' "$RepoPath/releases/$ReuseId" $CreateJson '' '' $true
+        if ($r.Status -ne '200') { Fail-Write "PATCH draft $ReuseId" $r }
+        $id = $ReuseId
+    }
+    else {
+        $r = Invoke-Curl 'POST' "$RepoPath/releases" $CreateJson '' '' $true
+        if ($r.Status -ne '201' -and $r.Status -ne '200') { Fail-Write 'POST release' $r }
+        $id = (Get-Prop (ConvertFrom-Json $r.Body) 'id' 0)
+        if (-not $id) { Fail-Write 'POST release (no id in the answer)' $r }
+    }
+    Say "draft release $id"
+
+    foreach ($a in $Assets) {
+        $enc = [Uri]::EscapeDataString($a.Name)
+        $r = Invoke-Curl 'POST' "$RepoPath/releases/$id/assets?name=$enc" '' $a.Name $a.Path $true
+        if ($r.Status -ne '201' -and $r.Status -ne '200') { Fail-Write "POST asset $($a.Name)" $r }
+        Say "uploaded $($a.Name) ($($a.Size) bytes)"
+    }
+
+    $r = Invoke-Curl 'GET' "$RepoPath/releases/$id" '' '' '' $true
+    if ($r.Status -ne '200') { Fail-Write "GET release $id" $r }
+    $rel = ConvertFrom-Json $r.Body
+    $have = @{}
+    foreach ($a in @(Get-Prop $rel 'assets' @())) { $have[[string](Get-Prop $a 'name' '')] = [long](Get-Prop $a 'size' -1) }
+    foreach ($a in $Assets) {
+        if (-not $have.ContainsKey($a.Name) -or $have[$a.Name] -ne [long]$a.Size) {
+            Say "verification failed: $($a.Name) is missing or has the wrong size on the draft; the draft $id is left unpublished"
+            exit 10
+        }
+    }
+
+    $r = Invoke-Curl 'PATCH' "$RepoPath/releases/$id" $PublishJson '' '' $true
+    if ($r.Status -ne '200') { Fail-Write "PATCH publish $id" $r }
+    $pub = ConvertFrom-Json $r.Body
+    Say "published: $(Get-Prop $pub 'html_url' '')"
+    if ($newer -ge 10) { Say "WARNING: $newer releases are newer than the newest final; update checks read ?limit=10." }
+    exit 0
+}
+finally {
+    if (Test-Path -LiteralPath $TempDir) { Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue }
+}
