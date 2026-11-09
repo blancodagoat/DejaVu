@@ -368,13 +368,14 @@ mod tests {
                 let gain = MAX_DEVIATION / m.target_frames() as f64;
                 let residual = (hz / RATE as f64 - 1.0).abs() / gain;
                 let bound = jitter + residual + 20.0;
-                assert!(
-                    worst < bound,
-                    "{hz} {stamps}: strayed {worst} frames"
-                );
+                assert!(worst < bound, "{hz} {stamps}: strayed {worst} frames");
                 // The ratio wobbles with packet jitter; it only has to stay inside its
                 // limit, and the bounded offset above proves it averages to the clock gap.
-                assert!((m.ratio() - 1.0).abs() <= MAX_DEVIATION, "{hz}: ratio {}", m.ratio());
+                assert!(
+                    (m.ratio() - 1.0).abs() <= MAX_DEVIATION,
+                    "{hz}: ratio {}",
+                    m.ratio()
+                );
             }
         }
     }

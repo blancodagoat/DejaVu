@@ -253,7 +253,7 @@ fn extra_device_lands_in_the_clip_once() {
         chat.name
     );
     assert_eq!(route_without, "full system mix (default device)");
-    assert_eq!(opened, [chat.name.clone()], "{route}");
+    assert_eq!(opened, std::slice::from_ref(&chat.name), "{route}");
     assert!(route.ends_with(&format!(" + {}", chat.name)), "{route}");
     let heard = with - without;
     assert!(
@@ -261,7 +261,11 @@ fn extra_device_lands_in_the_clip_once() {
         "the tone on {} reaches the clip only when ticked: unticked {without:.5}, ticked {with:.5}",
         chat.name
     );
-    assert_eq!(opened_twice, [chat.name.clone()], "never mixed twice");
+    assert_eq!(
+        opened_twice,
+        std::slice::from_ref(&chat.name),
+        "never mixed twice"
+    );
     // Mixed twice would read about double.
     assert!(
         doubled < with * 1.5 && doubled > with * 0.5,

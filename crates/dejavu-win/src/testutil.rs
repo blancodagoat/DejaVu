@@ -602,7 +602,8 @@ fn render_tone(
     struct Format([u8; 18]);
     let format = Format(waveformatex());
     unsafe {
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDevice(&HSTRING::from(id))?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         client.Initialize(

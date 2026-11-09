@@ -20,21 +20,21 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use dejavu_core::audio_devices::{self as ad, MainHears, OutputDevice, SessionSeen};
 use dejavu_core::audio_math::{
     self as am, AUDCLNT_BUFFERFLAGS_SILENT, BITS_PER_SAMPLE, BLOCK_ALIGN, BYTES_PER_SEC, CHANNELS,
     MicRing, PaceAction, RATE,
 };
-use dejavu_core::audio_devices::{self as ad, MainHears, OutputDevice, SessionSeen};
 use dejavu_core::drift_mixer::DriftMixer;
 use dejavu_core::log;
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::{E_POINTER, ERROR_TIMEOUT, HMODULE};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, EDataFlow,
+    AUDCLNT_SHAREMODE_SHARED, AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
-    eRender,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, IMMEndpoint,
+    MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateSinkWriterFromURL,
@@ -43,7 +43,6 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IAgileObject, IAgileObject_Impl, STGM_READ,
 };
-use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::LibraryLoader::GetProcAddress;
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{
@@ -1090,7 +1089,10 @@ fn open_extras(
     let enumerator = match enumerator() {
         Ok(e) => e,
         Err(e) => {
-            log::write(&format!("extra audio devices unavailable: {}", error_text(e)));
+            log::write(&format!(
+                "extra audio devices unavailable: {}",
+                error_text(e)
+            ));
             return (out, String::new());
         }
     };
