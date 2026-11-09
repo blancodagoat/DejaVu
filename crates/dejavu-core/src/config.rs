@@ -36,7 +36,34 @@ pub struct Config {
     pub app_audio_only: bool,
     pub save_sound: bool,
     pub update_notify: bool,
+    /// Endpoint IDs of output devices recorded on top of the default one (1.5, #11):
+    /// virtual mixers such as SteelSeries Sonar or Elgato Wave Link put game and chat on
+    /// separate outputs. Blank and repeated IDs (case-insensitive) are dropped on read.
+    pub extra_audio_devices: Vec<String>,
+    /// Every key this version does not model (1.4's `clipCapGB`, keys from later
+    /// versions), kept as read so a rewrite never drops them.
+    pub other_keys: Map<String, Value>,
 }
+
+/// The keys `to_json` writes, in 1.5's order. Anything else in the file is `other_keys`.
+const KNOWN_KEYS: [&str; 16] = [
+    "bufferMinutes",
+    "quality",
+    "fps",
+    "saveHotkey",
+    "saveRoot",
+    "showIndicator",
+    "indicatorStyle",
+    "systemAudio",
+    "microphone",
+    "captureTarget",
+    "captureBackend",
+    "audioExclude",
+    "appAudioOnly",
+    "saveSound",
+    "updateNotify",
+    "extraAudioDevices",
+];
 
 impl Config {
     pub fn defaults(default_save_root: PathBuf) -> Config {
@@ -59,6 +86,8 @@ impl Config {
             app_audio_only: true,
             save_sound: true,
             update_notify: false,
+            extra_audio_devices: Vec::new(),
+            other_keys: Map::new(),
         }
     }
 
@@ -144,6 +173,32 @@ impl Keys<'_> {
             })
             .transpose()
     }
+    /// 1.5's `string[]?`: null elements are allowed (and dropped later), any other
+    /// non-string element fails the file.
+    fn nullable_strings(&self, k: &str) -> Result<Option<Vec<String>>, Mismatch> {
+        self.get(k)
+            .map(|v| {
+                v.as_array()
+                    .ok_or(())?
+                    .iter()
+                    .filter(|e| !e.is_null())
+                    .map(|e| e.as_str().map(str::to_string).ok_or(()))
+                    .collect()
+            })
+            .transpose()
+    }
+}
+
+/// 1.5's clean-up of a hand-edited device list: blanks dropped, and repeats dropped
+/// comparing case-insensitively (endpoint IDs are), first spelling kept.
+pub fn clean_device_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        if !id.trim().is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&id)) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 /// Returns the config and whether the file must be rewritten. Rewrite ONLY to fill in
@@ -183,6 +238,7 @@ fn parse_object(
     let app_audio_only = k.bool("appAudioOnly")?;
     let save_sound = k.bool("saveSound")?;
     let update_notify = k.bool("updateNotify")?;
+    let extra_devices = k.nullable_strings("extraAudioDevices")?;
 
     if let Some(m) = minutes {
         c.buffer_minutes = m.clamp(1, 60) as u32;
@@ -227,6 +283,14 @@ fn parse_object(
     c.app_audio_only = app_audio_only.unwrap_or(true);
     c.save_sound = save_sound.unwrap_or(true);
     c.update_notify = update_notify.unwrap_or(false);
+    // Optional, as in 1.5: a config without it loads exactly as it is, no rewrite.
+    c.extra_audio_devices = clean_device_ids(extra_devices.unwrap_or_default());
+    c.other_keys = k
+        .0
+        .iter()
+        .filter(|(key, _)| !KNOWN_KEYS.contains(&key.as_str()))
+        .map(|(key, v)| (key.clone(), v.clone()))
+        .collect();
 
     let rewrite = minutes.is_none()
         || quality.is_none()
@@ -264,6 +328,9 @@ struct ConfigFile<'a> {
     app_audio_only: bool,
     save_sound: bool,
     update_notify: bool,
+    extra_audio_devices: &'a [String],
+    #[serde(flatten)]
+    other: Map<String, Value>,
 }
 
 pub fn to_json(c: &Config) -> String {
@@ -288,6 +355,14 @@ pub fn to_json(c: &Config) -> String {
         app_audio_only: c.app_audio_only,
         save_sound: c.save_sound,
         update_notify: c.update_notify,
+        extra_audio_devices: &c.extra_audio_devices,
+        // Never a known key twice, whatever a caller put in the stash.
+        other: c
+            .other_keys
+            .iter()
+            .filter(|(key, _)| !KNOWN_KEYS.contains(&key.as_str()))
+            .map(|(key, v)| (key.clone(), v.clone()))
+            .collect(),
     };
     serde_json::to_string_pretty(&file).expect("plain struct serialises")
 }
@@ -572,6 +647,7 @@ mod tests {
             "appAudioOnly",
             "saveSound",
             "updateNotify",
+            "extraAudioDevices",
         ];
         let pos: Vec<usize> = keys
             .iter()
@@ -722,6 +798,94 @@ mod tests {
         assert_eq!(got, Config::defaults(root()));
         assert!(!d.join("config.json.tmp").exists());
         assert!(path.is_dir());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extra_audio_devices_read_deduped_and_written() {
+        // As 1.5 writes it: a list of endpoint IDs.
+        let ids = json!([
+            "{0.0.0.00000000}.{aaaa}",
+            "",
+            "  ",
+            null,
+            "{0.0.0.00000000}.{AAAA}",
+            "{0.0.0.00000000}.{bbbb}"
+        ]);
+        let (c, r) = p(&set("extraAudioDevices", ids));
+        assert!(!r, "the key never forces a rewrite");
+        assert_eq!(
+            c.extra_audio_devices,
+            ["{0.0.0.00000000}.{aaaa}", "{0.0.0.00000000}.{bbbb}"]
+        );
+        let j = to_json(&c);
+        let v: Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(
+            v["extraAudioDevices"],
+            json!(["{0.0.0.00000000}.{aaaa}", "{0.0.0.00000000}.{bbbb}"])
+        );
+        assert_eq!(p(&j), (c, false));
+    }
+
+    #[test]
+    fn extra_audio_devices_optional_and_strict_on_type() {
+        // A 1.4 config has no such key: it loads as is, with an empty list.
+        let (c, r) = p(FULL);
+        assert!(!r);
+        assert!(c.extra_audio_devices.is_empty());
+        // 1.5 always writes it, even empty.
+        assert!(to_json(&c).contains("\"extraAudioDevices\": []"));
+        let (c, r) = p(&set("extraAudioDevices", Value::Null));
+        assert!(!r);
+        assert!(c.extra_audio_devices.is_empty());
+        // A wrong type fails the whole file, as 1.5's deserializer does.
+        for bad in [json!("x"), json!([1]), json!({})] {
+            assert_eq!(
+                p(&set("extraAudioDevices", bad.clone())),
+                (Config::defaults(root()), true),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_and_ignored_keys_survive_a_rewrite() {
+        // clipCapGB is a key 1.4 and 1.5 write and 2.0 ignores; futureKey stands for a
+        // key from a later version. Both must survive 2.0 rewriting the file.
+        let json = edit(|o| {
+            o.insert("futureKey".into(), json!({"a": [1, 2]}));
+            o.remove("updateNotify"); // forces the rewrite
+        });
+        let (c, r) = p(&json);
+        assert!(r);
+        let v: Value = serde_json::from_str(&to_json(&c)).unwrap();
+        assert_eq!(v["clipCapGB"], json!(10));
+        assert_eq!(v["futureKey"], json!({"a": [1, 2]}));
+        assert_eq!(v["updateNotify"], json!(false));
+        // Known keys are never written twice, whatever the stash holds.
+        let j = to_json(&c);
+        assert_eq!(j.matches("\"fps\"").count(), 1);
+        assert_eq!(p(&j), (c, false));
+    }
+
+    #[test]
+    fn load_keeps_extra_devices_and_unknown_keys_on_disk() {
+        let d = temp_dir("extras");
+        fs::create_dir_all(&d).unwrap();
+        let path = d.join("config.json");
+        let json = edit(|o| {
+            o.insert("extraAudioDevices".into(), json!(["{x}"]));
+            o.insert("futureKey".into(), json!(7));
+            o.remove("saveSound");
+        });
+        fs::write(&path, &json).unwrap();
+        let (c, _) = load(&path, &no_expand, &root());
+        assert_eq!(c.extra_audio_devices, ["{x}"]);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["extraAudioDevices"], json!(["{x}"]));
+        assert_eq!(v["futureKey"], json!(7));
+        assert_eq!(v["clipCapGB"], json!(10));
+        assert_eq!(v["saveSound"], json!(true));
         let _ = fs::remove_dir_all(&d);
     }
 
