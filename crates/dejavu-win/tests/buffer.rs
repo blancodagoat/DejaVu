@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dejavu_core::capture_math::{Codec, frame_ticks};
+use dejavu_core::capture_math::{AV1_SELF_TEST_TIMEOUT, Codec, frame_ticks};
 use dejavu_core::config::Config;
 use dejavu_core::exit::ExitReason;
 use dejavu_core::log;
@@ -188,6 +188,13 @@ impl Drop for Activity {
 #[test]
 fn engine_op_timeout_is_six_seconds() {
     assert_eq!(ENGINE_OP_TIMEOUT, secs(6));
+}
+
+#[test]
+fn av1_self_test_fits_inside_the_engine_op() {
+    // The first start waits for the self-test, then still negotiates the encoder and
+    // builds the engine, all inside one engine op: keep most of the 6 s for that.
+    assert!(AV1_SELF_TEST_TIMEOUT * 4 <= ENGINE_OP_TIMEOUT);
 }
 
 #[test]

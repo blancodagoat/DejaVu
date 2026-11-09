@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use dejavu_core::capture_math::{
-    AV1_SELF_TEST_FRAMES, Av1Gate, Codec, ErrorLatch, MF_E_SINK_HEADERS_NOT_FOUND, frame_ticks,
-    pick_codec, poisons_av1,
+    AV1_SELF_TEST_FRAMES, Av1Failure, Av1Gate, Codec, ErrorLatch, MF_E_SINK_HEADERS_NOT_FOUND,
+    frame_ticks, pick_codec,
 };
 use dejavu_core::log;
 use windows::Win32::Foundation::E_FAIL;
@@ -87,6 +87,8 @@ pub enum Av1Fail {
     Write = 1,
     /// The startup self-test fails the same way.
     SelfTest = 2,
+    /// The startup self-test fails that way only while its writer carries colour tags.
+    SelfTestTagged = 3,
 }
 
 /// 0 is unread, 1 off, else `Av1Fail as u8 + 1`.
@@ -102,6 +104,7 @@ pub(crate) fn forced_av1_failure() -> Option<Av1Fail> {
             match std::env::var("DEJAVU_TEST_AV1_FAIL").ok().as_deref() {
                 Some("write") => Some(Av1Fail::Write),
                 Some("selftest") => Some(Av1Fail::SelfTest),
+                Some("selftest-tagged") => Some(Av1Fail::SelfTestTagged),
                 _ => None,
             }
         } else {
@@ -116,6 +119,7 @@ pub(crate) fn forced_av1_failure() -> Option<Av1Fail> {
     match v {
         2 => Some(Av1Fail::Write),
         3 => Some(Av1Fail::SelfTest),
+        4 => Some(Av1Fail::SelfTestTagged),
         _ => None,
     }
 }
@@ -127,23 +131,37 @@ pub fn force_av1_failure(at: Option<Av1Fail>) {
     AV1_FAIL.store(at.map_or(1, |h| h as u8 + 1), Ordering::SeqCst);
 }
 
-/// Feeds an AV1 writer failure to the gate; logs only for the failure that takes AV1
-/// out, and returns true for it.
-fn reject_av1_on(why: &str, hresult: i32) -> bool {
-    if !lock(&AV1).on_failure(hresult) {
-        return false;
+/// Feeds a writer failure to the gate in one locked step. True when the engine should
+/// rebuild silently (no failure count, no balloon): AV1 was ruled out, just now or by
+/// another thread, or a colour-tagged AV1 writer died and the tags are dropped first.
+/// False for an ordinary engine error. Logs nothing under the gate lock.
+fn av1_writer_failed(why: &str, codec: Codec, hresult: i32, tagged: bool) -> bool {
+    let verdict = lock(&AV1).on_writer_failure(codec, hresult, tagged);
+    match verdict {
+        Av1Failure::Engine => false,
+        Av1Failure::AlreadyOut => true,
+        Av1Failure::DropTags => {
+            // Both are silent rebuilds, as 1.5's straight fallback is (it has no tags).
+            sink::colour_tags_refused();
+            log::write(&format!(
+                "AV1 failed with colour tags ({why}); retrying without them"
+            ));
+            true
+        }
+        Av1Failure::Rejected => {
+            log::write(&format!(
+                "AV1 cannot write MP4 on this PC ({why}); H264 for the rest of this session"
+            ));
+            true
+        }
     }
-    log::write(&format!(
-        "AV1 cannot write MP4 on this PC ({why}); H264 for the rest of this session"
-    ));
-    true
 }
 
 /// Until one AV1 segment has been read back, a finalized segment is the evidence of
 /// whether this PC's AV1 path writes playable MP4: decoded, AV1 stays for the session
 /// and later failures count as device losses; not decoded, AV1 is out. One decode of
 /// one frame, for the session's first AV1 segment only. True when it rejected AV1.
-fn verify_first_av1_segment(path: Option<&Path>, frames: u32, codec: Codec) -> bool {
+fn verify_first_av1_segment(path: Option<&Path>, frames: u32, codec: Codec, tagged: bool) -> bool {
     let Some(path) = path else {
         return false;
     };
@@ -156,13 +174,17 @@ fn verify_first_av1_segment(path: Option<&Path>, frames: u32, codec: Codec) -> b
             log::write("AV1 segment read back; AV1 stays on");
             false
         }
-        Ok(_) => reject_av1_on(
+        Ok(_) => av1_writer_failed(
             "the first AV1 segment decoded to no frames",
+            codec,
             MF_E_SINK_HEADERS_NOT_FOUND,
+            tagged,
         ),
-        Err(e) => reject_av1_on(
+        Err(e) => av1_writer_failed(
             &format!("the first AV1 segment did not read back: {e}"),
+            codec,
             MF_E_SINK_HEADERS_NOT_FOUND,
+            tagged,
         ),
     }
 }
@@ -267,22 +289,16 @@ impl Inner {
         // "before its first frame" never fired and every rebuild chose AV1 again. The
         // gate decides instead: the header error, or anything before the first good AV1
         // segment. A rejection is not a user-facing error, just a rebuild on H.264.
-        let gate = av1_gate();
-        if poisons_av1(self.codec(), hresult, gate.verified(), gate.rejected()) {
-            // A segment written with colour tags may have died of the tags: drop them
-            // for the process first, and rule AV1 out only if an untagged one dies too.
-            // Both are silent rebuilds, as 1.5's straight fallback is (it has no tags).
-            if self.tagged.load(Ordering::SeqCst) {
-                sink::colour_tags_refused();
-                log::write(&format!(
-                    "AV1 failed with colour tags ({stage}); retrying without them"
-                ));
-                self.codec_rejected();
-                return;
-            } else if reject_av1_on(&format!("{stage}: {msg}"), hresult) {
-                self.codec_rejected();
-                return;
-            }
+        // A segment written with colour tags may have died of the tags: they are dropped
+        // for the process first, and AV1 is ruled out only if an untagged one dies too.
+        if av1_writer_failed(
+            &format!("{stage}: {msg}"),
+            self.codec(),
+            hresult,
+            self.tagged.load(Ordering::SeqCst),
+        ) {
+            self.codec_rejected();
+            return;
         }
         if first {
             (self.on_error)(format!("{stage}: {msg}"));
@@ -450,6 +466,7 @@ impl CaptureEngine {
         let sink = &mut g.0;
         let frames = sink.frames_in_segment();
         let old_codec = sink.codec();
+        let old_tagged = sink.colour_tagged();
         let old_path = sink.current_path().map(Path::to_path_buf);
         let old = sink.take_writer();
         if let Err(e) = sink.create_writer(next) {
@@ -478,11 +495,15 @@ impl CaptureEngine {
                 };
                 // Off the sink lock: the decode check needs no writer.
                 let rejected = match finalized {
-                    Ok(()) => verify_first_av1_segment(old_path.as_deref(), frames, old_codec),
+                    Ok(()) => {
+                        verify_first_av1_segment(old_path.as_deref(), frames, old_codec, old_tagged)
+                    }
                     Err(e) => {
                         let why = format!("finalize: {}", hr_text(e.clone()));
                         log::write(&format!("segment {why}"));
-                        old_codec == Codec::Av1 && reject_av1_on(&why, e.code().0)
+                        // An H.264 finalize failure stays what it was: logged, no rebuild.
+                        old_codec == Codec::Av1
+                            && av1_writer_failed(&why, old_codec, e.code().0, old_tagged)
                     }
                 };
                 if rejected {
@@ -499,24 +520,30 @@ impl CaptureEngine {
     /// Finalizes the current segment. Blocking; frames keep arriving until drop and
     /// are discarded with no writer.
     pub fn stop(&self) {
-        let (path, frames, codec, finalized) = {
+        let (path, frames, codec, tagged, finalized) = {
             let mut g = lock(&self.inner.sink);
             let path = g.0.current_path().map(Path::to_path_buf);
             let (frames, codec) = (g.0.frames_in_segment(), g.0.codec());
+            let tagged = g.0.colour_tagged();
             // Taken before finalizing: the second stop (in drop) finds no writer.
             let Some(w) = g.0.take_writer() else {
                 return;
             };
-            (path, frames, codec, Sink::try_finalize(w))
+            (path, frames, codec, tagged, Sink::try_finalize(w))
         };
         // Off the lock. A save inside the first segment lands here, not in rotate; the
         // owner is already stopping or restarting, so no codec-rejected callback.
         match finalized {
             Ok(()) => {
-                verify_first_av1_segment(path.as_deref(), frames, codec);
+                verify_first_av1_segment(path.as_deref(), frames, codec, tagged);
             }
             Err(e) if codec == Codec::Av1 => {
-                reject_av1_on(&format!("finalize: {}", hr_text(e.clone())), e.code().0);
+                av1_writer_failed(
+                    &format!("finalize: {}", hr_text(e.clone())),
+                    codec,
+                    e.code().0,
+                    tagged,
+                );
             }
             Err(_) => {}
         }
@@ -565,16 +592,29 @@ pub fn self_test_av1(width: u32, height: u32, fps: u32, quality: u32, timeout: D
     let path = std::env::temp_dir().join(format!("dejavu_av1test_{}.mp4", std::process::id()));
     let (tx, rx) = mpsc::channel();
     spawn_mta("DejaVu AV1 self-test", move || {
-        let result =
-            write_self_test(&path, width, height, fps, quality).and_then(
-                |()| match mf::probe_video(&path, AV1_SELF_TEST_FRAMES) {
-                    Ok(p) if p.frames > 0 => Ok(()),
-                    Ok(_) => Err("the test file decoded to no frames".into()),
-                    Err(e) => Err(e),
-                },
-            );
-        let _ = std::fs::remove_file(&path);
-        let _ = tx.send(result);
+        let attempt =
+            || {
+                let mut tagged = false;
+                let result = write_self_test(&path, width, height, fps, quality, &mut tagged)
+                    .and_then(|()| match mf::probe_video(&path, AV1_SELF_TEST_FRAMES) {
+                        Ok(p) if p.frames > 0 => Ok(()),
+                        Ok(_) => Err("the test file decoded to no frames".into()),
+                        Err(e) => Err(e),
+                    });
+                let _ = std::fs::remove_file(&path);
+                (result, tagged)
+            };
+        let mut result = attempt();
+        // The capture path's rule: a tagged writer that dies may have died of the tags,
+        // so drop them and try AV1 once more untagged (still inside `timeout`).
+        if let (Err(e), true) = &result {
+            sink::colour_tags_refused();
+            log::write(&format!(
+                "AV1 self-test failed with colour tags ({e}); retrying without them"
+            ));
+            result = attempt();
+        }
+        let _ = tx.send(result.0);
     });
     let failure = match rx.recv_timeout(timeout) {
         Ok(Ok(())) => None,
@@ -610,6 +650,7 @@ fn write_self_test(
     height: u32,
     fps: u32,
     quality: u32,
+    tagged: &mut bool,
 ) -> Result<(), String> {
     let gpu = GpuDevice::create()?;
     let mut sink = Sink::new(&gpu, width, height, fps, quality, Codec::Av1)?;
@@ -634,13 +675,19 @@ fn write_self_test(
     let tex = tex.ok_or("no test texture")?;
     // A writer that came back as H.264 (the sink's own AV1 fallback) is a failed test.
     sink.create_writer(path)?;
+    *tagged = sink.colour_tagged();
     if sink.codec() != Codec::Av1 {
         return Err("the AV1 encoder rejected the stream".into());
     }
     let tick = frame_ticks(fps);
     let mut now = 0i64;
     for i in 0..AV1_SELF_TEST_FRAMES {
-        if i >= 3 && forced_av1_failure() == Some(Av1Fail::SelfTest) {
+        let forced = match forced_av1_failure() {
+            Some(Av1Fail::SelfTest) => true,
+            Some(Av1Fail::SelfTestTagged) => *tagged,
+            _ => false,
+        };
+        if i >= 3 && forced {
             return Err(hr_text(HRESULT(MF_E_SINK_HEADERS_NOT_FOUND).into()));
         }
         // The pool refills as the encoder releases samples; this rarely waits at all.

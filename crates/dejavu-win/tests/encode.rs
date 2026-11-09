@@ -202,7 +202,9 @@ fn rate_control_is_read_back() {
     let line = rate_control_line(sink.codec(), rc, bitrate_for(85), 85);
     println!("{line}");
     Sink::finalize(sink.take_writer().unwrap());
-    assert_eq!(log_count(&line), 1, "the line is logged once");
+    // The log is shared by every test in this process: count from this test's start.
+    assert_eq!(log_count("rate control: "), before + 1, "one line per sink");
+    assert!(log_count(&line) >= 1, "the line is the one logged");
     // A second writer on the same sink (a segment rotation) logs nothing.
     sink.create_writer(&dir("readback").join("b.mp4")).unwrap();
     Sink::finalize(sink.take_writer().unwrap());
@@ -658,14 +660,16 @@ fn keyframe_interval_cost() {
     }
 }
 
-/// Clears the AV1 verdict and the forced failure, also when a test fails: the gate is
-/// process-global, and `cargo test --test-threads=1` runs these in one process.
+/// Clears the AV1 verdict, the forced failure and the colour-tag refusal, also when a
+/// test fails: all three are process-global, and `cargo test --test-threads=1` runs these
+/// in one process.
 struct Av1Reset;
 
 impl Drop for Av1Reset {
     fn drop(&mut self) {
         engine::force_av1_failure(None);
         engine::reset_av1_gate();
+        sink::reset_colour_tags();
     }
 }
 
@@ -684,6 +688,7 @@ fn av1_self_test_passes_quickly() {
     engine::reset_av1_gate();
     // 1.5's measured size; the encoder input is the capture size, not the encode size.
     let (w, h) = (2560, 1440);
+    let passes = log_count("AV1 self-test passed in ");
     let started = std::time::Instant::now();
     let passed = engine::self_test_av1(w, h, 60, 70, AV1_SELF_TEST_TIMEOUT);
     let took = started.elapsed();
@@ -694,7 +699,7 @@ fn av1_self_test_passes_quickly() {
     assert!(passed, "self-test failed: see the log");
     assert!(!av1_rejected());
     assert!(took < AV1_SELF_TEST_TIMEOUT);
-    assert_eq!(log_count("AV1 self-test passed in "), 1);
+    assert_eq!(log_count("AV1 self-test passed in "), passes + 1);
     let leftover = std::env::temp_dir().join(format!("dejavu_av1test_{}.mp4", std::process::id()));
     assert!(!leftover.exists(), "the test file is deleted");
 }
@@ -735,4 +740,45 @@ fn a_failed_av1_self_test_means_h264() {
     encode(&mut sink, &tex, 30, frame_ticks(60), &out);
     assert_eq!(sink.codec(), Codec::H264);
     assert!(probe_video(&out, 10).unwrap().frames > 0);
+}
+
+/// A self-test that dies only while its writer carries the colour tags drops the tags
+/// and passes untagged, as the capture path does: AV1 stays on, and the retry still
+/// answers inside the 1 s budget.
+#[test]
+#[ignore = "desktop"]
+fn a_tagged_self_test_failure_retries_untagged() {
+    let _com = ComGuard::mta();
+    if !av1_available() {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+        return;
+    }
+    log_file();
+    let _reset = Av1Reset;
+    engine::reset_av1_gate();
+    sink::reset_colour_tags();
+    engine::force_av1_failure(Some(Av1Fail::SelfTestTagged));
+    // The log is shared by every test in this process: count from here.
+    let (retries, passes) = (
+        log_count("AV1 self-test failed with colour tags ("),
+        log_count("AV1 self-test passed in "),
+    );
+    let started = std::time::Instant::now();
+    let passed = engine::self_test_av1(2560, 1440, 60, 70, AV1_SELF_TEST_TIMEOUT);
+    let took = started.elapsed();
+    println!(
+        "tagged-failure self-test: {passed} in {} ms",
+        took.as_millis()
+    );
+    let tagged_first = log_count("AV1 self-test failed with colour tags (") == retries + 1;
+    if !tagged_first {
+        // This encoder takes no tags at all, so the hook never fired.
+        println!("SKIP: the first self-test writer was not colour-tagged");
+        return;
+    }
+    assert!(passed, "the untagged retry passes: see the log");
+    assert!(!av1_rejected());
+    assert!(!sink::colour_tags_on(), "the tags are off for the process");
+    assert!(took < AV1_SELF_TEST_TIMEOUT);
+    assert_eq!(log_count("AV1 self-test passed in "), passes + 1);
 }

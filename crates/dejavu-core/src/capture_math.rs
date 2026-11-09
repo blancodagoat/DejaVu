@@ -157,6 +157,21 @@ pub fn poisons_av1(c: Codec, hresult: i32, verified: bool, rejected: bool) -> bo
     c == Codec::Av1 && !rejected && (!verified || hresult == MF_E_SINK_HEADERS_NOT_FOUND)
 }
 
+/// What a writer failure means for the session's AV1 verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Av1Failure {
+    /// Not the codec's fault: an ordinary engine error (counted, may show a balloon).
+    Engine,
+    /// A colour-tagged AV1 writer failed: drop the tags for the process and rebuild
+    /// silently, still on AV1.
+    DropTags,
+    /// This call ruled AV1 out for the session: log once, rebuild silently on H.264.
+    Rejected,
+    /// AV1 was already ruled out (by another thread, possibly a moment ago): rebuild
+    /// silently on H.264.
+    AlreadyOut,
+}
+
 /// The session's AV1 verdict (1.5's `Av1Gate`). The hardware probe proves an AV1
 /// encoder and decoder exist, not that the fragmented-MP4 sink can write what the
 /// encoder produces. Rejection is sticky: every later segment is H.264, so the save mux
@@ -194,14 +209,26 @@ impl Av1Gate {
         self.verified = true;
     }
 
-    /// An AV1 writer failed with `hresult`. True only for the call that rejects AV1, so
-    /// the caller logs and rebuilds exactly once.
-    pub fn on_failure(&mut self, hresult: i32) -> bool {
-        if !poisons_av1(Codec::Av1, hresult, self.verified, self.rejected) {
-            return false;
+    /// A writer for `codec` failed with `hresult` (a write, a finalize, or a first segment
+    /// that did not read back). `tagged`: that writer carried the colour tags. Decided and
+    /// applied in one step, so two threads failing at once cannot both miss the verdict.
+    pub fn on_writer_failure(&mut self, codec: Codec, hresult: i32, tagged: bool) -> Av1Failure {
+        if codec != Codec::Av1 {
+            return Av1Failure::Engine;
+        }
+        // An AV1 engine built before another thread ruled AV1 out: rebuild on H.264.
+        if self.rejected {
+            return Av1Failure::AlreadyOut;
+        }
+        if !poisons_av1(codec, hresult, self.verified, self.rejected) {
+            return Av1Failure::Engine;
+        }
+        // The tags may be what the sink refused: retry AV1 without them first.
+        if tagged {
+            return Av1Failure::DropTags;
         }
         self.rejected = true;
-        true
+        Av1Failure::Rejected
     }
 
     /// AV1 is out for the session (a failed self-test, an encoder that refused the
@@ -423,28 +450,66 @@ mod tests {
         let mut gate = Av1Gate::default();
         assert!(gate.allows(true), "hardware and no verdict");
         assert!(!gate.allows(false), "never without hardware");
-        assert!(gate.on_failure(HEADERS), "headers error a few frames in");
+        use Av1Failure::*;
+        assert_eq!(
+            gate.on_writer_failure(Av1, HEADERS, false),
+            Rejected,
+            "headers error a few frames in"
+        );
         assert!(!gate.allows(true));
-        assert!(!gate.on_failure(HEADERS), "reported once");
-        assert!(!gate.on_failure(DEVICE_REMOVED));
+        assert_eq!(
+            gate.on_writer_failure(Av1, HEADERS, false),
+            AlreadyOut,
+            "logged once, still a silent rebuild for the thread that lost the race"
+        );
+        assert_eq!(
+            gate.on_writer_failure(Av1, DEVICE_REMOVED, false),
+            AlreadyOut
+        );
+        assert_eq!(gate.on_writer_failure(Av1, HEADERS, true), AlreadyOut);
+        assert_eq!(gate.on_writer_failure(H264, HEADERS, false), Engine);
 
         let mut early = Av1Gate::default();
-        assert!(
-            early.on_failure(DEVICE_REMOVED),
+        assert_eq!(
+            early.on_writer_failure(Av1, DEVICE_REMOVED, false),
+            Rejected,
             "any failure before a good segment"
+        );
+
+        let mut tagged = Av1Gate::default();
+        assert_eq!(
+            tagged.on_writer_failure(Av1, HEADERS, true),
+            DropTags,
+            "a tagged writer retries untagged first"
+        );
+        assert!(tagged.allows(true), "AV1 stays for the untagged retry");
+        assert_eq!(
+            tagged.on_writer_failure(Av1, HEADERS, false),
+            Rejected,
+            "an untagged writer dying too rules AV1 out"
         );
 
         let mut proven = Av1Gate::default();
         assert!(!proven.verified());
         proven.on_segment_verified();
         assert!(proven.verified());
-        assert!(!proven.on_failure(DEVICE_REMOVED), "device loss keeps AV1");
+        assert_eq!(
+            proven.on_writer_failure(Av1, DEVICE_REMOVED, false),
+            Engine,
+            "device loss keeps AV1"
+        );
+        assert_eq!(proven.on_writer_failure(Av1, DEVICE_REMOVED, true), Engine);
         assert!(proven.allows(true));
-        assert!(
-            proven.on_failure(HEADERS),
+        assert_eq!(
+            proven.on_writer_failure(Av1, HEADERS, false),
+            Rejected,
             "headers error even after a good segment"
         );
         assert!(!proven.allows(true));
+        assert_eq!(
+            Av1Gate::default().on_writer_failure(H264, HEADERS, true),
+            Engine
+        );
 
         let mut rejected = Av1Gate::default();
         assert!(rejected.reject());
@@ -481,7 +546,9 @@ mod tests {
     }
 
     #[test]
-    fn av1_self_test_fits_the_engine_op() {
+    fn av1_self_test_constants() {
+        // The bound against the 6 s engine op is checked in dejavu-win's tests/buffer.rs,
+        // where ENGINE_OP_TIMEOUT lives.
         assert_eq!(AV1_SELF_TEST_FRAMES, 12);
         assert_eq!(AV1_SELF_TEST_TIMEOUT, std::time::Duration::from_secs(1));
     }
