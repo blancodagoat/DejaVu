@@ -24,7 +24,7 @@
 
 That's the entire app. There is no main window and nothing to set up; every setting lives in the tray menu. You don't have to wait for the buffer to fill either: press the key ninety seconds after launch and you get a ninety-second clip.
 
-**Get it:** `DejaVu.exe` from the [latest release](https://github.com/blancodagoat/DejaVu/releases/latest), or `scoop bucket add blancodagoat https://github.com/blancodagoat/scoop-bucket` then `scoop install dejavu`. If your browser saved it as `DejaVu (1).exe` next to an old copy, run it anyway: on launch it deletes the stale copies beside it and renames itself back.
+**Get it:** `DejaVu.exe` from the [latest release](https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/latest). If your browser saved it as `DejaVu (1).exe` next to an old copy, run it anyway: on launch it deletes the stale copies beside it and renames itself back.
 
 ---
 
