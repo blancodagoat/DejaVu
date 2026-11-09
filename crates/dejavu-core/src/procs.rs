@@ -32,11 +32,21 @@ pub fn pick_exclude_pid(names: &[String], procs: &[(u32, String, Option<u64>)]) 
 /// (any case) and all of their descendants, from `(pid, parent pid, name)` rows. Used
 /// to find the output devices where Discord has audio sessions.
 pub fn excluded_tree(names: &[String], procs: &[(u32, u32, String)]) -> Vec<u32> {
-    let mut tree: Vec<u32> = procs
+    let tree: Vec<u32> = procs
         .iter()
         .filter(|(_, _, n)| names.iter().any(|x| x.eq_ignore_ascii_case(n)))
         .map(|p| p.0)
         .collect();
+    with_descendants(tree, procs)
+}
+
+/// `root` and all of its descendants: the tree process loopback includes for the
+/// captured app. `root` alone when it is not in `procs`.
+pub fn pid_tree(root: u32, procs: &[(u32, u32, String)]) -> Vec<u32> {
+    with_descendants(vec![root], procs)
+}
+
+fn with_descendants(mut tree: Vec<u32>, procs: &[(u32, u32, String)]) -> Vec<u32> {
     // Grow by parent links until nothing new joins; a pid is its own parent for 0/4.
     loop {
         let before = tree.len();
@@ -69,6 +79,20 @@ mod tests {
         t.sort();
         assert_eq!(t, [10, 11, 12, 21]);
         assert!(excluded_tree(&[], &rows).is_empty());
+    }
+
+    #[test]
+    fn pid_tree_takes_the_root_and_its_children() {
+        let rows: Vec<(u32, u32, String)> = vec![
+            (20, 1, "game".into()),
+            (22, 20, "crashpad".into()),
+            (23, 22, "helper".into()),
+            (30, 1, "other".into()),
+        ];
+        let mut t = pid_tree(20, &rows);
+        t.sort();
+        assert_eq!(t, [20, 22, 23]);
+        assert_eq!(pid_tree(99, &rows), [99]);
     }
 
     fn s(v: &[&str]) -> Vec<String> {

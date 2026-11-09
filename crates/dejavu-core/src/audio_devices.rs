@@ -46,15 +46,17 @@ pub struct ExtraPlan {
 /// a device listed twice. On the exclude route the main stream already hears every
 /// device minus the excluded tree, so nothing is opened. Elsewhere a ticked device
 /// that hosts any audio session of the excluded tree (`excluded_devices`; active or
-/// idle, since an idle session can start playing mid-segment) is kept out: 2.0 never
-/// puts Discord in the track-1 mix. 1.5 instead added Discord's own audio back when it
+/// idle, since an idle session can start playing mid-segment; a device whose sessions
+/// could not be read counts too) is kept out: 2.0 never puts Discord in the track-1
+/// mix. `None` means the search itself failed: every ticked device is kept out, since
+/// any of them could carry Discord. 1.5 instead added Discord's own audio back when it
 /// played on ticked devices alone.
 pub fn plan_extras(
     ticked: &[String],
     default_id: Option<&str>,
     main_device_id: Option<&str>,
     main: MainHears,
-    excluded_devices: &[String],
+    excluded_devices: Option<&[String]>,
 ) -> ExtraPlan {
     let mut plan = ExtraPlan::default();
     let mut seen: Vec<String> = Vec::new();
@@ -70,7 +72,7 @@ pub fn plan_extras(
         }
         if main == MainHears::EveryDeviceMinusExcluded {
             plan.heard_by_main.push(id.clone());
-        } else if contains(excluded_devices, id) {
+        } else if excluded_devices.is_none_or(|ex| contains(ex, id)) {
             plan.kept_out.push(id.clone());
         } else {
             plan.open.push(id.clone());
@@ -85,6 +87,47 @@ pub fn plan_extras(
 /// device it opened, so nothing is doubled there (1.5 `MuteOnDefaultChange`).
 pub fn mute_on_default_change(device: &str, new_default: &str, main: MainHears) -> bool {
     main.every_device() && same_id(device, new_default)
+}
+
+/// Opened extras where the captured app plays too, on the include route: the main
+/// stream hears the app on every device, so its sound there lands in the mix twice,
+/// about 40 ms apart. 1.5 does the same. Leaving the device out would also drop
+/// whatever else the user ticked it for (Discord on Sonar Chat, with keep-out off), so
+/// it stays in and is only logged; stage 4's per-track devices separate the two.
+pub fn doubled_by_main(opened: &[String], app_devices: &[String], main: MainHears) -> Vec<String> {
+    if main != MainHears::AppOnEveryDevice {
+        return Vec::new();
+    }
+    opened
+        .iter()
+        .filter(|id| contains(app_devices, id))
+        .cloned()
+        .collect()
+}
+
+/// What a check during the segment finds on one opened extra device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraCheck {
+    Keep,
+    /// A pid of the excluded tree (Discord) has a session there now.
+    ExcludedAppThere,
+    /// The device's sessions or the process tree could not be read.
+    Unchecked,
+}
+
+/// Re-checks an opened extra once a second while keep-out is on: the start-of-segment
+/// plan saw no Discord there, but Discord can start or join voice mid-segment. Fails
+/// closed: an unreadable session table (`sessions`, `(pid, playing)`) or process tree
+/// (`excluded_tree`) mutes the device for the rest of the segment.
+pub fn check_extra(sessions: Option<&[(u32, bool)]>, excluded_tree: Option<&[u32]>) -> ExtraCheck {
+    let (Some(sessions), Some(tree)) = (sessions, excluded_tree) else {
+        return ExtraCheck::Unchecked;
+    };
+    if sessions.iter().any(|s| tree.contains(&s.0)) {
+        ExtraCheck::ExcludedAppThere
+    } else {
+        ExtraCheck::Keep
+    }
 }
 
 /// One output device as the session search sees it.
@@ -195,7 +238,7 @@ mod tests {
             Some("{game}"),
             Some("{main}"),
             MainHears::Endpoint,
-            &[],
+            Some(&[]),
         );
         assert_eq!(p.open, v(&["{chat}", "{wave}"]));
         assert!(p.heard_by_main.is_empty() && p.kept_out.is_empty());
@@ -209,7 +252,7 @@ mod tests {
             Some("{game}"),
             Some("{game}"),
             MainHears::EveryDeviceMinusExcluded,
-            &v(&["{chat}"]),
+            Some(&v(&["{chat}"])),
         );
         assert!(p.open.is_empty());
         assert_eq!(p.heard_by_main, v(&["{chat}"]));
@@ -224,11 +267,53 @@ mod tests {
                 Some("{game}"),
                 None,
                 main,
-                &v(&["{CHAT}"]),
+                Some(&v(&["{CHAT}"])),
             );
             assert_eq!(p.open, v(&["{wave}"]), "{main:?}");
             assert_eq!(p.kept_out, v(&["{chat}"]), "{main:?}");
         }
+    }
+
+    #[test]
+    fn a_failed_discord_search_keeps_every_ticked_device_out() {
+        for main in [MainHears::Endpoint, MainHears::AppOnEveryDevice] {
+            let p = plan_extras(
+                &v(&["{chat}", "{wave}", "{game}"]),
+                Some("{game}"),
+                None,
+                main,
+                None,
+            );
+            assert!(p.open.is_empty(), "{main:?}");
+            assert_eq!(p.kept_out, v(&["{chat}", "{wave}"]), "{main:?}");
+        }
+    }
+
+    #[test]
+    fn doubling_is_reported_only_on_the_include_route() {
+        let opened = v(&["{chat}", "{wave}"]);
+        assert_eq!(
+            doubled_by_main(&opened, &v(&["{CHAT}"]), MainHears::AppOnEveryDevice),
+            v(&["{chat}"])
+        );
+        // An endpoint main stream hears only its own device: Chat is not doubled.
+        assert!(doubled_by_main(&opened, &v(&["{chat}"]), MainHears::Endpoint).is_empty());
+    }
+
+    #[test]
+    fn check_extra_mutes_when_discord_arrives_and_fails_closed() {
+        use ExtraCheck::*;
+        let tree = [10u32, 11];
+        // Nothing of Discord there: kept.
+        assert_eq!(check_extra(Some(&[(5, true)]), Some(&tree)), Keep);
+        // Discord joins voice there mid-segment, even idle: muted.
+        assert_eq!(
+            check_extra(Some(&[(5, true), (11, false)]), Some(&tree)),
+            ExcludedAppThere
+        );
+        // Unreadable sessions or process tree: muted.
+        assert_eq!(check_extra(None, Some(&tree)), Unchecked);
+        assert_eq!(check_extra(Some(&[]), None), Unchecked);
     }
 
     #[test]
