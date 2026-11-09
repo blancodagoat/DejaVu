@@ -223,11 +223,15 @@ fn cache_setup(
         Ok(tool) => {
             add("cc-path", tool.path().display().to_string());
             add("cc-args", format!("{:?}", tool.args()));
-            let mut cmd = tool.to_command();
+            // The identity is the compiler's own banner, run without our flags: cl.exe prints it
+            // when started with no arguments (it suppresses it under -nologo).
+            let mut cmd = Command::new(tool.path());
+            for (k, v) in tool.env() {
+                cmd.env(k, v);
+            }
             if !tool.is_like_msvc() {
                 cmd.arg("--version");
             }
-            // cl.exe prints its version banner when run without arguments.
             add("cc-banner", tool_banner(&mut cmd));
         }
         Err(e) => add("cc-error", e.to_string()),
