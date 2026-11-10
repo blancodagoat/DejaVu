@@ -12,6 +12,7 @@ use dejavu_core::remux_plan::{
     ConcatPlan, Retimer, RunSplit, StreamInfo, mux_take_video, plan_concat, runs_text,
     split_reason, split_runs,
 };
+use dejavu_core::tracks::{Track, TrackSet};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{GUID, HSTRING, Result};
 
@@ -208,7 +209,7 @@ pub fn concat_runs(
     Ok(Saved { runs: out, split })
 }
 
-/// Pre-scans one reader: the last video stream wins, any audio stream counts. `path` is
+/// Pre-scans one reader: the last video stream wins, any audio stream makes the one `Mix` track (Task 11 reads names). `path` is
 /// the file behind the reader, used for the HDR flag from the sample entry; `None` or
 /// any read error means SDR (every stage 1 to 3 file is 8-bit).
 fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<StreamInfo> {
@@ -216,7 +217,8 @@ fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<StreamInfo> {
         has_video: false,
         subtype: 0,
         frame_size: 0,
-        has_audio: false,
+        audio: TrackSet::default(),
+        duration_100ns: duration(reader).unwrap_or(0),
         hdr: path
             .and_then(|p| dejavu_core::mp4::video_format_path(p).ok())
             .is_some_and(|f| f.as_ref().is_some_and(dejavu_core::mp4::is_hdr)),
@@ -228,7 +230,7 @@ fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<StreamInfo> {
             info.subtype = unsafe { t.GetGUID(&MF_MT_SUBTYPE)? }.to_u128();
             info.frame_size = unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE)? };
         } else if major == MFMediaType_Audio {
-            info.has_audio = true;
+            info.audio.insert(Track::mix());
         }
     }
     Ok(info)
