@@ -784,7 +784,7 @@ fn start_status() {
         status::StatusFeed::start(link, |vm| {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = current_window() {
-                    status::apply(&ui, &vm);
+                    status::apply(&ui, &status::with_current_jobs(vm));
                 }
             });
         })

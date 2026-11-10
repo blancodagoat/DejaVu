@@ -343,6 +343,14 @@ pub fn apply(ui: &super::AppWindow, vm: &StatusVm) {
     apply_jobs(ui, &vm.jobs, vm.jobs_running);
 }
 
+/// `vm` with the jobs words as they are now. The feed thread reads them before its hop
+/// to the loop, so a reading made before the latest job event and applied after it
+/// would show an older percent. Main thread, just before `apply`.
+pub fn with_current_jobs(mut vm: StatusVm) -> StatusVm {
+    (vm.jobs, vm.jobs_running) = jobs();
+    vm
+}
+
 /// The jobs link's words and dot. Main thread.
 pub fn apply_jobs(ui: &super::AppWindow, text: &str, running: bool) {
     ui.set_jobs_text(text.into());
@@ -387,6 +395,21 @@ mod tests {
         } else {
             "Other".into()
         }
+    }
+
+    /// A reading taken before the latest job event and applied after it keeps the newer
+    /// percent (the exe test saw the title bar go 96 %, 94 %, 96 %).
+    #[test]
+    fn a_stale_reading_never_rolls_the_jobs_text_back() {
+        init();
+        let ui = AppWindow::new().unwrap();
+        let mut stale = build(&status(true, false, None), &config(), None, name_of);
+        (stale.jobs, stale.jobs_running) = ("Re-encoding 1 clip · 94%".into(), true);
+        set_jobs("Re-encoding 1 clip · 96%".into(), true);
+        apply(&ui, &with_current_jobs(stale));
+        assert_eq!(ui.get_jobs_text().as_str(), "Re-encoding 1 clip · 96%");
+        assert!(ui.get_jobs_running());
+        set_jobs(String::new(), false);
     }
 
     #[test]
