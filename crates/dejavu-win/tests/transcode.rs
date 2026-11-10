@@ -760,14 +760,17 @@ impl Drop for Shrinker {
 
 /// `frames_in_segment` after a 60 fps capture of the primary display for `d`.
 fn capture_frames(out: &Path, d: Duration) -> u32 {
-    use dejavu_win::engine::{CaptureEngine, Target};
+    use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
     let errors: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = errors.clone();
     let engine = CaptureEngine::new(
         Target::Monitor(dejavu_win::native::primary_monitor()),
-        60,
-        85,
-        false,
+        EngineOptions {
+            fps: 60,
+            quality: 85,
+            duplicate: false,
+            format: CaptureFormat::Sdr,
+        },
         Arc::new(move |e| sink.lock().unwrap().push(e)),
     )
     .expect("a capture engine");

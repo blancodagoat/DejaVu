@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dejavu_win::com::ComGuard;
-use dejavu_win::engine::{CaptureEngine, Target};
+use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::native::primary_monitor;
 use dejavu_win::remux;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,9 +35,12 @@ fn engine(fps: u32, quality: u32) -> Option<(CaptureEngine, Errors)> {
     let on_error = Arc::new(move |e: String| sink.lock().unwrap().push(e));
     match CaptureEngine::new(
         Target::Monitor(primary_monitor()),
-        fps,
-        quality,
-        false,
+        EngineOptions {
+            fps,
+            quality,
+            duplicate: false,
+            format: CaptureFormat::Sdr,
+        },
         on_error,
     ) {
         Ok(e) => Some((e, errors)),
@@ -194,9 +197,12 @@ fn minimized_window_errors() {
     .unwrap();
     let r = CaptureEngine::new(
         Target::Window(hwnd.0 as isize),
-        30,
-        60,
-        false,
+        EngineOptions {
+            fps: 30,
+            quality: 60,
+            duplicate: false,
+            format: CaptureFormat::Sdr,
+        },
         Arc::new(|_| {}),
     );
     let _ = unsafe { DestroyWindow(hwnd) };
@@ -204,6 +210,51 @@ fn minimized_window_errors() {
         Ok(_) => panic!("a minimized window built an engine"),
         Err(e) => assert!(e.contains("no visible size"), "{e}"),
     }
+}
+
+/// Until the HDR capture path exists, an HDR format is refused before any device,
+/// capture item or writer is made, so nothing is left behind.
+#[test]
+fn hdr_formats_are_not_available_yet() {
+    for format in [
+        CaptureFormat::Hdr10 {
+            sdr_white_nits: 80.0,
+        },
+        CaptureFormat::SdrFromHdrDisplay {
+            sdr_white_nits: 80.0,
+        },
+    ] {
+        let errors: Errors = Arc::default();
+        let sink = errors.clone();
+        let r = CaptureEngine::new(
+            Target::Monitor(primary_monitor()),
+            EngineOptions {
+                fps: 30,
+                quality: 60,
+                duplicate: false,
+                format,
+            },
+            Arc::new(move |e: String| sink.lock().unwrap().push(e)),
+        );
+        match r {
+            Ok(_) => panic!("{format:?} built an engine"),
+            Err(e) => assert_eq!(e, "HDR capture is not available yet"),
+        }
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "no engine reported anything"
+        );
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn sdr_engine_reports_its_format() {
+    let _com = ComGuard::mta();
+    let Some((engine, _)) = engine(30, 60) else {
+        return;
+    };
+    assert_eq!(engine.format(), CaptureFormat::Sdr);
 }
 
 #[test]

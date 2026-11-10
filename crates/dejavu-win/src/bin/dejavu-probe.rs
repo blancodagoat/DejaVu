@@ -11,7 +11,7 @@ use dejavu_core::log;
 use dejavu_win::audio::{AudioLoopback, dump_audio_sessions};
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::ComGuard;
-use dejavu_win::engine::{CaptureEngine, Target};
+use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::{dll, mf, native, paths, testutil, worker};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
@@ -112,8 +112,14 @@ fn report(r: windows::core::Result<()>) -> ExitCode {
 fn probe() -> ExitCode {
     let path = std::env::temp_dir().join(format!("dejavu-probe-{}.mp4", std::process::id()));
     let target = Target::Monitor(native::primary_monitor());
-    let frames = CaptureEngine::new(target, 30, 60, false, Arc::new(|e| eprintln!("{e}")))
-        .and_then(|engine| {
+    let opts = EngineOptions {
+        fps: 30,
+        quality: 60,
+        duplicate: false,
+        format: CaptureFormat::Sdr,
+    };
+    let frames =
+        CaptureEngine::new(target, opts, Arc::new(|e| eprintln!("{e}"))).and_then(|engine| {
             engine.start(&path)?;
             std::thread::sleep(Duration::from_millis(2500));
             Ok(engine.frames_in_segment())

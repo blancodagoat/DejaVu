@@ -16,7 +16,7 @@ use dejavu_core::log;
 use dejavu_core::naming::{is_clip, is_part_file};
 use dejavu_win::buffer::ReplayBuffer;
 use dejavu_win::com::ComGuard;
-use dejavu_win::engine::{CaptureEngine, Target};
+use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::mf::{measure_audio_level, probe_video};
 use dejavu_win::native;
 use dejavu_win::paths::quarantine_dir_of;
@@ -484,9 +484,12 @@ fn desktop_ok() -> bool {
     let _com = ComGuard::mta();
     let engine = CaptureEngine::new(
         Target::Monitor(native::primary_monitor()),
-        30,
-        60,
-        false,
+        EngineOptions {
+            fps: 30,
+            quality: 60,
+            duplicate: false,
+            format: CaptureFormat::Sdr,
+        },
         Arc::new(|_| {}),
     );
     match engine {

@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use dejavu_win::com::ComGuard;
-use dejavu_win::engine::{CaptureEngine, Target};
+use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::mf;
 use dejavu_win::native::primary_monitor;
 
@@ -30,9 +30,12 @@ fn engine(fps: u32, quality: u32) -> Option<(CaptureEngine, Errors)> {
     let on_error = Arc::new(move |e: String| sink.lock().unwrap().push(e));
     match CaptureEngine::new(
         Target::Monitor(primary_monitor()),
-        fps,
-        quality,
-        true,
+        EngineOptions {
+            fps,
+            quality,
+            duplicate: true,
+            format: CaptureFormat::Sdr,
+        },
         on_error,
     ) {
         Ok(e) => Some((e, errors)),

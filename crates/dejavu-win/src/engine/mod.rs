@@ -227,6 +227,41 @@ pub fn hang_next_av1_write(hold: Option<Duration>) {
     HANG_AV1_WRITE_MS.store(ms, Ordering::SeqCst);
 }
 
+/// How the engine captures and encodes. Only `Sdr` is built so far; the HDR formats
+/// come with the HDR capture path (stage 4, Task 23).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CaptureFormat {
+    /// The stage 1 path: an 8-bit desktop, 8-bit encode.
+    Sdr,
+    /// An HDR display recorded as SDR: FP16 capture, tone mapped to 8-bit.
+    SdrFromHdrDisplay { sdr_white_nits: f32 },
+    /// An HDR game on an HDR display: FP16 capture, 10-bit HDR10 encode.
+    Hdr10 { sdr_white_nits: f32 },
+}
+
+/// What `CaptureEngine::new` builds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineOptions {
+    pub fps: u32,
+    /// The encoder value (`Quality::value`), not the setting.
+    pub quality: u32,
+    /// Asks for the Desktop Duplication source; ignored for a window target.
+    pub duplicate: bool,
+    pub format: CaptureFormat,
+}
+
+/// What `CaptureEngine::new` answers for a format it cannot build yet.
+pub const HDR_NOT_AVAILABLE: &str = "HDR capture is not available yet";
+
+// Engines built and not yet dropped, process-wide.
+static LIVE_ENGINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Capture engines alive in this process right now. For tests of "never two at once".
+#[doc(hidden)]
+pub fn live_engines() -> usize {
+    LIVE_ENGINES.load(Ordering::SeqCst)
+}
+
 /// What to capture: a monitor (`HMONITOR`) or a window (`HWND`), as `isize`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -366,19 +401,28 @@ pub struct CaptureEngine {
     wgc: Option<MtaSend<Wgc>>,
     dup: Option<MtaSend<Duplication>>,
     inner: Arc<Inner>,
+    format: CaptureFormat,
     _gpu: MtaSend<GpuDevice>,
 }
 
 impl CaptureEngine {
-    /// `duplicate` asks for the Desktop Duplication source, which is ignored for a
-    /// window target because DXGI duplicates outputs, not windows.
+    /// `opts.duplicate` asks for the Desktop Duplication source, which is ignored for a
+    /// window target because DXGI duplicates outputs, not windows. Any format but
+    /// `Sdr` is refused before anything is created.
     pub fn new(
         target: Target,
-        fps: u32,
-        quality: u32,
-        duplicate: bool,
+        opts: EngineOptions,
         on_error: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<CaptureEngine, String> {
+        let EngineOptions {
+            fps,
+            quality,
+            duplicate,
+            format,
+        } = opts;
+        if format != CaptureFormat::Sdr {
+            return Err(HDR_NOT_AVAILABLE.into());
+        }
         let gpu = GpuDevice::create()?;
         let codec = pick_codec(av1_available(), av1_rejected());
         // A live duplication is a limited system resource: every early return below
@@ -431,10 +475,12 @@ impl CaptureEngine {
             }
             None => None,
         };
+        LIVE_ENGINES.fetch_add(1, Ordering::SeqCst);
         Ok(CaptureEngine {
             wgc,
             dup: dup.map(MtaSend),
             inner,
+            format,
             _gpu: MtaSend(gpu),
         })
     }
@@ -616,6 +662,11 @@ impl CaptureEngine {
         self.inner.codec()
     }
 
+    /// The format this engine was built for.
+    pub fn format(&self) -> CaptureFormat {
+        self.format
+    }
+
     /// True when frames come from Desktop Duplication rather than WGC.
     pub fn using_duplication(&self) -> bool {
         self.dup.is_some()
@@ -634,6 +685,7 @@ impl Drop for CaptureEngine {
         drop(self.wgc.take());
         drop(self.dup.take());
         self.stop();
+        LIVE_ENGINES.fetch_sub(1, Ordering::SeqCst);
         // The sample allocator is uninitialized and released when the last `Inner`
         // reference goes (`Sink::drop`), after any in-flight frame callback.
     }

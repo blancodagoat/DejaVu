@@ -17,7 +17,7 @@ use dejavu_core::log;
 use dejavu_core::naming::segment_paths;
 use dejavu_win::buffer::{BufferStatus, ENGINE_OP_TIMEOUT, ReplayBuffer, SHUTDOWN_BUDGET, on_mta};
 use dejavu_win::com::ComGuard;
-use dejavu_win::engine::{CaptureEngine, Target};
+use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::native;
 use dejavu_win::testutil::{FixtureSpec, TONE_HZ, Tone, write_fixture};
 
@@ -101,9 +101,12 @@ fn desktop_ok() -> bool {
     let _com = ComGuard::mta();
     let engine = CaptureEngine::new(
         Target::Monitor(native::primary_monitor()),
-        30,
-        60,
-        false,
+        EngineOptions {
+            fps: 30,
+            quality: 60,
+            duplicate: false,
+            format: CaptureFormat::Sdr,
+        },
         Arc::new(|_| {}),
     );
     match engine {

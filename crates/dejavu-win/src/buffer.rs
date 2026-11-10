@@ -8,7 +8,7 @@ use std::any::Any;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard, Weak};
 use std::thread;
@@ -16,9 +16,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, NaiveDateTime};
 use dejavu_core::buffer_logic::{FailureState, buffered_secs, parse_test_fill, status_window_secs};
-use dejavu_core::capture_math::{AV1_SELF_TEST_TIMEOUT, Codec};
-use dejavu_core::config::Config;
+use dejavu_core::capture_math::{AV1_SELF_TEST_TIMEOUT, AV1_SELF_TEST_WORST_CASE, Codec};
+use dejavu_core::config::{self, Config, Quality};
 use dejavu_core::exit::{ExitReason, emergency_save_wanted};
+use dejavu_core::hdr_math::AdvancedColor;
 use dejavu_core::log;
 use dejavu_core::naming::{
     SegmentPaths, emergency_clip_path, emergency_clip_paths, enough_space, parse_segment_start,
@@ -29,10 +30,10 @@ use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
 
 use crate::audio::{AudioLoopback, Extras};
-use crate::com::{MtaSend, lock, spawn_mta};
-use crate::engine::{self, CaptureEngine, Target};
+use crate::com::{MtaSend, lock, lock_for, spawn_mta};
+use crate::engine::{self, CaptureEngine, CaptureFormat, EngineOptions, Target};
 use crate::remux::Saved;
-use crate::{mf, native, paths, recovery, remux};
+use crate::{mf, native, paths, policy, recovery, remux};
 
 /// How long an engine start or teardown may block before it is abandoned. Sized
 /// between the two: ~25x the normal segment finalize (~250 ms), and clear of the 10 s
@@ -42,6 +43,12 @@ pub const ENGINE_OP_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long `shutdown` may take in all, waiting out an in-flight save included: past
 /// one engine op, and inside the 10 s shutdown watchdog with room for the rest of Exit.
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
+
+/// The longest one restart holds `engine_op`, so the longest a save waits on it: the
+/// stop and the start are separate engine ops, and the start may run the AV1 self-test.
+pub const RESTART_WORST_CASE: Duration = ENGINE_OP_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(AV1_SELF_TEST_WORST_CASE);
 
 /// Quarantined buffers exist for diagnosis, not as a permanent archive.
 const QUARANTINE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -144,6 +151,71 @@ fn codec_of(code: u8) -> Option<Codec> {
     }
 }
 
+/// What an engine start uses: the policy's wish (a game profile, the HDR decision) or
+/// the global config. `quality` is the setting, so the title bar can name it; the
+/// engine gets `quality.value()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartParams {
+    pub fps: u32,
+    pub quality: Quality,
+    pub format: CaptureFormat,
+    /// The game id of the profile in use; `None` is the global config.
+    pub profile: Option<String>,
+}
+
+impl StartParams {
+    fn global(c: &Config) -> StartParams {
+        StartParams {
+            fps: c.fps,
+            quality: c.quality,
+            format: CaptureFormat::Sdr,
+            profile: None,
+        }
+    }
+}
+
+type ForegroundSource = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
+type DisplaySource = Arc<dyn Fn(isize) -> AdvancedColor + Send + Sync>;
+type LuminanceSource = Arc<dyn Fn() -> Option<f32> + Send + Sync>;
+type WindowMonitorSource = Arc<dyn Fn(isize) -> isize + Send + Sync>;
+
+/// Test stand-ins for what the policy thread reads from the system. Unset is the real
+/// source.
+#[derive(Default)]
+struct Sources {
+    foreground: RwLock<Option<ForegroundSource>>,
+    // Stored now; the HDR inputs of the policy read them (stage 4, Task 24).
+    #[allow(dead_code)]
+    display: RwLock<Option<DisplaySource>>,
+    #[allow(dead_code)]
+    luminance: RwLock<Option<LuminanceSource>>,
+    #[allow(dead_code)]
+    window_monitor: RwLock<Option<WindowMonitorSource>>,
+}
+
+fn read<T: Clone>(l: &RwLock<T>) -> T {
+    l.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn write<T>(l: &RwLock<T>, v: T) {
+    *l.write().unwrap_or_else(PoisonError::into_inner) = v;
+}
+
+/// What `shutdown` waits for before it clears the buffer directory. Saves and policy
+/// restarts are counted apart: only a save in flight writes a clip of its own, so
+/// only a save makes the emergency save unnecessary.
+#[derive(Default)]
+struct Holds {
+    saves: usize,
+    restarts: usize,
+}
+
+impl Holds {
+    fn total(&self) -> usize {
+        self.saves + self.restarts
+    }
+}
+
 enum TimerCmd {
     Arm,
     Disarm,
@@ -164,7 +236,7 @@ struct State {
     audio_warned: bool,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     config: Arc<RwLock<Config>>,
     buffer_dir: PathBuf,
     segment_seconds: u32,
@@ -182,10 +254,26 @@ struct Inner {
     // Set by `shutdown`: a give-up cool-down that wakes afterwards must not start a
     // recorder nobody owns any more.
     closed: AtomicBool,
-    // Saves in flight. The buffer directory is cleared at shutdown only once this is
-    // back to zero: the concat reads the segments long after the engine stopped.
-    saves: Mutex<usize>,
+    // Saves and policy restarts in flight. The buffer directory is cleared at shutdown
+    // only once both are back to zero: the concat reads the segments long after the
+    // engine stopped, and a restart may still be starting an engine.
+    saves: Mutex<Holds>,
     saves_done: Condvar,
+    // Serializes every engine restart with saves and with each other. Taken before
+    // `state`, never after it, and never held across a callback.
+    engine_op: Mutex<()>,
+    // What the running engine was started with; the title bar reads it, never `state`.
+    active: RwLock<StartParams>,
+    // The policy's wish for the next start; `None` is the global config.
+    wanted: RwLock<Option<StartParams>>,
+    // The foreground game as the policy thread last saw it; 0 for none.
+    game_pid: AtomicU32,
+    // Set by `set_game_pid_for_test`: the policy thread leaves `game_pid` alone.
+    game_pid_pinned: AtomicBool,
+    // Replaces `DEFAULT_AUDIO_EXCLUDE` in the Discord-name wrappers (tests only).
+    discord_override: RwLock<Option<Vec<String>>>,
+    sources: Sources,
+    pub(crate) policy_wake: Arc<policy::Wake>,
     state: Mutex<State>,
     timer: Mutex<Sender<TimerCmd>>,
 }
@@ -194,14 +282,36 @@ struct Inner {
 /// deleting the segments it reads. Released on drop.
 pub struct SaveGuard {
     inner: Arc<Inner>,
+    restart: bool,
 }
 
 impl Drop for SaveGuard {
     fn drop(&mut self) {
         let mut n = lock(&self.inner.saves);
-        *n = n.saturating_sub(1);
+        if self.restart {
+            n.restarts = n.restarts.saturating_sub(1);
+        } else {
+            n.saves = n.saves.saturating_sub(1);
+        }
         drop(n);
         self.inner.saves_done.notify_all();
+    }
+}
+
+/// `hold_engine_op_for_test`'s hold: `engine_op` taken and a save registered, as a save
+/// in flight has them. Dropping it releases both, the lock first.
+pub struct EngineOpGuard {
+    release: Option<Sender<()>>,
+    holder: Option<thread::JoinHandle<()>>,
+    _save: Option<SaveGuard>,
+}
+
+impl Drop for EngineOpGuard {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(h) = self.holder.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -229,6 +339,7 @@ impl ReplayBuffer {
         }
 
         let (tx, rx) = mpsc::channel();
+        let active = StartParams::global(&config.read().unwrap_or_else(PoisonError::into_inner));
         let inner = Arc::new(Inner {
             config,
             buffer_dir,
@@ -239,8 +350,16 @@ impl ReplayBuffer {
             paused_by_user: AtomicBool::new(false),
             codec: AtomicU8::new(CODEC_NONE),
             closed: AtomicBool::new(false),
-            saves: Mutex::new(0),
+            saves: Mutex::new(Holds::default()),
             saves_done: Condvar::new(),
+            engine_op: Mutex::new(()),
+            active: RwLock::new(active),
+            wanted: RwLock::new(None),
+            game_pid: AtomicU32::new(0),
+            game_pid_pinned: AtomicBool::new(false),
+            discord_override: RwLock::new(None),
+            sources: Sources::default(),
+            policy_wake: Arc::new(policy::Wake::default()),
             state: Mutex::new(State {
                 engine: None,
                 engine_monitor: 0,
@@ -259,7 +378,146 @@ impl ReplayBuffer {
         let weak = Arc::downgrade(&inner);
         let period = Duration::from_secs(segment_seconds as u64);
         spawn_mta("DejaVu cycle", move || timer_loop(rx, weak, period));
+        policy::spawn(Arc::downgrade(&inner));
         ReplayBuffer { inner }
+    }
+
+    pub(crate) fn from_inner(inner: Arc<Inner>) -> ReplayBuffer {
+        ReplayBuffer { inner }
+    }
+
+    /// Set by `shutdown`; nothing starts afterwards.
+    pub(crate) fn closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// What the running (or last) engine was started with. Never takes the state lock.
+    pub fn active(&self) -> StartParams {
+        read(&self.inner.active)
+    }
+
+    /// The policy's wish for every following start; `None` returns to the global
+    /// config. Takes effect at the next start or restart.
+    pub fn set_wanted(&self, w: Option<StartParams>) {
+        write(&self.inner.wanted, w);
+    }
+
+    /// Saves registered right now (policy restarts not counted). A cheap hint for the
+    /// policy to skip a poll; nothing depends on it for correctness.
+    pub fn saves_in_flight(&self) -> usize {
+        lock(&self.inner.saves).saves
+    }
+
+    /// The foreground game's pid as the policy thread last saw it; 0 for none yet.
+    pub fn game_pid(&self) -> u32 {
+        self.inner.game_pid.load(Ordering::SeqCst)
+    }
+
+    /// The policy thread's update; ignored once a test pinned the pid.
+    pub(crate) fn set_game_pid(&self, pid: u32) {
+        if !self.inner.game_pid_pinned.load(Ordering::SeqCst) {
+            self.inner.game_pid.store(pid, Ordering::SeqCst);
+        }
+    }
+
+    /// Pins `game_pid` for a test: the policy thread no longer overwrites it.
+    #[doc(hidden)]
+    pub fn set_game_pid_for_test(&self, pid: u32) {
+        self.inner.game_pid_pinned.store(true, Ordering::SeqCst);
+        self.inner.game_pid.store(pid, Ordering::SeqCst);
+    }
+
+    /// The Discord clients (`config::discord_names`), or a test's stand-in names.
+    pub(crate) fn discord_names(&self) -> Vec<String> {
+        read(&self.inner.discord_override).unwrap_or_else(config::discord_names)
+    }
+
+    /// `config::mix_exclude` with [`Self::discord_names`] for the Discord clients.
+    pub(crate) fn mix_exclude(&self, c: &Config) -> Vec<String> {
+        let mut out = self.discord_names();
+        out.extend(config::custom_excludes(c));
+        out
+    }
+
+    /// `config::game_excluded` with [`Self::discord_names`] for the Discord clients.
+    pub(crate) fn game_excluded(&self, c: &Config) -> Vec<String> {
+        self.mix_exclude(c)
+    }
+
+    /// Lets a test stand a child process in for Discord. Never called by the app.
+    #[doc(hidden)]
+    pub fn set_discord_names_for_test(&self, names: Vec<String>) {
+        write(&self.inner.discord_override, Some(names));
+    }
+
+    /// Takes `engine_op` and registers a save, as a save in flight does, until the
+    /// guard drops.
+    #[doc(hidden)]
+    pub fn hold_engine_op_for_test(&self) -> EngineOpGuard {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let inner = self.inner.clone();
+        let holder = thread::spawn(move || {
+            let _op = lock(&inner.engine_op);
+            let _ = ready_tx.send(());
+            let _ = release_rx.recv();
+        });
+        let _ = ready_rx.recv();
+        EngineOpGuard {
+            release: Some(release),
+            holder: Some(holder),
+            _save: self.hold_save(),
+        }
+    }
+
+    /// The foreground pid the policy thread reads, instead of the real one.
+    #[doc(hidden)]
+    pub fn set_foreground_source(&self, f: Box<dyn Fn() -> Option<u32> + Send + Sync>) {
+        write(&self.inner.sources.foreground, Some(Arc::from(f)));
+    }
+
+    /// A monitor's colour state, instead of the display's.
+    #[doc(hidden)]
+    pub fn set_display_source(&self, f: Box<dyn Fn(isize) -> AdvancedColor + Send + Sync>) {
+        write(&self.inner.sources.display, Some(Arc::from(f)));
+    }
+
+    /// The captured frames' luminance, instead of the engine's statistics.
+    #[doc(hidden)]
+    pub fn set_luminance_source(&self, f: Box<dyn Fn() -> Option<f32> + Send + Sync>) {
+        write(&self.inner.sources.luminance, Some(Arc::from(f)));
+    }
+
+    /// The monitor a window is on, instead of `MonitorFromWindow`.
+    #[doc(hidden)]
+    pub fn set_window_monitor_source(&self, f: Box<dyn Fn(isize) -> isize + Send + Sync>) {
+        write(&self.inner.sources.window_monitor, Some(Arc::from(f)));
+    }
+
+    /// The foreground pid: the test source when one is set, else the real one.
+    pub(crate) fn foreground_pid(&self) -> u32 {
+        match read(&self.inner.sources.foreground) {
+            Some(f) => f().unwrap_or(0),
+            None => native::foreground_pid(),
+        }
+    }
+
+    /// A restart the capture policy asked for (a profile or HDR switch). Registered
+    /// with `shutdown` like a save, and serialized with saves and every other restart
+    /// through `engine_op`. Does nothing, and returns false, once shutdown began or
+    /// while the buffer is not running (paused, given up, or a save is between its
+    /// stop and its start: that save's start picks up the new wish).
+    pub fn policy_restart(&self, why: &str) -> bool {
+        let Some(_hold) = self.hold_restart() else {
+            return false;
+        };
+        let _op = lock(&self.inner.engine_op);
+        if !self.running() || self.closed() {
+            return false;
+        }
+        log::write(&format!("policy: {why}"));
+        self.restart_locked();
+        true
     }
 
     /// A snapshot, deliberately lock-free.
@@ -350,11 +608,20 @@ impl ReplayBuffer {
     }
 
     /// Applies changed settings by starting a fresh segment chain. A paused buffer
-    /// stays paused; the new settings take effect on the next start.
+    /// stays paused; the new settings take effect on the next start. Waits for a
+    /// running save's stop or start, or another restart, first: at most
+    /// [`RESTART_WORST_CASE`] each.
     pub fn restart(&self) {
+        let _op = lock(&self.inner.engine_op);
+        self.restart_locked();
+    }
+
+    /// `restart`'s body; the caller holds `engine_op`. A pause that lands between the
+    /// stop and the start keeps the buffer stopped.
+    fn restart_locked(&self) {
         let was_running = self.running();
         self.stop();
-        if was_running {
+        if was_running && !self.inner.paused_by_user.load(Ordering::SeqCst) {
             self.start();
         }
     }
@@ -469,12 +736,26 @@ impl ReplayBuffer {
         let Some(_save) = self.hold_save() else {
             return Err("DejaVu is shutting down.".into());
         };
-        let was_running = self.running();
+        // `engine_op` around the stop and around the start, not across the remux: a
+        // restart asked for meanwhile (a settings change on the UI thread) must not
+        // wait for the disk. A buffer stopped by this save is not running, so such a
+        // restart stops nothing, and the start below uses the newest settings.
         let clock = Instant::now();
-        self.stop();
-        let finalize_ms = clock.elapsed().as_millis();
+        let (was_running, finalize_ms) = {
+            let _op = lock(&self.inner.engine_op);
+            let waited_ms = clock.elapsed().as_millis();
+            if waited_ms >= 100 {
+                log::write(&format!(
+                    "save: waited {waited_ms} ms for an engine restart"
+                ));
+            }
+            let was_running = self.running();
+            self.stop();
+            (was_running, clock.elapsed().as_millis())
+        };
         let result = self.save_segments(app_name, false, &clock, finalize_ms);
         if was_running {
+            let _op = lock(&self.inner.engine_op);
             self.start();
         }
         result
@@ -576,13 +857,28 @@ impl ReplayBuffer {
     /// public so a test can stand in for a long concat.
     #[doc(hidden)]
     pub fn hold_save(&self) -> Option<SaveGuard> {
+        self.hold(false)
+    }
+
+    /// `hold_save` for a policy restart: `shutdown` waits for it too, but it is not a
+    /// save, so it never stands in for the emergency save.
+    fn hold_restart(&self) -> Option<SaveGuard> {
+        self.hold(true)
+    }
+
+    fn hold(&self, restart: bool) -> Option<SaveGuard> {
         let mut n = lock(&self.inner.saves);
         if self.inner.closed.load(Ordering::SeqCst) {
             return None;
         }
-        *n += 1;
+        if restart {
+            n.restarts += 1;
+        } else {
+            n.saves += 1;
+        }
         Some(SaveGuard {
             inner: self.inner.clone(),
+            restart,
         })
     }
 
@@ -621,22 +917,39 @@ impl ReplayBuffer {
             // Under the save count's lock: no save registers after this. The emergency
             // save registers in the same breath, so the wait below covers it.
             let mut n = lock(&self.inner.saves);
-            let in_flight = *n > 0;
+            let in_flight = n.saves > 0;
             self.inner.closed.store(true, Ordering::SeqCst);
             let own = reason.is_some() && !in_flight;
             if own {
-                *n += 1;
+                n.saves += 1;
             }
             let guard = own.then(|| SaveGuard {
                 inner: self.inner.clone(),
+                restart: false,
             });
             (in_flight, guard)
         };
+        policy::wake(&self.inner);
+        // A restart still running (a policy switch, a settings change) finishes its stop
+        // and then starts nothing, `closed` being set; waiting for it here means no
+        // engine starts after the stop below. Bounded: exit is never hostage to it.
+        let op = lock_for(
+            &self.inner.engine_op,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+        if op.is_none() {
+            log::write(if lock(&self.inner.saves).restarts > 0 {
+                "shutdown: a policy restart is still running"
+            } else {
+                "shutdown: a restart or save still holds the engine; stopping without it"
+            });
+        }
         // A save in flight has stopped the engine already, or is stopping it; either
         // way it cannot restart now. Otherwise this finalizes the in-flight segment the
         // emergency save stitches last.
         let clock = Instant::now();
         self.stop();
+        drop(op);
         let finalize_ms = clock.elapsed().as_millis();
         let _ = lock(&self.inner.timer).send(TimerCmd::Quit);
 
@@ -667,7 +980,7 @@ impl ReplayBuffer {
         };
 
         let mut n = lock(&self.inner.saves);
-        while *n > 0 {
+        while n.total() > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -679,7 +992,7 @@ impl ReplayBuffer {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        let pending = *n;
+        let pending = n.total();
         drop(n);
         if pending > 0 {
             log::write(if emergency.is_some() {
@@ -750,7 +1063,7 @@ impl ReplayBuffer {
         lock(&self.inner.state)
     }
 
-    fn config(&self) -> RwLockReadGuard<'_, Config> {
+    pub(crate) fn config(&self) -> RwLockReadGuard<'_, Config> {
         self.inner
             .config
             .read()
@@ -773,9 +1086,20 @@ impl ReplayBuffer {
             st.failure.on_start();
             st.audio_warned = false;
 
-            let (fps, quality, duplicate) = {
+            let (params, duplicate) = {
                 let c = self.config();
-                (c.fps, c.quality_value(), c.capture_backend == "duplication")
+                let wanted = read(&self.inner.wanted);
+                (
+                    wanted.unwrap_or_else(|| StartParams::global(&c)),
+                    c.capture_backend == "duplication",
+                )
+            };
+            let (fps, quality) = (params.fps, params.quality.value());
+            let opts = EngineOptions {
+                fps,
+                quality,
+                duplicate,
+                format: params.format,
             };
             let (monitor, window) = self.resolve_target(&st);
             let target = if window != 0 {
@@ -793,38 +1117,37 @@ impl ReplayBuffer {
             // Inside the guard on purpose: encoder negotiation happens in `start`, not
             // in `new`, and an unguarded failure there is a silently dead buffer with
             // the red dot still lit.
-            let started =
-                CaptureEngine::new(target, fps, quality, duplicate, on_error).and_then(|engine| {
-                    let weak = Arc::downgrade(&self.inner);
-                    engine.on_codec_rejected(Arc::new(move || {
-                        if let Some(inner) = weak.upgrade() {
-                            ReplayBuffer { inner }.on_codec_rejected();
-                        }
-                    }));
-                    // Once per session, before AV1's first writer and at this engine's
-                    // size, fps and quality (#9, #10). Bounded by
-                    // `AV1_SELF_TEST_WORST_CASE`, inside the engine op. An explicit
-                    // failure means H.264, which `start` then picks up; no answer keeps
-                    // AV1 and leaves the verdict to the runtime gate, except that a
-                    // failure arriving late still rebuilds this engine on H.264.
-                    if engine.codec() == Codec::Av1 && engine::claim_av1_self_test() {
-                        let (w, h) = engine.size();
-                        let weak = Arc::downgrade(&self.inner);
-                        let _ = engine::self_test_av1(
-                            w,
-                            h,
-                            fps,
-                            quality,
-                            AV1_SELF_TEST_TIMEOUT,
-                            move || {
-                                if let Some(inner) = weak.upgrade() {
-                                    ReplayBuffer { inner }.on_codec_rejected();
-                                }
-                            },
-                        );
+            let started = CaptureEngine::new(target, opts, on_error).and_then(|engine| {
+                let weak = Arc::downgrade(&self.inner);
+                engine.on_codec_rejected(Arc::new(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        ReplayBuffer { inner }.on_codec_rejected();
                     }
-                    engine.start(&paths.video).map(|()| engine)
-                });
+                }));
+                // Once per session, before AV1's first writer and at this engine's
+                // size, fps and quality (#9, #10). Bounded by
+                // `AV1_SELF_TEST_WORST_CASE`, inside the engine op. An explicit
+                // failure means H.264, which `start` then picks up; no answer keeps
+                // AV1 and leaves the verdict to the runtime gate, except that a
+                // failure arriving late still rebuilds this engine on H.264.
+                if engine.codec() == Codec::Av1 && engine::claim_av1_self_test() {
+                    let (w, h) = engine.size();
+                    let weak = Arc::downgrade(&self.inner);
+                    let _ = engine::self_test_av1(
+                        w,
+                        h,
+                        fps,
+                        quality,
+                        AV1_SELF_TEST_TIMEOUT,
+                        move || {
+                            if let Some(inner) = weak.upgrade() {
+                                ReplayBuffer { inner }.on_codec_rejected();
+                            }
+                        },
+                    );
+                }
+                engine.start(&paths.video).map(|()| engine)
+            });
             let engine = match started {
                 Ok(engine) => engine,
                 Err(msg) => {
@@ -836,7 +1159,7 @@ impl ReplayBuffer {
                 }
             };
             log::write(&format!(
-                "buffering started: codec {}, target {}{}, {fps} fps, quality {quality}",
+                "buffering started: codec {}, target {}{}, {fps} fps, quality {quality}, profile {}",
                 if engine.codec() == Codec::Av1 {
                     "AV1"
                 } else {
@@ -848,7 +1171,9 @@ impl ReplayBuffer {
                 } else {
                     ""
                 },
+                params.profile.as_deref().unwrap_or("global"),
             ));
+            write(&self.inner.active, params);
             self.inner
                 .codec
                 .store(codec_code(engine.codec()), Ordering::SeqCst);
@@ -1128,7 +1453,10 @@ impl ReplayBuffer {
         // a cool-down instead of dying for good. "It silently stopped recording" must
         // never be this app.
         spawn_mta("DejaVu give-up", move || {
-            me.stop();
+            {
+                let _op = lock(&me.inner.engine_op);
+                me.stop();
+            }
             let (first, streak) = {
                 let mut st = me.state();
                 let first = st.failure.on_give_up();
@@ -1143,6 +1471,7 @@ impl ReplayBuffer {
                 ));
             }
             thread::sleep(GIVE_UP_RETRY);
+            let _op = lock(&me.inner.engine_op);
             let paused = me.state().manually_paused;
             if !me.running() && !paused {
                 me.start();
@@ -1328,4 +1657,17 @@ pub(crate) fn free_space(dir: &Path) -> Option<(String, u64)> {
 fn try_delete(path: &Path) {
     // Still being written or scanned; the next prune gets it.
     let _ = fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_worst_case_is_two_engine_ops_and_the_self_test() {
+        assert_eq!(
+            RESTART_WORST_CASE,
+            2 * ENGINE_OP_TIMEOUT + AV1_SELF_TEST_WORST_CASE
+        );
+    }
 }
