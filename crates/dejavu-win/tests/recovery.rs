@@ -1136,6 +1136,7 @@ fn media_crash_between_join_steps_keeps_tracks() {
                 JoinHook {
                     stop_after: Some(step),
                     fail_patch,
+                    ..Default::default()
                 },
             );
             println!(
@@ -1160,8 +1161,8 @@ fn media_crash_between_join_steps_keeps_tracks() {
         &aud,
         &seg,
         JoinHook {
-            stop_after: None,
             fail_patch: true,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -1170,6 +1171,116 @@ fn media_crash_between_join_steps_keeps_tracks() {
     );
     roles_never_lost(&buffer).unwrap();
     assert_eq!(audio_names(&recovered(&buffer, &clips)), ROLES);
+}
+
+fn halves() -> Vec<String> {
+    let mut v = vec![
+        format!("aud_{C}.mp4"),
+        format!("aud_{C}.tracks"),
+        format!("seg_{C}.mp4"),
+        format!("vid_{C}.mp4"),
+    ];
+    v.sort();
+    v
+}
+
+#[test]
+#[ignore = "media"]
+fn media_join_rename_blocked_keeps_audio() {
+    let _g = ComGuard::mta();
+    // Another process holds the part open: every rename fails, the link places it.
+    let (_, buffer, clips) = dirs("join-locked");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            lock_part: true,
+            ..Default::default()
+        },
+    );
+    let left = names(&buffer);
+    println!("locked part: {left:?}");
+    assert!(log_text().contains("segment rename failed:"));
+    assert_eq!(audio_names(&seg), ROLES, "the joined file is in place");
+    assert_eq!(frames(&seg), 60);
+    // The part's own name goes once the holder lets go (here: the startup sweep).
+    let part = format!("seg_{C}.mp4.part.mp4");
+    assert!(
+        left == [format!("seg_{C}.mp4")] || left == [format!("seg_{C}.mp4"), part.clone()],
+        "{left:?}"
+    );
+    assert_eq!(audio_names(&recovered(&buffer, &clips)), ROLES);
+    assert_eq!(names(&buffer), Vec::<String>::new());
+
+    // Linking fails too: the halves stay and a silent copy keeps the segment in saves.
+    let (_, buffer, clips) = dirs("join-locked-nolink");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            lock_part: true,
+            fail_link: true,
+            ..Default::default()
+        },
+    );
+    let left: Vec<String> = names(&buffer).into_iter().filter(|n| *n != part).collect();
+    assert_eq!(left, halves());
+    assert_eq!(audio_stream_count(&seg).unwrap(), 0, "silent copy");
+    assert_eq!(frames(&seg), 60);
+    let out = recovered(&buffer, &clips);
+    assert_eq!(audio_names(&out), ROLES, "recovery joins the halves");
+    for k in 0..3 {
+        let own = measure_tone_level_stream(&out, k, fixture_track_hz(k as u32)).unwrap();
+        assert!(own > 0.1, "stream {k}: {own}");
+    }
+    assert_eq!(names(&buffer), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "media"]
+fn media_join_unnamed_without_sidecar_keeps_halves() {
+    let _g = ComGuard::mta();
+    // Neither the names nor seg_<ts>.tracks could be written: the halves keep the roles.
+    let (_, buffer, clips) = dirs("join-nosidecar");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            fail_patch: true,
+            fail_sidecar: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(names(&buffer), halves());
+    assert_eq!(
+        audio_stream_count(&seg).unwrap(),
+        3,
+        "the audio is in saves"
+    );
+    assert!(log_text().contains("; its halves stay for recovery"));
+    assert_eq!(audio_names(&recovered(&buffer, &clips)), ROLES);
+
+    // No aud_ sidecar to keep: the unnamed segment is all there is.
+    let (_, buffer, _) = dirs("join-nosidecar-gone");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    std::fs::remove_file(tracks_sidecar(&aud)).unwrap();
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            fail_patch: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(names(&buffer), [format!("seg_{C}.mp4")]);
+    assert_eq!(audio_stream_count(&seg).unwrap(), 3);
 }
 
 /// `p` with `tail` appended.

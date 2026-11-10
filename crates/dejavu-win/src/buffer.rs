@@ -23,8 +23,8 @@ use dejavu_core::hdr_math::AdvancedColor;
 use dejavu_core::log;
 use dejavu_core::naming::{
     SegmentPaths, emergency_clip_path, emergency_clip_paths, enough_space, parse_segment_start,
-    path_too_long, prune_keep, prune_victims, segment_paths, select_segments, tracks_sidecar,
-    unique_clip_path, unique_clip_paths,
+    path_too_long, prune_keep, prune_victims, segment_halves, segment_paths, select_segments,
+    tracks_sidecar, unique_clip_path, unique_clip_paths,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
@@ -1536,6 +1536,10 @@ impl ReplayBuffer {
         for victim in prune_victims(&list_segments(&self.inner.buffer_dir), keep) {
             try_delete(&victim);
             try_delete(&tracks_sidecar(&victim));
+            // Kept by a join that could not finish, or left by a crash between deletes.
+            for half in segment_halves(&victim) {
+                try_delete(&half);
+            }
         }
     }
 }
@@ -1642,7 +1646,10 @@ fn list_buffer_starts(dir: &Path) -> Vec<NaiveDateTime> {
 /// `seg_<ts>.tracks` is written (through `.tracks.part`) from the `aud_` sidecar; (3) the
 /// part file is renamed into place; (4) only then `vid_`, `aud_` and `aud_<ts>.tracks` go.
 /// A crash before (3) leaves the `vid_` + `aud_` + sidecar pair for recovery to join
-/// again; after (3) a named `seg_` or a `seg_` with its sidecar.
+/// again; after (3) a named `seg_` or a `seg_` with its sidecar. A rename another process
+/// blocks is retried, then the part is hard linked into place. When neither works, or
+/// the roles of a multi-track `seg_` could not be written anywhere, the halves stay for
+/// recovery to join again (prune deletes them with their `seg_`).
 #[doc(hidden)]
 pub fn join_segment(video: &Path, audio: &Path, segment: &Path) {
     join_segment_with(video, audio, segment, JoinHook::default());
@@ -1657,7 +1664,19 @@ pub struct JoinHook {
     /// Naming the part file's tracks fails, as a full disk or a locked file would make
     /// it.
     pub fail_patch: bool,
+    /// Writing `seg_<ts>.tracks` fails, as a full disk would make it.
+    pub fail_sidecar: bool,
+    /// The part file is held open without delete sharing until the join returns, as an
+    /// antivirus or indexer scanning the new file holds it, so its rename fails.
+    pub lock_part: bool,
+    /// Hard links fail, as they do on a volume without them.
+    pub fail_link: bool,
 }
+
+/// How often the part file's rename is tried, and the wait between tries: a scanner
+/// holding the new file usually lets go within a few hundred milliseconds.
+const RENAME_TRIES: u32 = 5;
+const RENAME_RETRY: Duration = Duration::from_millis(60);
 
 /// [`join_segment`] with test hooks.
 #[doc(hidden)]
@@ -1691,10 +1710,25 @@ pub fn join_segment_with(video: &Path, audio: &Path, segment: &Path, hook: JoinH
                 if hook.stop_after == Some(1) {
                     return;
                 }
+                // The halves stay when the segment would lose roles they still hold.
+                let mut keep_halves = false;
                 if unnamed {
-                    if let Err(e) = copy_sidecar(&aud_tracks, &seg_tracks) {
+                    let copy = || {
+                        if hook.fail_sidecar {
+                            Err(std::io::Error::other("test hook"))
+                        } else {
+                            copy_sidecar(&aud_tracks, &seg_tracks)
+                        }
+                    };
+                    if let Err(e) = copy().or_else(|_| copy()) {
+                        keep_halves = aud_tracks.is_file();
+                        let kept = if keep_halves {
+                            "; its halves stay for recovery"
+                        } else {
+                            ""
+                        };
                         log::write(&format!(
-                            "segment track names could not be kept: {e} ({name})"
+                            "segment track names could not be kept: {e} ({name}){kept}"
                         ));
                     }
                 } else {
@@ -1704,24 +1738,44 @@ pub fn join_segment_with(video: &Path, audio: &Path, segment: &Path, hook: JoinH
                 if hook.stop_after == Some(2) {
                     return;
                 }
-                match fs::rename(&part, segment) {
-                    Ok(()) => {
-                        if hook.stop_after == Some(3) {
-                            return;
-                        }
-                        try_delete(video);
-                        try_delete(audio);
-                        try_delete(&aud_tracks);
-                        return;
-                    }
+                let lock = hook.lock_part.then(|| hold_open(&part));
+                let placed = match rename_retrying(&part, segment) {
+                    Ok(()) => true,
                     Err(e) => {
                         log::write(&format!("segment rename failed: {e} ({name})"));
+                        // Linking needs no delete access: the joined file goes in place
+                        // while the holder still has the part open.
+                        let linked = link(&part, segment, hook);
+                        if let Err(e) = &linked {
+                            log::write(&format!("segment link failed: {e} ({name})"));
+                        }
+                        // Fails while the holder has it open; the startup sweep gets it.
                         try_delete(&part);
-                        try_delete(&seg_tracks);
-                        try_delete(audio);
-                        try_delete(&aud_tracks);
+                        linked.is_ok()
                     }
+                };
+                drop(lock);
+                if !placed {
+                    // The halves stay for recovery to join again; a silent copy keeps the
+                    // segment in this session's saves, and prune takes the halves along
+                    // with it.
+                    try_delete(&seg_tracks);
+                    if let Err(e) =
+                        link(video, segment, hook).or_else(|_| copy_whole(video, segment))
+                    {
+                        log::write(&format!("segment kept as its halves only: {e} ({name})"));
+                    }
+                    return;
                 }
+                if hook.stop_after == Some(3) {
+                    return;
+                }
+                if !keep_halves {
+                    try_delete(video);
+                    try_delete(audio);
+                    try_delete(&aud_tracks);
+                }
+                return;
             }
             Ok((false, _)) => {
                 log::write(&format!(
@@ -1749,6 +1803,53 @@ pub fn join_segment_with(video: &Path, audio: &Path, segment: &Path, hook: JoinH
     }
     // Replaces an existing segment. The video gone or locked means the segment is lost.
     let _ = fs::rename(video, segment);
+}
+
+/// `fs::rename`, tried [`RENAME_TRIES`] times [`RENAME_RETRY`] apart.
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 1;
+    loop {
+        match fs::rename(from, to) {
+            Err(_) if tries < RENAME_TRIES => {
+                tries += 1;
+                thread::sleep(RENAME_RETRY);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// `to` as a second name of `from`. Never replaces an existing `to`.
+fn link(from: &Path, to: &Path, hook: JoinHook) -> std::io::Result<()> {
+    if hook.fail_link {
+        return Err(std::io::Error::other("test hook"));
+    }
+    fs::hard_link(from, to)
+}
+
+/// Copies `from` to `to`; a copy cut short leaves no `to` behind. Never replaces an
+/// existing `to`.
+fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    let copied = fs::copy(from, to).map(|_| ());
+    if copied.is_err() {
+        try_delete(to);
+    }
+    copied
+}
+
+/// `path` opened for reading and shared for reading only, so a rename or delete of it
+/// fails while it is open (test hook).
+fn hold_open(path: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .ok()
 }
 
 /// Copies the sidecar `from` to `to` through `<to>.part`, flushed before the rename, so

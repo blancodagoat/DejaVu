@@ -39,6 +39,28 @@ pub fn segment_paths(dir: &Path, now: NaiveDateTime) -> SegmentPaths {
     }
 }
 
+/// The halves a `seg_<ts>.mp4` was joined from: `vid_<ts>.mp4`, `aud_<ts>.mp4` and
+/// `aud_<ts>.tracks`. A join keeps them when its `seg_` lacks a role it could still get
+/// (or a crash cut off their deletion), so a pruned segment takes them along. Empty for
+/// anything that is not a `seg_` file.
+pub fn segment_halves(segment: &Path) -> Vec<PathBuf> {
+    if parse_segment_start(segment).is_none() || is_part_file(segment) {
+        return Vec::new();
+    }
+    let (Some(dir), Some(stamp)) = (
+        segment.parent(),
+        segment
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix(SEGMENT_PREFIX)),
+    ) else {
+        return Vec::new();
+    };
+    let audio = dir.join(format!("aud_{stamp}.mp4"));
+    let sidecar = tracks_sidecar(&audio);
+    vec![dir.join(format!("vid_{stamp}.mp4")), audio, sidecar]
+}
+
 /// `seg_` + exactly `yyyyMMdd_HHmmssfff` in the stem; any extension.
 pub fn parse_segment_start(path: &Path) -> Option<NaiveDateTime> {
     let stem = path.file_stem()?.to_str()?;
@@ -506,6 +528,22 @@ mod tests {
             parse_segment_start(&s.segment),
             Some(dt(2026, 8, 11, 14, 30, 52, 123))
         );
+    }
+
+    #[test]
+    fn segment_halves_share_the_stamp() {
+        let b = Path::new(r"C:");
+        assert_eq!(
+            segment_halves(&b.join("seg_20260811_143052123.mp4")),
+            [
+                b.join("vid_20260811_143052123.mp4"),
+                b.join("aud_20260811_143052123.mp4"),
+                b.join("aud_20260811_143052123.tracks"),
+            ]
+        );
+        assert!(segment_halves(&b.join("seg_20260811_143052123.mp4.part.mp4")).is_empty());
+        assert!(segment_halves(&b.join("vid_20260811_143052123.mp4")).is_empty());
+        assert!(segment_halves(&b.join("seg_.mp4")).is_empty());
     }
 
     #[test]
