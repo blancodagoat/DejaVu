@@ -50,7 +50,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CMAKE");
     println!("cargo:rerun-if-env-changed=NASM");
     println!("cargo:rerun-if-env-changed=SVT_AV1_ALLOW_NO_ASM");
-    let head = submodule_head(&root);
+    let head = build_cache::submodule_head(&root);
     match &head {
         Some((file, sha)) => {
             println!("cargo:rerun-if-changed={}", file.display());
@@ -212,7 +212,7 @@ fn cache_setup(
     let mut parts: Vec<(String, String)> = Vec::new();
     let mut add = |k: &str, v: String| parts.push((k.to_string(), v));
     // A HEAD that is not a full sha (an unresolved branch ref) cannot key anything: cache off.
-    if head.is_some_and(|h| !is_sha(h)) {
+    if head.is_some_and(|h| !build_cache::is_sha(h)) {
         return None;
     }
     // Without a git checkout, the top CMakeLists is the best stand-in for a commit.
@@ -223,7 +223,7 @@ fn cache_setup(
     );
     add("build.rs", include_str!("build.rs").to_string());
     // Uncommitted edits inside the submodule change the build without changing HEAD.
-    add("svt-dirty", submodule_status(root));
+    add("svt-dirty", build_cache::submodule_status(root));
     // The cmake and cc crates decide the defines and flags handed to CMake.
     add("crates", lock_versions(&["cmake", "cc"]));
     add("cmake", tool_banner(Command::new(cmake).arg("--version")));
@@ -378,58 +378,6 @@ fn drop_stale_generator(out: &Path) {
         eprintln!("svt-av1-sys: CMake generator changed from {cached}; reconfiguring");
         let _ = fs::remove_dir_all(&build);
     }
-}
-
-/// The submodule's HEAD file and the commit it names, when it is a git checkout.
-fn submodule_head(root: &Path) -> Option<(PathBuf, String)> {
-    let dot_git = root.join(".git");
-    let git_dir = if dot_git.is_dir() {
-        dot_git
-    } else {
-        let text = fs::read_to_string(&dot_git).ok()?;
-        let rel = text.strip_prefix("gitdir:")?.trim();
-        let p = PathBuf::from(rel);
-        if p.is_absolute() { p } else { root.join(p) }
-    };
-    let head = git_dir.join("HEAD");
-    let mut sha = fs::read_to_string(&head).ok()?.trim().to_string();
-    if let Some(r) = sha.strip_prefix("ref:").map(|r| r.trim().to_string()) {
-        // A branch checkout: resolve through the loose ref, then packed-refs. Left as the raw
-        // `ref: ...` text when it cannot be resolved (the cache then turns itself off).
-        let loose = fs::read_to_string(git_dir.join(&r))
-            .ok()
-            .map(|t| t.trim().to_string())
-            .filter(|t| is_sha(t));
-        let packed = || {
-            fs::read_to_string(git_dir.join("packed-refs"))
-                .ok()
-                .and_then(|t| {
-                    t.lines().find_map(|l| {
-                        let (h, name) = l.split_once(' ')?;
-                        (name == r && is_sha(h)).then(|| h.to_string())
-                    })
-                })
-        };
-        if let Some(found) = loose.or_else(packed) {
-            sha = found;
-        }
-    }
-    Some((head, sha))
-}
-
-fn is_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// `git status --porcelain` of the submodule, or empty when git is unavailable.
-fn submodule_status(root: &Path) -> String {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
 }
 
 /// `name@version` for each wanted package in the workspace Cargo.lock.

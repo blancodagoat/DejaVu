@@ -218,3 +218,118 @@ fn concurrent_stores_of_one_key_all_succeed_and_leave_a_complete_entry() {
     );
     assert_eq!(names(&root).len(), 1, "temp dirs left: {:?}", names(&root));
 }
+
+const SHA_A: &str = "e3d63405f9ba8219913a7276c2c47d10e5d022fe";
+const SHA_B: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// A fake submodule checkout whose `.git` is a `gitdir:` file, as in a real submodule.
+fn fake_checkout(name: &str, head: &str) -> (PathBuf, PathBuf) {
+    let root = scratch(name);
+    let git_dir = root.join("modules-git");
+    fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
+    fs::write(git_dir.join("HEAD"), format!("{head}\n")).unwrap();
+    fs::write(root.join(".git"), "gitdir: modules-git\n").unwrap();
+    (root, git_dir)
+}
+
+#[test]
+fn a_detached_head_is_its_sha() {
+    let (root, git_dir) = fake_checkout("head-sha", SHA_A);
+    let (head, sha) = submodule_head(&root).unwrap();
+    assert_eq!(head, git_dir.join("HEAD"));
+    assert_eq!(sha, SHA_A);
+}
+
+#[test]
+fn a_branch_head_resolves_through_the_loose_ref_then_packed_refs() {
+    let (root, git_dir) = fake_checkout("head-loose", "ref: refs/heads/main");
+    fs::write(git_dir.join("refs/heads/main"), format!("{SHA_A}\n")).unwrap();
+    assert_eq!(submodule_head(&root).unwrap().1, SHA_A);
+
+    let (root, git_dir) = fake_checkout("head-packed", "ref: refs/heads/main");
+    fs::write(
+        git_dir.join("packed-refs"),
+        format!("# pack-refs with: peeled fully-peeled sorted\n{SHA_B} refs/heads/other\n{SHA_A} refs/heads/main\n"),
+    )
+    .unwrap();
+    assert_eq!(submodule_head(&root).unwrap().1, SHA_A);
+
+    // The loose ref wins over a stale packed one.
+    fs::write(git_dir.join("refs/heads/main"), SHA_B).unwrap();
+    assert_eq!(submodule_head(&root).unwrap().1, SHA_B);
+}
+
+#[test]
+fn an_unresolved_branch_is_not_a_sha_so_the_cache_turns_off() {
+    let (root, _) = fake_checkout("head-missing", "ref: refs/heads/gone");
+    let (_, sha) = submodule_head(&root).unwrap();
+    assert!(!is_sha(&sha), "{sha}");
+    // A loose ref that holds junk is not taken either.
+    let (root, git_dir) = fake_checkout("head-junk", "ref: refs/heads/main");
+    fs::write(git_dir.join("refs/heads/main"), "not a sha").unwrap();
+    assert!(!is_sha(&submodule_head(&root).unwrap().1));
+    // No checkout at all: nothing to key on.
+    assert!(submodule_head(&scratch("no-git")).is_none());
+    assert!(is_sha(SHA_A) && !is_sha(&SHA_A[..39]) && !is_sha(&SHA_A.replace('e', "g")));
+}
+
+#[test]
+fn an_edit_inside_the_submodule_changes_the_key() {
+    let root = scratch("dirty");
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    fs::write(root.join("CMakeLists.txt"), "a").unwrap();
+    git(&["add", "CMakeLists.txt"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "-m",
+        "x",
+    ]);
+    let key_of = |status: String| {
+        let mut p = parts();
+        p.push(("svt-dirty".into(), status));
+        cache_key(&p)
+    };
+    let clean = submodule_status(&root);
+    assert_eq!(clean, "");
+    fs::write(root.join("CMakeLists.txt"), "b").unwrap();
+    let dirty = submodule_status(&root);
+    assert!(dirty.contains("CMakeLists.txt"), "{dirty:?}");
+    assert_ne!(key_of(clean), key_of(dirty.clone()));
+    // An untracked file counts too.
+    fs::write(root.join("CMakeLists.txt"), "a").unwrap();
+    fs::write(root.join("new.c"), "").unwrap();
+    let untracked = submodule_status(&root);
+    assert!(untracked.contains("new.c"), "{untracked:?}");
+    assert_ne!(key_of(String::new()), key_of(untracked));
+}
+
+#[test]
+fn the_sweep_removes_only_old_tmp_dirs() {
+    let root = scratch("sweep");
+    for d in [".tmp-k-1-2-x", ".tmp-k-3-4-y", "k", "other"] {
+        fs::create_dir_all(root.join(d)).unwrap();
+    }
+    // Fresh temp dirs belong to a store that may still be running.
+    sweep_tmp(&root, TMP_MAX_AGE);
+    assert_eq!(names(&root).len(), 4, "{:?}", names(&root));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    sweep_tmp(&root, std::time::Duration::from_millis(10));
+    let mut left = names(&root);
+    left.sort();
+    assert_eq!(left, ["k", "other"]);
+}
