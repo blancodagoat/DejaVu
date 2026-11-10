@@ -412,6 +412,11 @@ mod tests {
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
     }
+    /// A clip under `C:\V`, joined the way the code joins it, so the tests pass with
+    /// either separator.
+    fn v(name: &str) -> PathBuf {
+        p(r"C:\V").join(name)
+    }
     fn dt(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32, ms: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(y, mo, d)
             .unwrap()
@@ -436,10 +441,11 @@ mod tests {
 
     #[test]
     fn segment_paths_share_one_stamp() {
-        let s = segment_paths(Path::new(r"C:\b"), dt(2026, 8, 11, 14, 30, 52, 123));
-        assert_eq!(s.video, p(r"C:\b\vid_20260811_143052123.mp4"));
-        assert_eq!(s.audio, p(r"C:\b\aud_20260811_143052123.mp4"));
-        assert_eq!(s.segment, p(r"C:\b\seg_20260811_143052123.mp4"));
+        let b = Path::new(r"C:\b");
+        let s = segment_paths(b, dt(2026, 8, 11, 14, 30, 52, 123));
+        assert_eq!(s.video, b.join("vid_20260811_143052123.mp4"));
+        assert_eq!(s.audio, b.join("aud_20260811_143052123.mp4"));
+        assert_eq!(s.segment, b.join("seg_20260811_143052123.mp4"));
         assert_eq!(
             parse_segment_start(&s.segment),
             Some(dt(2026, 8, 11, 14, 30, 52, 123))
@@ -520,15 +526,15 @@ mod tests {
         let root = p(r"C:\V");
         assert_eq!(
             unique_clip_path(&root, "game", t, &|_| false),
-            p(r"C:\V\game_2026-11-05_120000.mp4")
+            v("game_2026-11-05_120000.mp4")
         );
         let taken = [
-            p(r"C:\V\game_2026-11-05_120000.mp4"),
-            p(r"C:\V\game_2026-11-05_120000_2.mp4"),
+            v("game_2026-11-05_120000.mp4"),
+            v("game_2026-11-05_120000_2.mp4"),
         ];
         assert_eq!(
             unique_clip_path(&root, "game", t, &|x| taken.iter().any(|y| y == x)),
-            p(r"C:\V\game_2026-11-05_120000_3.mp4")
+            v("game_2026-11-05_120000_3.mp4")
         );
     }
 
@@ -538,26 +544,26 @@ mod tests {
         let root = p(r"C:\V");
         assert_eq!(
             emergency_clip_path(&root, "game", t, &|_| false),
-            p(r"C:\V\game_2026-11-06_230405_emergency.mp4")
+            v("game_2026-11-06_230405_emergency.mp4")
         );
         // A normal clip of the same second does not collide with it.
-        let normal = p(r"C:\V\game_2026-11-06_230405.mp4");
+        let normal = v("game_2026-11-06_230405.mp4");
         assert_eq!(
             emergency_clip_path(&root, "game", t, &|x| x == normal),
-            p(r"C:\V\game_2026-11-06_230405_emergency.mp4")
+            v("game_2026-11-06_230405_emergency.mp4")
         );
         let taken = [
-            p(r"C:\V\game_2026-11-06_230405_emergency.mp4"),
-            p(r"C:\V\game_2026-11-06_230405_emergency_2.mp4"),
+            v("game_2026-11-06_230405_emergency.mp4"),
+            v("game_2026-11-06_230405_emergency_2.mp4"),
         ];
         assert_eq!(
             emergency_clip_path(&root, "game", t, &|x| taken.iter().any(|y| y == x)),
-            p(r"C:\V\game_2026-11-06_230405_emergency_3.mp4")
+            v("game_2026-11-06_230405_emergency_3.mp4")
         );
         // The base is the sanitised app name, as for every clip.
         assert_eq!(
             emergency_clip_path(&root, &sanitise(Some("Overwatch 2.exe")), t, &|_| false),
-            p(r"C:\V\overwatch-2_2026-11-06_230405_emergency.mp4")
+            v("overwatch-2_2026-11-06_230405_emergency.mp4")
         );
     }
 
@@ -568,28 +574,28 @@ mod tests {
         // One run keeps today's name.
         assert_eq!(
             unique_clip_paths(&root, "game", t, 1, &|_| false),
-            vec![p(r"C:\V\game_2026-11-06_120000.mp4")]
+            vec![v("game_2026-11-06_120000.mp4")]
         );
         assert_eq!(
             unique_clip_paths(&root, "game", t, 3, &|_| false),
             vec![
-                p(r"C:\V\game_2026-11-06_120000_1.mp4"),
-                p(r"C:\V\game_2026-11-06_120000_2.mp4"),
-                p(r"C:\V\game_2026-11-06_120000_3.mp4"),
+                v("game_2026-11-06_120000_1.mp4"),
+                v("game_2026-11-06_120000_2.mp4"),
+                v("game_2026-11-06_120000_3.mp4"),
             ]
         );
         assert_eq!(
             emergency_clip_paths(&root, "game", t, 2, &|_| false),
             vec![
-                p(r"C:\V\game_2026-11-06_120000_emergency_1.mp4"),
-                p(r"C:\V\game_2026-11-06_120000_emergency_2.mp4"),
+                v("game_2026-11-06_120000_emergency_1.mp4"),
+                v("game_2026-11-06_120000_emergency_2.mp4"),
             ]
         );
         assert_eq!(
             unique_clip_paths(&root, "recovered", t, 2, &|_| false),
             vec![
-                p(r"C:\V\recovered_2026-11-06_120000_1.mp4"),
-                p(r"C:\V\recovered_2026-11-06_120000_2.mp4"),
+                v("recovered_2026-11-06_120000_1.mp4"),
+                v("recovered_2026-11-06_120000_2.mp4"),
             ]
         );
         assert!(unique_clip_paths(&root, "game", t, 0, &|_| false).is_empty());
@@ -602,25 +608,25 @@ mod tests {
         // The second save of a second already holds `_2`: a two-run save must not
         // write over it, so the whole set moves to the next free base.
         let taken = [
-            p(r"C:\V\game_2026-11-06_120000.mp4"),
-            p(r"C:\V\game_2026-11-06_120000_2.mp4"),
+            v("game_2026-11-06_120000.mp4"),
+            v("game_2026-11-06_120000_2.mp4"),
         ];
         let exists = |x: &Path| taken.iter().any(|y| y == x);
         assert_eq!(
             unique_clip_paths(&root, "game", t, 2, &exists),
             vec![
-                p(r"C:\V\game_2026-11-06_120000_3_1.mp4"),
-                p(r"C:\V\game_2026-11-06_120000_3_2.mp4"),
+                v("game_2026-11-06_120000_3_1.mp4"),
+                v("game_2026-11-06_120000_3_2.mp4"),
             ]
         );
         // A free base whose numbered names are taken is skipped too.
-        let taken = [p(r"C:\V\game_2026-11-06_120000_1.mp4")];
+        let taken = [v("game_2026-11-06_120000_1.mp4")];
         let exists = |x: &Path| taken.iter().any(|y| y == x);
         assert_eq!(
             unique_clip_paths(&root, "game", t, 2, &exists),
             vec![
-                p(r"C:\V\game_2026-11-06_120000_2_1.mp4"),
-                p(r"C:\V\game_2026-11-06_120000_2_2.mp4"),
+                v("game_2026-11-06_120000_2_1.mp4"),
+                v("game_2026-11-06_120000_2_2.mp4"),
             ]
         );
         // The single-run name is still today's rule.
@@ -728,11 +734,10 @@ mod tests {
             }]
         );
         let want: HashSet<String> = [
-            r"c:\buf\seg_20260811_140000000.mp4",
-            r"c:\buf\seg_20260811_143052123.mp4",
+            owned_key(&dir.join("seg_20260811_140000000.mp4")),
+            owned_key(&dir.join("seg_20260811_143052123.mp4")),
         ]
         .into_iter()
-        .map(String::from)
         .collect();
         assert_eq!(plan.owned, want);
     }

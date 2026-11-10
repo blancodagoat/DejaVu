@@ -84,15 +84,5 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
-      # These six naming tests compare against Windows paths built with `\` (C:\V\...), so on
-      # Linux Path::join gives `/` and they fail. They run on the windows job. Drop the skips
-      # once the tests are #[cfg(windows)] or separator-agnostic.
       - name: Test dejavu-core
-        run: >-
-          cargo test -p dejavu-core --locked --
-          --skip naming::tests::clip_path_never_overwrites
-          --skip naming::tests::emergency_clip_names_carry_the_tag_and_never_overwrite
-          --skip naming::tests::recovery_ownership
-          --skip naming::tests::run_clips_are_numbered_oldest_first
-          --skip naming::tests::run_clips_never_overwrite
-          --skip naming::tests::segment_paths_share_one_stamp
+        run: cargo test -p dejavu-core --locked

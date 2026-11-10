@@ -363,6 +363,15 @@ fn step_forward_and_back() {
         seeked(&rx);
         assert_eq!(shown_frame(&p), to as u32, "{from} -> {to}");
     }
+    // A click a fraction into the previous frame (it hops), then Shift+Left twice before
+    // it lands: the steps count from the click, not from the hop two frames past it.
+    p.seek(t100(300.2 / FPS));
+    seeked(&rx);
+    p.seek(t100(299.5 / FPS));
+    p.step(-1);
+    p.step(-1);
+    seeked(&rx);
+    assert_eq!(shown_frame(&p), 297, "click then two quick steps back");
     // The clip's end.
     p.seek(t100(598.5 / FPS));
     seeked(&rx);

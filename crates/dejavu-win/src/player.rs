@@ -51,6 +51,9 @@ const TIME_EVERY: Duration = Duration::from_micros(33_334);
 pub(crate) enum Request {
     Seek(i64),
     Step(i32),
+    /// Steps queued behind a seek to this time: they count from it, not from wherever
+    /// the request in flight lands (a hop sits two frames off its target).
+    StepFrom(i64, i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,6 +99,10 @@ impl Seeker {
         }
         self.pending = Some(match (self.pending, r) {
             (Some(Request::Step(a)), Request::Step(b)) => Request::Step(a.saturating_add(b)),
+            (Some(Request::Seek(t)), Request::Step(b)) => Request::StepFrom(t, b),
+            (Some(Request::StepFrom(t, a)), Request::Step(b)) => {
+                Request::StepFrom(t, a.saturating_add(b))
+            }
             _ => r,
         });
         None
@@ -1107,20 +1114,21 @@ impl Video {
         let Some(clip) = &self.clip else {
             return;
         };
+        // Every step is an accurate seek, forward too. FrameStep(true) reports the start
+        // of the new frame, so the frame it left sits within a frame of the position and
+        // a step back was skipped (see `hop_before`); a position on a frame boundary also
+        // makes the frame index fragile. FrameStep(false) skips 2-3 frames.
+        let step = |from: i64, n: i32| {
+            if clip.playing() {
+                let _ = unsafe { clip.engine.Pause() };
+            }
+            let frames = clip.info.as_ref().map_or(0, |i| i.frames);
+            step_target(from, n, clip.fps_milli(), frames)
+        };
         let target = match r {
             Request::Seek(t) => t,
-            Request::Step(n) => {
-                if clip.playing() {
-                    let _ = unsafe { clip.engine.Pause() };
-                }
-                // Every step is an accurate seek, forward too. FrameStep(true) reports
-                // the start of the new frame, so the frame it left sits within a frame
-                // of the position and a step back was skipped (see `hop_before`); a
-                // position on a frame boundary also makes the frame index fragile.
-                // FrameStep(false) skips 2-3 frames.
-                let frames = clip.info.as_ref().map_or(0, |i| i.frames);
-                step_target(clip.position(), n, clip.fps_milli(), frames)
-            }
+            Request::Step(n) => step(clip.position(), n),
+            Request::StepFrom(t, n) => step(t, n),
         };
         let fps = clip.fps_milli();
         let hop = hop_before(target, clip.position(), fps, clip.duration_100ns);
@@ -1648,15 +1656,48 @@ mod tests {
         assert_eq!(s.poll(t0), Settled::Next(Request::Seek(20)));
         s.started(Op::Seek, t0);
         assert!(!s.hidden());
-        // A newer request replaces the follow-up; a follow-up never replaces it.
+        // A step during a hop counts from the hop's target, not from the hop: a click a
+        // fraction into a neighbour and then Shift+Left twice lands one frame before
+        // the click each time, never two frames further. A follow-up never replaces it.
         let mut s = Seeker::default();
         s.started(Op::Seek, t0);
         s.then(Request::Seek(20));
         assert_eq!(s.request(Request::Step(-1)), None);
+        assert_eq!(s.request(Request::Step(-1)), None);
         s.then(Request::Seek(30));
         s.engine_done(Op::Seek, t0);
         s.frame();
-        assert_eq!(s.poll(t0), Settled::Next(Request::Step(-1)));
+        assert_eq!(s.poll(t0), Settled::Next(Request::StepFrom(20, -2)));
+        // A newer seek still replaces it.
+        let mut s = Seeker::default();
+        s.started(Op::Seek, t0);
+        s.then(Request::Seek(20));
+        s.request(Request::Step(-1));
+        s.request(Request::Seek(40));
+        assert_eq!(s.pending, Some(Request::Seek(40)));
+    }
+
+    #[test]
+    fn a_step_after_a_queued_seek_counts_from_that_seek() {
+        let t0 = Instant::now();
+        let mut s = Seeker::default();
+        s.request(Request::Seek(5));
+        s.started(Op::Seek, t0);
+        s.request(Request::Seek(7));
+        s.request(Request::Step(1));
+        s.request(Request::Step(1));
+        assert_eq!(s.pending, Some(Request::StepFrom(7, 2)));
+    }
+
+    #[test]
+    fn a_step_from_a_target_moves_whole_frames_from_it() {
+        // The hop sits two frames before a click at frame 299 + 0.5; one step back from
+        // the click must land on frame 298, not on 296.
+        let at = |f: i64| frame_middle(f, FPS60);
+        let click = 49_916_667;
+        let hop = click - 2 * 166_666;
+        assert_eq!(step_target(click, -1, FPS60, 600), at(298));
+        assert_ne!(step_target(hop, -1, FPS60, 600), at(298));
     }
 
     #[test]
