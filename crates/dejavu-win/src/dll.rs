@@ -135,3 +135,72 @@ pub(crate) fn load_system(name: &str) -> Result<HMODULE> {
     let path = format!("{}\\{name}", String::from_utf16_lossy(&buf[..len]));
     unsafe { LoadLibraryExW(&HSTRING::from(path), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
 }
+
+/// `D3DCompile` from System32's `d3dcompiler_47.dll` (loaded by full path, never from
+/// the search path): `source` compiled at `entry` for `target` (`ps_5_0`, ...). The
+/// module stays loaded. Every failure, the compiler's own message included, is a string.
+pub fn d3d_compile(
+    source: &str,
+    entry: &str,
+    target: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    type Compile = unsafe extern "system" fn(
+        data: *const c_void,
+        size: usize,
+        name: PCSTR,
+        defines: *const c_void,
+        include: *mut c_void,
+        entry: PCSTR,
+        target: PCSTR,
+        flags1: u32,
+        flags2: u32,
+        code: *mut Option<ID3DBlob>,
+        errors: *mut Option<ID3DBlob>,
+    ) -> HRESULT;
+    static MODULE: OnceLock<std::result::Result<isize, String>> = OnceLock::new();
+    let module = MODULE
+        .get_or_init(|| {
+            load_system("d3dcompiler_47.dll")
+                .map(|h| h.0 as isize)
+                .map_err(|e| format!("d3dcompiler_47.dll did not load: {e}"))
+        })
+        .clone()?;
+    let f = unsafe { GetProcAddress(HMODULE(module as *mut c_void), s!("D3DCompile")) }
+        .ok_or("d3dcompiler_47.dll has no D3DCompile")?;
+    let f: Compile = unsafe { std::mem::transmute(f) };
+    let entry_z = format!("{entry}\0");
+    let target_z = format!("{target}\0");
+    let blob_bytes = |b: &ID3DBlob| unsafe {
+        std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()
+    };
+    let (mut code, mut errors) = (None, None);
+    let hr = unsafe {
+        f(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            PCSTR(entry_z.as_ptr()),
+            PCSTR(target_z.as_ptr()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            &mut errors,
+        )
+    };
+    if hr.is_err() {
+        let msg = errors
+            .as_ref()
+            .map(|e| String::from_utf8_lossy(&blob_bytes(e)).trim().to_owned())
+            .unwrap_or_default();
+        return Err(format!(
+            "shader {entry} did not compile (0x{:08X}): {msg}",
+            hr.0 as u32
+        ));
+    }
+    let code = code.ok_or_else(|| format!("shader {entry} compiled to nothing"))?;
+    Ok(blob_bytes(&code))
+}

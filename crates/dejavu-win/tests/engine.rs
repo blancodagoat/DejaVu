@@ -212,17 +212,13 @@ fn minimized_window_errors() {
     }
 }
 
-/// Until the HDR capture path exists, an HDR format is refused before any device,
-/// capture item or writer is made, so nothing is left behind.
+/// Every format builds (Task 23 replaced the stand-in that refused the HDR formats), says
+/// what it built, and leaves no engine counted once dropped.
 #[test]
-fn hdr_formats_are_not_available_yet() {
-    // The count is process-wide. In the plain run this is the only test here, and
-    // nextest gives every test its own process; only `--include-ignored` under cargo
-    // test runs engine tests beside it, and then the count is not this test's to read.
+#[ignore = "desktop"]
+fn hdr_formats_build_and_release() {
+    let _com = ComGuard::mta();
     let before = engine::live_engines();
-    if before != 0 {
-        println!("SKIP (live engine count): another test holds {before} engine(s)");
-    }
     for format in [
         CaptureFormat::Hdr10 {
             sdr_white_nits: 80.0,
@@ -233,7 +229,7 @@ fn hdr_formats_are_not_available_yet() {
     ] {
         let errors: Errors = Arc::default();
         let sink = errors.clone();
-        let r = CaptureEngine::new(
+        let e = CaptureEngine::new(
             Target::Monitor(primary_monitor()),
             EngineOptions {
                 fps: 30,
@@ -242,22 +238,26 @@ fn hdr_formats_are_not_available_yet() {
                 format,
             },
             Arc::new(move |e: String| sink.lock().unwrap().push(e)),
-        );
-        match r {
-            Ok(_) => panic!("{format:?} built an engine"),
-            Err(e) => assert_eq!(e, "HDR capture is not available yet"),
+        )
+        .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        let built = e.format();
+        let hdr10_possible = engine::av1_10bit_available() && !engine::hdr_rejected();
+        match format {
+            CaptureFormat::Hdr10 { .. } if !hdr10_possible => {
+                assert_eq!(built, engine::sdr_format_for(80.0))
+            }
+            _ => assert_eq!(built, format),
         }
+        drop(e);
         assert!(
             errors.lock().unwrap().is_empty(),
             "no engine reported anything"
         );
-        if before == 0 {
-            assert_eq!(
-                engine::live_engines(),
-                0,
-                "{format:?} left an engine counted"
-            );
-        }
+        assert_eq!(
+            engine::live_engines(),
+            before,
+            "{format:?} left an engine counted"
+        );
     }
 }
 

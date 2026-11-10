@@ -305,6 +305,141 @@ impl Av1Gate {
     }
 }
 
+pub use crate::hdr_math::Depth;
+
+/// The codec and sample depth for the next engine. `hdr` reaches here only when
+/// `hdr_math::decide_hdr` said yes, so it means 10-bit AV1; otherwise the 8-bit pick.
+pub fn pick_video(av1_available: bool, av1_rejected: bool, hdr: bool) -> (Codec, Depth) {
+    if hdr {
+        (Codec::Av1, Depth::Ten)
+    } else {
+        (pick_codec(av1_available, av1_rejected), Depth::Eight)
+    }
+}
+
+/// Which gate a writer failure belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureGate {
+    Av1,
+    Hdr,
+}
+
+/// A 10-bit writer failure goes to `HdrGate` only; an 8-bit one goes to `Av1Gate`
+/// (which itself ignores H.264).
+pub fn route_failure(depth: Depth) -> FailureGate {
+    match depth {
+        Depth::Ten => FailureGate::Hdr,
+        Depth::Eight => FailureGate::Av1,
+    }
+}
+
+/// Prefix of an engine error that poisoned HDR, so the buffer can tell it from any other.
+pub const HDR_POISON_TAG: &str = "hdr-poison: ";
+
+pub fn is_hdr_poison(message: &str) -> bool {
+    message.starts_with(HDR_POISON_TAG)
+}
+
+/// An HDR display records on the plain SDR path until a
+/// display actually in HDR has verified the converter (D-B5 shipped as no-go).
+pub const CONVERT_SDR_ON_HDR: bool = false;
+
+/// How long the 10-bit self-test waits for its answer. One start runs at most one
+/// self-test, so this stays within the AV1 worst case.
+pub const HDR10_SELF_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The session's 10-bit verdict, separate from `Av1Gate` so a 10-bit failure never drops
+/// 8-bit AV1 and a verified 8-bit segment never excuses a 10-bit failure.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HdrGate {
+    rejected: bool,
+    verified: bool,
+    self_test_claimed: bool,
+    open_failures: u32,
+}
+
+/// Consecutive 10-bit writers that refuse to open, after a verified segment, that rule
+/// HDR out for the session. HDR10 has no in-sink fallback (8-bit AV1 has H.264), so a
+/// writer that keeps refusing would otherwise fail every restart until the give-up.
+pub const HDR_OPEN_FAILURE_LIMIT: u32 = 2;
+
+impl HdrGate {
+    pub const NEW: HdrGate = HdrGate {
+        rejected: false,
+        verified: false,
+        self_test_claimed: false,
+        open_failures: 0,
+    };
+
+    pub fn allows(&self) -> bool {
+        !self.rejected
+    }
+
+    pub fn rejected(&self) -> bool {
+        self.rejected
+    }
+
+    pub fn verified(&self) -> bool {
+        self.verified
+    }
+
+    /// A 10-bit segment was finalized and decoded back.
+    pub fn on_segment_verified(&mut self) {
+        self.verified = true;
+    }
+
+    /// A 10-bit writer failed. Before the first verified 10-bit segment any failure
+    /// poisons HDR for the session; afterwards only the sink's header error does (the
+    /// rule of `poisons_av1`). True when this call poisoned it. `frames_in_segment` is
+    /// kept for the caller's log; it does not change the verdict, because the sink can
+    /// take several frames before it fails.
+    pub fn on_writer_failure(&mut self, hresult: i32, _frames_in_segment: u32) -> bool {
+        if self.rejected {
+            return false;
+        }
+        if !self.verified || hresult == MF_E_SINK_HEADERS_NOT_FOUND {
+            self.rejected = true;
+            return true;
+        }
+        false
+    }
+
+    /// A 10-bit writer refused to open (`create_writer`). Before the first verified
+    /// segment that poisons HDR at once; afterwards `HDR_OPEN_FAILURE_LIMIT` in a row do.
+    /// True when this call poisoned it.
+    pub fn on_writer_open_failure(&mut self) -> bool {
+        if self.rejected {
+            return false;
+        }
+        self.open_failures += 1;
+        if !self.verified || self.open_failures >= HDR_OPEN_FAILURE_LIMIT {
+            self.rejected = true;
+            return true;
+        }
+        false
+    }
+
+    /// A 10-bit writer opened: the open-failure streak starts over.
+    pub fn on_writer_opened(&mut self) {
+        self.open_failures = 0;
+    }
+
+    /// HDR is out for the session (a failed self-test). True only for the call that
+    /// rejected it.
+    pub fn reject(&mut self) -> bool {
+        !std::mem::replace(&mut self.rejected, true)
+    }
+
+    /// True for the one start that should run the 10-bit self-test.
+    pub fn try_claim_self_test(&mut self) -> bool {
+        if self.self_test_claimed || self.rejected {
+            return false;
+        }
+        self.self_test_claimed = true;
+        true
+    }
+}
+
 /// Reports an error once until reset.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ErrorLatch(bool);
@@ -765,5 +900,101 @@ mod tests {
             rate_control_line(H264, RateControl::Other(7), 25_000_000, 70),
             "rate control: H.264 mode 7 (asked for quality 70)"
         );
+    }
+
+    #[test]
+    fn pick_video_table() {
+        assert_eq!(pick_video(true, false, true), (Av1, Depth::Ten));
+        assert_eq!(pick_video(false, false, false), (H264, Depth::Eight));
+        assert_eq!(pick_video(true, false, false), (Av1, Depth::Eight));
+        assert_eq!(pick_video(true, true, false), (H264, Depth::Eight));
+    }
+
+    #[test]
+    fn hdr_failure_never_poisons_av1() {
+        let mut hdr = HdrGate::default();
+        let av1 = Av1Gate::default();
+        assert!(hdr.on_writer_failure(0x8000_4005_u32 as i32, 3));
+        assert!(hdr.rejected());
+        assert!(!hdr.allows());
+        assert!(av1.allows(true));
+        assert!(!av1.rejected());
+    }
+
+    #[test]
+    fn av1_verify_never_verifies_hdr() {
+        let mut av1 = Av1Gate::default();
+        av1.on_segment_verified();
+        let mut hdr = HdrGate::default();
+        assert!(!hdr.verified());
+        assert!(hdr.on_writer_failure(0x8000_4005_u32 as i32, 3));
+    }
+
+    #[test]
+    fn hdr_failure_after_verify() {
+        let mut hdr = HdrGate::default();
+        hdr.on_segment_verified();
+        assert!(hdr.verified());
+        assert!(!hdr.on_writer_failure(0x8000_4005_u32 as i32, 3));
+        assert!(!hdr.rejected());
+        assert!(hdr.on_writer_failure(MF_E_SINK_HEADERS_NOT_FOUND, 3));
+        assert!(
+            !hdr.on_writer_failure(MF_E_SINK_HEADERS_NOT_FOUND, 3),
+            "already out"
+        );
+    }
+
+    #[test]
+    fn hdr_writer_open_failures() {
+        // Before the first verified segment one refusal is enough.
+        let mut g = HdrGate::default();
+        assert!(g.on_writer_open_failure());
+        assert!(g.rejected());
+        // Afterwards a streak of HDR_OPEN_FAILURE_LIMIT poisons; an open in between resets it.
+        let mut v = HdrGate::default();
+        v.on_segment_verified();
+        for _ in 1..HDR_OPEN_FAILURE_LIMIT {
+            assert!(!v.on_writer_open_failure());
+        }
+        v.on_writer_opened();
+        for _ in 1..HDR_OPEN_FAILURE_LIMIT {
+            assert!(!v.on_writer_open_failure());
+        }
+        assert!(!v.rejected());
+        assert!(v.on_writer_open_failure());
+        assert!(v.rejected());
+        assert!(!v.on_writer_open_failure(), "already out");
+    }
+
+    #[test]
+    fn hdr_self_test_claim() {
+        let mut g = HdrGate::default();
+        assert!(g.try_claim_self_test());
+        assert!(!g.try_claim_self_test());
+        let mut r = HdrGate::default();
+        assert!(r.reject());
+        assert!(!r.reject());
+        assert!(!r.try_claim_self_test());
+    }
+
+    #[test]
+    fn route_failure_table() {
+        assert_eq!(route_failure(Depth::Ten), FailureGate::Hdr);
+        assert_eq!(route_failure(Depth::Eight), FailureGate::Av1);
+    }
+
+    #[test]
+    fn hdr_poison_tag() {
+        assert!(is_hdr_poison(&format!("{HDR_POISON_TAG}writer failed")));
+        assert!(!is_hdr_poison("writer failed"));
+        assert!(!is_hdr_poison(" hdr-poison: x"));
+    }
+
+    #[test]
+    fn hdr_constants() {
+        assert!(HDR10_SELF_TEST_TIMEOUT <= AV1_SELF_TEST_WORST_CASE);
+        assert!(!std::hint::black_box(CONVERT_SDR_ON_HDR));
+        assert_eq!(crate::hdr_math::MAX_FALL_NITS, 400);
+        assert_eq!(crate::hdr_math::DEFAULT_MAX_CLL_NITS, 1000);
     }
 }
