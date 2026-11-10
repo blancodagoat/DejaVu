@@ -3,17 +3,28 @@
 
 use std::ops::Range;
 
+use crate::tracks::{Track, TrackSet};
+
 /// What a source reader holds, as `WriteAll` probes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamInfo {
     pub has_video: bool,
     /// `MF_MT_SUBTYPE` GUID.
     pub subtype: u128,
     /// `MF_MT_FRAME_SIZE` (width << 32 | height).
     pub frame_size: u64,
-    pub has_audio: bool,
+    /// The audio tracks in `trak` order; empty when the file has no audio.
+    pub audio: TrackSet,
     /// The video is HDR (10-bit or PQ/HLG). HDR and SDR never share a clip.
     pub hdr: bool,
+    /// The source's duration (100 ns), the length of any filler it needs.
+    pub duration_100ns: i64,
+}
+
+impl StreamInfo {
+    pub fn has_audio(&self) -> bool {
+        !self.audio.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,8 +34,10 @@ pub struct ConcatPlan {
     pub include: Vec<bool>,
     /// Older segments dropped for a different video format.
     pub dropped: usize,
-    /// The first included reader with audio declares the audio stream.
-    pub audio_from: Option<usize>,
+    /// The union of the included readers' audio tracks.
+    pub layout: TrackSet,
+    /// The first included reader holding each layout track.
+    pub declare_from: Vec<(Track, usize)>,
 }
 
 pub fn plan_concat(r: &[StreamInfo]) -> ConcatPlan {
@@ -38,13 +51,60 @@ pub fn plan_concat(r: &[StreamInfo]) -> ConcatPlan {
         })
         .collect();
     let dropped = include.iter().filter(|&&i| !i).count();
-    let audio_from = (0..r.len()).find(|&i| include[i] && r[i].has_audio);
+    let mut layout = TrackSet::default();
+    for (m, _) in r.iter().zip(&include).filter(|(_, i)| **i) {
+        layout = layout.union(&m.audio);
+    }
+    let declare_from: Vec<(Track, usize)> = layout
+        .iter()
+        .map(|t| {
+            let from = (0..r.len())
+                .find(|&i| include[i] && r[i].audio.index_of(t).is_some())
+                .unwrap_or(0);
+            (t.clone(), from)
+        })
+        .collect();
     ConcatPlan {
         newest,
         include,
         dropped,
-        audio_from,
+        layout,
+        declare_from,
     }
+}
+
+/// Per reader, the layout tracks it lacks (empty for excluded readers).
+pub fn fills(r: &[StreamInfo], include: &[bool], layout: &TrackSet) -> Vec<Vec<Track>> {
+    r.iter()
+        .zip(include)
+        .map(|(m, &inc)| {
+            if !inc {
+                return Vec::new();
+            }
+            layout
+                .iter()
+                .filter(|t| m.audio.index_of(t).is_none())
+                .cloned()
+                .collect()
+        })
+        .collect()
+}
+
+/// Samples per AAC frame.
+pub const AAC_FRAME_SAMPLES: i64 = 1024;
+
+/// AAC frames covering `[0, duration)` at 48 kHz as `(time, duration)` in 100 ns;
+/// each time is rounded from the exact value, never accumulated.
+pub fn filler_times(duration_100ns: i64) -> Vec<(i64, i64)> {
+    if duration_100ns <= 0 {
+        return Vec::new();
+    }
+    let at = |k: i64| (k as i128 * AAC_FRAME_SAMPLES as i128 * 10_000_000 / 48_000) as i64;
+    let frame_100ns = AAC_FRAME_SAMPLES as i128 * 10_000_000;
+    let count = (duration_100ns as i128 * 48_000 + frame_100ns - 1) / frame_100ns;
+    (0..count as i64)
+        .map(|k| (at(k), at(k + 1) - at(k)))
+        .collect()
 }
 
 /// The selected segments as contiguous runs of one video format (subtype and frame
@@ -143,13 +203,17 @@ impl Retimer {
     }
 }
 
-/// `MuxParallel` interleave: `None` when both streams ended; ties go to video.
-pub fn mux_take_video(video: Option<i64>, audio: Option<i64>) -> Option<bool> {
-    match (video, audio) {
-        (None, None) => None,
-        (Some(v), Some(a)) => Some(v <= a),
-        (v, _) => Some(v.is_some()),
+/// The stream whose next sample is earliest; ties go to the lowest index (video is 0).
+pub fn mux_pick(next: &[Option<i64>]) -> Option<usize> {
+    let mut best: Option<(usize, i64)> = None;
+    for (i, t) in next.iter().enumerate() {
+        if let Some(t) = *t
+            && best.is_none_or(|(_, b)| t < b)
+        {
+            best = Some((i, t));
+        }
     }
+    best.map(|(i, _)| i)
 }
 
 #[cfg(test)]
@@ -160,14 +224,41 @@ mod tests {
     const A: u64 = (1920 << 32) | 1080;
     const B: u64 = (2560 << 32) | 1440;
 
+    fn set(tracks: &[Track]) -> TrackSet {
+        let mut s = TrackSet::default();
+        for t in tracks {
+            s.insert(t.clone());
+        }
+        s
+    }
+
     fn v(frame_size: u64, has_audio: bool) -> StreamInfo {
         StreamInfo {
             has_video: true,
             subtype: H264,
             frame_size,
-            has_audio,
+            audio: if has_audio {
+                set(&[Track::mix()])
+            } else {
+                TrackSet::default()
+            },
             hdr: false,
+            duration_100ns: 20_000_000,
         }
+    }
+
+    /// The reader that declares the `Mix` stream (stage 1's single audio source).
+    fn mix_from(p: &ConcatPlan) -> Option<usize> {
+        p.declare_from
+            .iter()
+            .find(|(t, _)| *t == Track::mix())
+            .map(|(_, i)| *i)
+    }
+
+    fn with(tracks: &[Track]) -> StreamInfo {
+        let mut i = v(A, false);
+        i.audio = set(tracks);
+        i
     }
 
     #[test]
@@ -176,7 +267,7 @@ mod tests {
         assert_eq!(p.newest, Some(2));
         assert_eq!(p.include, vec![false, true, true]);
         assert_eq!(p.dropped, 1);
-        assert_eq!(p.audio_from, Some(2));
+        assert_eq!(mix_from(&p), Some(2));
     }
 
     #[test]
@@ -185,19 +276,20 @@ mod tests {
             has_video: false,
             subtype: 0,
             frame_size: 0,
-            has_audio: true,
+            audio: set(&[Track::mix()]),
             hdr: false,
+            duration_100ns: 0,
         };
         let p = plan_concat(&[audio_only, v(B, false)]);
         assert_eq!(p.newest, Some(1));
         assert_eq!(p.include, vec![true, true]);
         assert_eq!(p.dropped, 0);
-        assert_eq!(p.audio_from, Some(0));
+        assert_eq!(mix_from(&p), Some(0));
 
         let p = plan_concat(&[]);
         assert_eq!(p.newest, None);
         assert!(p.include.is_empty());
-        assert_eq!(p.audio_from, None);
+        assert_eq!(mix_from(&p), None);
     }
 
     #[test]
@@ -206,13 +298,14 @@ mod tests {
             has_video: false,
             subtype: 0,
             frame_size: 0,
-            has_audio: false,
+            audio: TrackSet::default(),
             hdr: false,
+            duration_100ns: 0,
         };
-        let p = plan_concat(&[a, a]);
+        let p = plan_concat(&[a.clone(), a]);
         assert_eq!(p.newest, None);
         assert_eq!(p.include, vec![true, true]);
-        assert_eq!(p.audio_from, None);
+        assert_eq!(mix_from(&p), None);
     }
 
     const HEVC: u128 = 0x4356_4548_0000_0010_8000_00AA_0038_9B71;
@@ -222,8 +315,9 @@ mod tests {
             has_video: false,
             subtype: 0,
             frame_size: 0,
-            has_audio: true,
+            audio: set(&[Track::mix()]),
             hdr: false,
+            duration_100ns: 0,
         }
     }
 
@@ -255,7 +349,7 @@ mod tests {
     fn runs_split_on_a_codec_change_of_the_same_size() {
         let mut hevc = v(A, false);
         hevc.subtype = HEVC;
-        let r = [v(A, false), hevc];
+        let r = [v(A, false), hevc.clone()];
         assert_eq!(split_runs(&r), vec![0..1, 1..2]);
         assert_eq!(split_reason(&r, &split_runs(&r)), Some(RunSplit::Format));
         // Any boundary that changed the size makes it a size change.
@@ -267,7 +361,7 @@ mod tests {
     fn hdr_change_splits_runs() {
         let mut hdr = v(A, false);
         hdr.hdr = true;
-        let r = [v(A, false), hdr];
+        let r = [v(A, false), hdr.clone()];
         assert_eq!(split_runs(&r), vec![0..1, 1..2]);
         assert_eq!(split_reason(&r, &split_runs(&r)), Some(RunSplit::Hdr));
         assert_eq!(
@@ -327,12 +421,89 @@ mod tests {
     }
 
     #[test]
-    fn mux_order_ties_to_video() {
-        assert_eq!(mux_take_video(Some(5), Some(5)), Some(true));
-        assert_eq!(mux_take_video(Some(4), Some(5)), Some(true));
-        assert_eq!(mux_take_video(Some(6), Some(5)), Some(false));
-        assert_eq!(mux_take_video(Some(6), None), Some(true));
-        assert_eq!(mux_take_video(None, Some(1)), Some(false));
-        assert_eq!(mux_take_video(None, None), None);
+    fn layout_is_the_union_with_first_holders() {
+        let (g, m, d) = (Track::game(), Track::mic(), Track::discord());
+        let r = [
+            with(&[Track::mix()]),
+            with(&[Track::mix(), g.clone(), m.clone()]),
+            with(&[Track::mix(), d.clone()]),
+        ];
+        let p = plan_concat(&r);
+        let titles: Vec<_> = p.layout.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Mix", "Game", "Microphone", "Discord"]);
+        let from = |t: &Track| p.declare_from.iter().find(|(x, _)| x == t).unwrap().1;
+        assert_eq!(from(&g), 1);
+        assert_eq!(from(&d), 2);
+        assert_eq!(mix_from(&p), Some(0));
+        let f = fills(&r, &p.include, &p.layout);
+        assert_eq!(f[0], vec![g.clone(), m.clone(), d.clone()]);
+        assert_eq!(f[1], vec![d]);
+        assert_eq!(f[2], vec![g, m]);
+    }
+
+    #[test]
+    fn device_tracks_fill_by_title() {
+        let (chat, wave) = (Track::device("Chat"), Track::device("Wave"));
+        let r = [
+            with(&[Track::mix(), chat.clone()]),
+            with(&[Track::mix(), wave.clone()]),
+        ];
+        let p = plan_concat(&r);
+        let titles: Vec<_> = p.layout.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["Mix", "Chat", "Wave"]);
+        let f = fills(&r, &p.include, &p.layout);
+        assert_eq!(f[0], vec![wave]);
+        assert_eq!(f[1], vec![chat]);
+    }
+
+    #[test]
+    fn silent_segment_gets_the_whole_layout() {
+        let r = [with(&[Track::mix(), Track::game()]), with(&[])];
+        let p = plan_concat(&r);
+        let f = fills(&r, &p.include, &p.layout);
+        assert_eq!(f[1], vec![Track::mix(), Track::game()]);
+        assert!(f[0].is_empty());
+
+        let r = [with(&[]), with(&[])];
+        let p = plan_concat(&r);
+        assert!(p.layout.is_empty());
+        assert!(p.declare_from.is_empty());
+        assert_eq!(mix_from(&p), None);
+        assert!(fills(&r, &p.include, &p.layout).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn excluded_readers_need_no_fill() {
+        let mut newest = with(&[Track::mix(), Track::game()]);
+        newest.frame_size = B;
+        let r = [v(A, true), newest];
+        let p = plan_concat(&r);
+        assert_eq!(p.include, vec![false, true]);
+        let f = fills(&r, &p.include, &p.layout);
+        assert!(f[0].is_empty());
+        assert!(f[1].is_empty());
+        assert_eq!(p.layout, r[1].audio);
+    }
+
+    #[test]
+    fn filler_covers_the_duration_without_drift() {
+        let f = filler_times(10_000_000);
+        assert_eq!(f.len(), 47);
+        assert_eq!(f[0].0, 0);
+        assert_eq!(f[1].0, 213_333);
+        assert_eq!(f[3].0, 640_000);
+        assert!(f.last().unwrap().0 < 10_000_000);
+        assert!(f.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0));
+        assert!(filler_times(0).is_empty());
+        assert!(filler_times(-5).is_empty());
+        assert_eq!(filler_times(1).len(), 1);
+    }
+
+    #[test]
+    fn mux_pick_takes_the_earliest_lowest_index() {
+        assert_eq!(mux_pick(&[Some(5), Some(3), None]), Some(1));
+        assert_eq!(mux_pick(&[Some(3), Some(3)]), Some(0));
+        assert_eq!(mux_pick(&[None, None]), None);
+        assert_eq!(mux_pick(&[]), None);
     }
 }

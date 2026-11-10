@@ -336,3 +336,103 @@ fn media_mixed_fps_concat_decodes() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+// ---------------------------------------------------------------- Task 10 helpers
+
+#[test]
+#[ignore = "media"]
+fn media_fixture_has_named_tracks() {
+    let _com = ComGuard::mta();
+    let d = dir("named");
+    let p = d.join("named.mp4");
+    let titles = ["Mix", "Game", "Microphone"];
+    let extras = FixtureExtras {
+        track_titles: titles.iter().map(|t| t.to_string()).collect(),
+        track_silent: vec![false, false, true],
+        ..Default::default()
+    };
+    write_fixture_ex(&p, &spec(60, 30, 320, 240, false), &extras).unwrap();
+    assert_eq!(mf::audio_stream_count(&p).unwrap(), 3);
+    let read = mp4_tracks::read_track_names(&p).unwrap();
+    assert_eq!(
+        read,
+        titles
+            .iter()
+            .map(|t| Some(t.to_string()))
+            .collect::<Vec<_>>()
+    );
+    assert!(mf::measure_tone_level_stream(&p, 1, fixture_track_hz(1)).unwrap() > 0.1);
+    assert!(mf::measure_tone_level_stream(&p, 1, fixture_track_hz(0)).unwrap() < 0.02);
+    assert!(mf::measure_tone_level_stream(&p, 2, fixture_track_hz(2)).unwrap() < 0.005);
+    // An unmarked tone is on from the first sample: the onset sits in the first windows.
+    let onset = mf::tone_onset_100ns(&p, 1, fixture_track_hz(1))
+        .unwrap()
+        .expect("tone present");
+    assert!(onset.abs() < 500_000, "onset {onset} (100 ns)");
+    assert_eq!(
+        mf::tone_onset_100ns(&p, 2, fixture_track_hz(2)).unwrap(),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+#[ignore = "media"]
+fn media_silent_payload_is_cached_and_silent() {
+    let _com = ComGuard::mta();
+    let a = mf::silent_aac_payload().unwrap();
+    let b = mf::silent_aac_payload().unwrap();
+    assert_eq!(a, b);
+    assert!(!a.is_empty());
+    // 50 filler frames through the writer, measured by the decoder.
+    let d = dir("silent_cached");
+    let p = d.join("silent.mp4");
+    let extras = FixtureExtras {
+        track_titles: vec!["Mix".into()],
+        track_silent: vec![true],
+        ..Default::default()
+    };
+    write_fixture_ex(&p, &spec(60, 30, 320, 240, false), &extras).unwrap();
+    let level = measure_audio_level(&p).unwrap();
+    assert!(level < 10f64.powf(-90.0 / 20.0), "level {level}");
+    // The cached payload itself: 50 copies through the writer, decoded.
+    let reference = d.join("ref.mp4");
+    tracks_fixture(&reference, 1, false);
+    let filler = d.join("filler.mp4");
+    write_filler(&reference, &filler, &a, 50);
+    let level = measure_audio_level(&filler).unwrap();
+    assert!(level < 10f64.powf(-90.0 / 20.0), "filler level {level}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_child_tone_is_its_own_process() {
+    let start = std::time::Instant::now();
+    let mut child = dejavu_win::testutil::child_tone(440.0, 800, false).unwrap();
+    assert_ne!(child.pid, std::process::id());
+    assert_eq!(
+        dejavu_win::native::process_name(child.pid).as_deref(),
+        Some("dejavu-probe")
+    );
+    assert!(child.wait_exit(std::time::Duration::from_millis(3500)));
+    assert!(start.elapsed() < std::time::Duration::from_millis(3500));
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_child_idle_lives_and_dies() {
+    let mut child = dejavu_win::testutil::child_idle(60_000).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    assert!(child.alive());
+    let pid = child.pid;
+    let t = std::time::Instant::now();
+    drop(child);
+    while dejavu_win::native::process_name(pid).is_some() {
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "child lingers"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

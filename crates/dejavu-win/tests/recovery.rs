@@ -13,15 +13,20 @@ use std::time::{Duration, Instant, SystemTime};
 
 use dejavu_core::config::Config;
 use dejavu_core::log;
-use dejavu_core::naming::{is_clip, is_part_file};
-use dejavu_win::buffer::ReplayBuffer;
+use dejavu_core::mp4_tracks::read_track_names;
+use dejavu_core::naming::{is_clip, is_part_file, tracks_sidecar};
+use dejavu_win::buffer::{JoinHook, ReplayBuffer, join_segment_with};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
-use dejavu_win::mf::{measure_audio_level, probe_video};
+use dejavu_win::mf::{
+    audio_stream_count, measure_audio_level, measure_tone_level_stream, probe_video,
+};
 use dejavu_win::native;
 use dejavu_win::paths::quarantine_dir_of;
 use dejavu_win::recovery::{recover, recover_with, remove_part_files, with_timeout};
-use dejavu_win::testutil::{FixtureSpec, test_display, write_fixture};
+use dejavu_win::testutil::{
+    FixtureExtras, FixtureSpec, fixture_track_hz, test_display, write_fixture, write_fixture_ex,
+};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE,
@@ -979,4 +984,357 @@ fn a_save_killed_mid_write_never_leaves_a_clip() {
     assert!(caught, "never killed the child mid-write");
     // The segments the save read are untouched, for recovery.
     assert_eq!(segs(&buffer).len(), inputs.len());
+}
+
+// ---- Stage 4: several audio tracks (Task 11). Fixture track `n` carries
+// `fixture_track_hz(n)`.
+
+const ROLES: [&str; 3] = ["Mix", "Game", "Discord"];
+
+/// A 2 s fixture with `tracks` AAC tracks; named like `titles` when given (moov-first,
+/// as a joined `seg_` is), else unnamed (Media Foundation's `SoundHandler`).
+fn tracks_fixture(
+    dir: &Path,
+    name: &str,
+    tracks: u32,
+    titles: &[&str],
+    fragmented: bool,
+) -> PathBuf {
+    let p = dir.join(name);
+    let s = FixtureSpec {
+        fragmented,
+        ..spec(60, tracks > 0)
+    };
+    let extras = FixtureExtras {
+        audio_tracks: tracks,
+        track_titles: titles.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+    };
+    write_fixture_ex(&p, &s, &extras).unwrap();
+    p
+}
+
+fn audio_names(p: &Path) -> Vec<String> {
+    read_track_names(p)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.unwrap_or_default())
+        .collect()
+}
+
+/// The in-flight pair of a crashed 3-track session: a fragmented video-only `vid_`, an
+/// unnamed 3-stream `aud_` and its sidecar.
+fn three_track_pair(buffer: &Path, stamp: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let vid = fixture(buffer, &format!("vid_{stamp}.mp4"), &spec(60, false));
+    let aud = tracks_fixture(buffer, &format!("aud_{stamp}.mp4"), 3, &[], true);
+    std::fs::write(tracks_sidecar(&aud), ROLES.join(",")).unwrap();
+    (vid, aud, buffer.join(format!("seg_{stamp}.mp4")))
+}
+
+fn recovered(buffer: &Path, clips: &Path) -> PathBuf {
+    let out = recover(buffer, clips)
+        .expect("recovered clip")
+        .newest()
+        .unwrap()
+        .to_path_buf();
+    is_recovered_clip(&out, clips);
+    out
+}
+
+#[test]
+#[ignore = "media"]
+fn media_recovers_single_track_leftovers() {
+    // 1.4 and stage 1 leftovers: one unnamed track everywhere; it becomes the Mix.
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("single-track");
+    fixture(&buffer, A, &spec(30, true));
+    fixture(&buffer, &format!("vid_{C}.mp4"), &spec(30, false));
+    fixture(&buffer, &format!("aud_{C}.mp4"), &spec(30, true));
+    let out = recovered(&buffer, &clips);
+    assert_eq!(audio_stream_count(&out).unwrap(), 1);
+    assert_eq!(audio_names(&out), ["Mix"]);
+    assert!(measure_audio_level(&out).unwrap() > 0.005);
+    assert_eq!(names(&buffer), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "media"]
+fn media_recovers_multi_track_leftovers() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("multi-track");
+    tracks_fixture(&buffer, A, 3, &ROLES, false);
+    tracks_fixture(&buffer, B, 3, &ROLES, false);
+    three_track_pair(&buffer, C);
+    let out = recovered(&buffer, &clips);
+    assert_eq!(audio_names(&out), ROLES, "never Microphone");
+    assert_eq!(frames(&out), 180);
+    for k in 0..3 {
+        let own = measure_tone_level_stream(&out, k, fixture_track_hz(k as u32)).unwrap();
+        assert!(own > 0.1, "stream {k}: {own}");
+    }
+    assert_eq!(names(&buffer), Vec::<String>::new(), "sidecars go too");
+}
+
+#[test]
+#[ignore = "media"]
+fn media_unpatched_seg_uses_sidecar() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("seg-sidecar");
+    let seg = tracks_fixture(&buffer, A, 3, &[], false);
+    std::fs::write(tracks_sidecar(&seg), ROLES.join(",")).unwrap();
+    let out = recovered(&buffer, &clips);
+    assert_eq!(audio_names(&out)[2], "Discord");
+    assert_eq!(names(&buffer), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "media"]
+fn media_unnamed_streams_are_all_kept() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("unnamed");
+    tracks_fixture(&buffer, A, 3, &[], false);
+    let out = recovered(&buffer, &clips);
+    assert_eq!(audio_names(&out), ["Mix", "Output 2", "Output 3"]);
+    assert!(log_text().contains("track roles lost for"));
+}
+
+/// True when every multi-stream MP4 in `dir` that a recovery would read (no part
+/// files) has its names or a sidecar.
+fn roles_never_lost(dir: &Path) -> Result<(), String> {
+    for n in names(dir) {
+        let p = dir.join(&n);
+        if !n.ends_with(".mp4") || is_part_file(&p) {
+            continue;
+        }
+        let count = audio_stream_count(&p).unwrap_or(0);
+        if count < 2 {
+            continue;
+        }
+        let named =
+            read_track_names(&p).is_ok_and(|v| v.len() == count && v.iter().all(Option::is_some));
+        if !named && !tracks_sidecar(&p).is_file() {
+            return Err(format!(
+                "{n}: {count} streams with neither names nor a sidecar"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "media"]
+fn media_crash_between_join_steps_keeps_tracks() {
+    let _g = ComGuard::mta();
+    for fail_patch in [false, true] {
+        for step in 1..=3u8 {
+            let (_, buffer, clips) = dirs(&format!("join-step-{step}-{fail_patch}"));
+            let (vid, aud, seg) = three_track_pair(&buffer, C);
+            join_segment_with(
+                &vid,
+                &aud,
+                &seg,
+                JoinHook {
+                    stop_after: Some(step),
+                    fail_patch,
+                    ..Default::default()
+                },
+            );
+            println!(
+                "step {step}, patch fails {fail_patch}: {:?}",
+                names(&buffer)
+            );
+            roles_never_lost(&buffer).unwrap();
+            let out = recovered(&buffer, &clips);
+            assert_eq!(
+                audio_names(&out),
+                ROLES,
+                "step {step}, patch fails {fail_patch}"
+            );
+            assert_eq!(names(&buffer), Vec::<String>::new());
+        }
+    }
+    // A join whose patch fails keeps the roles in seg_<ts>.tracks for good.
+    let (_, buffer, clips) = dirs("join-unnamed");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            fail_patch: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        names(&buffer),
+        [format!("seg_{C}.mp4"), format!("seg_{C}.tracks")]
+    );
+    roles_never_lost(&buffer).unwrap();
+    assert_eq!(audio_names(&recovered(&buffer, &clips)), ROLES);
+}
+
+fn halves() -> Vec<String> {
+    let mut v = vec![
+        format!("aud_{C}.mp4"),
+        format!("aud_{C}.tracks"),
+        format!("seg_{C}.mp4"),
+        format!("vid_{C}.mp4"),
+    ];
+    v.sort();
+    v
+}
+
+#[test]
+#[ignore = "media"]
+fn media_join_rename_blocked_keeps_audio() {
+    let _g = ComGuard::mta();
+    // Another process holds the part open: every rename fails, the link places it.
+    let (_, buffer, clips) = dirs("join-locked");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            lock_part: true,
+            ..Default::default()
+        },
+    );
+    let left = names(&buffer);
+    println!("locked part: {left:?}");
+    assert!(log_text().contains("segment rename failed:"));
+    assert_eq!(audio_names(&seg), ROLES, "the joined file is in place");
+    assert_eq!(frames(&seg), 60);
+    // The part's own name goes once the holder lets go (here: the startup sweep).
+    let part = format!("seg_{C}.mp4.part.mp4");
+    assert!(
+        left == [format!("seg_{C}.mp4")] || left == [format!("seg_{C}.mp4"), part.clone()],
+        "{left:?}"
+    );
+    assert_eq!(audio_names(&recovered(&buffer, &clips)), ROLES);
+    assert_eq!(names(&buffer), Vec::<String>::new());
+
+    // Linking fails too: the halves stay and a silent copy keeps the segment in saves.
+    let (_, buffer, clips) = dirs("join-locked-nolink");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            lock_part: true,
+            fail_link: true,
+            ..Default::default()
+        },
+    );
+    let left: Vec<String> = names(&buffer).into_iter().filter(|n| *n != part).collect();
+    assert_eq!(left, halves());
+    assert_eq!(audio_stream_count(&seg).unwrap(), 0, "silent copy");
+    assert_eq!(frames(&seg), 60);
+    let out = recovered(&buffer, &clips);
+    assert_eq!(audio_names(&out), ROLES, "recovery joins the halves");
+    for k in 0..3 {
+        let own = measure_tone_level_stream(&out, k, fixture_track_hz(k as u32)).unwrap();
+        assert!(own > 0.1, "stream {k}: {own}");
+    }
+    assert_eq!(names(&buffer), Vec::<String>::new());
+}
+
+#[test]
+#[ignore = "media"]
+fn media_join_unnamed_without_sidecar_keeps_halves() {
+    let _g = ComGuard::mta();
+    // Neither the names nor seg_<ts>.tracks could be written: the halves keep the roles.
+    let (_, buffer, clips) = dirs("join-nosidecar");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            fail_patch: true,
+            fail_sidecar: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(names(&buffer), halves());
+    assert_eq!(
+        audio_stream_count(&seg).unwrap(),
+        3,
+        "the audio is in saves"
+    );
+    assert!(log_text().contains("; its halves stay for recovery"));
+    assert_eq!(audio_names(&recovered(&buffer, &clips)), ROLES);
+
+    // No aud_ sidecar to keep: the unnamed segment is all there is.
+    let (_, buffer, _) = dirs("join-nosidecar-gone");
+    let (vid, aud, seg) = three_track_pair(&buffer, C);
+    std::fs::remove_file(tracks_sidecar(&aud)).unwrap();
+    join_segment_with(
+        &vid,
+        &aud,
+        &seg,
+        JoinHook {
+            fail_patch: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(names(&buffer), [format!("seg_{C}.mp4")]);
+    assert_eq!(audio_stream_count(&seg).unwrap(), 3);
+}
+
+/// `p` with `tail` appended.
+fn append(p: &Path, tail: &[u8]) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(p)
+        .unwrap()
+        .write_all(tail)
+        .unwrap();
+}
+
+#[test]
+#[ignore = "media"]
+fn media_torn_patch_tail_recovers() {
+    let _g = ComGuard::mta();
+    let (_, buffer, clips) = dirs("torn-tail");
+    let a = tracks_fixture(&buffer, A, 3, &ROLES, false);
+    let b = tracks_fixture(&buffer, B, 3, &ROLES, false);
+    // A: a patch's new moov cut off half way (its header claims the whole box).
+    let bytes = std::fs::read(&a).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    append(&a, &bytes[at..at + size / 2]);
+    // B: zeros where NTFS had extended the file before a power cut.
+    append(&b, &vec![0u8; 64 * 1024]);
+    let out = recovered(&buffer, &clips);
+    assert_eq!(frames(&out), 120);
+    assert_eq!(audio_names(&out), ROLES);
+    let log = log_text();
+    for seg in [A, B] {
+        assert!(
+            log.contains(&format!("recovery: cut a torn tail off {seg}")),
+            "{seg} was repaired"
+        );
+    }
+}
+
+#[test]
+#[ignore = "media"]
+fn media_orphan_sidecar_is_swept() {
+    let (_, buffer, clips) = dirs("orphan-sidecar");
+    let orphan = buffer.join("aud_20260101_110000000.tracks");
+    let stale_part = buffer.join("seg_20260101_110100000.tracks.part");
+    let aud = buffer.join("aud_20260101_110200000.mp4");
+    std::fs::write(&orphan, "Mix,Game").unwrap();
+    std::fs::write(&stale_part, "Mix,Ga").unwrap();
+    std::fs::write(&aud, b"an aud_ with no vid_").unwrap();
+    std::fs::write(tracks_sidecar(&aud), "Mix,Game").unwrap();
+    assert!(recover(&buffer, &clips).is_none());
+    assert!(!orphan.exists() && !stale_part.exists());
+    assert!(
+        aud.exists() && tracks_sidecar(&aud).exists(),
+        "a sidecar stays while its aud_ does"
+    );
 }

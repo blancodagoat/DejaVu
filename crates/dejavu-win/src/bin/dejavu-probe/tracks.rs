@@ -37,11 +37,50 @@ pub fn run(args: &[String]) -> ExitCode {
             spike(&dir);
             ExitCode::SUCCESS
         }
+        (Some("tone"), Some(hz)) => tone(hz, args.get(2), args.get(3)),
+        (Some("idle"), Some(ms)) => idle(ms),
         _ => {
-            eprintln!("usage: tracksspike <dir>");
+            eprintln!("usage: tracksspike <dir> | tone <hz> <ms> [dual] | idle <ms>");
             ExitCode::from(2)
         }
     }
+}
+
+/// `tone <hz> <ms> [dual]`: plays a sine at `TONE_PEAK` (`TONE_PEAK_DUAL` with `dual`)
+/// for `ms` (at most 3000), printing `playing` first.
+fn tone(hz: &str, ms: Option<&String>, dual: Option<&String>) -> ExitCode {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_SYNC};
+    use windows::core::PCWSTR;
+    let (Ok(hz), Some(Ok(ms))) = (hz.parse::<f64>(), ms.map(|m| m.parse::<u32>())) else {
+        eprintln!("tone needs <hz> <ms>");
+        return ExitCode::from(2);
+    };
+    let peak = if dual.is_some_and(|d| d == "dual") {
+        testutil::TONE_PEAK_DUAL
+    } else {
+        testutil::TONE_PEAK
+    };
+    let wav = testutil::sine_wav(hz, peak, ms.min(3000)).into_boxed_slice();
+    println!("playing");
+    unsafe {
+        let _ = PlaySoundW(
+            PCWSTR(wav.as_ptr() as *const u16),
+            None,
+            SND_MEMORY | SND_SYNC,
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// `idle <ms>`: no sound; prints `ready` and stays alive for `ms` (at most 60 000).
+fn idle(ms: &str) -> ExitCode {
+    let Ok(ms) = ms.parse::<u64>() else {
+        eprintln!("idle needs <ms>");
+        return ExitCode::from(2);
+    };
+    println!("ready");
+    std::thread::sleep(std::time::Duration::from_millis(ms.min(60_000)));
+    ExitCode::SUCCESS
 }
 
 /// `tracksspike --read <file>...`: what the MF source reader makes of a file: its

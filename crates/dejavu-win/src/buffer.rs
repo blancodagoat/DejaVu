@@ -23,8 +23,8 @@ use dejavu_core::hdr_math::AdvancedColor;
 use dejavu_core::log;
 use dejavu_core::naming::{
     SegmentPaths, emergency_clip_path, emergency_clip_paths, enough_space, parse_segment_start,
-    path_too_long, prune_keep, prune_victims, segment_paths, select_segments, unique_clip_path,
-    unique_clip_paths,
+    path_too_long, prune_keep, prune_victims, segment_halves, segment_paths, select_segments,
+    tracks_sidecar, unique_clip_path, unique_clip_paths,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
@@ -1075,7 +1075,11 @@ impl ReplayBuffer {
         };
         if let Ok(entries) = fs::read_dir(&self.inner.buffer_dir) {
             for e in entries.flatten() {
-                if e.file_type().is_ok_and(|t| t.is_file()) && !keep.contains(&e.path()) {
+                // A kept segment keeps its track sidecar.
+                let kept = keep
+                    .iter()
+                    .any(|k| *k == e.path() || tracks_sidecar(k) == e.path());
+                if e.file_type().is_ok_and(|t| t.is_file()) && !kept {
                     try_delete(&e.path());
                 }
             }
@@ -1531,6 +1535,11 @@ impl ReplayBuffer {
         let keep = prune_keep(buffer_minutes, self.inner.segment_seconds);
         for victim in prune_victims(&list_segments(&self.inner.buffer_dir), keep) {
             try_delete(&victim);
+            try_delete(&tracks_sidecar(&victim));
+            // Kept by a join that could not finish, or left by a crash between deletes.
+            for half in segment_halves(&victim) {
+                try_delete(&half);
+            }
         }
     }
 }
@@ -1631,36 +1640,162 @@ fn list_buffer_starts(dir: &Path) -> Vec<NaiveDateTime> {
 /// A video that does not decode is dropped rather than kept: the ring is pruned by
 /// count, so junk segments (one per restart while a broken AV1 path failed every second,
 /// #9 #10) pushed every good segment out of the buffer.
+///
+/// The join is crash safe; no step loses the track roles: (1) the `seg_` part file is
+/// written and its tracks named; (2) only when naming failed on a multi-track file,
+/// `seg_<ts>.tracks` is written (through `.tracks.part`) from the `aud_` sidecar; (3) the
+/// part file is renamed into place; (4) only then `vid_`, `aud_` and `aud_<ts>.tracks` go.
+/// A crash before (3) leaves the `vid_` + `aud_` + sidecar pair for recovery to join
+/// again; after (3) a named `seg_` or a `seg_` with its sidecar. A rename another process
+/// blocks is retried, then the part is hard linked into place. When neither works, or
+/// the roles of a multi-track `seg_` could not be written anywhere, the halves stay for
+/// recovery to join again (prune deletes them with their `seg_`).
 #[doc(hidden)]
 pub fn join_segment(video: &Path, audio: &Path, segment: &Path) {
+    join_segment_with(video, audio, segment, JoinHook::default());
+}
+
+/// Test hooks for [`join_segment_with`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JoinHook {
+    /// Returns right after this step (1 to 3), as a crash there would.
+    pub stop_after: Option<u8>,
+    /// Naming the part file's tracks fails, as a full disk or a locked file would make
+    /// it.
+    pub fail_patch: bool,
+    /// Writing `seg_<ts>.tracks` fails, as a full disk would make it.
+    pub fail_sidecar: bool,
+    /// The part file is held open without delete sharing until the join returns, as an
+    /// antivirus or indexer scanning the new file holds it, so its rename fails.
+    pub lock_part: bool,
+    /// Hard links fail, as they do on a volume without them.
+    pub fail_link: bool,
+}
+
+/// How often the part file's rename is tried, and the wait between tries: a scanner
+/// holding the new file usually lets go within a few hundred milliseconds.
+const RENAME_TRIES: u32 = 5;
+const RENAME_RETRY: Duration = Duration::from_millis(60);
+
+/// [`join_segment`] with test hooks.
+#[doc(hidden)]
+pub fn join_segment_with(video: &Path, audio: &Path, segment: &Path, hook: JoinHook) {
     let name = segment
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let part = remux::part_path(segment);
+    let aud_tracks = tracks_sidecar(audio);
+    let seg_tracks = tracks_sidecar(segment);
+    // Left by a join a crash cut off; the inputs still hold everything.
+    try_delete(&part);
     if audio.is_file() {
-        let joined = remux::mux_parallel(video, audio, segment)
-            .and_then(|()| mf::probe_video(segment, 1).map(|p| p.frames > 0));
+        let joined = remux::mux_parallel_part(video, audio, &part).and_then(|tracks| {
+            let titles: Vec<String> = tracks.iter().map(|t| t.title.clone()).collect();
+            let named = if hook.fail_patch {
+                Err("test hook".to_string())
+            } else {
+                remux::name_part(&part, &titles, false)
+            };
+            if let Err(e) = &named {
+                log::write(&format!("save: could not name audio tracks: {e} ({name})"));
+            }
+            let decodes = mf::probe_video(&part, 1).map(|p| p.frames > 0)?;
+            Ok((decodes, tracks.len() > 1 && named.is_err()))
+        });
         match joined {
             // The parts are only discarded once the joined file provably decodes.
-            Ok(true) => {
-                try_delete(video);
-                try_delete(audio);
+            Ok((true, unnamed)) => {
+                if hook.stop_after == Some(1) {
+                    return;
+                }
+                // The halves stay when the segment would lose roles they still hold.
+                let mut keep_halves = false;
+                if unnamed {
+                    let copy = || {
+                        if hook.fail_sidecar {
+                            Err(std::io::Error::other("test hook"))
+                        } else {
+                            copy_sidecar(&aud_tracks, &seg_tracks)
+                        }
+                    };
+                    if let Err(e) = copy().or_else(|_| copy()) {
+                        keep_halves = aud_tracks.is_file();
+                        let kept = if keep_halves {
+                            "; its halves stay for recovery"
+                        } else {
+                            ""
+                        };
+                        log::write(&format!(
+                            "segment track names could not be kept: {e} ({name}){kept}"
+                        ));
+                    }
+                } else {
+                    // From an earlier join a crash cut off; this segment is named.
+                    try_delete(&seg_tracks);
+                }
+                if hook.stop_after == Some(2) {
+                    return;
+                }
+                let lock = hook.lock_part.then(|| hold_open(&part));
+                let placed = match rename_retrying(&part, segment) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::write(&format!("segment rename failed: {e} ({name})"));
+                        // Linking needs no delete access: the joined file goes in place
+                        // while the holder still has the part open.
+                        let linked = link(&part, segment, hook);
+                        if let Err(e) = &linked {
+                            log::write(&format!("segment link failed: {e} ({name})"));
+                        }
+                        // Fails while the holder has it open; the startup sweep gets it.
+                        try_delete(&part);
+                        linked.is_ok()
+                    }
+                };
+                drop(lock);
+                if !placed {
+                    // The halves stay for recovery to join again; a silent copy keeps the
+                    // segment in this session's saves, and prune takes the halves along
+                    // with it.
+                    try_delete(&seg_tracks);
+                    if let Err(e) =
+                        link(video, segment, hook).or_else(|_| copy_whole(video, segment))
+                    {
+                        log::write(&format!("segment kept as its halves only: {e} ({name})"));
+                    }
+                    return;
+                }
+                if hook.stop_after == Some(3) {
+                    return;
+                }
+                if !keep_halves {
+                    try_delete(video);
+                    try_delete(audio);
+                    try_delete(&aud_tracks);
+                }
                 return;
             }
-            Ok(false) => {
+            Ok((false, _)) => {
                 log::write(&format!(
                     "muxed segment did not decode; keeping silent video ({name})"
                 ));
-                try_delete(segment);
+                try_delete(&part);
                 try_delete(audio);
+                try_delete(&aud_tracks);
             }
             Err(e) => {
                 log::write(&format!("segment mux failed: {e} ({name})"));
-                try_delete(segment);
+                try_delete(&part);
                 try_delete(audio);
+                try_delete(&aud_tracks);
             }
         }
     }
+    // A silent segment has no tracks to name.
+    try_delete(&aud_tracks);
+    try_delete(&seg_tracks);
     if !mf::probe_video(video, 1).is_ok_and(|p| p.frames > 0) {
         log::write(&format!("segment video did not decode; dropped ({name})"));
         try_delete(video);
@@ -1668,6 +1803,74 @@ pub fn join_segment(video: &Path, audio: &Path, segment: &Path) {
     }
     // Replaces an existing segment. The video gone or locked means the segment is lost.
     let _ = fs::rename(video, segment);
+}
+
+/// `fs::rename`, tried [`RENAME_TRIES`] times [`RENAME_RETRY`] apart.
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 1;
+    loop {
+        match fs::rename(from, to) {
+            Err(_) if tries < RENAME_TRIES => {
+                tries += 1;
+                thread::sleep(RENAME_RETRY);
+            }
+            done => return done,
+        }
+    }
+}
+
+/// `to` as a second name of `from`. Never replaces an existing `to`.
+fn link(from: &Path, to: &Path, hook: JoinHook) -> std::io::Result<()> {
+    if hook.fail_link {
+        return Err(std::io::Error::other("test hook"));
+    }
+    fs::hard_link(from, to)
+}
+
+/// Copies `from` to `to`; a copy cut short leaves no `to` behind. Never replaces an
+/// existing `to`.
+fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    let copied = fs::copy(from, to).map(|_| ());
+    if copied.is_err() {
+        try_delete(to);
+    }
+    copied
+}
+
+/// `path` opened for reading and shared for reading only, so a rename or delete of it
+/// fails while it is open (test hook).
+fn hold_open(path: &Path) -> Option<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x1;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .ok()
+}
+
+/// Copies the sidecar `from` to `to` through `<to>.part`, flushed before the rename, so
+/// `to` is either whole or absent.
+fn copy_sidecar(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let text = fs::read(from)?;
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let written = (|| {
+        let mut f = fs::File::create(&part)?;
+        f.write_all(&text)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&part, to)
+    })();
+    if written.is_err() {
+        try_delete(&part);
+    }
+    written
 }
 
 /// Why a save or a trim refuses a path the media stack can't open (1.4's text).

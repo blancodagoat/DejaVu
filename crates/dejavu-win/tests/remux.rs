@@ -4,12 +4,17 @@
 use std::path::{Path, PathBuf};
 
 use dejavu_core::capture_math::frame_ticks;
+use dejavu_core::mp4_tracks::read_track_names;
+use dejavu_core::naming::tracks_sidecar;
 use dejavu_core::remux_plan::RunSplit;
 use dejavu_win::com::ComGuard;
-use dejavu_win::mf::{measure_audio_level, probe_video};
+use dejavu_win::mf::{
+    audio_stream_count, measure_audio_level, measure_tone_level_stream, probe_video, stream_peaks,
+    tone_onset_100ns,
+};
 use dejavu_win::remux::{concat, concat_runs, mux_parallel};
 use dejavu_win::testutil::{
-    FixtureCodec, FixtureExtras, FixtureSpec, write_fixture, write_fixture_ex,
+    FixtureCodec, FixtureExtras, FixtureSpec, fixture_track_hz, write_fixture, write_fixture_ex,
 };
 
 fn dir(test: &str) -> PathBuf {
@@ -326,4 +331,239 @@ fn hdr_change_splits_runs() {
     .unwrap();
     assert_eq!(saved.runs.len(), 2);
     assert_eq!(saved.split, Some(RunSplit::Hdr));
+}
+
+// ---- Stage 4: several audio tracks (Task 11). Fixture track `n` carries
+// `fixture_track_hz(n)`; streams are read in `trak` order.
+
+/// A 2 s 320x240 segment with one AAC track per title, named like them (moov-first, so
+/// the patch can name it, as a joined `seg_` is). No titles: video only.
+fn named_segment(d: &Path, name: &str, titles: &[&str]) -> PathBuf {
+    let p = d.join(name);
+    let mut s = spec(320, 240, !titles.is_empty());
+    s.frames = 60;
+    s.fragmented = false;
+    let extras = FixtureExtras {
+        track_titles: titles.iter().map(|t| t.to_string()).collect(),
+        ..Default::default()
+    };
+    write_fixture_ex(&p, &s, &extras).unwrap();
+    p
+}
+
+fn audio_names(p: &Path) -> Vec<String> {
+    read_track_names(p)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.unwrap_or_default())
+        .collect()
+}
+
+/// 10 ms peak windows of audio stream `k` (`trak` order).
+fn peaks(p: &Path, k: usize) -> Vec<f64> {
+    stream_peaks(p, k, 100_000).unwrap()
+}
+
+/// Peak of `w` over `[from, to)` seconds.
+fn peak_in(w: &[f64], from: f64, to: f64) -> f64 {
+    let (a, b) = ((from * 100.0) as usize, (to * 100.0) as usize);
+    w.iter()
+        .skip(a)
+        .take(b.saturating_sub(a))
+        .fold(0.0f64, |m, v| m.max(*v))
+}
+
+/// A clip's length as a player shows it, in seconds.
+fn video_secs(p: &Path) -> f64 {
+    length(p) as f64 / 1e7
+}
+
+/// Every audio stream lasts the video's length, within 50 ms.
+fn streams_span_the_video(p: &Path) {
+    let v = video_secs(p);
+    for k in 0..audio_stream_count(p).unwrap() {
+        let a = peaks(p, k).len() as f64 / 100.0;
+        assert!(
+            (a - v).abs() <= 0.05,
+            "stream {k}: {a:.3} s vs video {v:.3} s"
+        );
+    }
+}
+
+#[test]
+#[ignore = "media"]
+fn media_concat_keeps_every_track() {
+    let _g = ComGuard::mta();
+    let d = dir("keeps-tracks");
+    let titles = ["Mix", "Game", "Microphone"];
+    let segs: Vec<PathBuf> = (0..3)
+        .map(|i| named_segment(&d, &format!("s{i}.mp4"), &titles))
+        .collect();
+    let out = d.join("clip.mp4");
+    concat(&segs, &out).unwrap();
+    assert_eq!(audio_stream_count(&out).unwrap(), 3);
+    assert_eq!(audio_names(&out), titles);
+    streams_span_the_video(&out);
+    let game = measure_tone_level_stream(&out, 1, fixture_track_hz(1)).unwrap();
+    let mix_in_game = measure_tone_level_stream(&out, 1, fixture_track_hz(0)).unwrap();
+    let mic_in_game = measure_tone_level_stream(&out, 1, fixture_track_hz(2)).unwrap();
+    println!("game stream: 660 Hz {game:.4}, 440 Hz {mix_in_game:.4}, 880 Hz {mic_in_game:.4}");
+    assert!(game > 0.1 && mix_in_game < 0.02 && mic_in_game < 0.02);
+}
+
+#[test]
+#[ignore = "media"]
+fn media_mixed_layouts_fill_silence() {
+    let _g = ComGuard::mta();
+    let d = dir("mixed-layouts");
+    let segs = [
+        named_segment(&d, "s0.mp4", &["Mix"]),
+        named_segment(&d, "s1.mp4", &["Mix", "Game", "Microphone"]),
+        named_segment(&d, "s2.mp4", &[]),
+        named_segment(&d, "s3.mp4", &["Mix", "Discord"]),
+    ];
+    let out = d.join("clip.mp4");
+    concat(&segs, &out).unwrap();
+    assert_eq!(audio_names(&out), ["Mix", "Game", "Microphone", "Discord"]);
+    streams_span_the_video(&out);
+    // Segment 4 starts where the first three end, seams included.
+    let seam: f64 = segs[..3].iter().map(|s| video_secs(s)).sum();
+    let onset = tone_onset_100ns(&out, 3, fixture_track_hz(1))
+        .unwrap()
+        .expect("the Discord tone") as f64
+        / 1e7;
+    println!("Discord onset {onset:.3} s, segment 4 starts at {seam:.3} s");
+    assert!((onset - 6.0).abs() <= 0.025, "Discord onset {onset:.3} s");
+    let game = peaks(&out, 1);
+    let (before, during, after) = (
+        peak_in(&game, 0.0, 1.9),
+        peak_in(&game, 2.2, 3.8),
+        peak_in(&game, 4.1, 8.0),
+    );
+    println!("game peaks: 0..2 s {before:.4}, 2..4 s {during:.4}, 4..8 s {after:.4}");
+    assert!(
+        before < 0.01 && after < 0.01,
+        "the Game stream is silent outside 2..4 s"
+    );
+    assert!(during > 0.1, "the Game tone is kept");
+}
+
+#[test]
+#[ignore = "media"]
+fn media_device_tracks_by_title() {
+    let _g = ComGuard::mta();
+    let d = dir("device-tracks");
+    let segs = [
+        named_segment(&d, "s0.mp4", &["Mix", "Chat"]),
+        named_segment(&d, "s1.mp4", &["Mix", "Chat", "Wave"]),
+    ];
+    let out = d.join("clip.mp4");
+    concat(&segs, &out).unwrap();
+    assert_eq!(audio_names(&out), ["Mix", "Chat", "Wave"]);
+    streams_span_the_video(&out);
+    let wave = peaks(&out, 2);
+    let (first, second) = (peak_in(&wave, 0.0, 1.9), peak_in(&wave, 2.2, 3.8));
+    println!("wave peaks: segment 1 {first:.4}, segment 2 {second:.4}");
+    assert!(first < 0.01 && second > 0.1);
+    let chat = measure_tone_level_stream(&out, 1, fixture_track_hz(1)).unwrap();
+    assert!(
+        chat > 0.1,
+        "Chat holds its own tone in both segments: {chat}"
+    );
+}
+
+#[test]
+#[ignore = "media"]
+fn media_mux_parallel_n_streams() {
+    let _g = ComGuard::mta();
+    let d = dir("mux-n");
+    let v = fixture(&d, "vid_x.mp4", &spec(320, 240, false));
+    let a = d.join("aud_x.mp4");
+    let extras = FixtureExtras {
+        audio_tracks: 3,
+        ..Default::default()
+    };
+    write_fixture_ex(&a, &spec(320, 240, true), &extras).unwrap();
+    std::fs::write(tracks_sidecar(&a), "Mix,Game,Discord").unwrap();
+    let out = d.join("seg_x.mp4");
+    mux_parallel(&v, &a, &out).unwrap();
+    assert!(frames(&out) > 0);
+    assert_eq!(audio_names(&out), ["Mix", "Game", "Discord"]);
+    for k in 0..3 {
+        let own = measure_tone_level_stream(&out, k, fixture_track_hz(k as u32)).unwrap();
+        assert!(own > 0.1, "stream {k} keeps its own tone: {own}");
+    }
+    let part = format!("{}{}", out.display(), dejavu_core::naming::PART_SUFFIX);
+    assert!(!Path::new(&part).exists(), "no part file left");
+}
+
+#[test]
+#[ignore = "media"]
+fn media_single_track_unchanged() {
+    let _g = ComGuard::mta();
+    let d = dir("single-track");
+    let a = fixture(&d, "a.mp4", &spec(320, 240, true));
+    let b = fixture(&d, "b.mp4", &spec(320, 240, true));
+    let out = d.join("clip.mp4");
+    concat(&[a, b], &out).unwrap();
+    assert_eq!(audio_stream_count(&out).unwrap(), 1);
+    assert_eq!(audio_names(&out), ["Mix"]);
+    assert_eq!(frames(&out), 60);
+    let p = probe_video(&out, 1000).unwrap();
+    let want = 59 * frame_ticks(30);
+    assert!(
+        (p.duration_100ns - want).abs() <= frame_ticks(30),
+        "duration {}",
+        p.duration_100ns
+    );
+    assert!(measure_audio_level(&out).unwrap() > 0.005);
+}
+
+#[test]
+#[ignore = "media"]
+fn media_clips_mark_one_default_group() {
+    let _g = ComGuard::mta();
+    let d = dir("default-group");
+    let titles = ["Mix", "Game", "Discord"];
+    let segs = [
+        named_segment(&d, "s0.mp4", &titles),
+        named_segment(&d, "s1.mp4", &titles),
+    ];
+    let out = d.join("clip.mp4");
+    concat(&segs, &out).unwrap();
+    let flags: Vec<_> = dejavu_core::mp4::read_tracks_path(&out)
+        .unwrap()
+        .into_iter()
+        .filter(|t| &t.handler == b"soun")
+        .map(|t| (t.tkhd_flags, t.alternate_group))
+        .collect();
+    assert_eq!(flags, [(3, 1), (2, 1), (2, 1)]);
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream_disposition=default",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&out)
+        .output();
+    let Ok(probe) = probe else {
+        println!("SKIP: ffprobe not on PATH (flags and group checked from the file only)");
+        return;
+    };
+    assert!(probe.status.success(), "ffprobe failed");
+    let defaults: Vec<String> = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        defaults,
+        ["1", "0", "0"],
+        "only the first audio stream is default"
+    );
 }

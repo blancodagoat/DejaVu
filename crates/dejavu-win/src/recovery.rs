@@ -10,8 +10,10 @@ use std::time::{Duration, SystemTime};
 
 use chrono::Local;
 use dejavu_core::log;
+use dejavu_core::mp4_tracks::repair_tail;
 use dejavu_core::naming::{
-    broken_stamp, is_mdat_tmp, is_part_file, owned_key, recovery_plan, unique_clip_paths,
+    broken_stamp, is_mdat_tmp, is_part_file, owned_key, recovery_plan, stale_track_files,
+    tracks_sidecar, unique_clip_paths,
 };
 
 use crate::buffer::{join_segment, list_segments};
@@ -41,6 +43,7 @@ pub fn recover_with(
     // that outlives its timeout can never delete the segments of the live session that
     // started without it.
     let snapshot = list_files(buffer_dir).ok()?;
+    remove_stale_track_files(&snapshot);
 
     // The in-flight segment of a crashed session is still split into its video and
     // audio halves. Join what can be joined so the recovered clip includes it.
@@ -60,6 +63,23 @@ pub fn recover_with(
     if leftovers.is_empty() {
         return None;
     }
+    // A power cut can leave a torn tail (a half-written moov appended by a patch, or
+    // zeros NTFS had extended the file with); cut it off before anything parses the file.
+    for seg in &leftovers {
+        let file = seg
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match repair_tail(seg) {
+            Ok(true) => log::write(&format!("recovery: cut a torn tail off {file}")),
+            Ok(false) => {}
+            // The moov points into the tail (or there is none): the file is left as it is
+            // for the remuxer to salvage what it can.
+            Err(e) => log::write(&format!("recovery: left {file} for salvage: {e}")),
+        }
+    }
+    // A leftover's sidecar goes with it.
+    let sidecars: Vec<PathBuf> = leftovers.iter().map(|p| tracks_sidecar(p)).collect();
 
     if let Err(e) = fs::create_dir_all(save_root) {
         // Unwritable save root (unplugged drive, protected folder): leave the buffer
@@ -72,7 +92,7 @@ pub fn recover_with(
         |runs: usize| unique_clip_paths(save_root, "recovered", stamp, runs, &|p| p.exists());
 
     // C# `finally`: runs on unwind too.
-    let _cleanup = Cleanup(&snapshot, &leftovers);
+    let _cleanup = Cleanup(&snapshot, &leftovers, &sidecars);
     // Nothing probed at all (the truncated newest segment can fail the probe): once
     // more without it.
     let mut saved = match remux::concat_runs(&leftovers, &names) {
@@ -106,11 +126,11 @@ pub fn recover_with(
     saved.newest().is_some().then_some(saved)
 }
 
-struct Cleanup<'a>(&'a [PathBuf], &'a [PathBuf]);
+struct Cleanup<'a>(&'a [PathBuf], &'a [PathBuf], &'a [PathBuf]);
 
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
-        for file in self.0.iter().chain(self.1) {
+        for file in self.0.iter().chain(self.1).chain(self.2) {
             try_delete(file);
         }
     }
@@ -170,6 +190,24 @@ pub fn remove_part_files(save_root: &Path) -> usize {
     }
     if removed > 0 {
         log::write(&format!("removed {removed} unfinished clip part file(s)"));
+    }
+    removed
+}
+
+/// Deletes the track files of a startup `snapshot` that nothing reads again: a sidecar
+/// whose `aud_` and `seg_` are both gone, an unfinished `.tracks.part` and a `seg_` part
+/// file a join cut off (`naming::stale_track_files`). Scoped to the snapshot, so a live
+/// session's files are never touched. Returns how many went.
+fn remove_stale_track_files(snapshot: &[PathBuf]) -> usize {
+    let mut removed = 0;
+    for file in stale_track_files(snapshot) {
+        // Locked: the next start retries it.
+        if fs::remove_file(&file).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        log::write(&format!("recovery: removed {removed} stale track file(s)"));
     }
     removed
 }
