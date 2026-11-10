@@ -29,6 +29,7 @@ use wgc::{Frame, Wgc};
 
 pub mod device;
 mod duplication;
+mod hdr;
 pub mod sink;
 mod wgc;
 

@@ -157,3 +157,30 @@ filter = '''
   | (binary_id(dejavu::bin/DejaVu) & test(/^library::tests::(real_length_cold_scan|save_trim_end_to_end)$/))
 '''
 test-group = "media"
+
+# Stage 4 suites, named by test prefix so a lane never edits this file. Tracks tests named
+# media_* encode fixtures, audio_* play or capture audio. Hdr tests named cap_* capture the
+# screen, enc_* use the encoder, desk_* need the desktop. Policy tests start buffers, which
+# capture audio.
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu-win::tracks) & test(/^media_/)'
+test-group = "media"
+
+[[profile.gated.overrides]]
+filter = '''
+    (binary_id(dejavu-win::tracks) & test(/^audio_/))
+  | binary_id(dejavu-win::policy)
+'''
+test-group = "audio"
+
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu-win::hdr) & test(/^cap_/)'
+test-group = "capture"
+
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu-win::hdr) & test(/^enc_/)'
+test-group = "encoder"
+
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu-win::hdr) & test(/^desk_/)'
+test-group = "desktop"
