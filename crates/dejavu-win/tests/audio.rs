@@ -561,19 +561,14 @@ fn onset(p: &[f64], from: usize, threshold: f64) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
-#[test]
-#[ignore = "desktop"]
-fn audio_tracks_stay_aligned() {
-    let _com = ComGuard::mta();
-    if !has_default_render() {
-        println!("SKIP alignment: no default render device");
-        return;
-    }
-    // The child's tone starts about 1 s into the capture; the mix and the game track
-    // both hear it, from two different captures.
+/// One alignment run: the game track (an include capture of a child whose tone starts
+/// about 1 s in) against the mix (`mix_pid` 0: the default endpoint whole; else an
+/// exclude capture of `mix_pid`). The onsets' difference in ms, or `None` (SKIP) when
+/// the tone does not stand out in the mix.
+fn alignment_ms(name: &str, mix_pid: u32) -> Option<i64> {
     let child = child_tone_after(TONE_HZ, 2000, false, 1000).expect("child tone");
-    let p = plan(&[Track::mix(), Track::game()], 0, false, child.pid, 0);
-    let r = record("aligned.mp4", &p, 4000);
+    let p = plan(&[Track::mix(), Track::game()], mix_pid, false, child.pid, 0);
+    let r = record(name, &p, 4000);
     drop(child);
     const W: usize = 2;
     let game = peaks(&r, 1, W as i64);
@@ -599,13 +594,49 @@ fn audio_tracks_stay_aligned() {
         r.route
     );
     if tone < base * 2.0 || tone < 0.001 {
-        println!("SKIP alignment: the tone does not stand out in the mix");
-        return;
+        println!("SKIP alignment ({name}): the tone does not stand out in the mix");
+        return None;
     }
     let m = onset(&mix, g.saturating_sub(50 / W), (base + tone) / 2.0).expect("mix onset");
-    let diff = (m as i64 - g as i64).abs() * W as i64;
     println!("alignment: mix onset {} ms, game onset {} ms", m * W, g * W);
-    assert!(diff <= 10, "onsets differ by {diff} ms");
+    Some((m as i64 - g as i64).abs() * W as i64)
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_tracks_stay_aligned() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP alignment: no default render device");
+        return;
+    }
+    // The mix and the game track both hear the child, from two different captures: a
+    // whole-endpoint mix, whose packets are stamped earlier than the game's
+    // process-loopback ones.
+    if let Some(diff) = alignment_ms("aligned.mp4", 0) {
+        assert!(diff <= 10, "endpoint mix: onsets differ by {diff} ms");
+    }
+}
+
+/// `audio_tracks_stay_aligned` with a process-loopback mix (monitor mode while a
+/// Discord client runs). Known to miss the bound now and then (0 to 12 ms measured):
+/// the mix's own pacing fills its gaps with silence that its later packets' stamps
+/// do not account for.
+#[test]
+#[ignore = "desktop"]
+fn audio_tracks_stay_aligned_vad_mix() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP alignment: no default render device");
+        return;
+    }
+    let idle = child_idle(8000).expect("child");
+    if let Some(diff) = alignment_ms("aligned_vad.mp4", idle.pid) {
+        assert!(
+            diff <= 10,
+            "process-loopback mix: onsets differ by {diff} ms"
+        );
+    }
 }
 
 #[test]
@@ -683,6 +714,105 @@ fn audio_routed_source_follows_device_move() {
     assert!(
         mix < discord / 10.0,
         "the mix never holds the stand-in Discord"
+    );
+}
+
+/// A game routed to its own endpoint is recorded from the whole endpoint: a Discord
+/// there (here a stand-in, kept out by name) must not reach the Game track, with
+/// `discordTrack` off. A first run without the keep-out shows the stand-in would be
+/// heard there; a third run has it join mid-segment.
+#[test]
+#[ignore = "desktop"]
+fn audio_routed_game_keeps_discord_out() {
+    let _com = ComGuard::mta();
+    let Some(second) = second_output() else {
+        println!("SKIP routed game: only one output device");
+        return;
+    };
+    let game_and_discord = |name: &str, keep_out: &[&str], discord_after: Option<u64>| {
+        let game = child_tone_on(CHILD_HZ, 4000, false, Some(&second.id), None).expect("game");
+        // The routed rule needs the game's session on the second device first.
+        std::thread::sleep(Duration::from_millis(300));
+        let mut stand_in = None;
+        if discord_after.is_none() {
+            stand_in =
+                Some(child_tone_on(TONE_HZ, 3000, false, Some(&second.id), None).expect("d"));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let mut p = plan(&[Track::mix(), Track::game()], 0, false, game.pid, 0);
+        p.extras.keep_out = keep_out.iter().map(|s| s.to_string()).collect();
+        let path = tmp(name);
+        let _ = std::fs::remove_file(&path);
+        let capture = AudioLoopback::try_start_plan(&path, &p).expect("capture");
+        let route = capture.route().to_string();
+        let tracks = capture.tracks();
+        if let Some(ms) = discord_after {
+            std::thread::sleep(Duration::from_millis(ms));
+            stand_in =
+                Some(child_tone_on(TONE_HZ, 3000, false, Some(&second.id), None).expect("d"));
+        }
+        let rest = discord_after.map_or(2500, |ms| 3500 - ms);
+        std::thread::sleep(Duration::from_millis(rest));
+        drop(capture);
+        drop(stand_in);
+        drop(game);
+        Recorded {
+            path,
+            route,
+            tracks,
+        }
+    };
+
+    // Control: nothing kept out by that name (the real Discord names), so the Game
+    // track records the endpoint whole, the stand-in included.
+    let r = game_and_discord("routed_control.mp4", &["NoSuchDiscord"], None);
+    let (g660, g440) = (level(&r, 1, CHILD_HZ), level(&r, 1, TONE_HZ));
+    println!(
+        "routed game control: game 660 {g660:.5} 440 {g440:.5}; {}",
+        r.route
+    );
+    if g660 < 0.001 || g440 < 0.001 {
+        println!("SKIP routed game: the game is not recorded from its endpoint here");
+        return;
+    }
+    drop(r);
+
+    // The stand-in plays there from the start: the Game track is kept out, silent.
+    let r = game_and_discord("routed_kept_out.mp4", &["dejavu-probe"], None);
+    let peak = peaks(&r, 1, 100).into_iter().fold(0.0, f64::max);
+    println!("routed game kept out: game peak {peak:.5}; {}", r.route);
+    assert_eq!(titles(&r.tracks), ["Mix", "Game"]);
+    assert!(
+        r.route.ends_with("; tracks Mix, Game (kept out)"),
+        "{}",
+        r.route
+    );
+    assert!(peak < 0.001, "the Game track lacks the stand-in");
+    drop(r);
+
+    // The stand-in joins 1 s in: the Game track holds the game before, and nothing once
+    // the next guard tick saw it (the second before that tick can carry it, as for the
+    // extras).
+    let r = game_and_discord("routed_joins.mp4", &["dejavu-probe"], Some(1000));
+    let p = peaks(&r, 1, 100);
+    let max = |a: usize, b: usize| {
+        p[a.min(p.len())..b.min(p.len())]
+            .iter()
+            .copied()
+            .fold(0.0, f64::max)
+    };
+    let (before, after) = (max(2, 9), max(28, 34));
+    println!(
+        "routed game, Discord joins: before {before:.5}, after {after:.5}; {}",
+        r.route
+    );
+    assert!(
+        before > 0.001,
+        "the Game track holds the game before Discord joins"
+    );
+    assert!(
+        after < 0.001,
+        "the Game track is silent once Discord plays there"
     );
 }
 

@@ -17,7 +17,8 @@
 //! stream above; the game track is a tee of the system frames (app-only window mode)
 //! or its own include-mode capture, the microphone track a tee of the mic samples the
 //! mix consumed, and the Discord track its own include-mode capture. Discord is never
-//! mixed into track 1. Every track is paced against the mix so they stay aligned.
+//! mixed into track 1. Every track is paced against the mix, and a side capture's
+//! packets are placed on the mix's timeline by their capture time, so they stay aligned.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -54,6 +55,7 @@ use windows::Win32::System::Com::{
     BLOB, CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, IAgileObject, IAgileObject_Impl, STGM_READ,
 };
 use windows::Win32::System::LibraryLoader::GetProcAddress;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{
     Error, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, Ref, Result, implement, s, w,
@@ -87,8 +89,19 @@ const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 /// past the mix's own bound.
 pub const TRACKS_START_BUDGET: Duration = Duration::from_secs(5);
 /// A side track's held-back frames past this are dropped, oldest first (its source
-/// runs ahead of the mix, or the mix stalled).
+/// runs ahead of the mix, or the mix stalled), and counted for the segment's log line.
 const SIDE_HOLD_MAX_FRAMES: usize = RATE as usize / 2;
+/// How far a side packet's capture time may stray from where the frames before it end
+/// before the track is re-placed on the mix's timeline (a gap in the source, or a
+/// stamp that jumped). Under this the packet just follows on, so stamp jitter never
+/// cuts or pads the audio. 1.5 ms: the mix's own stamps wander by up to about 1 ms.
+const SIDE_REALIGN_FRAMES: i64 = RATE as i64 * 3 / 2000;
+/// How much later the process-loopback device stamps a frame than an endpoint loopback
+/// capture stamps the same frame. Measured on the second PC (default output through
+/// SteelSeries Sonar, a 660 Hz onset seen by both captures at once): 37.4, 38.4 and
+/// 39.3 ms; two process-loopback captures agree within a few ms. A side track and a mix
+/// of different kinds are offset by it, so their onsets line up in the file.
+const VAD_STAMP_LAG_FRAMES: i64 = RATE as i64 * 38 / 1000;
 /// The code carried by the activation-timeout error, so its text is reported alone.
 const TIMEOUT_HR: HRESULT = ERROR_TIMEOUT.to_hresult();
 
@@ -152,7 +165,8 @@ impl AudioPlan {
 }
 
 /// Capture activations per `TrackKind`, process-wide, for the tests: the mix's system
-/// capture counts as `Mix`, the game and Discord captures as theirs. Tees and silence
+/// capture counts as `Mix`, the microphone (opened for the mix, whether or not a `Mic`
+/// track tees it) as `Mic`, the game and Discord captures as theirs. Tees and silence
 /// are not activations.
 static ACTIVATIONS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
@@ -216,51 +230,149 @@ fn forget_side(title: &str) {
 
 /// Opens an include-mode capture of `pid` for one optional track, with the routed-device
 /// rule (an app routed to its own endpoint is recorded from there). Any failure is
-/// logged once and the track records silence; it never costs the mix.
-fn open_side(track: &Track, pid: u32, system: bool, began: Instant) -> (Source, String) {
+/// logged once and the track records silence; it never costs the mix. `mix_vad`: the
+/// mix is a process-loopback capture (its stamps run `VAD_STAMP_LAG_FRAMES` late).
+///
+/// A game routed to its own endpoint is recorded from the whole endpoint, so an
+/// excluded app (`keep_out`, Discord at least) playing there would land in the Game
+/// track whatever `discordTrack` says. That endpoint is checked as the extras are: an
+/// excluded app there, or sessions that cannot be read, keeps the track silent (fail
+/// closed), and the returned guard re-checks it every second.
+fn open_side(
+    track: &Track,
+    pid: u32,
+    system: bool,
+    began: Instant,
+    mix_vad: bool,
+    keep_out: &[String],
+) -> (Source, String) {
     let title = track.title.as_str();
     if !system || pid == 0 {
         return (Source::Silence, title.to_string());
     }
-    if began.elapsed() >= TRACKS_START_BUDGET {
+    let Some(remaining) = TRACKS_START_BUDGET.checked_sub(began.elapsed()) else {
         report_side(title, "skipped: audio start took too long");
         return (Source::Silence, format!("{title} (skipped)"));
-    }
+    };
     count_activation(track.kind);
-    let opened = (|| -> Result<(IAudioClient, IAudioCaptureClient)> {
+    let game = track.kind == TrackKind::Game;
+    let mut kept_out = false;
+    let opened = (|| -> Result<(IAudioClient, IAudioCaptureClient, bool, Option<SideGuard>)> {
         let session = find_session_device(pid).unwrap_or(None);
         let chosen = am::choose_route(pid, true, true, session.as_ref().map(|s| s.1));
-        let client = match chosen.path {
+        let mut guard = None;
+        let (client, vad) = match chosen.path {
             Some(am::Path::RoutedDevice) => match &session {
-                Some((device, _)) => activate_device(device)?,
+                Some((device, _)) => {
+                    if game {
+                        let mut g = SideGuard::new(device, pid, keep_out);
+                        if !g.keep() {
+                            kept_out = true;
+                            return Err(E_POINTER.into());
+                        }
+                        guard = Some(g);
+                    }
+                    (activate_device(device)?, false)
+                }
                 None => return Err(E_POINTER.into()),
             },
             Some(am::Path::ProcessLoopback { pid, include }) => {
-                activate_process_loopback(pid, include)?
+                (activate_process_loopback(pid, include, remaining)?, true)
             }
             Some(am::Path::DefaultEndpoint) | None => return Err(E_POINTER.into()),
         };
         drop(session);
         let capture = initialize_capture(&client, chosen.flags)?;
-        Ok((client, capture))
+        Ok((client, capture, vad, guard))
     })();
     match opened {
-        Ok((client, capture)) => {
+        Ok((client, capture, vad, guard)) => {
             forget_side(title);
             (
-                Source::Capture(SideCapture {
+                Source::Capture(Box::new(SideCapture {
                     client,
                     capture,
                     pending: VecDeque::new(),
-                }),
+                    start: 0,
+                    anchored: false,
+                    lag: VAD_STAMP_LAG_FRAMES * (vad as i64 - mix_vad as i64),
+                    dropped: 0,
+                    guard,
+                })),
                 format!("{title} (pid {pid})"),
             )
+        }
+        Err(_) if kept_out => {
+            report_side(title, "kept out: an excluded app plays on its device");
+            (Source::Silence, format!("{title} (kept out)"))
         }
         Err(e) => {
             report_side(title, &format!("unavailable: {}", error_text(e)));
             (Source::Silence, format!("{title} (unavailable)"))
         }
     }
+}
+
+/// Re-checks the endpoint a routed Game track records whole: an excluded app (Discord)
+/// with a session there, or a table or process tree that cannot be read, mutes the
+/// track for the rest of the segment (`audio_devices::check_extra`, fails closed). The
+/// game's own tree never counts, so a game that shares a name with a kept-out app is
+/// decided upstream (Task 14 refuses it), not here. Pump thread only after construction.
+struct SideGuard {
+    sessions: Option<IAudioSessionManager2>,
+    tree: ExtraGuard,
+    game: u32,
+    game_tree: Vec<u32>,
+}
+
+impl SideGuard {
+    fn new(device: &IMMDevice, game: u32, keep_out: &[String]) -> Self {
+        let names = if keep_out.is_empty() {
+            dejavu_core::config::discord_names()
+        } else {
+            keep_out.to_vec()
+        };
+        let game_tree = match crate::native::process_rows() {
+            Some(r) => dejavu_core::procs::pid_tree(game, &r),
+            None => vec![game],
+        };
+        SideGuard {
+            sessions: session_manager(device).ok(),
+            tree: ExtraGuard {
+                keep_out: names,
+                excluded: None,
+                pids: vec![u32::MAX],
+                checked: Instant::now(),
+            },
+            game,
+            game_tree,
+        }
+    }
+
+    /// Whether the endpoint holds nothing kept out right now.
+    fn keep(&mut self) -> bool {
+        self.tree.checked = Instant::now();
+        let table = self.sessions.as_ref().and_then(|m| sessions_of(m).ok());
+        let mut pids: Vec<u32> = table.iter().flatten().map(|s| s.0).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        if pids != self.tree.pids {
+            self.tree.pids = pids;
+            self.tree.refresh_tree();
+            if let Some(t) = self.tree.excluded.as_mut() {
+                t.retain(|p| *p != self.game && !self.game_tree.contains(p));
+            }
+        }
+        ad::check_extra(table.as_deref(), self.tree.excluded.as_deref()) == ad::ExtraCheck::Keep
+    }
+}
+
+/// The QPC clock now, in seconds (the unit of `stamp`).
+fn qpc_now() -> f64 {
+    let (mut v, mut f) = (0i64, 0i64);
+    let _ = unsafe { QueryPerformanceCounter(&mut v) };
+    let _ = unsafe { QueryPerformanceFrequency(&mut f) };
+    if f > 0 { v as f64 / f as f64 } else { f64::NAN }
 }
 
 /// A packet's QPC position in seconds, or NaN when WASAPI flags it unusable.
@@ -381,6 +493,7 @@ impl AudioLoopback {
         let mut extras = Vec::new();
         let mut guard = None;
         let mut main_hears = MainHears::Endpoint;
+        let mut mix_vad = false;
         if system {
             // Per-app routing (SteelSeries Sonar/GG, Windows' per-app output devices)
             // moves the app's session to its own endpoint, where the process-loopback
@@ -406,6 +519,7 @@ impl AudioLoopback {
                 _ => MainHears::Endpoint,
             };
             count_activation(TrackKind::Mix);
+            mix_vad = matches!(chosen.path, Some(am::Path::ProcessLoopback { .. }));
             let c = match chosen.path {
                 Some(am::Path::RoutedDevice) => match &session {
                     Some((device, _)) => {
@@ -415,7 +529,7 @@ impl AudioLoopback {
                     None => return Err(E_POINTER.into()),
                 },
                 Some(am::Path::ProcessLoopback { pid, include }) => {
-                    activate_process_loopback(pid, include)?
+                    activate_process_loopback(pid, include, ACTIVATION_WAIT)?
                 }
                 Some(am::Path::DefaultEndpoint) | None => activate_default(eRender)?,
             };
@@ -436,6 +550,7 @@ impl AudioLoopback {
         let mut mic_capture = None;
         let mut ring = None;
         if mic {
+            count_activation(TrackKind::Mic);
             let opened = activate_default(eCapture).and_then(|c| {
                 let cap = initialize_capture(&c, am::mic_flags())?;
                 Ok((c, cap))
@@ -485,8 +600,10 @@ impl AudioLoopback {
                 TrackKind::Game if game_tee => {
                     (Source::SystemTee, format!("Game (pid {})", plan.game_pid))
                 }
-                TrackKind::Game => open_side(t, plan.game_pid, system, began),
-                TrackKind::Discord => open_side(t, plan.discord_pid, system, began),
+                TrackKind::Game => {
+                    open_side(t, plan.game_pid, system, began, mix_vad, &wanted.keep_out)
+                }
+                TrackKind::Discord => open_side(t, plan.discord_pid, system, began, mix_vad, &[]),
                 TrackKind::Mic if ring.is_some() => (Source::MicTee, t.title.clone()),
                 TrackKind::Mic => (Source::Silence, format!("{} (unavailable)", t.title)),
                 // Device tracks get their own capture in a later stage 4 task.
@@ -587,6 +704,7 @@ impl AudioLoopback {
             clock: Instant::now(),
             extras,
             main_next_time: f64::NAN,
+            timeline: qpc_now(),
             main_hears,
             watch,
             guard,
@@ -687,6 +805,17 @@ impl Drop for AudioLoopback {
             p.drain_sides()?;
             // Every track ends where the mix does.
             p.level_sides()?;
+            for side in &p.sides {
+                if let Source::Capture(c) = &side.source
+                    && c.dropped > 0
+                {
+                    log::write(&format!(
+                        "{} track: {} ms dropped this segment (held too long behind the mix)",
+                        side.title,
+                        c.dropped * 1000 / RATE as u64
+                    ));
+                }
+            }
             unsafe { p.writer.Finalize() }
         })();
         // A torn-down device mid-capture: the file holds whatever was written.
@@ -719,6 +848,10 @@ struct Pump {
     /// packets' own stamps; NaN when the route gives none. Extras are held a fixed
     /// delay behind it.
     main_next_time: f64,
+    /// Capture time (QPC seconds) of mix position `written`: the mix packets' own
+    /// stamps where they have them, carried on by every frame written (synthesized
+    /// silence too) and started at the pump's start. Side packets are placed by it.
+    timeline: f64,
     main_hears: MainHears,
     watch: Option<DefaultWatch>,
     guard: Option<ExtraGuard>,
@@ -747,7 +880,7 @@ enum Source {
     /// Written with the mix: silence (no source, or one that failed).
     Silence,
     /// Its own capture, paced against the mix.
-    Capture(SideCapture),
+    Capture(Box<SideCapture>),
 }
 
 /// An optional track's own loopback capture. Pump thread only after construction.
@@ -757,6 +890,19 @@ struct SideCapture {
     /// Interleaved samples captured and not yet written (held back while the track is
     /// ahead of the mix).
     pending: VecDeque<i16>,
+    /// Mix-timeline position of the first held frame; meaningful once `anchored`.
+    start: i64,
+    /// A packet has been placed since the start or the last resync.
+    anchored: bool,
+    /// Frames this source's stamps run late against the mix's (`VAD_STAMP_LAG_FRAMES`
+    /// when only this side is a process-loopback capture, negative when only the mix
+    /// is, 0 when both are of one kind).
+    lag: i64,
+    /// Frames cut this segment: held past `SIDE_HOLD_MAX_FRAMES`, or late past
+    /// silence already written.
+    dropped: u64,
+    /// The routed Game track's Discord re-check; `None` elsewhere.
+    guard: Option<SideGuard>,
 }
 
 /// One extra render endpoint, loopback-captured whole and mixed in through its own
@@ -832,10 +978,13 @@ impl Pump {
                 ));
                 self.clock = Instant::now();
                 self.base = self.written;
-                // Whatever the side captures held is from before the gap.
+                self.timeline = qpc_now();
+                // Whatever the side captures held is from before the gap; they are
+                // placed afresh on the new timeline.
                 for side in &mut self.sides {
                     if let Source::Capture(c) = &mut side.source {
                         c.pending.clear();
+                        c.anchored = false;
                     }
                 }
             }
@@ -846,17 +995,20 @@ impl Pump {
             PaceAction::None => {}
         }
         // A side capture that delivers nothing (its app is quiet) is filled with
-        // silence, but only past `JITTER_FRAMES` behind the mix: a packet that is
-        // merely late must not be replaced by silence and so pushed later.
+        // silence, but only past `JITTER_FRAMES` (plus its stamp lag) behind the mix,
+        // and never over frames it holds: a packet that is merely late keeps its place.
         for (i, action) in actions.iter().enumerate().skip(1) {
-            if !matches!(self.sides[i - 1].source, Source::Capture(_)) {
+            let Source::Capture(c) = &self.sides[i - 1].source else {
                 continue;
+            };
+            let PaceAction::Write(k) = *action else {
+                continue;
+            };
+            let mut fill = k - JITTER_FRAMES - c.lag.max(0);
+            if !c.pending.is_empty() {
+                fill = fill.min(c.start - self.sides[i - 1].clock.written);
             }
-            if let PaceAction::Write(k) = *action
-                && k > JITTER_FRAMES
-            {
-                self.side_silence(i - 1, k - JITTER_FRAMES)?;
-            }
+            self.side_silence(i - 1, fill)?;
         }
         Ok(())
     }
@@ -865,9 +1017,28 @@ impl Pump {
     /// whatever would put the track more than `JITTER_FRAMES` ahead of the mix. A
     /// failing source records silence for the rest of the segment.
     fn drain_sides(&mut self) -> Result<()> {
+        let check = self.sides.iter().any(|s| {
+            matches!(&s.source, Source::Capture(c)
+                if c.guard.as_ref().is_some_and(|g| g.tree.checked.elapsed() >= DEFAULT_POLL))
+        });
         for i in 0..self.sides.len() {
+            let (written, timeline) = (self.written, self.timeline);
+            let side_written = self.sides[i].clock.written;
             let read = match &mut self.sides[i].source {
-                Source::Capture(c) => read_side(c),
+                Source::Capture(c) => {
+                    if check && c.guard.as_mut().is_some_and(|g| !g.keep()) {
+                        // Discord joined the endpoint this track records whole.
+                        log::write(&format!(
+                            "{} track: left out until the next segment (an excluded app now plays on its device)",
+                            self.sides[i].title
+                        ));
+                        self.sides[i].source = Source::Silence;
+                        let behind = self.written - self.sides[i].clock.written;
+                        self.side_silence(i, behind)?;
+                        continue;
+                    }
+                    read_side(c, written, timeline, side_written)
+                }
                 _ => continue,
             };
             if let Err(e) = read {
@@ -881,24 +1052,47 @@ impl Pump {
                 self.side_silence(i, behind)?;
                 continue;
             }
-            let limit = self.written + JITTER_FRAMES - self.sides[i].clock.written;
-            self.side_pending(i, limit)?;
+            self.side_pending(i, self.written + JITTER_FRAMES)?;
         }
         Ok(())
     }
 
-    /// Writes up to `limit` held frames of side `i`.
-    fn side_pending(&mut self, i: usize, limit: i64) -> Result<()> {
-        let samples: Vec<i16> = {
+    /// Writes side `i`'s held frames that fall before mix-timeline position `until`:
+    /// silence up to where they start, and frames already passed by silence dropped.
+    fn side_pending(&mut self, i: usize, until: i64) -> Result<()> {
+        let at = self.sides[i].clock.written;
+        let (gap, samples): (i64, Vec<i16>) = {
             let Source::Capture(c) = &mut self.sides[i].source else {
                 return Ok(());
             };
-            let frames = (c.pending.len() / CHANNELS as usize).min(limit.max(0) as usize);
-            if frames == 0 {
+            let held = (c.pending.len() / CHANNELS as usize) as i64;
+            if held == 0 {
                 return Ok(());
             }
-            c.pending.drain(..frames * CHANNELS as usize).collect()
+            if c.start < at {
+                // Late past silence already written: those frames' time is taken.
+                let cut = (at - c.start).min(held);
+                c.pending.drain(..cut as usize * CHANNELS as usize);
+                c.dropped += cut as u64;
+                c.start += cut;
+            }
+            let held = (c.pending.len() / CHANNELS as usize) as i64;
+            let gap = (c.start - at).clamp(0, (until - at).max(0));
+            let frames = held.min(until - at - gap).max(0);
+            if gap < c.start - at {
+                // The held frames start past `until`: only the silence before them.
+                (gap, Vec::new())
+            } else {
+                c.start += frames;
+                (
+                    gap,
+                    c.pending
+                        .drain(..frames as usize * CHANNELS as usize)
+                        .collect(),
+                )
+            }
         };
+        self.side_silence(i, gap)?;
         let frames = (samples.len() / CHANNELS as usize) as i64;
         self.emit_side(i, Some(&samples), frames)
     }
@@ -916,8 +1110,7 @@ impl Pump {
     /// mix's length, then silence to exactly that length.
     fn level_sides(&mut self) -> Result<()> {
         for i in 0..self.sides.len() {
-            let limit = self.written - self.sides[i].clock.written;
-            self.side_pending(i, limit)?;
+            self.side_pending(i, self.written)?;
             let behind = self.written - self.sides[i].clock.written;
             self.side_silence(i, behind)?;
         }
@@ -1142,6 +1335,7 @@ impl Pump {
                 let t = stamp(qpc, flags);
                 if !t.is_nan() {
                     self.main_next_time = t;
+                    self.timeline = t;
                 }
             }
 
@@ -1297,12 +1491,18 @@ impl Pump {
             am::ts_100ns(frames),
         )?;
         self.written += frames;
+        self.timeline += frames as f64 / RATE as f64;
         Ok(())
     }
 }
 
-/// Reads every pending packet of one side capture into its held frames.
-fn read_side(c: &mut SideCapture) -> Result<()> {
+/// Reads every pending packet of one side capture into its held frames, placing each
+/// on the mix's timeline by its capture time: `written` is the mix's next position and
+/// `timeline` its capture time, `at` the side track's next position. A packet that
+/// follows on within `SIDE_REALIGN_FRAMES` is appended; one that does not (a gap in the
+/// source, a jump in its stamps) is re-placed, with silence for a gap and its head cut
+/// where it overlaps. Packets without a usable stamp just follow on.
+fn read_side(c: &mut SideCapture, written: i64, timeline: f64, at: i64) -> Result<()> {
     loop {
         let packet = unsafe { c.capture.GetNextPacketSize()? };
         if packet == 0 {
@@ -1311,23 +1511,48 @@ fn read_side(c: &mut SideCapture) -> Result<()> {
         let mut data = std::ptr::null_mut();
         let mut frames = 0u32;
         let mut flags = 0u32;
+        let mut qpc = 0u64;
         unsafe {
             c.capture
-                .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?
+                .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?
         };
         if frames == 0 {
             // Phantom packet: see `Pump::drain`.
             let _ = unsafe { c.capture.ReleaseBuffer(0) };
             break;
         }
+        let held = (c.pending.len() / CHANNELS as usize) as i64;
+        let next = if c.anchored { c.start + held } else { at };
+        let time = stamp(qpc, flags);
+        let place = (!time.is_nan() && !timeline.is_nan())
+            .then(|| written + ((time - timeline) * RATE as f64).round() as i64 - c.lag);
+        let mut skip = 0usize;
+        match place {
+            Some(p) if !c.anchored || (p - next).abs() > SIDE_REALIGN_FRAMES => {
+                if held == 0 {
+                    c.start = p;
+                } else if p > next {
+                    let gap = (p - next).min(SIDE_HOLD_MAX_FRAMES as i64) as usize;
+                    c.pending
+                        .extend(std::iter::repeat_n(0i16, gap * CHANNELS as usize));
+                } else {
+                    skip = ((next - p) as usize).min(frames as usize);
+                    c.dropped += skip as u64;
+                }
+            }
+            _ if !c.anchored => c.start = at,
+            _ => {}
+        }
+        c.anchored = true;
         let samples = frames as usize * CHANNELS as usize;
+        let from = skip * CHANNELS as usize;
         if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null() {
-            c.pending.extend(std::iter::repeat_n(0i16, samples));
+            c.pending.extend(std::iter::repeat_n(0i16, samples - from));
         } else {
             // SAFETY: WASAPI hands over `frames` frames of our 16-bit stereo format,
             // valid until ReleaseBuffer; its buffers are at least 2-byte aligned.
             let pcm = unsafe { std::slice::from_raw_parts(data as *const i16, samples) };
-            c.pending.extend(pcm.iter().copied());
+            c.pending.extend(pcm[from..].iter().copied());
         }
         let _ = unsafe { c.capture.ReleaseBuffer(frames) };
     }
@@ -1336,6 +1561,8 @@ fn read_side(c: &mut SideCapture) -> Result<()> {
         // Keep the newest, so the track lines up with the mix again.
         let drop = held - SIDE_HOLD_MAX_FRAMES;
         c.pending.drain(..drop * CHANNELS as usize);
+        c.start += drop as i64;
+        c.dropped += drop as u64;
     }
     Ok(())
 }
@@ -1417,7 +1644,9 @@ fn activate_async() -> Result<ActivateAsync> {
     Ok(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, ActivateAsync>(f) })
 }
 
-fn activate_process_loopback(pid: u32, include: bool) -> Result<IAudioClient> {
+/// Activates the process-loopback virtual device for `pid`, waiting at most
+/// `min(wait, ACTIVATION_WAIT)`; a timed-out activation leaks its parameters (see below).
+fn activate_process_loopback(pid: u32, include: bool, wait: Duration) -> Result<IAudioClient> {
     let activate = activate_async()?;
 
     // AUDIOCLIENT_ACTIVATION_PARAMS and the PROPVARIANT pointing at it live on the
@@ -1455,7 +1684,7 @@ fn activate_process_loopback(pid: u32, include: bool) -> Result<IAudioClient> {
     }
     let operation = unsafe { IActivateAudioInterfaceAsyncOperation::from_raw(raw) };
 
-    if rx.recv_timeout(ACTIVATION_WAIT).is_err() {
+    if rx.recv_timeout(wait.min(ACTIVATION_WAIT)).is_err() {
         // The service may still be reading the params blob: leak its bytes deliberately
         // rather than free memory under a live async operation.
         Box::leak(params);
