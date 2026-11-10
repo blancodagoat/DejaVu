@@ -103,7 +103,7 @@ fn media_writer_accepts_six_audio_streams() {
 /// The MF source reader lists audio streams in reverse `trak` order (spike A, Q2), and
 /// `measure_tone_level_track` maps `trak` order onto it; named and grouped by the
 /// Task 7 patch (flags 3, then 2: not enabled), every track is still listed and maps
-/// to the `trak` of the same name.
+/// to the `trak` of the same name. ffmpeg then checks the `trak` order on its own.
 #[test]
 #[ignore = "media"]
 fn media_reader_order_matches_trak_order() {
@@ -140,7 +140,74 @@ fn media_reader_order_matches_trak_order() {
     for t in 0..6 {
         assert!(holds_own_tone(&p, t, 6), "{}", names[t as usize]);
     }
+    ffmpeg_trak_order(&p, &names);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The MF checks above cannot tell "the writer keeps `AddStream` order and the reader
+/// reverses it" from "the writer reverses and the reader keeps `trak` order". ffmpeg
+/// numbers audio streams in `trak` order on its own, so `0:a:k` must hold
+/// `fixture_track_hz(k)` and carry `names[k]`: the stream written k-th sits in the k-th
+/// `trak`, under the name patched onto it. `SKIP` without ffmpeg and ffprobe.
+fn ffmpeg_trak_order(path: &Path, names: &[&str]) {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream_tags=handler_name",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output();
+    let Ok(probe) = probe else {
+        println!("SKIP: ffprobe not on PATH (trak order checked by MF only)");
+        return;
+    };
+    assert!(probe.status.success(), "ffprobe failed");
+    let handlers: Vec<String> = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(handlers, names, "ffprobe handler_name in trak order");
+    let tracks = names.len() as u32;
+    for k in 0..tracks {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", &format!("0:a:{k}"), "-f", "s16le", "-ac", "1"])
+            .args(["-ar", "48000", "-"])
+            .output();
+        let Ok(out) = out else {
+            println!("SKIP: ffmpeg not on PATH (trak order checked by MF only)");
+            return;
+        };
+        assert!(out.status.success(), "ffmpeg 0:a:{k}");
+        let pcm: Vec<i16> = out
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+        let level = |t: u32| mf::tone_amplitude(&pcm, 1, 48_000, fixture_track_hz(t));
+        let own = level(k);
+        let others = (0..tracks)
+            .filter(|&t| t != k)
+            .map(level)
+            .fold(0.0f64, f64::max);
+        println!("ffmpeg 0:a:{k}: own tone {own:.4}, loudest other {others:.4}");
+        assert!(
+            own > 0.1 && others < 0.02,
+            "ffmpeg 0:a:{k} ({}) holds tone {} Hz",
+            names[k as usize],
+            fixture_track_hz(k)
+        );
+    }
 }
 
 /// Writes `n` copies of `payload` as an audio-only MP4 declared with `reference`'s

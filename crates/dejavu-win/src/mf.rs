@@ -574,8 +574,9 @@ pub fn measure_tone_level_track(
 
 /// The Goertzel core of `measure_tone_level` over interleaved 16-bit `samples`: the
 /// median over whole 100 ms blocks (none: 0). A Hann window keeps loud sound a few
-/// hundred Hz away from leaking into the bin.
-fn tone_amplitude(samples: &[i16], channels: usize, rate: u32, hz: f64) -> f64 {
+/// hundred Hz away from leaking into the bin. Public so tests can measure PCM another
+/// decoder (ffmpeg) produced by the same rule.
+pub fn tone_amplitude(samples: &[i16], channels: usize, rate: u32, hz: f64) -> f64 {
     let block = (rate / 10) as usize;
     let frames: Vec<f64> = samples
         .chunks_exact(channels)
