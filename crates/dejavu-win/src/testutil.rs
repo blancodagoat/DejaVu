@@ -628,50 +628,92 @@ fn render_tone(
     stop: &std::sync::atomic::AtomicBool,
     started: &std::sync::mpsc::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
+    let legs = [SineLeg {
+        device: Some(id.to_string()),
+        until: None,
+    }];
+    render_sine(&legs, TONE_HZ, TONE_PEAK, stop, &mut || {
+        let _ = started.send(Ok(()));
+    })
+}
+
+/// One stretch of `render_sine`: the output device (`None`: the default one) and when,
+/// counted from the start, the next leg takes over (`None`: until stopped).
+#[derive(Debug, Clone)]
+pub struct SineLeg {
+    pub device: Option<String>,
+    pub until: Option<std::time::Duration>,
+}
+
+/// Renders a `hz` sine at `peak` through shared-mode WASAPI, leg by leg (a move from
+/// one output device to another keeps the phase), until the last leg ends or `stop` is
+/// set. `started` runs once the first leg's stream is running.
+pub fn render_sine(
+    legs: &[SineLeg],
+    hz: f64,
+    peak: f64,
+    stop: &std::sync::atomic::AtomicBool,
+    started: &mut dyn FnMut(),
+) -> Result<()> {
     use dejavu_core::audio_math::{
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, waveformatex,
     };
     use windows::Win32::Media::Audio::{
         AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-        MMDeviceEnumerator, WAVEFORMATEX,
+        MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     #[repr(C, align(8))]
     struct Format([u8; 18]);
     let format = Format(waveformatex());
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDevice(&HSTRING::from(id))?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            2_000_000,
-            0,
-            format.0.as_ptr() as *const WAVEFORMATEX,
-            None,
-        )?;
-        let render: IAudioRenderClient = client.GetService()?;
-        let size = client.GetBufferSize()?;
-        client.Start()?;
-        let _ = started.send(Ok(()));
-        let mut n: u64 = 0;
-        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-            let free = size - client.GetCurrentPadding()?;
-            if free > 0 {
-                let data = render.GetBuffer(free)? as *mut i16;
-                for f in 0..free as usize {
-                    let v = ((TAU * TONE_HZ * n as f64 / RATE as f64).sin() * TONE_PEAK) as i16;
-                    *data.add(2 * f) = v;
-                    *data.add(2 * f + 1) = v;
-                    n += 1;
-                }
-                render.ReleaseBuffer(free, 0)?;
+    let begun = std::time::Instant::now();
+    let mut n: u64 = 0;
+    let mut first = true;
+    for leg in legs {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = match &leg.device {
+                Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
+                None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
+            };
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2_000_000,
+                0,
+                format.0.as_ptr() as *const WAVEFORMATEX,
+                None,
+            )?;
+            let render: IAudioRenderClient = client.GetService()?;
+            let size = client.GetBufferSize()?;
+            client.Start()?;
+            if first {
+                first = false;
+                started();
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            while !stop.load(std::sync::atomic::Ordering::SeqCst)
+                && leg.until.is_none_or(|u| begun.elapsed() < u)
+            {
+                let free = size - client.GetCurrentPadding()?;
+                if free > 0 {
+                    let data = render.GetBuffer(free)? as *mut i16;
+                    for f in 0..free as usize {
+                        let v = ((TAU * hz * n as f64 / RATE as f64).sin() * peak) as i16;
+                        *data.add(2 * f) = v;
+                        *data.add(2 * f + 1) = v;
+                        n += 1;
+                    }
+                    render.ReleaseBuffer(free, 0)?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = client.Stop();
         }
-        let _ = client.Stop();
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
     }
     Ok(())
 }
@@ -852,6 +894,49 @@ pub fn child_tone(hz: f64, ms: u32, dual: bool) -> std::result::Result<ChildProc
     if dual {
         args.push("dual".into());
     }
+    spawn_probe(&args)
+}
+
+/// `child_tone` rendered through WASAPI shared mode: on `device` (`None`: the default
+/// output) and, with `moved`, on the second device from that many ms on. The probe's
+/// `tone <hz> <ms> [dual] [device <id>] [move <id> <ms>]`.
+pub fn child_tone_on(
+    hz: f64,
+    ms: u32,
+    dual: bool,
+    device: Option<&str>,
+    moved: Option<(&str, u32)>,
+) -> std::result::Result<ChildProc, String> {
+    let mut args = vec!["tone".to_string(), hz.to_string(), ms.to_string()];
+    if dual {
+        args.push("dual".into());
+    }
+    if let Some(d) = device {
+        args.extend(["device".to_string(), d.to_string()]);
+    }
+    if let Some((d, at)) = moved {
+        args.extend(["move".to_string(), d.to_string(), at.to_string()]);
+    }
+    if device.is_none() && moved.is_none() {
+        // Without an option the probe plays through PlaySoundW; ask for WASAPI anyway.
+        args.extend(["device".to_string(), "default".to_string()]);
+    }
+    spawn_probe(&args)
+}
+
+/// A child that prints `playing` at once and starts a `hz` sine (default output,
+/// WASAPI) of `ms` after `wait_ms`, so a capture of its pid can start before its sound.
+pub fn child_tone_after(
+    hz: f64,
+    ms: u32,
+    dual: bool,
+    wait_ms: u32,
+) -> std::result::Result<ChildProc, String> {
+    let mut args = vec!["tone".to_string(), hz.to_string(), ms.to_string()];
+    if dual {
+        args.push("dual".into());
+    }
+    args.extend(["wait".to_string(), wait_ms.to_string()]);
     spawn_probe(&args)
 }
 

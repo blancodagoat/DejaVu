@@ -11,11 +11,19 @@
 //! continuous. The default microphone, when opted in, is mixed into that same stream,
 //! and so is every extra output device ticked in settings (1.5, #11), each through its
 //! own drift corrector because each device runs on its own clock.
+//!
+//! Stage 4 records several tracks in that one file, one AAC stream per track of an
+//! `AudioPlan` (`Mix` first, then `Game`, `Microphone`, `Discord`): the mix is the
+//! stream above; the game track is a tee of the system frames (app-only window mode)
+//! or its own include-mode capture, the microphone track a tee of the mic samples the
+//! mix consumed, and the Discord track its own include-mode capture. Discord is never
+//! mixed into track 1. Every track is paced against the mix so they stay aligned.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -23,10 +31,11 @@ use std::time::{Duration, Instant};
 use dejavu_core::audio_devices::{self as ad, MainHears, OutputDevice, SessionSeen};
 use dejavu_core::audio_math::{
     self as am, AUDCLNT_BUFFERFLAGS_SILENT, BITS_PER_SAMPLE, BLOCK_ALIGN, BYTES_PER_SEC, CHANNELS,
-    MicRing, PaceAction, RATE,
+    JITTER_FRAMES, MicRing, PaceAction, RATE, TrackClock,
 };
 use dejavu_core::drift_mixer::DriftMixer;
-use dejavu_core::log;
+use dejavu_core::tracks::{self, Track, TrackKind, TrackSet};
+use dejavu_core::{log, naming};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::{E_POINTER, ERROR_TIMEOUT, HMODULE};
 use windows::Win32::Media::Audio::{
@@ -73,6 +82,13 @@ const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     pid: 14,
 };
 
+/// Time the whole start may use before the optional track sources (game, Discord) are
+/// skipped as silence, so one wedged endpoint cannot hold a segment's audio start much
+/// past the mix's own bound.
+pub const TRACKS_START_BUDGET: Duration = Duration::from_secs(5);
+/// A side track's held-back frames past this are dropped, oldest first (its source
+/// runs ahead of the mix, or the mix stalled).
+const SIDE_HOLD_MAX_FRAMES: usize = RATE as usize / 2;
 /// The code carried by the activation-timeout error, so its text is reported alone.
 const TIMEOUT_HR: HRESULT = ERROR_TIMEOUT.to_hresult();
 
@@ -96,6 +112,157 @@ pub struct Extras {
     pub keep_out: Vec<String>,
 }
 
+/// What one segment's audio file records: the tracks, in stream order, and the sources
+/// behind them.
+#[derive(Debug, Clone, Default)]
+pub struct AudioPlan {
+    /// Stream `k` of the file is track `k` (`trak` order). `Mix` is always first.
+    pub tracks: TrackSet,
+    /// The mix's process-loopback pid (0: the default device whole).
+    pub mix_pid: u32,
+    /// The mix is `mix_pid`'s tree alone ("captured app audio only") instead of
+    /// everything but it.
+    pub mix_include: bool,
+    /// The game track's pid. Equal to `mix_pid` on the include route, the game track is
+    /// a tee of the mix's system frames (no second capture); 0 records silence.
+    pub game_pid: u32,
+    /// The Discord track's pid (0: silence). Only ever captured for that track.
+    pub discord_pid: u32,
+    pub system: bool,
+    pub mic: bool,
+    pub extras: Extras,
+}
+
+impl AudioPlan {
+    /// The stage 1 and A3 plan: one `Mix` track.
+    pub fn mix_only(pid: u32, include: bool, system: bool, mic: bool, extras: &Extras) -> Self {
+        let mut tracks = TrackSet::default();
+        tracks.insert(Track::mix());
+        AudioPlan {
+            tracks,
+            mix_pid: pid,
+            mix_include: include,
+            game_pid: 0,
+            discord_pid: 0,
+            system,
+            mic,
+            extras: extras.clone(),
+        }
+    }
+}
+
+/// Capture activations per `TrackKind`, process-wide, for the tests: the mix's system
+/// capture counts as `Mix`, the game and Discord captures as theirs. Tees and silence
+/// are not activations.
+static ACTIVATIONS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+
+#[doc(hidden)]
+pub fn activations(kind: TrackKind) -> u32 {
+    ACTIVATIONS[kind as usize].load(Ordering::SeqCst)
+}
+
+fn count_activation(kind: TrackKind) {
+    ACTIVATIONS[kind as usize].fetch_add(1, Ordering::SeqCst);
+}
+
+/// Writes `aud_<ts>.tracks` through `aud_<ts>.tracks.part` and a rename, so a
+/// multi-track `aud_` file never exists without the titles of its streams.
+fn write_sidecar(aud: &Path, set: &TrackSet) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let done = naming::tracks_sidecar(aud);
+    let part = aud.with_extension(&naming::TRACKS_PART_SUFFIX[1..]);
+    let write = || -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(tracks::sidecar_text(set).as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&part, &done)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })?;
+    Ok(done)
+}
+
+/// Deletes a sidecar written for a start that then failed, unless disarmed.
+struct SidecarGuard(Option<PathBuf>);
+
+impl Drop for SidecarGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Optional-track messages already logged (`{title}|{message}`), so a source that stays
+/// unavailable costs one log line per session, not one per segment.
+static SIDE_REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn report_side(title: &str, what: &str) {
+    let key = format!("{title}|{what}");
+    let mut r = com::lock(&SIDE_REPORTED);
+    if !r.contains(&key) {
+        r.push(key);
+        drop(r);
+        log::write(&format!("{title} track {what}"));
+    }
+}
+
+fn forget_side(title: &str) {
+    let prefix = format!("{title}|");
+    com::lock(&SIDE_REPORTED).retain(|k| !k.starts_with(&prefix));
+}
+
+/// Opens an include-mode capture of `pid` for one optional track, with the routed-device
+/// rule (an app routed to its own endpoint is recorded from there). Any failure is
+/// logged once and the track records silence; it never costs the mix.
+fn open_side(track: &Track, pid: u32, system: bool, began: Instant) -> (Source, String) {
+    let title = track.title.as_str();
+    if !system || pid == 0 {
+        return (Source::Silence, title.to_string());
+    }
+    if began.elapsed() >= TRACKS_START_BUDGET {
+        report_side(title, "skipped: audio start took too long");
+        return (Source::Silence, format!("{title} (skipped)"));
+    }
+    count_activation(track.kind);
+    let opened = (|| -> Result<(IAudioClient, IAudioCaptureClient)> {
+        let session = find_session_device(pid).unwrap_or(None);
+        let chosen = am::choose_route(pid, true, true, session.as_ref().map(|s| s.1));
+        let client = match chosen.path {
+            Some(am::Path::RoutedDevice) => match &session {
+                Some((device, _)) => activate_device(device)?,
+                None => return Err(E_POINTER.into()),
+            },
+            Some(am::Path::ProcessLoopback { pid, include }) => {
+                activate_process_loopback(pid, include)?
+            }
+            Some(am::Path::DefaultEndpoint) | None => return Err(E_POINTER.into()),
+        };
+        drop(session);
+        let capture = initialize_capture(&client, chosen.flags)?;
+        Ok((client, capture))
+    })();
+    match opened {
+        Ok((client, capture)) => {
+            forget_side(title);
+            (
+                Source::Capture(SideCapture {
+                    client,
+                    capture,
+                    pending: VecDeque::new(),
+                }),
+                format!("{title} (pid {pid})"),
+            )
+        }
+        Err(e) => {
+            report_side(title, &format!("unavailable: {}", error_text(e)));
+            (Source::Silence, format!("{title} (unavailable)"))
+        }
+    }
+}
+
 /// A packet's QPC position in seconds, or NaN when WASAPI flags it unusable.
 fn stamp(qpc: u64, flags: u32) -> f64 {
     if qpc > 0 && flags & TIMESTAMP_ERROR == 0 {
@@ -109,6 +276,7 @@ fn stamp(qpc: u64, flags: u32) -> f64 {
 /// the file (1.4's `Dispose`).
 pub struct AudioLoopback {
     route: String,
+    tracks: TrackSet,
     client: Option<MtaSend<IAudioClient>>,
     mic_client: Option<MtaSend<IAudioClient>>,
     state: Arc<Mutex<MtaSend<Pump>>>,
@@ -141,9 +309,18 @@ impl AudioLoopback {
         mic: bool,
         extras: &Extras,
     ) -> Option<AudioLoopback> {
-        match dejavu_core::panic::contained("audio start", || {
-            Self::start(path, pid, include_only, system, mic, extras)
-        }) {
+        Self::try_start_plan(
+            path,
+            &AudioPlan::mix_only(pid, include_only, system, mic, extras),
+        )
+    }
+
+    /// Starts a capture writing one stream per track of `plan.tracks`, in that order
+    /// (stream `k` is track `k` in `trak` order). A multi-track file gets its
+    /// `aud_<ts>.tracks` sidecar before writing begins; when the sidecar cannot be
+    /// written the segment records the mix only. `None` as `try_start`. Never panics.
+    pub fn try_start_plan(path: &Path, plan: &AudioPlan) -> Option<AudioLoopback> {
+        match dejavu_core::panic::contained("audio start", || Self::start(path, plan)) {
             Some(Ok(a)) => Some(a),
             Some(Err(e)) => {
                 // The reason must reach the log: a silent audio failure in the field is
@@ -159,6 +336,11 @@ impl AudioLoopback {
     /// unreadable without knowing which path a session used.
     pub fn route(&self) -> &str {
         &self.route
+    }
+
+    /// The tracks this capture writes, in stream order.
+    pub fn tracks(&self) -> TrackSet {
+        self.tracks.clone()
     }
 
     /// The extra devices this capture opened, by name, for the log and the tests.
@@ -183,15 +365,12 @@ impl AudioLoopback {
             .collect()
     }
 
-    fn start(
-        path: &Path,
-        pid: u32,
-        include_only: bool,
-        system: bool,
-        mic: bool,
-        wanted: &Extras,
-    ) -> Result<AudioLoopback> {
+    fn start(path: &Path, plan: &AudioPlan) -> Result<AudioLoopback> {
         mf::ensure_started()?;
+        let began = Instant::now();
+        let (pid, include_only, system, mic) =
+            (plan.mix_pid, plan.mix_include, plan.system, plan.mic);
+        let wanted = &plan.extras;
 
         // Device first, writer last: activation is the step that fails on machines with
         // no working endpoint, and creating the sink writer before it leaked one writer
@@ -226,6 +405,7 @@ impl AudioLoopback {
                 }
                 _ => MainHears::Endpoint,
             };
+            count_activation(TrackKind::Mix);
             let c = match chosen.path {
                 Some(am::Path::RoutedDevice) => match &session {
                     Some((device, _)) => {
@@ -278,6 +458,55 @@ impl AudioLoopback {
             }
         }
 
+        // The tracks: the mix first, always. The sidecar is in place before the
+        // optional sources open and before writing begins.
+        let mut tracks = plan.tracks.clone();
+        if !tracks.contains_kind(TrackKind::Mix) {
+            tracks.insert(Track::mix());
+        }
+        let mut sidecar = SidecarGuard(None);
+        if tracks.len() > 1 {
+            match write_sidecar(path, &tracks) {
+                Ok(p) => sidecar.0 = Some(p),
+                Err(e) => {
+                    log::write(&format!(
+                        "audio: could not write the track list ({e}); this segment records the mix only"
+                    ));
+                    tracks = TrackSet::default();
+                    tracks.insert(Track::mix());
+                }
+            }
+        }
+        let game_tee = system && include_only && pid != 0 && plan.game_pid == pid;
+        let mut sides = Vec::new();
+        let mut labels = vec![String::from("Mix")];
+        for t in tracks.iter().skip(1) {
+            let (source, label) = match t.kind {
+                TrackKind::Game if game_tee => {
+                    (Source::SystemTee, format!("Game (pid {})", plan.game_pid))
+                }
+                TrackKind::Game => open_side(t, plan.game_pid, system, began),
+                TrackKind::Discord => open_side(t, plan.discord_pid, system, began),
+                TrackKind::Mic if ring.is_some() => (Source::MicTee, t.title.clone()),
+                TrackKind::Mic => (Source::Silence, format!("{} (unavailable)", t.title)),
+                // Device tracks get their own capture in a later stage 4 task.
+                TrackKind::Mix | TrackKind::Device => {
+                    (Source::Silence, format!("{} (silent)", t.title))
+                }
+            };
+            labels.push(label);
+            sides.push(Side {
+                title: t.title.clone(),
+                stream: 0,
+                clock: TrackClock::default(),
+                source,
+            });
+        }
+        if tracks.len() > 1 {
+            route.push_str("; tracks ");
+            route.push_str(&labels.join(", "));
+        }
+
         // Same throttling opt-out as every other writer in the app: the resync path
         // can burst a second of silence at a time.
         let attrs = mf::sink_writer_attrs(false, None, false);
@@ -294,17 +523,31 @@ impl AudioLoopback {
             BYTES_PER_SEC,
             BLOCK_ALIGN as u32,
         )?;
+        // One stream per track, all declared before BeginWriting; AddStream order is
+        // `trak` order.
         let stream = unsafe { writer.AddStream(&aac)? };
-        unsafe {
-            writer.SetInputMediaType(stream, &pcm, None)?;
-            writer.BeginWriting()?;
+        unsafe { writer.SetInputMediaType(stream, &pcm, None)? };
+        for side in &mut sides {
+            side.stream = unsafe { writer.AddStream(&aac)? };
+            unsafe { writer.SetInputMediaType(side.stream, &pcm, None)? };
         }
+        unsafe { writer.BeginWriting()? };
 
         if let Some(c) = &client {
             unsafe { c.Start()? };
         }
         if let Some(c) = &mic_client {
             unsafe { c.Start()? };
+        }
+        for side in &mut sides {
+            let Source::Capture(c) = &side.source else {
+                continue;
+            };
+            if let Err(err) = unsafe { c.client.Start() } {
+                // An optional track never costs the clip its mix.
+                report_side(&side.title, &format!("unavailable: {}", error_text(err)));
+                side.source = Source::Silence;
+            }
         }
         for e in &mut extras {
             if let Err(err) = unsafe { e.client.Start() } {
@@ -347,6 +590,9 @@ impl AudioLoopback {
             main_hears,
             watch,
             guard,
+            sides,
+            tee: Vec::new(),
+            mic_copy: Vec::new(),
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -355,8 +601,11 @@ impl AudioLoopback {
             spawn_mta("DejaVu audio pump", move || run_pump(&state, &stopping))
         };
 
+        // Started: the sidecar belongs to the file from here on.
+        sidecar.0 = None;
         Ok(AudioLoopback {
             route,
+            tracks,
             client: client.map(MtaSend),
             mic_client: mic_client.map(MtaSend),
             state,
@@ -417,6 +666,11 @@ impl Drop for AudioLoopback {
             if let Some(c) = &self.mic_client {
                 let _ = unsafe { c.0.Stop() };
             }
+            for side in &p.sides {
+                if let Source::Capture(c) = &side.source {
+                    let _ = unsafe { c.client.Stop() };
+                }
+            }
             for e in &p.extras {
                 // HRESULT only; a vanished device just reports an error.
                 let _ = unsafe { e.client.Stop() };
@@ -430,6 +684,9 @@ impl Drop for AudioLoopback {
             }
             p.drain(true)?;
             p.drain(false)?;
+            p.drain_sides()?;
+            // Every track ends where the mix does.
+            p.level_sides()?;
             unsafe { p.writer.Finalize() }
         })();
         // A torn-down device mid-capture: the file holds whatever was written.
@@ -465,6 +722,41 @@ struct Pump {
     main_hears: MainHears,
     watch: Option<DefaultWatch>,
     guard: Option<ExtraGuard>,
+    /// The tracks after the mix, in stream order.
+    sides: Vec<Side>,
+    /// The system frames of the last mix write, before the mic and extras.
+    tee: Vec<i16>,
+    /// The mic samples the last mix write consumed.
+    mic_copy: Vec<i16>,
+}
+
+/// One track after the mix.
+struct Side {
+    title: String,
+    stream: u32,
+    clock: TrackClock,
+    source: Source,
+}
+
+/// Where a side track's frames come from.
+enum Source {
+    /// Written with the mix: its system frames before the mic and extras are mixed in.
+    SystemTee,
+    /// Written with the mix: the mic samples it consumed.
+    MicTee,
+    /// Written with the mix: silence (no source, or one that failed).
+    Silence,
+    /// Its own capture, paced against the mix.
+    Capture(SideCapture),
+}
+
+/// An optional track's own loopback capture. Pump thread only after construction.
+struct SideCapture {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    /// Interleaved samples captured and not yet written (held back while the track is
+    /// ahead of the mix).
+    pending: VecDeque<i16>,
 }
 
 /// One extra render endpoint, loopback-captured whole and mixed in through its own
@@ -513,9 +805,23 @@ impl Pump {
             self.drain_extra(i);
         }
         self.drain(false)?;
+        self.drain_sides()?;
 
-        // Loopback goes quiet when nothing renders; keep the timeline continuous.
-        match am::pace(self.clock.elapsed().as_secs_f64(), self.written, self.base) {
+        // Loopback goes quiet when nothing renders; keep the timeline continuous. One
+        // clock for every track: the mix decides, the others follow it.
+        let mut clocks: Vec<TrackClock> = Vec::with_capacity(1 + self.sides.len());
+        clocks.push(TrackClock {
+            written: self.written,
+            synth: self.synth,
+        });
+        clocks.extend(self.sides.iter().map(|s| s.clock.clone()));
+        let actions = am::pace_all(
+            self.clock.elapsed().as_secs_f64(),
+            &mut self.base,
+            &mut clocks,
+            0,
+        );
+        match actions[0] {
             PaceAction::Resync(deficit) => {
                 // The thread itself was suspended (sleep/resume, hibernate): filling the
                 // whole gap wrote hours of silence at 100x real time and shoved every
@@ -526,12 +832,134 @@ impl Pump {
                 ));
                 self.clock = Instant::now();
                 self.base = self.written;
+                // Whatever the side captures held is from before the gap.
+                for side in &mut self.sides {
+                    if let Source::Capture(c) = &mut side.source {
+                        c.pending.clear();
+                    }
+                }
             }
             PaceAction::Write(n) => {
                 self.synth += n;
                 self.write_frames(None, n)?;
             }
             PaceAction::None => {}
+        }
+        // A side capture that delivers nothing (its app is quiet) is filled with
+        // silence, but only past `JITTER_FRAMES` behind the mix: a packet that is
+        // merely late must not be replaced by silence and so pushed later.
+        for (i, action) in actions.iter().enumerate().skip(1) {
+            if !matches!(self.sides[i - 1].source, Source::Capture(_)) {
+                continue;
+            }
+            if let PaceAction::Write(k) = *action
+                && k > JITTER_FRAMES
+            {
+                self.side_silence(i - 1, k - JITTER_FRAMES)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads every pending packet of each side capture and writes it, holding back
+    /// whatever would put the track more than `JITTER_FRAMES` ahead of the mix. A
+    /// failing source records silence for the rest of the segment.
+    fn drain_sides(&mut self) -> Result<()> {
+        for i in 0..self.sides.len() {
+            let read = match &mut self.sides[i].source {
+                Source::Capture(c) => read_side(c),
+                _ => continue,
+            };
+            if let Err(e) = read {
+                log::write(&format!(
+                    "{} track lost: {}; it is silence for the rest of this segment",
+                    self.sides[i].title,
+                    hr_text(e)
+                ));
+                self.sides[i].source = Source::Silence;
+                let behind = self.written - self.sides[i].clock.written;
+                self.side_silence(i, behind)?;
+                continue;
+            }
+            let limit = self.written + JITTER_FRAMES - self.sides[i].clock.written;
+            self.side_pending(i, limit)?;
+        }
+        Ok(())
+    }
+
+    /// Writes up to `limit` held frames of side `i`.
+    fn side_pending(&mut self, i: usize, limit: i64) -> Result<()> {
+        let samples: Vec<i16> = {
+            let Source::Capture(c) = &mut self.sides[i].source else {
+                return Ok(());
+            };
+            let frames = (c.pending.len() / CHANNELS as usize).min(limit.max(0) as usize);
+            if frames == 0 {
+                return Ok(());
+            }
+            c.pending.drain(..frames * CHANNELS as usize).collect()
+        };
+        let frames = (samples.len() / CHANNELS as usize) as i64;
+        self.emit_side(i, Some(&samples), frames)
+    }
+
+    /// `frames` of synthesized silence on side `i`.
+    fn side_silence(&mut self, i: usize, frames: i64) -> Result<()> {
+        if frames <= 0 {
+            return Ok(());
+        }
+        self.sides[i].clock.synth += frames;
+        self.emit_side(i, None, frames)
+    }
+
+    /// At the end of the segment: every side capture writes what it holds up to the
+    /// mix's length, then silence to exactly that length.
+    fn level_sides(&mut self) -> Result<()> {
+        for i in 0..self.sides.len() {
+            let limit = self.written - self.sides[i].clock.written;
+            self.side_pending(i, limit)?;
+            let behind = self.written - self.sides[i].clock.written;
+            self.side_silence(i, behind)?;
+        }
+        Ok(())
+    }
+
+    fn emit_side(&mut self, i: usize, data: Option<&[i16]>, frames: i64) -> Result<()> {
+        if frames <= 0 {
+            return Ok(());
+        }
+        let side = &mut self.sides[i];
+        // SAFETY: an i16 slice viewed as its little-endian bytes (x64 only).
+        let raw = data
+            .map(|d| unsafe { std::slice::from_raw_parts(d.as_ptr() as *const u8, d.len() * 2) });
+        mf::write_pcm(
+            &self.writer,
+            side.stream,
+            raw,
+            (frames * BLOCK_ALIGN as i64) as u32,
+            am::ts_100ns(side.clock.written),
+            am::ts_100ns(frames),
+        )?;
+        side.clock.written += frames;
+        Ok(())
+    }
+
+    /// The side tracks written with the mix: the game tee gets `system`, the mic tee
+    /// `mic` (`None`: silence), silent ones silence.
+    fn emit_lockstep(
+        &mut self,
+        system: Option<&[i16]>,
+        mic: Option<&[i16]>,
+        frames: i64,
+    ) -> Result<()> {
+        for i in 0..self.sides.len() {
+            let data = match self.sides[i].source {
+                Source::SystemTee => system,
+                Source::MicTee => mic,
+                Source::Silence => None,
+                Source::Capture(_) => continue,
+            };
+            self.emit_side(i, data, frames)?;
         }
         Ok(())
     }
@@ -772,7 +1200,7 @@ impl Pump {
     }
 
     /// Writes `frames` frames of system audio (`None` = silence), with the mic mixed
-    /// in when it is open.
+    /// in when it is open, and the side tracks that follow the mix written with it.
     fn write_frames(&mut self, bytes: Option<&[u8]>, frames: i64) -> Result<()> {
         if frames <= 0 {
             return Ok(());
@@ -782,11 +1210,41 @@ impl Pump {
         if !time.is_nan() {
             self.main_next_time += frames as f64 / RATE as f64;
         }
+        let samples = frames as usize * CHANNELS as usize;
+        let lockstep = self
+            .sides
+            .iter()
+            .any(|s| !matches!(s.source, Source::Capture(_)));
+        let system_tee = self
+            .sides
+            .iter()
+            .any(|s| matches!(s.source, Source::SystemTee));
+        let mic_tee = self
+            .sides
+            .iter()
+            .any(|s| matches!(s.source, Source::MicTee));
         if self.ring.is_none() && self.extras.is_empty() {
-            return self.emit(bytes, frames);
+            self.emit(bytes, frames)?;
+            if !lockstep {
+                return Ok(());
+            }
+            let mut tee = std::mem::take(&mut self.tee);
+            tee.clear();
+            if let (true, Some(b)) = (system_tee, bytes) {
+                tee.extend(
+                    b[..samples * 2]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| i16::from_le_bytes(*c)),
+                );
+            }
+            let system = (!tee.is_empty()).then_some(tee.as_slice());
+            let r = self.emit_lockstep(system, None, frames);
+            self.tee = tee;
+            return r;
         }
 
-        let samples = frames as usize * CHANNELS as usize;
         self.mix.clear();
         match bytes {
             None => self.mix.resize(samples, 0),
@@ -798,8 +1256,14 @@ impl Pump {
                     .map(|c| i16::from_le_bytes(*c)),
             ),
         }
+        if system_tee {
+            self.tee.clear();
+            self.tee.extend_from_slice(&self.mix);
+        }
+        let mut mic_copy = std::mem::take(&mut self.mic_copy);
+        mic_copy.clear();
         if let Some(ring) = self.ring.as_mut() {
-            ring.mix_into(&mut self.mix);
+            ring.mix_into_tee(&mut self.mix, mic_tee.then_some(&mut mic_copy));
         }
         // A dead extra is still drained of what it buffered before it went: its mixer
         // just runs dry into silence.
@@ -810,8 +1274,16 @@ impl Pump {
         let mix = std::mem::take(&mut self.mix);
         // SAFETY: an i16 slice viewed as its little-endian bytes (x64 only).
         let raw = unsafe { std::slice::from_raw_parts(mix.as_ptr() as *const u8, mix.len() * 2) };
-        let r = self.emit(Some(raw), frames);
+        let mut r = self.emit(Some(raw), frames);
         self.mix = mix;
+        if r.is_ok() && lockstep {
+            let tee = std::mem::take(&mut self.tee);
+            let system = (system_tee && bytes.is_some()).then_some(tee.as_slice());
+            let mic = (!mic_copy.is_empty()).then_some(mic_copy.as_slice());
+            r = self.emit_lockstep(system, mic, frames);
+            self.tee = tee;
+        }
+        self.mic_copy = mic_copy;
         r
     }
 
@@ -827,6 +1299,45 @@ impl Pump {
         self.written += frames;
         Ok(())
     }
+}
+
+/// Reads every pending packet of one side capture into its held frames.
+fn read_side(c: &mut SideCapture) -> Result<()> {
+    loop {
+        let packet = unsafe { c.capture.GetNextPacketSize()? };
+        if packet == 0 {
+            break;
+        }
+        let mut data = std::ptr::null_mut();
+        let mut frames = 0u32;
+        let mut flags = 0u32;
+        unsafe {
+            c.capture
+                .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?
+        };
+        if frames == 0 {
+            // Phantom packet: see `Pump::drain`.
+            let _ = unsafe { c.capture.ReleaseBuffer(0) };
+            break;
+        }
+        let samples = frames as usize * CHANNELS as usize;
+        if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null() {
+            c.pending.extend(std::iter::repeat_n(0i16, samples));
+        } else {
+            // SAFETY: WASAPI hands over `frames` frames of our 16-bit stereo format,
+            // valid until ReleaseBuffer; its buffers are at least 2-byte aligned.
+            let pcm = unsafe { std::slice::from_raw_parts(data as *const i16, samples) };
+            c.pending.extend(pcm.iter().copied());
+        }
+        let _ = unsafe { c.capture.ReleaseBuffer(frames) };
+    }
+    let held = c.pending.len() / CHANNELS as usize;
+    if held > SIDE_HOLD_MAX_FRAMES {
+        // Keep the newest, so the track lines up with the mix again.
+        let drop = held - SIDE_HOLD_MAX_FRAMES;
+        c.pending.drain(..drop * CHANNELS as usize);
+    }
+    Ok(())
 }
 
 // ---- activation ----

@@ -328,3 +328,378 @@ fn excluded_app_arriving_mid_segment_mutes_the_extra() {
     let _ = std::fs::remove_file(&path);
     assert_eq!(muted, std::slice::from_ref(&chat.name));
 }
+
+// ---- several tracks in one file (stage 4, Task 13) ----
+
+use dejavu_core::tracks::{Track, TrackKind, TrackSet};
+use dejavu_win::audio::{AudioPlan, activations};
+use dejavu_win::mf::{measure_tone_level_stream, stream_peaks};
+use dejavu_win::testutil::{child_idle, child_tone, child_tone_after, child_tone_on};
+
+/// The second tone the tests play beside our 440 Hz one, from a child process.
+const CHILD_HZ: f64 = 660.0;
+/// A dual tone (`TONE_PEAK_DUAL`) reads about half the single one; under this it is not
+/// measurable (a muted device or a chain that drops it).
+const DUAL_MEASURABLE: f64 = 0.0003;
+
+fn set(tracks: &[Track]) -> TrackSet {
+    let mut s = TrackSet::default();
+    for t in tracks {
+        s.insert(t.clone());
+    }
+    s
+}
+
+fn plan(tracks: &[Track], mix_pid: u32, mix_include: bool, game: u32, discord: u32) -> AudioPlan {
+    AudioPlan {
+        tracks: set(tracks),
+        mix_pid,
+        mix_include,
+        game_pid: game,
+        discord_pid: discord,
+        system: true,
+        mic: false,
+        extras: Extras::default(),
+    }
+}
+
+struct Recorded {
+    path: PathBuf,
+    route: String,
+    tracks: TrackSet,
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(dejavu_core::naming::tracks_sidecar(&self.path));
+    }
+}
+
+/// Records `plan` for `ms` into a fresh file.
+fn record(name: &str, plan: &AudioPlan, ms: u64) -> Recorded {
+    let path = tmp(name);
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, plan).expect("capture starts");
+    let route = capture.route().to_string();
+    let tracks = capture.tracks();
+    std::thread::sleep(Duration::from_millis(ms));
+    drop(capture);
+    Recorded {
+        path,
+        route,
+        tracks,
+    }
+}
+
+fn titles(s: &TrackSet) -> Vec<String> {
+    s.iter().map(|t| t.title.clone()).collect()
+}
+
+fn level(r: &Recorded, stream: usize, hz: f64) -> f64 {
+    measure_tone_level_stream(&r.path, stream, hz).unwrap()
+}
+
+/// Peak per `window_ms` of stream `k` (trak order).
+fn peaks(r: &Recorded, stream: usize, window_ms: i64) -> Vec<f64> {
+    stream_peaks(&r.path, stream, window_ms * 10_000).unwrap()
+}
+
+/// Stream `k`'s length in ms, to 1 ms.
+fn stream_ms(r: &Recorded, stream: usize) -> i64 {
+    peaks(r, stream, 1).len() as i64
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_game_track_is_the_app() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP game track: no default render device");
+        return;
+    }
+    let child = child_tone(CHILD_HZ, 3000, true).expect("child tone");
+    let _ours = Tone::play_dual();
+    std::thread::sleep(Duration::from_millis(200));
+    let before = activations(TrackKind::Game);
+    let p = plan(&[Track::mix(), Track::game()], 0, false, child.pid, 0);
+    let r = record("game_track.mp4", &p, 1500);
+    drop(child);
+    assert_eq!(activations(TrackKind::Game), before + 1);
+    assert_eq!(titles(&r.tracks), ["Mix", "Game"]);
+    assert!(
+        r.route
+            .ends_with(&format!("; tracks Mix, Game (pid {})", p.game_pid)),
+        "{}",
+        r.route
+    );
+    let sidecar = std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(&r.path)).unwrap();
+    assert_eq!(sidecar, "Mix,Game");
+    assert_eq!(dejavu_win::mf::audio_stream_count(&r.path).unwrap(), 2);
+    let (m440, m660) = (level(&r, 0, TONE_HZ), level(&r, 0, CHILD_HZ));
+    let (g440, g660) = (level(&r, 1, TONE_HZ), level(&r, 1, CHILD_HZ));
+    println!("game track: mix 440 {m440:.5} 660 {m660:.5}; game 440 {g440:.5} 660 {g660:.5}");
+    if m440 < DUAL_MEASURABLE || m660 < DUAL_MEASURABLE {
+        println!("SKIP game track: tones not measurable in the mix (muted or loud system)");
+        return;
+    }
+    assert!(g660 > m660 / 2.0, "the game track holds the app's tone");
+    assert!(
+        g440 < m440 / 10.0,
+        "the game track holds nothing else (20 dB)"
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_track_is_separate() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP Discord track: no default render device");
+        return;
+    }
+    // The child stands in for Discord: excluded from the mix, recorded on its own.
+    let child = child_tone(CHILD_HZ, 3000, true).expect("child tone");
+    let _ours = Tone::play_dual();
+    std::thread::sleep(Duration::from_millis(200));
+    let before = activations(TrackKind::Discord);
+    let p = plan(
+        &[Track::mix(), Track::game(), Track::discord()],
+        child.pid,
+        false,
+        0,
+        child.pid,
+    );
+    let r = record("discord_track.mp4", &p, 1500);
+    drop(child);
+    assert_eq!(activations(TrackKind::Discord), before + 1);
+    assert_eq!(titles(&r.tracks), ["Mix", "Game", "Discord"]);
+    let (m440, m660) = (level(&r, 0, TONE_HZ), level(&r, 0, CHILD_HZ));
+    let (d440, d660) = (level(&r, 2, TONE_HZ), level(&r, 2, CHILD_HZ));
+    let game_peak = peaks(&r, 1, 100).into_iter().fold(0.0, f64::max);
+    println!(
+        "Discord track: mix 440 {m440:.5} 660 {m660:.5}; Discord 440 {d440:.5} 660 {d660:.5}; game peak {game_peak:.5}; {}",
+        r.route
+    );
+    if m440 < DUAL_MEASURABLE {
+        println!("SKIP Discord track: our tone not measurable in the mix");
+        return;
+    }
+    assert!(d660 > DUAL_MEASURABLE, "the Discord track holds its tone");
+    assert!(m660 < d660 / 10.0, "Discord stays out of the mix (20 dB)");
+    assert!(
+        d440 < m440 / 10.0,
+        "the Discord track holds nothing else (20 dB)"
+    );
+    assert!(game_peak < 0.001, "a Game track with no pid is silence");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_mic_track_matches_the_mix_side() {
+    let _com = ComGuard::mta();
+    let mut p = plan(&[Track::mix(), Track::mic()], 0, false, 0, 0);
+    p.mic = true;
+    let r = record("mic_track.mp4", &p, 2000);
+    if !r.route.contains("+ microphone") {
+        println!(
+            "SKIP mic track: no microphone, or access denied ({})",
+            r.route
+        );
+        return;
+    }
+    assert_eq!(titles(&r.tracks), ["Mix", "Microphone"]);
+    assert!(r.route.ends_with("; tracks Mix, Microphone"), "{}", r.route);
+    let (mix, mic) = (stream_ms(&r, 0), stream_ms(&r, 1));
+    println!("mic track: mix {mix} ms, mic {mic} ms");
+    assert!(mix >= 1500, "mix {mix} ms");
+    assert!((mix - mic).abs() <= 50, "mix {mix} ms, mic {mic} ms");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_optional_failure_keeps_the_mix() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP optional failure: no default render device");
+        return;
+    }
+    let mut gone = child_idle(1).expect("child");
+    assert!(gone.wait_exit(Duration::from_secs(5)));
+    let dead = gone.pid;
+    drop(gone);
+    let _ours = Tone::play();
+    std::thread::sleep(Duration::from_millis(200));
+    let p = plan(&[Track::mix(), Track::game()], 0, false, dead, 0);
+    let r = record("optional_failure.mp4", &p, 1500);
+    let m440 = level(&r, 0, TONE_HZ);
+    let game_peak = peaks(&r, 1, 100).into_iter().fold(0.0, f64::max);
+    let (mix, game) = (stream_ms(&r, 0), stream_ms(&r, 1));
+    println!(
+        "optional failure: mix 440 {m440:.5}, game peak {game_peak:.5}, mix {mix} ms, game {game} ms; {}",
+        r.route
+    );
+    assert_eq!(titles(&r.tracks), ["Mix", "Game"]);
+    assert!((mix - game).abs() <= 50, "mix {mix} ms, game {game} ms");
+    assert!(
+        game_peak < 0.001,
+        "the Game track of an exited pid is silence"
+    );
+    if m440 < 0.0005 {
+        println!("SKIP optional failure: our tone not measurable in the mix");
+        return;
+    }
+    assert!(mix >= 1300, "the mix carries on: {mix} ms");
+}
+
+/// Index of the first window from `from` whose peak is over `threshold`.
+fn onset(p: &[f64], from: usize, threshold: f64) -> Option<usize> {
+    p.iter()
+        .enumerate()
+        .skip(from)
+        .find(|(_, v)| **v > threshold)
+        .map(|(i, _)| i)
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_tracks_stay_aligned() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP alignment: no default render device");
+        return;
+    }
+    // The child's tone starts about 1 s into the capture; the mix and the game track
+    // both hear it, from two different captures.
+    let child = child_tone_after(TONE_HZ, 2000, false, 1000).expect("child tone");
+    let p = plan(&[Track::mix(), Track::game()], 0, false, child.pid, 0);
+    let r = record("aligned.mp4", &p, 4000);
+    drop(child);
+    const W: usize = 2;
+    let game = peaks(&r, 1, W as i64);
+    let mix = peaks(&r, 0, W as i64);
+    let gmax = game.iter().copied().fold(0.0, f64::max);
+    let Some(g) = onset(&game, 0, gmax / 2.0) else {
+        panic!("no tone in the game track ({})", r.route);
+    };
+    // The mix carries everything else that plays too: measure its rise against what it
+    // held just before the game track's onset.
+    let lo = g.saturating_sub(300 / W);
+    let base = mix[lo.min(mix.len())..g.saturating_sub(50 / W).min(mix.len())]
+        .iter()
+        .copied()
+        .fold(0.0, f64::max);
+    let mut after: Vec<f64> =
+        mix[(g + 50 / W).min(mix.len())..(g + 300 / W).min(mix.len())].to_vec();
+    after.sort_by(f64::total_cmp);
+    let tone = after.get(after.len() / 2).copied().unwrap_or(0.0);
+    println!(
+        "alignment: game onset {} ms (peak {gmax:.5}); mix before {base:.5}, with tone {tone:.5}; {}",
+        g * W,
+        r.route
+    );
+    if tone < base * 2.0 || tone < 0.001 {
+        println!("SKIP alignment: the tone does not stand out in the mix");
+        return;
+    }
+    let m = onset(&mix, g.saturating_sub(50 / W), (base + tone) / 2.0).expect("mix onset");
+    let diff = (m as i64 - g as i64).abs() * W as i64;
+    println!("alignment: mix onset {} ms, game onset {} ms", m * W, g * W);
+    assert!(diff <= 10, "onsets differ by {diff} ms");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_routed_source_follows_device_move() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP device move: no default render device");
+        return;
+    }
+    let Some(second) = second_output() else {
+        println!("SKIP device move: only one output device");
+        return;
+    };
+    // Tone on both sides of the move, in 100 ms windows of the stream's own clock: the
+    // move is 1.5 s into the child, about 1.4 s into the capture.
+    let both_sides = |r: &Recorded, stream: usize| -> (f64, f64) {
+        let p = peaks(r, stream, 100);
+        let max = |a: usize, b: usize| {
+            p[a.min(p.len())..b.min(p.len())]
+                .iter()
+                .copied()
+                .fold(0.0, f64::max)
+        };
+        (max(3, 11), max(18, 26))
+    };
+    // Run 1: the Game child.
+    let child =
+        child_tone_on(CHILD_HZ, 3000, false, None, Some((&second.id, 1500))).expect("child tone");
+    let p = plan(&[Track::mix(), Track::game()], 0, false, child.pid, 0);
+    let r = record("move_game.mp4", &p, 2800);
+    drop(child);
+    let (before, after) = both_sides(&r, 1);
+    println!(
+        "device move (game, to {}): before {before:.5}, after {after:.5}; {}",
+        second.name, r.route
+    );
+    assert!(
+        before > 0.001,
+        "the game track holds the tone before the move"
+    );
+    assert!(
+        after > 0.001,
+        "the game track holds the tone after the move"
+    );
+    drop(r);
+
+    // Run 2: the stand-in Discord child, excluded from the mix.
+    let child =
+        child_tone_on(CHILD_HZ, 3000, false, None, Some((&second.id, 1500))).expect("child tone");
+    let p = plan(
+        &[Track::mix(), Track::game(), Track::discord()],
+        child.pid,
+        false,
+        0,
+        child.pid,
+    );
+    let r = record("move_discord.mp4", &p, 2800);
+    drop(child);
+    let (before, after) = both_sides(&r, 2);
+    let mix = level(&r, 0, CHILD_HZ);
+    let discord = level(&r, 2, CHILD_HZ);
+    println!(
+        "device move (Discord, to {}): before {before:.5}, after {after:.5}; mix 660 {mix:.5}, Discord 660 {discord:.5}; {}",
+        second.name, r.route
+    );
+    assert!(
+        before > 0.001,
+        "the Discord track holds the tone before the move"
+    );
+    assert!(
+        after > 0.001,
+        "the Discord track holds the tone after the move"
+    );
+    assert!(
+        mix < discord / 10.0,
+        "the mix never holds the stand-in Discord"
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_mix_only_writes_no_sidecar() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sidecar: no default render device");
+        return;
+    }
+    let path = tmp("mix_only_sidecar.mp4");
+    let capture = AudioLoopback::try_start(&path, 0, false, true, false).expect("capture");
+    assert_eq!(titles(&capture.tracks()), ["Mix"]);
+    std::thread::sleep(Duration::from_millis(500));
+    drop(capture);
+    assert!(!dejavu_core::naming::tracks_sidecar(&path).exists());
+    assert_eq!(dejavu_win::mf::audio_stream_count(&path).unwrap(), 1);
+    let _ = std::fs::remove_file(&path);
+}

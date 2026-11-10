@@ -37,39 +37,126 @@ pub fn run(args: &[String]) -> ExitCode {
             spike(&dir);
             ExitCode::SUCCESS
         }
-        (Some("tone"), Some(hz)) => tone(hz, args.get(2), args.get(3)),
+        (Some("tone"), Some(hz)) => tone(hz, args.get(2), &args[3.min(args.len())..]),
         (Some("idle"), Some(ms)) => idle(ms),
         _ => {
-            eprintln!("usage: tracksspike <dir> | tone <hz> <ms> [dual] | idle <ms>");
+            eprintln!(
+                "usage: tracksspike <dir> | tone <hz> <ms> [dual] [device <id>] [move <id> <ms>] [wait <ms>] | idle <ms>"
+            );
             ExitCode::from(2)
         }
     }
 }
 
-/// `tone <hz> <ms> [dual]`: plays a sine at `TONE_PEAK` (`TONE_PEAK_DUAL` with `dual`)
-/// for `ms` (at most 3000), printing `playing` first.
-fn tone(hz: &str, ms: Option<&String>, dual: Option<&String>) -> ExitCode {
+/// `tone <hz> <ms> [dual] [device <id>] [move <id> <ms>] [wait <ms>]`: plays a sine at `TONE_PEAK`
+/// (`TONE_PEAK_DUAL` with `dual`) for `ms` (at most 3000), printing `playing` first.
+/// Plain, it plays through `PlaySoundW`. With `device` (an endpoint ID, or `default`)
+/// it renders through WASAPI shared mode on that output; with `move` it moves to the
+/// second output after that many ms, in one process, so a capture of this pid sees one
+/// app change devices mid-segment. With `wait` it prints `playing` at once and starts
+/// the sound that many ms later (at most 3000), so a capture can be running first.
+fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_SYNC};
     use windows::core::PCWSTR;
     let (Ok(hz), Some(Ok(ms))) = (hz.parse::<f64>(), ms.map(|m| m.parse::<u32>())) else {
         eprintln!("tone needs <hz> <ms>");
         return ExitCode::from(2);
     };
-    let peak = if dual.is_some_and(|d| d == "dual") {
+    let ms = ms.min(3000);
+    let mut dual = false;
+    let mut device: Option<Option<String>> = None;
+    let mut moved: Option<(String, u32)> = None;
+    let mut wait = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "dual" => dual = true,
+            "device" if i + 1 < rest.len() => {
+                i += 1;
+                device = Some((rest[i] != "default").then(|| rest[i].clone()));
+            }
+            "move" if i + 2 < rest.len() => {
+                let Ok(at) = rest[i + 2].parse::<u32>() else {
+                    eprintln!("move needs <id> <ms>");
+                    return ExitCode::from(2);
+                };
+                moved = Some((rest[i + 1].clone(), at));
+                i += 2;
+            }
+            "wait" if i + 1 < rest.len() => {
+                i += 1;
+                let Ok(w) = rest[i].parse::<u64>() else {
+                    eprintln!("wait needs <ms>");
+                    return ExitCode::from(2);
+                };
+                wait = Some(w.min(3000));
+            }
+            other => {
+                eprintln!("unknown tone option {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let peak = if dual {
         testutil::TONE_PEAK_DUAL
     } else {
         testutil::TONE_PEAK
     };
-    let wav = testutil::sine_wav(hz, peak, ms.min(3000)).into_boxed_slice();
-    println!("playing");
-    unsafe {
-        let _ = PlaySoundW(
-            PCWSTR(wav.as_ptr() as *const u16),
-            None,
-            SND_MEMORY | SND_SYNC,
-        );
+    if device.is_none() && moved.is_none() && wait.is_none() {
+        let wav = testutil::sine_wav(hz, peak, ms).into_boxed_slice();
+        println!("playing");
+        unsafe {
+            let _ = PlaySoundW(
+                PCWSTR(wav.as_ptr() as *const u16),
+                None,
+                SND_MEMORY | SND_SYNC,
+            );
+        }
+        return ExitCode::SUCCESS;
     }
-    ExitCode::SUCCESS
+    let total = std::time::Duration::from_millis(ms as u64);
+    let mut legs = Vec::new();
+    match &moved {
+        Some((to, at)) => {
+            let at = std::time::Duration::from_millis((*at).min(ms) as u64);
+            legs.push(testutil::SineLeg {
+                device: device.flatten(),
+                until: Some(at),
+            });
+            legs.push(testutil::SineLeg {
+                device: Some(to.clone()),
+                until: Some(total),
+            });
+        }
+        None => legs.push(testutil::SineLeg {
+            device: device.flatten(),
+            until: Some(total),
+        }),
+    }
+    let _com = dejavu_win::com::ComGuard::mta();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let say = || {
+        use std::io::Write;
+        println!("playing");
+        let _ = std::io::stdout().flush();
+    };
+    if let Some(w) = wait {
+        say();
+        std::thread::sleep(std::time::Duration::from_millis(w));
+    }
+    let r = testutil::render_sine(&legs, hz, peak, &stop, &mut || {
+        if wait.is_none() {
+            say();
+        }
+    });
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("tone: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 /// `idle <ms>`: no sound; prints `ready` and stays alive for `ms` (at most 60 000).
