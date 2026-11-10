@@ -10,12 +10,13 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dejavu_core::config::Config;
+use dejavu_core::config::{Config, GameProfileCfg, Quality};
 use dejavu_core::log;
+use dejavu_core::profiles::{GAME_DWELL, MIN_SWITCH_GAP, POLICY_POLL, PROFILE_DWELL};
 use dejavu_win::buffer::{RESTART_WORST_CASE, ReplayBuffer, SHUTDOWN_BUDGET, StartParams};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{self, CaptureEngine, CaptureFormat, EngineOptions, Target};
-use dejavu_win::native;
+use dejavu_win::{native, policy};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE,
@@ -63,6 +64,11 @@ fn dir(test: &str) -> PathBuf {
 /// A buffer over `<dir>/buffer` saving into `<dir>/clips`, 2 s segments, pinned to the
 /// first display, with every flag a test config needs off the live config.
 fn buffer(d: &Path) -> ReplayBuffer {
+    buffer_with(d, |_| {})
+}
+
+/// `buffer` with `edit` applied to its config first.
+fn buffer_with(d: &Path, edit: impl FnOnce(&mut Config)) -> ReplayBuffer {
     log_file();
     let mut config = Config::defaults(d.join("clips"));
     if let Some((_, device)) = native::list_displays().into_iter().next() {
@@ -71,6 +77,7 @@ fn buffer(d: &Path) -> ReplayBuffer {
     // No audio: the policy suite never opens a device.
     config.system_audio = false;
     config.microphone = false;
+    edit(&mut config);
     ReplayBuffer::new(
         Arc::new(RwLock::new(config)),
         d.join("buffer"),
@@ -571,8 +578,11 @@ fn audio_game_pid_follows_foreground() {
     let fg = Arc::new(AtomicU32::new(child.pid()));
     let src = fg.clone();
     b.set_foreground_source(Box::new(move || Some(src.load(Ordering::SeqCst))));
+    // The first poll can see the real foreground before the source is set; the game
+    // focus dwell then decides.
     assert!(
-        wait_until(secs(5), || b.game_pid() == child.pid()),
+        wait_until(GAME_DWELL + 2 * POLICY_POLL + secs(1), || b.game_pid()
+            == child.pid()),
         "game_pid {} is not the child {}",
         b.game_pid(),
         child.pid()
@@ -672,6 +682,340 @@ fn audio_an_hdr_wish_records_sdr() {
         "{text}"
     );
     assert!(!text.contains("capture could not start"), "{text}");
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+// ---- Profile switching in the buffer ----
+
+/// A buffer whose config holds a `{fps 30}` profile under the probe's game key. The
+/// global setting stays 60 fps, quality High.
+fn profiled_buffer(d: &Path) -> ReplayBuffer {
+    buffer_with(d, |c| {
+        c.game_profiles.insert(
+            "dejavu-probe".into(),
+            GameProfileCfg {
+                fps: Some(30),
+                ..GameProfileCfg::default()
+            },
+        );
+    })
+}
+
+/// `profiled_buffer`, started, or `None` (printed SKIP).
+fn running_profiled(d: &Path) -> Option<ReplayBuffer> {
+    let b = profiled_buffer(d);
+    b.start();
+    if !wait_until(secs(5), || b.running()) {
+        println!("SKIP: the buffer did not start");
+        b.shutdown();
+        return None;
+    }
+    Some(b)
+}
+
+/// How long a profile switch may take once its game is in front: the dwell, two polls
+/// of slack and the restart itself.
+fn switch_limit() -> Duration {
+    PROFILE_DWELL + 2 * POLICY_POLL + secs(6)
+}
+
+/// A fake foreground the test can move.
+type Front = Box<dyn Fn() -> Option<u32> + Send + Sync>;
+
+fn front(pid: u32) -> (Arc<AtomicU32>, Front) {
+    let fg = Arc::new(AtomicU32::new(pid));
+    let src = fg.clone();
+    (fg, Box::new(move || Some(src.load(Ordering::SeqCst))))
+}
+
+fn is_profiled(b: &ReplayBuffer) -> bool {
+    let a = b.active();
+    a.fps == 30 && a.quality == Quality::High && a.profile.as_deref() == Some("dejavu-probe")
+}
+
+fn shell_pid() -> Option<u32> {
+    native::process_rows()?
+        .into_iter()
+        .find(|(_, _, n)| n.eq_ignore_ascii_case("explorer"))
+        .map(|(pid, _, _)| pid)
+}
+
+#[test]
+fn image_path_lookups_start_at_zero_for_a_buffer_with_no_foreground() {
+    let d = dir("no-lookups");
+    let before = policy::image_path_lookups();
+    let b = profiled_buffer(&d);
+    b.set_foreground_source(Box::new(|| None));
+    thread::sleep(POLICY_POLL + ms(500));
+    assert_eq!(policy::image_path_lookups(), before);
+    assert_eq!(b.game_pid(), 0);
+    b.shutdown();
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_profile_switch_restarts_with_profile_fps() {
+    if !desktop_ok() {
+        return;
+    }
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("switch");
+    let Some(b) = running_profiled(&d) else {
+        return;
+    };
+    assert_eq!(b.active().fps, 60, "the global setting first");
+    let mark = log_text().len();
+    let child = Child0::spawn();
+    let (_fg, src) = front(child.pid());
+    b.set_foreground_source(src);
+    assert!(
+        wait_until(switch_limit(), || is_profiled(&b)),
+        "no switch: {:?}\n{}",
+        b.active(),
+        log_since(mark)
+    );
+    let text = log_since(mark);
+    assert!(
+        text.contains("profile: switching to dejavu-probe (30 fps, quality High)"),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|l| l.contains("buffering started")
+            && l.contains(" 30 fps")
+            && l.contains("profile dejavu-probe")),
+        "{text}"
+    );
+    assert_eq!(started(&text), 1, "{text}");
+    // Pinned on the poll after the profile is in force.
+    assert!(
+        wait_until(POLICY_POLL + secs(1), || b.game_pid() == child.pid()),
+        "game_pid {} is not the profiled game {}",
+        b.game_pid(),
+        child.pid()
+    );
+    assert!(b.running());
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_switch_waits_for_save() {
+    if !desktop_ok() {
+        return;
+    }
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("switch-waits");
+    let Some(b) = running_profiled(&d) else {
+        return;
+    };
+    let mark = log_text().len();
+    let held = b.hold_engine_op_for_test();
+    let child = Child0::spawn();
+    let (_fg, src) = front(child.pid());
+    b.set_foreground_source(src);
+    // Long past the dwell: the switch waits for the save.
+    thread::sleep(PROFILE_DWELL + 3 * POLICY_POLL);
+    let text = log_since(mark);
+    assert_eq!(started(&text), 0, "restarted under a save: {text}");
+    assert!(!text.contains("profile: switching"), "{text}");
+    assert_eq!(b.active().profile, None);
+    drop(held);
+    assert!(
+        wait_until(switch_limit(), || is_profiled(&b)),
+        "no switch after the save: {}",
+        log_since(mark)
+    );
+    thread::sleep(2 * POLICY_POLL);
+    let text = log_since(mark);
+    assert_eq!(started(&text), 1, "exactly one restart: {text}");
+    assert_eq!(text.matches("profile: switching to").count(), 1, "{text}");
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_profile_never_becomes_game_pid() {
+    if !desktop_ok() {
+        return;
+    }
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("discord-profile");
+    let b = profiled_buffer(&d);
+    b.set_discord_names_for_test(vec!["dejavu-probe".into()]);
+    b.start();
+    if !wait_until(secs(5), || b.running()) {
+        println!("SKIP: the buffer did not start");
+        b.shutdown();
+        return;
+    }
+    let mark = log_text().len();
+    let lookups = policy::image_path_lookups();
+    let child = Child0::spawn();
+    let (_fg, src) = front(child.pid());
+    b.set_foreground_source(src);
+    let until = Instant::now() + PROFILE_DWELL + 3 * POLICY_POLL;
+    while Instant::now() < until {
+        assert_eq!(b.game_pid(), 0, "the Discord stand-in became the game");
+        thread::sleep(ms(100));
+    }
+    let text = log_since(mark);
+    assert_eq!(started(&text), 0, "{text}");
+    assert!(!text.contains("profile: switching"), "{text}");
+    assert_eq!(b.active().profile, None);
+    assert_eq!(
+        policy::image_path_lookups(),
+        lookups,
+        "an excluded app's process was opened"
+    );
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_game_pid_is_sticky() {
+    let d = dir("sticky");
+    let b = profiled_buffer(&d);
+    let game = Child0::spawn();
+    let other = Child0::spawn();
+    let (fg, src) = front(game.pid());
+    b.set_foreground_source(src);
+    assert!(
+        wait_until(GAME_DWELL + 2 * POLICY_POLL + secs(1), || b.game_pid()
+            == game.pid()),
+        "game_pid {} is not the game {}",
+        b.game_pid(),
+        game.pid()
+    );
+    // Another app in front for less than the dwell, then the game again.
+    assert!(GAME_DWELL > secs(4));
+    fg.store(other.pid(), Ordering::SeqCst);
+    let until = Instant::now() + secs(4);
+    while Instant::now() < until {
+        assert_eq!(b.game_pid(), game.pid(), "an alt-tab moved the game");
+        thread::sleep(ms(100));
+    }
+    fg.store(game.pid(), Ordering::SeqCst);
+    let until = Instant::now() + 2 * POLICY_POLL;
+    while Instant::now() < until {
+        assert_eq!(b.game_pid(), game.pid());
+        thread::sleep(ms(100));
+    }
+    b.shutdown();
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_alt_tab_does_not_restart() {
+    if !desktop_ok() {
+        return;
+    }
+    let Some(shell) = shell_pid() else {
+        println!("SKIP: no explorer process to stand for the shell");
+        return;
+    };
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("alt-tab");
+    let Some(b) = running_profiled(&d) else {
+        return;
+    };
+    let child = Child0::spawn();
+    let (fg, src) = front(child.pid());
+    b.set_foreground_source(src);
+    assert!(
+        wait_until(switch_limit(), || is_profiled(&b)),
+        "no switch: {}",
+        log_text()
+    );
+    let mark = log_text().len();
+    // DejaVu's own window and the shell take turns in front for 10 s.
+    for i in 0..10 {
+        let pid = if i % 2 == 0 {
+            std::process::id()
+        } else {
+            shell
+        };
+        fg.store(pid, Ordering::SeqCst);
+        thread::sleep(secs(1));
+    }
+    thread::sleep(POLICY_POLL);
+    let text = log_since(mark);
+    assert_eq!(started(&text), 0, "an alt-tab restarted: {text}");
+    assert!(!text.contains("profile:"), "{text}");
+    assert!(is_profiled(&b), "{:?}", b.active());
+    assert_eq!(b.game_pid(), child.pid());
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_profile_exe_path_is_cached() {
+    let d = dir("exe-cache");
+    let b = profiled_buffer(&d);
+    let child = Child0::spawn();
+    let before = policy::image_path_lookups();
+    let (_fg, src) = front(child.pid());
+    b.set_foreground_source(src);
+    thread::sleep(10 * POLICY_POLL);
+    assert_eq!(b.game_pid(), child.pid());
+    assert_eq!(
+        policy::image_path_lookups() - before,
+        1,
+        "the exe path was read more than once for one pid"
+    );
+    b.shutdown();
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_back_to_global_when_game_exits() {
+    if !desktop_ok() {
+        return;
+    }
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("back-to-global");
+    let Some(b) = running_profiled(&d) else {
+        return;
+    };
+    let child = Child0::spawn();
+    let (fg, src) = front(child.pid());
+    b.set_foreground_source(src);
+    assert!(
+        wait_until(switch_limit(), || is_profiled(&b)),
+        "no switch: {}",
+        log_text()
+    );
+    // Past the least gap between two switches, less the dwell the next one needs.
+    thread::sleep(MIN_SWITCH_GAP - PROFILE_DWELL);
+    let mark = log_text().len();
+    fg.store(std::process::id(), Ordering::SeqCst);
+    drop(child);
+    assert!(
+        wait_until(switch_limit(), || {
+            let a = b.active();
+            a.profile.is_none() && a.fps == 60
+        }),
+        "still on the profile: {:?}\n{}",
+        b.active(),
+        log_since(mark)
+    );
+    let text = log_since(mark);
+    assert!(text.contains("profile: back to global settings"), "{text}");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("buffering started") && l.contains("profile global")),
+        "{text}"
+    );
+    assert_eq!(started(&text), 1, "{text}");
     b.shutdown();
     assert!(wait_until(secs(2), || engine::live_engines() == 0));
 }
