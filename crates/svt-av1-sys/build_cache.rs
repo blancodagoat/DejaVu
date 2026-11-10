@@ -8,6 +8,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 /// Written last into a finished entry; holds the key's parts for anyone inspecting the cache.
 pub const MARKER: &str = "COMPLETE";
@@ -70,7 +72,7 @@ pub fn lookup(root: &Path, key: &str) -> Option<PathBuf> {
 /// same content). An incomplete leftover at the final path is removed first.
 pub fn store(root: &Path, key: &str, install: &Path, description: &str) -> io::Result<PathBuf> {
     fs::create_dir_all(root)?;
-    sweep_tmp(root);
+    sweep_tmp(root, TMP_MAX_AGE);
     let final_dir = root.join(key);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -112,8 +114,11 @@ pub fn store(root: &Path, key: &str, install: &Path, description: &str) -> io::R
     result
 }
 
-/// Removes `.tmp-*` directories older than an hour (left by a build killed mid-store).
-fn sweep_tmp(root: &Path) {
+/// A `.tmp-*` directory older than this was left by a build killed mid-store.
+pub const TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// Removes `.tmp-*` directories older than `max_age` (left by a build killed mid-store).
+pub fn sweep_tmp(root: &Path, max_age: Duration) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -123,7 +128,7 @@ fn sweep_tmp(root: &Path) {
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
-            .is_some_and(|d| d.as_secs() > 3600);
+            .is_some_and(|d| d > max_age);
         if old && e.file_name().to_string_lossy().starts_with(".tmp-") {
             let _ = fs::remove_dir_all(e.path());
         }
@@ -142,4 +147,56 @@ pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The submodule's HEAD file and the commit it names, when it is a git checkout.
+pub fn submodule_head(root: &Path) -> Option<(PathBuf, String)> {
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let rel = text.strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(rel);
+        if p.is_absolute() { p } else { root.join(p) }
+    };
+    let head = git_dir.join("HEAD");
+    let mut sha = fs::read_to_string(&head).ok()?.trim().to_string();
+    if let Some(r) = sha.strip_prefix("ref:").map(|r| r.trim().to_string()) {
+        // A branch checkout: resolve through the loose ref, then packed-refs. Left as the raw
+        // `ref: ...` text when it cannot be resolved (the cache then turns itself off).
+        let loose = fs::read_to_string(git_dir.join(&r))
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| is_sha(t));
+        let packed = || {
+            fs::read_to_string(git_dir.join("packed-refs"))
+                .ok()
+                .and_then(|t| {
+                    t.lines().find_map(|l| {
+                        let (h, name) = l.split_once(' ')?;
+                        (name == r && is_sha(h)).then(|| h.to_string())
+                    })
+                })
+        };
+        if let Some(found) = loose.or_else(packed) {
+            sha = found;
+        }
+    }
+    Some((head, sha))
+}
+
+pub fn is_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `git status --porcelain` of the submodule, or empty when git is unavailable.
+pub fn submodule_status(root: &Path) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
 }
