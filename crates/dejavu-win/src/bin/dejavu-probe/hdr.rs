@@ -1586,15 +1586,31 @@ struct GpuRef(*const GpuDevice, *const Shaders);
 unsafe impl Send for SendGate {}
 unsafe impl Sync for SendGate {}
 
+/// Kills and reaps the spin3d child however `gate` ends, a panic included, so no probe
+/// process is left behind.
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn gate_state(st: &SendGate) -> std::sync::MutexGuard<'_, GateState> {
+    st.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn gate(gpu: &GpuDevice, sh: &Shaders, hmon: isize) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut child = std::process::Command::new(&exe)
-        .args(["spin3d", "64"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut child = ChildGuard(
+        std::process::Command::new(&exe)
+            .args(["spin3d", "64"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?,
+    );
     let presents = Arc::new(AtomicU32::new(0));
-    if let Some(out) = child.stdout.take() {
+    if let Some(out) = child.0.stdout.take() {
         let p = presents.clone();
         std::thread::spawn(move || {
             use std::io::BufRead;
@@ -1657,7 +1673,25 @@ fn gate(gpu: &GpuDevice, sh: &Shaders, hmon: isize) -> Result<(), String> {
                 let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                 let tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
                 let time = frame.SystemRelativeTime()?.Duration;
-                let mut g = s2.0.lock().unwrap();
+                let mut g = gate_state(&s2);
+                // The view first, so a failure skips the frame before any timer starts.
+                let view = if fp16 {
+                    let raw = tex.as_raw();
+                    match g.srvs.iter().position(|(t, _)| t.as_raw() == raw) {
+                        Some(p) => Some(g.srvs[p].1.clone()),
+                        None => {
+                            let Ok(v) = srv(gpu, &tex) else {
+                                drop(g);
+                                let _ = frame.Close();
+                                return Ok(());
+                            };
+                            g.srvs.push((tex.clone(), v.clone()));
+                            Some(v)
+                        }
+                    }
+                } else {
+                    None
+                };
                 // Earlier timers first, without waiting.
                 let n = g.timers.len();
                 for k in 0..n {
@@ -1668,17 +1702,7 @@ fn gate(gpu: &GpuDevice, sh: &Shaders, hmon: isize) -> Result<(), String> {
                 let i = g.next % n;
                 g.next += 1;
                 g.timers[i].begin(gpu);
-                if fp16 {
-                    let raw = tex.as_raw();
-                    let pos = g.srvs.iter().position(|(t, _)| t.as_raw() == raw);
-                    let view = match pos {
-                        Some(p) => g.srvs[p].1.clone(),
-                        None => {
-                            let v = srv(gpu, &tex).unwrap();
-                            g.srvs.push((tex.clone(), v.clone()));
-                            v
-                        }
-                    };
+                if let Some(view) = view {
                     let g = &mut *g;
                     work(gpu, sh, &mut g.conv, &view, None, Work::Bgra);
                     work(gpu, sh, &mut g.conv, &view, None, Work::Lum);
@@ -1710,9 +1734,9 @@ fn gate(gpu: &GpuDevice, sh: &Shaders, hmon: isize) -> Result<(), String> {
             let _ = session.Close();
             let _ = pool.Close();
             std::thread::sleep(Duration::from_millis(100));
-            let g = st.0.lock().unwrap();
+            let g = gate_state(&st);
             let mut ms = g.ms.clone();
-            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ms.sort_by(f64::total_cmp);
             let (med, p95, mean) = if ms.is_empty() {
                 (0.0, 0.0, 0.0)
             } else {
@@ -1738,8 +1762,7 @@ fn gate(gpu: &GpuDevice, sh: &Shaders, hmon: isize) -> Result<(), String> {
         }
         Ok(())
     })();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     r
 }
 
