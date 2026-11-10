@@ -1265,6 +1265,11 @@ impl ReplayBuffer {
                     log::write(&format!(
                         "hdr: recording SDR for now (HDR start failed): {why}"
                     ));
+                    if engine::hdr_start_failed() {
+                        log::write(
+                            "hdr: HDR start failed twice in a row; recording SDR this session",
+                        );
+                    }
                     // `start_format` with `true` maps, it rules nothing out.
                     params.format = start_format(params.format, true);
                     let opts = EngineOptions {
@@ -1276,7 +1281,12 @@ impl ReplayBuffer {
                 other => other,
             };
             let engine = match started {
-                Ok(engine) => engine,
+                Ok(engine) => {
+                    if matches!(params.format, CaptureFormat::Hdr10 { .. }) {
+                        engine::hdr_started();
+                    }
+                    engine
+                }
                 Err(Built::Hdr(msg) | Built::Other(msg)) => {
                     // The engine (if any) was dropped inside `build_engine`.
                     self.inner.running.store(false, Ordering::SeqCst);
