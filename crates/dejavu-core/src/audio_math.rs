@@ -395,6 +395,22 @@ mod tests {
     }
 
     #[test]
+    fn tee_primed_underrun_zeroes_the_copy_tail() {
+        let mic: Vec<i16> = (1..=4000).map(|i| (i % 300 + 1) as i16).collect();
+        let mut r = MicRing::new();
+        r.queue(Some(&mic), 2000);
+        assert!(r.is_primed() || r.count() == 4000);
+        let mut mix = vec![0i16; 6000];
+        let mut copy = vec![9i16; 5];
+        r.mix_into_tee(&mut mix, Some(&mut copy));
+        assert_eq!(copy.len(), 6000);
+        assert_eq!(&copy[..4000], &mic[..]);
+        assert!(copy[4000..].iter().all(|&v| v == 0));
+        assert!(!r.is_primed());
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
     fn tee_unprimed_copy_is_zeros() {
         let mut r = MicRing::new();
         let mut mix = vec![1i16; 8];
@@ -426,6 +442,38 @@ mod tests {
         assert_eq!(acts[0], PaceAction::Write(2400));
         assert_eq!(acts[1], PaceAction::Write(3400));
         assert_eq!(acts[2], PaceAction::None);
+        assert_eq!(base, 0);
+    }
+
+    #[test]
+    fn pace_all_mix_index_one_and_none_levels_laggards() {
+        let tc = |w| TrackClock {
+            written: w,
+            synth: 0,
+        };
+        // Mix at index 1: expected 4360 - 1000 - 960 = 2400 frames to write.
+        let mut base = 0;
+        let mut t = vec![tc(0), tc(1000), tc(5000)];
+        let acts = pace_all(4360.5 / RATE as f64, &mut base, &mut t, 1);
+        assert_eq!(acts[1], PaceAction::Write(2400));
+        assert_eq!(acts[0], PaceAction::Write(3400));
+        assert_eq!(acts[2], PaceAction::None);
+
+        // No mix write due (deficit <= 0): the laggard still catches up to the mix.
+        let mut t = vec![tc(300), tc(5000), tc(5000)];
+        let acts = pace_all(0.1, &mut base, &mut t, 1);
+        assert_eq!(acts[1], PaceAction::None);
+        assert_eq!(acts[0], PaceAction::Write(4700));
+        assert_eq!(acts[2], PaceAction::None);
+    }
+
+    #[test]
+    fn pace_all_resync_carries_the_deficit() {
+        let mut base = 0;
+        let mut t = vec![TrackClock::default(), TrackClock::default()];
+        // expected 480000 - 0 - 960 = 479040
+        let acts = pace_all(10.0, &mut base, &mut t, 1);
+        assert_eq!(acts, vec![PaceAction::Resync(479_040); 2]);
         assert_eq!(base, 0);
     }
 

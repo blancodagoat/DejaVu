@@ -183,6 +183,15 @@ mod tests {
     }
 
     #[test]
+    fn device_named_like_a_role_is_dropped() {
+        // Titles are unique; Task 7 renames such a clash with " (N)" at the writer.
+        assert_eq!(
+            plan(true, false, false, false, &["Game", "Chat"]),
+            ["Mix", "Game", "Chat"]
+        );
+    }
+
+    #[test]
     fn plan_table() {
         let (t, f) = (true, false);
         assert!(plan(f, f, f, f, &[]).is_empty());
