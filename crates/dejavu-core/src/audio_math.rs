@@ -90,6 +90,16 @@ impl MicRing {
 
     /// Adds queued mic samples into `mix`, saturating.
     pub fn mix_into(&mut self, mix: &mut [i16]) {
+        self.mix_into_tee(mix, None);
+    }
+
+    /// `mix_into`, and with `Some(copy)` also the samples consumed (zeros for
+    /// the unprimed or underrun part), so `copy.len() == mix.len()`.
+    pub fn mix_into_tee(&mut self, mix: &mut [i16], mut copy: Option<&mut Vec<i16>>) {
+        if let Some(c) = copy.as_deref_mut() {
+            c.clear();
+            c.resize(mix.len(), 0);
+        }
         if !self.primed {
             if self.count < MIC_PRIME_FRAMES * CH {
                 return;
@@ -99,7 +109,10 @@ impl MicRing {
 
         let len = self.ring.len();
         let n = mix.len().min(self.count);
-        for m in mix.iter_mut().take(n) {
+        for (i, m) in mix.iter_mut().take(n).enumerate() {
+            if let Some(c) = copy.as_deref_mut() {
+                c[i] = self.ring[self.head];
+            }
             let sum = *m as i32 + self.ring[self.head] as i32;
             *m = sum.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
             self.head = (self.head + 1) % len;
@@ -132,6 +145,55 @@ pub fn pace(elapsed_secs: f64, written: i64, base: i64) -> PaceAction {
         PaceAction::Resync(deficit)
     } else if deficit > 0 {
         PaceAction::Write(deficit.min(MAX_FILL_FRAMES))
+    } else {
+        PaceAction::None
+    }
+}
+
+/// Frames written so far on one track of a multi-track writer.
+#[derive(Debug, Default, Clone)]
+pub struct TrackClock {
+    pub written: i64,
+    pub synth: i64,
+}
+
+/// One `pace` decision from the mix track against the shared clock. `Resync`
+/// rebases `base` to the mix's written frames and applies to every track;
+/// `Write(n)` brings every other track level with the mix after its write.
+pub fn pace_all(
+    elapsed_secs: f64,
+    base: &mut i64,
+    tracks: &mut [TrackClock],
+    mix: usize,
+) -> Vec<PaceAction> {
+    let mix_written = tracks[mix].written;
+    match pace(elapsed_secs, mix_written, *base) {
+        PaceAction::Resync(d) => {
+            *base = mix_written;
+            vec![PaceAction::Resync(d); tracks.len()]
+        }
+        PaceAction::None => tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| level(i == mix, mix_written - t.written))
+            .collect(),
+        PaceAction::Write(n) => tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if i == mix {
+                    PaceAction::Write(n)
+                } else {
+                    level(false, mix_written + n - t.written)
+                }
+            })
+            .collect(),
+    }
+}
+
+fn level(is_mix: bool, behind: i64) -> PaceAction {
+    if !is_mix && behind > 0 {
+        PaceAction::Write(behind)
     } else {
         PaceAction::None
     }
@@ -302,6 +364,81 @@ mod tests {
             .map(|i| start.wrapping_add(i as i16))
             .collect();
         ring.queue(Some(&data), frames);
+    }
+
+    #[test]
+    fn tee_matches_mix_into() {
+        let mic: Vec<i16> = (0..4000).map(|i| (i % 300) as i16).collect();
+        for (frames, mixlen) in [(100usize, 64usize), (2000, 64), (2000, 4000), (800, 400)] {
+            let mut a = MicRing::new();
+            let mut b = MicRing::new();
+            a.queue(Some(&mic), frames.min(2000));
+            b.queue(Some(&mic), frames.min(2000));
+            let mut ma = vec![5i16; mixlen];
+            let mut mb = ma.clone();
+            let mut copy = vec![9i16; 3];
+            a.mix_into(&mut ma);
+            b.mix_into_tee(&mut mb, Some(&mut copy));
+            assert_eq!(ma, mb);
+            assert_eq!(copy.len(), mb.len());
+            assert_eq!(a.count(), b.count());
+            assert_eq!(a.is_primed(), b.is_primed());
+            for i in 0..mixlen {
+                assert_eq!(mb[i], 5i16.saturating_add(copy[i]));
+            }
+            let mut ma = vec![0i16; 64];
+            let mut mb = ma.clone();
+            a.mix_into(&mut ma);
+            b.mix_into_tee(&mut mb, None);
+            assert_eq!(ma, mb);
+        }
+    }
+
+    #[test]
+    fn tee_unprimed_copy_is_zeros() {
+        let mut r = MicRing::new();
+        let mut mix = vec![1i16; 8];
+        let mut copy = vec![7i16; 2];
+        r.mix_into_tee(&mut mix, Some(&mut copy));
+        assert_eq!(copy, vec![0i16; 8]);
+        assert_eq!(mix, vec![1i16; 8]);
+    }
+
+    #[test]
+    fn pace_all_levels_tracks() {
+        let mut base = 0;
+        let mut t = vec![
+            TrackClock {
+                written: 1000,
+                synth: 0,
+            },
+            TrackClock {
+                written: 0,
+                synth: 0,
+            },
+            TrackClock {
+                written: 9000,
+                synth: 0,
+            },
+        ];
+        // expected 4360 - written 1000 - jitter 960 = 2400
+        let acts = pace_all(4360.5 / RATE as f64, &mut base, &mut t, 0);
+        assert_eq!(acts[0], PaceAction::Write(2400));
+        assert_eq!(acts[1], PaceAction::Write(3400));
+        assert_eq!(acts[2], PaceAction::None);
+        assert_eq!(base, 0);
+    }
+
+    #[test]
+    fn pace_all_resync_rebases() {
+        let mut base = 0;
+        let mut t = vec![TrackClock::default(), TrackClock::default()];
+        let acts = pace_all(10.0, &mut base, &mut t, 0);
+        assert!(acts.iter().all(|a| matches!(a, PaceAction::Resync(_))));
+        t[0].written = 500;
+        let acts = pace_all(20.0, &mut base, &mut t, 0);
+        assert_eq!(acts.len(), 2);
+        assert_eq!(base, 500);
     }
 
     #[test]
