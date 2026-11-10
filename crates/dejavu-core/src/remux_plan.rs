@@ -501,6 +501,8 @@ mod tests {
         assert_eq!(p.include, vec![false, true]);
         let f = fills(&r, &p.include, &p.layout);
         assert!(f[0].is_empty());
+        assert!(f[1].is_empty());
+        assert_eq!(p.layout, r[1].audio);
     }
 
     #[test]

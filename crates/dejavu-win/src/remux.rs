@@ -209,9 +209,10 @@ pub fn concat_runs(
     Ok(Saved { runs: out, split })
 }
 
-/// Pre-scans one reader: the last video stream wins, any audio stream makes the one `Mix` track (Task 11 reads names). `path` is
-/// the file behind the reader, used for the HDR flag from the sample entry; `None` or
-/// any read error means SDR (every stage 1 to 3 file is 8-bit).
+/// Pre-scans one reader: the last video stream wins, any audio stream makes the one
+/// `Mix` track (Task 11 reads names). `path` is the file behind the reader, used for
+/// the HDR flag from the sample entry; `None` or any read error means SDR (every
+/// stage 1 to 3 file is 8-bit).
 fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<StreamInfo> {
     let mut info = StreamInfo {
         has_video: false,
