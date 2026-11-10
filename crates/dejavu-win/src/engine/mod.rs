@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use dejavu_core::capture_math::{
-    AV1_SELF_TEST_FRAMES, Av1Failure, Av1Gate, Codec, ErrorLatch, MF_E_SINK_HEADERS_NOT_FOUND,
-    SelfTestAnswer, frame_ticks, pick_codec,
+    AV1_SELF_TEST_FRAMES, Av1Failure, Av1Gate, Codec, ErrorLatch, HdrGate,
+    MF_E_SINK_HEADERS_NOT_FOUND, SelfTestAnswer, frame_ticks, pick_codec,
 };
 use dejavu_core::log;
 use windows::Win32::Foundation::E_FAIL;
@@ -53,6 +53,69 @@ pub fn av1_available() -> bool {
         };
         started && encoder && mf::has_decoder(&MFVideoFormat_AV1)
     })
+}
+
+// The session's 10-bit verdict, separate from `AV1` so a 10-bit failure never takes
+// 8-bit AV1 out and an 8-bit verified segment never excuses a 10-bit failure.
+static HDR: Mutex<HdrGate> = Mutex::new(HdrGate::NEW);
+
+/// Probed once: a hardware AV1 encoder that takes P010 input, on top of `av1_available`.
+pub fn av1_10bit_available() -> bool {
+    use windows::Win32::Media::MediaFoundation::{
+        IMFActivate, MFMediaType_Video, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_P010,
+    };
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        if !av1_available() {
+            return false;
+        }
+        let info = |sub| MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: sub,
+        };
+        let (input, output) = (info(MFVideoFormat_P010), info(MFVideoFormat_AV1));
+        let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        let hr = unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&input),
+                Some(&output),
+                &mut activates,
+                &mut count,
+            )
+        };
+        if hr.is_err() {
+            return false;
+        }
+        if !activates.is_null() {
+            unsafe {
+                for a in std::slice::from_raw_parts_mut(activates, count as usize) {
+                    drop(a.take());
+                }
+                windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const _));
+            }
+        }
+        count > 0
+    })
+}
+
+/// A copy of the session's 10-bit verdict.
+pub fn hdr_gate() -> HdrGate {
+    *lock(&HDR)
+}
+
+/// True once HDR has been ruled out in this process; never reset outside tests.
+pub fn hdr_rejected() -> bool {
+    lock(&HDR).rejected()
+}
+
+/// Clears the session's 10-bit verdict. Only tests call it.
+#[doc(hidden)]
+pub fn reset_hdr_gate() {
+    *lock(&HDR) = HdrGate::NEW;
 }
 
 /// True once AV1 has been ruled out in this process; never reset outside tests.
