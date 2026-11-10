@@ -323,6 +323,28 @@ fn shutdown_is_never_hostage_to_engine_op() {
     drop(held);
 }
 
+/// A restart holding `engine_op` whose stop is wedged too (the 1.4 issue #4 dead audio
+/// device): shutdown keeps one engine op of its budget for its own stop, so the whole
+/// exit stays inside the budget and clear of the 10 s watchdog.
+#[test]
+fn shutdown_with_a_wedged_restart_stays_in_budget() {
+    let d = dir("wedged");
+    let b = buffer(&d);
+    let held = b.hold_engine_op_for_test();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let me = b.clone();
+    let state = thread::spawn(move || {
+        me.hold_state_for_test(SHUTDOWN_BUDGET + secs(3), move || held_tx.send(()).unwrap())
+    });
+    held_rx.recv().unwrap();
+    let t = Instant::now();
+    b.shutdown();
+    let took = t.elapsed();
+    assert!(took < SHUTDOWN_BUDGET + ms(700), "shutdown took {took:?}");
+    drop(held);
+    state.join().unwrap();
+}
+
 #[test]
 fn start_params_default_to_the_global_config() {
     let d = dir("params");
@@ -430,8 +452,17 @@ fn audio_save_requested_during_policy_restart() {
     // The save's stop ran once the restart let go of engine_op: inside one restart.
     let text = log_since(mark);
     let policy_at = text.find("policy: save race (test)").unwrap();
-    let save_at = text.find("save: ").expect("the save logged its remux");
-    assert!(policy_at < save_at, "{text}");
+    let restarted_at = text
+        .find("buffering started")
+        .expect("the restart started an engine");
+    let stop_at = text
+        .find("save: stopping the engine")
+        .expect("the save logged its stop");
+    assert!(policy_at < restarted_at, "{text}");
+    assert!(
+        restarted_at < stop_at,
+        "the save stopped the engine inside the restart: {text}"
+    );
     assert!(
         save_done.duration_since(requested) < RESTART_WORST_CASE + secs(6),
         "the save took {:?}",
@@ -565,4 +596,82 @@ fn audio_game_pid_follows_foreground() {
     thread::sleep(secs(5));
     assert_eq!(b.game_pid(), 0, "an excluded app became the game");
     b.shutdown();
+}
+
+/// A pause that lands while a restart is between its stop and its start: the restart's
+/// start leaves the buffer paused instead of undoing the pause.
+#[test]
+#[ignore = "desktop"]
+fn audio_pause_during_a_restart_stands() {
+    if !desktop_ok() {
+        return;
+    }
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("pause-during");
+    let Some(b) = running_buffer(&d) else {
+        return;
+    };
+    let mark = log_text().len();
+    // The state lock held keeps the restart inside its stop while the pause comes in.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let me = b.clone();
+    let state =
+        thread::spawn(move || me.hold_state_for_test(secs(2), move || held_tx.send(()).unwrap()));
+    held_rx.recv().unwrap();
+    let me = b.clone();
+    let restart = thread::spawn(move || me.restart());
+    thread::sleep(ms(300));
+    b.pause();
+    restart.join().unwrap();
+    state.join().unwrap();
+    thread::sleep(secs(1));
+    let text = log_since(mark);
+    assert!(!b.running(), "the restart undid the pause: {text}");
+    assert!(b.status().paused_by_user, "{text}");
+    assert_eq!(started(&text), 0, "{text}");
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+/// Until the HDR path lands, a wished HDR format records SDR (logged once) instead of
+/// failing every start into the give-up cool-down.
+#[test]
+#[ignore = "desktop"]
+fn audio_an_hdr_wish_records_sdr() {
+    if !desktop_ok() {
+        return;
+    }
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("hdr-wish");
+    let b = buffer(&d);
+    let mark = log_text().len();
+    let c = Config::defaults(d.join("clips"));
+    b.set_wanted(Some(StartParams {
+        fps: c.fps,
+        quality: c.quality,
+        format: CaptureFormat::Hdr10 {
+            sdr_white_nits: 80.0,
+        },
+        profile: Some("hdrgame".into()),
+    }));
+    b.start();
+    assert!(wait_until(secs(5), || b.running()), "{}", log_since(mark));
+    assert!(b.policy_restart("hdr wish (test)"));
+    assert!(b.running());
+    let active = b.active();
+    assert_eq!(active.format, CaptureFormat::Sdr);
+    assert_eq!(active.profile.as_deref(), Some("hdrgame"));
+    let text = log_since(mark);
+    assert_eq!(started(&text), 2, "{text}");
+    assert_eq!(
+        text.matches("HDR capture is not available yet; recording SDR")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("capture could not start"), "{text}");
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
 }

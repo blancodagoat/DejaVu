@@ -50,6 +50,14 @@ pub const RESTART_WORST_CASE: Duration = ENGINE_OP_TIMEOUT
     .saturating_mul(2)
     .saturating_add(AV1_SELF_TEST_WORST_CASE);
 
+/// How long `shutdown` waits for `engine_op` before stopping without it: what is left
+/// of the budget once one engine op (the stop after the wait) is set aside.
+fn engine_op_wait(deadline: Instant, now: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(now)
+        .saturating_sub(ENGINE_OP_TIMEOUT)
+}
+
 /// Quarantined buffers exist for diagnosis, not as a permanent archive.
 const QUARANTINE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -174,6 +182,16 @@ impl StartParams {
     }
 }
 
+/// Until the HDR capture path exists, `CaptureEngine::new` refuses every format but
+/// `Sdr`, and a refused start ends in the give-up cool-down with no footage. A wished
+/// HDR format is recorded as SDR instead; true means it was changed. The HDR path's
+/// task removes this.
+fn sdr_until_hdr_lands(mut params: StartParams) -> (StartParams, bool) {
+    let refused = params.format != CaptureFormat::Sdr;
+    params.format = CaptureFormat::Sdr;
+    (params, refused)
+}
+
 type ForegroundSource = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
 type DisplaySource = Arc<dyn Fn(isize) -> AdvancedColor + Send + Sync>;
 type LuminanceSource = Arc<dyn Fn() -> Option<f32> + Send + Sync>;
@@ -270,6 +288,8 @@ pub(crate) struct Inner {
     game_pid: AtomicU32,
     // Set by `set_game_pid_for_test`: the policy thread leaves `game_pid` alone.
     game_pid_pinned: AtomicBool,
+    // Set once a wished HDR format was recorded as SDR, so that is logged once.
+    hdr_refused: AtomicBool,
     // Replaces `DEFAULT_AUDIO_EXCLUDE` in the Discord-name wrappers (tests only).
     discord_override: RwLock<Option<Vec<String>>>,
     sources: Sources,
@@ -357,6 +377,7 @@ impl ReplayBuffer {
             wanted: RwLock::new(None),
             game_pid: AtomicU32::new(0),
             game_pid_pinned: AtomicBool::new(false),
+            hdr_refused: AtomicBool::new(false),
             discord_override: RwLock::new(None),
             sources: Sources::default(),
             policy_wake: Arc::new(policy::Wake::default()),
@@ -574,11 +595,21 @@ impl ReplayBuffer {
     }
 
     pub fn start(&self) {
+        self.start_with(false);
+    }
+
+    /// A start on behalf of a restart or a save: a user pause that landed since the
+    /// caller's stop wins, and the buffer stays stopped.
+    fn resume(&self) {
+        self.start_with(true);
+    }
+
+    fn start_with(&self, resume: bool) {
         let me = self.clone();
         on_mta(
             "start",
             move || {
-                me.start_core();
+                me.start_core(resume);
                 Ok(())
             },
             ENGINE_OP_TIMEOUT,
@@ -617,12 +648,13 @@ impl ReplayBuffer {
     }
 
     /// `restart`'s body; the caller holds `engine_op`. A pause that lands between the
-    /// stop and the start keeps the buffer stopped.
+    /// stop and the start keeps the buffer stopped: `pause` does not take `engine_op`,
+    /// so the start checks for it under the state lock.
     fn restart_locked(&self) {
         let was_running = self.running();
         self.stop();
-        if was_running && !self.inner.paused_by_user.load(Ordering::SeqCst) {
-            self.start();
+        if was_running {
+            self.resume();
         }
     }
 
@@ -749,6 +781,7 @@ impl ReplayBuffer {
                     "save: waited {waited_ms} ms for an engine restart"
                 ));
             }
+            log::write("save: stopping the engine");
             let was_running = self.running();
             self.stop();
             (was_running, clock.elapsed().as_millis())
@@ -756,7 +789,7 @@ impl ReplayBuffer {
         let result = self.save_segments(app_name, false, &clock, finalize_ms);
         if was_running {
             let _op = lock(&self.inner.engine_op);
-            self.start();
+            self.resume();
         }
         result
     }
@@ -932,10 +965,12 @@ impl ReplayBuffer {
         policy::wake(&self.inner);
         // A restart still running (a policy switch, a settings change) finishes its stop
         // and then starts nothing, `closed` being set; waiting for it here means no
-        // engine starts after the stop below. Bounded: exit is never hostage to it.
+        // engine starts after the stop below. Bounded: exit is never hostage to it, and
+        // the wait leaves one engine op of the budget for that stop, which may block as
+        // long when the holder's own stop or start is wedged.
         let op = lock_for(
             &self.inner.engine_op,
-            deadline.saturating_duration_since(Instant::now()),
+            engine_op_wait(deadline, Instant::now()),
         );
         if op.is_none() {
             log::write(if lock(&self.inner.saves).restarts > 0 {
@@ -1074,10 +1109,15 @@ impl ReplayBuffer {
         let _ = lock(&self.inner.timer).send(cmd);
     }
 
-    fn start_core(&self) {
+    /// `resume`: started for a restart or a save, so a user pause stands.
+    fn start_core(&self, resume: bool) {
         {
             let mut st = self.state();
             if self.running() || self.inner.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            if resume && st.manually_paused {
+                log::write("start: skipped, the user paused meanwhile");
                 return;
             }
             self.inner.running.store(true, Ordering::SeqCst);
@@ -1094,6 +1134,10 @@ impl ReplayBuffer {
                     c.capture_backend == "duplication",
                 )
             };
+            let (params, refused) = sdr_until_hdr_lands(params);
+            if refused && !self.inner.hdr_refused.swap(true, Ordering::SeqCst) {
+                log::write("capture: HDR capture is not available yet; recording SDR");
+            }
             let (fps, quality) = (params.fps, params.quality.value());
             let opts = EngineOptions {
                 fps,
@@ -1662,6 +1706,48 @@ fn try_delete(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_keeps_one_engine_op_for_its_stop() {
+        let now = Instant::now();
+        assert_eq!(
+            engine_op_wait(now + SHUTDOWN_BUDGET, now),
+            SHUTDOWN_BUDGET - ENGINE_OP_TIMEOUT
+        );
+        assert_eq!(
+            engine_op_wait(now + Duration::from_millis(800), now),
+            Duration::ZERO
+        );
+        assert_eq!(
+            engine_op_wait(now, now + Duration::from_secs(1)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn a_wished_hdr_format_records_sdr() {
+        let sdr = StartParams {
+            fps: 60,
+            quality: Quality::High,
+            format: CaptureFormat::Sdr,
+            profile: Some("game".into()),
+        };
+        assert_eq!(sdr_until_hdr_lands(sdr.clone()), (sdr.clone(), false));
+        for format in [
+            CaptureFormat::Hdr10 {
+                sdr_white_nits: 80.0,
+            },
+            CaptureFormat::SdrFromHdrDisplay {
+                sdr_white_nits: 80.0,
+            },
+        ] {
+            let wished = StartParams {
+                format,
+                ..sdr.clone()
+            };
+            assert_eq!(sdr_until_hdr_lands(wished), (sdr.clone(), true));
+        }
+    }
 
     #[test]
     fn restart_worst_case_is_two_engine_ops_and_the_self_test() {

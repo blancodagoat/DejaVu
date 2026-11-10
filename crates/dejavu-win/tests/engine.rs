@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dejavu_win::com::ComGuard;
-use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
+use dejavu_win::engine::{self, CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::native::primary_monitor;
 use dejavu_win::remux;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -216,6 +216,13 @@ fn minimized_window_errors() {
 /// capture item or writer is made, so nothing is left behind.
 #[test]
 fn hdr_formats_are_not_available_yet() {
+    // The count is process-wide. In the plain run this is the only test here, and
+    // nextest gives every test its own process; only `--include-ignored` under cargo
+    // test runs engine tests beside it, and then the count is not this test's to read.
+    let before = engine::live_engines();
+    if before != 0 {
+        println!("SKIP (live engine count): another test holds {before} engine(s)");
+    }
     for format in [
         CaptureFormat::Hdr10 {
             sdr_white_nits: 80.0,
@@ -244,6 +251,13 @@ fn hdr_formats_are_not_available_yet() {
             errors.lock().unwrap().is_empty(),
             "no engine reported anything"
         );
+        if before == 0 {
+            assert_eq!(
+                engine::live_engines(),
+                0,
+                "{format:?} left an engine counted"
+            );
+        }
     }
 }
 
