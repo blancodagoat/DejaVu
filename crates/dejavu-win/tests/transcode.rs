@@ -545,6 +545,25 @@ fn multi_audio_tracks_survive() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Rewrites the flags and `alternate_group` of the last `tkhd` in the file in place.
+fn set_last_tkhd(path: &Path, flags: u8, group: u16) {
+    let mut b = std::fs::read(path).unwrap();
+    let at = b
+        .windows(4)
+        .rposition(|w| w == b"tkhd")
+        .expect("a tkhd box");
+    let body = at + 4; // version and flags
+    // Version and flags, the times, id, reserved and duration, 8 reserved, then layer.
+    let off = if b[body] == 1 {
+        4 + 32 + 8 + 2
+    } else {
+        4 + 20 + 8 + 2
+    };
+    b[body + 3] = flags;
+    b[body + off..body + off + 2].copy_from_slice(&group.to_be_bytes());
+    std::fs::write(path, b).unwrap();
+}
+
 /// A named 3-track AV1 clip shrinks with the same track count, order, names, flags
 /// and group, and the verifier accepts it.
 #[test]
@@ -565,13 +584,16 @@ fn media_shrink_keeps_named_tracks() {
         colr: None,
     };
     patch_file(&src, &patch).unwrap();
+    // The last track gets flags and a group the writer default never produces, so a
+    // shrink that fell back to `tkhd: None` would fail the comparison below.
+    set_last_tkhd(&src, 3, 2);
     let st = tracks(&src);
     assert_eq!(
         audio_of(&st)
             .iter()
             .map(|t| (t.name.as_str(), t.tkhd_flags, t.alternate_group))
             .collect::<Vec<_>>(),
-        [("Mix", 3, 1), ("Game", 2, 1), ("Microphone", 2, 1)],
+        [("Mix", 3, 1), ("Game", 2, 1), ("Microphone", 3, 2)],
         "the fixture itself"
     );
     let part = d.join("src.shrink.mp4.part.mp4");
