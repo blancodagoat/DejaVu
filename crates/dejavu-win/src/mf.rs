@@ -574,8 +574,9 @@ pub fn measure_tone_level_track(
 
 /// The Goertzel core of `measure_tone_level` over interleaved 16-bit `samples`: the
 /// median over whole 100 ms blocks (none: 0). A Hann window keeps loud sound a few
-/// hundred Hz away from leaking into the bin.
-fn tone_amplitude(samples: &[i16], channels: usize, rate: u32, hz: f64) -> f64 {
+/// hundred Hz away from leaking into the bin. Public so tests can measure PCM another
+/// decoder (ffmpeg) produced by the same rule.
+pub fn tone_amplitude(samples: &[i16], channels: usize, rate: u32, hz: f64) -> f64 {
     let block = (rate / 10) as usize;
     let frames: Vec<f64> = samples
         .chunks_exact(channels)
@@ -663,6 +664,104 @@ pub fn audio_sample_times(path: &Path) -> std::result::Result<Vec<i64>, String> 
         Ok(times)
     };
     run().map_err(hr_text)
+}
+
+/// The AAC frames of the stage 1 audio format (`AAC_RATE` Hz, stereo, 16-bit source,
+/// 24000 B/s) that `silent_aac_payload` encodes.
+const AAC_RATE: u32 = 48_000;
+const AAC_FRAME: usize = 1024;
+
+/// One steady-state AAC-LC access unit of digital silence in the stage 1 audio format,
+/// encoded by the in-box AAC encoder MFT from 1 s of zero PCM. The first two output
+/// frames carry the encoder's priming and are never used; the payload is a later frame
+/// that the frame after it repeats byte for byte (a silent steady state). A save writes
+/// copies of it where a segment lacks a track (stage 4 spike A, question 6).
+pub fn silent_aac_payload() -> std::result::Result<Vec<u8>, String> {
+    let frames = encode_silence(AAC_RATE as usize / AAC_FRAME + 1).map_err(hr_text)?;
+    frames
+        .windows(2)
+        .skip(2)
+        .find(|w| !w[0].is_empty() && w[0] == w[1])
+        .map(|w| w[0].clone())
+        .ok_or_else(|| format!("no steady silent AAC frame in {} frames", frames.len()))
+}
+
+/// Feeds `chunks` blocks of 1024 zero stereo frames through the AAC encoder MFT and
+/// returns every access unit it produced, in order (drained at the end).
+fn encode_silence(chunks: usize) -> Result<Vec<Vec<u8>>> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    ensure_started()?;
+    unsafe {
+        let mft: IMFTransform = CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER)?;
+        let pcm = create_audio_type(&MFAudioFormat_PCM, AAC_RATE, 2, 16, AAC_RATE * 4, 4)?;
+        let aac = create_audio_type(&MFAudioFormat_AAC, AAC_RATE, 2, 16, 24_000, 0)?;
+        mft.SetInputType(0, &pcm, 0)?;
+        mft.SetOutputType(0, &aac, 0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        let info = mft.GetOutputStreamInfo(0)?;
+        let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+        let out_size = info.cbSize.max(8192);
+        let mut out = Vec::new();
+        let bytes = (AAC_FRAME * 4) as u32;
+        let tick = |n: usize| (n as i64 * AAC_FRAME as i64 * 10_000_000) / AAC_RATE as i64;
+        for n in 0..chunks {
+            let buffer = MFCreateMemoryBuffer(bytes)?;
+            let mut dest = std::ptr::null_mut();
+            buffer.Lock(&mut dest, None, None)?;
+            std::ptr::write_bytes(dest, 0, bytes as usize);
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(bytes)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(tick(n))?;
+            sample.SetSampleDuration(tick(n + 1) - tick(n))?;
+            mft.ProcessInput(0, &sample, 0)?;
+            drain_encoder(&mft, provides, out_size, &mut out)?;
+        }
+        mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+        drain_encoder(&mft, provides, out_size, &mut out)?;
+        Ok(out)
+    }
+}
+
+/// Calls `ProcessOutput` until the encoder needs more input, appending each access
+/// unit's bytes to `out`.
+unsafe fn drain_encoder(
+    mft: &IMFTransform,
+    provides: bool,
+    out_size: u32,
+    out: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    loop {
+        let sample = if provides {
+            None
+        } else {
+            let s = unsafe { MFCreateSample()? };
+            unsafe { s.AddBuffer(&MFCreateMemoryBuffer(out_size)?)? };
+            Some(s)
+        };
+        let mut buf = [MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: std::mem::ManuallyDrop::new(sample),
+            dwStatus: 0,
+            pEvents: std::mem::ManuallyDrop::new(None),
+        }];
+        let mut status = 0u32;
+        let hr = unsafe { mft.ProcessOutput(0, &mut buf, &mut status) };
+        // Take ownership back so both references are released whatever happened.
+        let [b] = buf;
+        let sample = std::mem::ManuallyDrop::into_inner(b.pSample);
+        drop(std::mem::ManuallyDrop::into_inner(b.pEvents));
+        match hr {
+            Ok(()) => {
+                if let Some(s) = sample {
+                    out.push(with_bytes(&s, |b| b.to_vec())?);
+                }
+            }
+            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
