@@ -97,6 +97,20 @@ pub struct MediaEntry {
     pub fps_milli: u32,
     pub codec: String,
     pub thumbs: ThumbState,
+    /// The number of audio tracks. `None` means a file read before stage 4 probed it,
+    /// which makes the entry stale so it is read once more; `Some(0)` is a real value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_tracks: Option<u8>,
+    /// Whether the video is HDR. `None` is "not probed", as for `audio_tracks`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+}
+
+impl MediaEntry {
+    /// True when stage 4's fields were never read for this file.
+    pub fn needs_probe(&self) -> bool {
+        self.audio_tracks.is_none() || self.hdr.is_none()
+    }
 }
 
 /// The whole of `library.json`.
@@ -515,6 +529,8 @@ mod tests {
                 fps_milli: 120_000,
                 codec: "hevc".into(),
                 thumbs: ThumbState::Ready,
+                audio_tracks: Some(1),
+                hdr: Some(false),
             },
         );
         i
@@ -1009,6 +1025,32 @@ mod tests {
         assert_eq!(
             thumb_id("a.mp4", 1, 2),
             format!("{:016x}", fnv1a64(b"a.mp4\x001\x002"))
+        );
+    }
+
+    #[test]
+    fn stage_2_media_entries_are_stale_until_probed() {
+        let old = r#"{"schema":1,"media":{"a.mp4":{"size":5,"modifiedMs":6,"duration100ns":7,"width":1,"height":2,"fpsMilli":3,"codec":"av01","thumbs":"ready"}}}"#;
+        let i: Index = serde_json::from_str(old).unwrap();
+        let m = &i.media["a.mp4"];
+        assert_eq!((m.audio_tracks, m.hdr), (None, None));
+        assert!(m.needs_probe());
+        // Zero and false are real values, never stale, and survive a round trip.
+        let probed = MediaEntry {
+            audio_tracks: Some(0),
+            hdr: Some(false),
+            ..m.clone()
+        };
+        assert!(!probed.needs_probe());
+        let json = serde_json::to_string(&probed).unwrap();
+        let back: MediaEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.audio_tracks, back.hdr), (Some(0), Some(false)));
+        assert!(!back.needs_probe());
+        // An unprobed entry writes neither key, so an old file stays as it was.
+        let json = serde_json::to_string(m).unwrap();
+        assert!(
+            !json.contains("audioTracks") && !json.contains("hdr"),
+            "{json}"
         );
     }
 }

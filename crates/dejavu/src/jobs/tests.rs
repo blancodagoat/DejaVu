@@ -141,6 +141,8 @@ impl Env for Fake {
             frames: 3600,
             bit_depth: 8,
             audio_tracks: 1,
+            audio_names: vec!["Mix".into()],
+            colour: None,
         })
     }
     fn marker(&self, p: &Path) -> Option<String> {

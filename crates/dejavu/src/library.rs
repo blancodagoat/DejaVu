@@ -816,7 +816,7 @@ impl Worker {
                 .index
                 .media
                 .get(&key)
-                .filter(|m| m.size == size && m.modified_ms == modified_ms)
+                .filter(|m| m.size == size && m.modified_ms == modified_ms && !m.needs_probe())
                 .cloned();
             let failed_before = cached
                 .as_ref()
@@ -1085,6 +1085,9 @@ fn read_media(path: &Path, size: u64, modified_ms: i64) -> (MediaEntry, u64) {
         size,
         modified_ms,
         thumbs: ThumbState::Failed,
+        // Nothing to probe: a failed read is not read again just for these.
+        audio_tracks: Some(0),
+        hdr: Some(false),
         ..MediaEntry::default()
     };
     let Ok(file) = fs::File::open(path) else {
@@ -1107,6 +1110,12 @@ fn read_media(path: &Path, size: u64, modified_ms: i64) -> (MediaEntry, u64) {
                 .trim_matches(|c: char| c == '\0' || c.is_whitespace())
                 .to_owned(),
             thumbs: ThumbState::Missing,
+            audio_tracks: Some(i.audio_tracks.min(u8::MAX as u32) as u8),
+            hdr: Some(mp4::is_hdr(&mp4::VideoFormat {
+                codec: i.codec,
+                bit_depth: i.bit_depth,
+                colour: i.colour,
+            })),
         },
         _ => failed,
     };
@@ -1782,10 +1791,43 @@ mod tests {
             MediaEntry {
                 size,
                 modified_ms,
+                audio_tracks: entry.audio_tracks.or(Some(1)),
+                hdr: entry.hdr.or(Some(false)),
                 ..entry
             },
         );
         library_store::save(&paths.index_dir, &idx).unwrap();
+    }
+
+    #[test]
+    fn media_read_before_stage_4_is_probed_once() {
+        let tmp = TempDir::new("stale");
+        let root = tmp.sub("clips");
+        let name = "eldenring_2026-11-05_224512.mp4";
+        let clip = put_clip(&root, name);
+        let paths = paths_in(&tmp);
+        let (size, modified_ms) = stat(&clip);
+        let mut idx = Index::default();
+        idx.media.insert(
+            clip_key(name),
+            MediaEntry {
+                size,
+                modified_ms,
+                duration_100ns: 123,
+                thumbs: ThumbState::Ready,
+                ..MediaEntry::default()
+            },
+        );
+        library_store::save(&paths.index_dir, &idx).unwrap();
+        let r = rig_at(paths.clone(), root, false);
+        snapshot(&r.events);
+        drop(r);
+        let after = library_store::load(&paths.index_dir);
+        let m = &after.media[&clip_key(name)];
+        // put_clip is not a readable MP4: the re-read replaced the stale entry with a
+        // settled one, so it is not read for this reason again.
+        assert_ne!(m.duration_100ns, 123);
+        assert!(!m.needs_probe(), "{m:?}");
     }
 
     #[test]

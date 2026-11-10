@@ -28,6 +28,25 @@ pub struct MediaInfo {
     pub bit_depth: u8,
     /// The number of `soun` tracks; `has_audio == (audio_tracks > 0)`.
     pub audio_tracks: u32,
+    /// The `hdlr` name of each `soun` track, in track order; its length is `audio_tracks`.
+    pub audio_names: Vec<String>,
+    /// The video sample entry's `colr nclx`, if it has one.
+    pub colour: Option<Colour>,
+}
+
+/// What the video sample entry says about the format of a file, read from the entry
+/// alone so it works on fragmented segments too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFormat {
+    pub codec: [u8; 4],
+    pub bit_depth: u8,
+    pub colour: Option<Colour>,
+}
+
+/// Whether a file is HDR. Our writer uses 10-bit only for HDR10; a PQ (16) or HLG (18)
+/// transfer counts too.
+pub fn is_hdr(f: &VideoFormat) -> bool {
+    f.bit_depth >= 10 || f.colour.is_some_and(|c| matches!(c.transfer, 16 | 18))
 }
 
 /// One `elst` entry.
@@ -129,6 +148,9 @@ const VISUAL_ENTRY: usize = 78;
 const AUDIO_ENTRY: usize = 28;
 /// Largest `dejv` marker read.
 const MAX_MARKER: u64 = 64 << 10;
+/// Bytes of an `hdlr` body read: version and flags, predefined, type, 12 reserved and a
+/// track name of up to 128 bytes.
+const HDLR_BYTES: u64 = 12 + 12 + 128;
 
 type Res<T> = Result<T, Mp4Error>;
 
@@ -151,11 +173,32 @@ pub fn read_info_path(p: &Path, detail: Detail) -> Res<MediaInfo> {
 /// Parses an MP4. The first box must be `ftyp`, and a `moov` must follow; top-level
 /// boxes are skipped by size (`mdat` is never read).
 pub fn read_info<R: Read + Seek>(r: &mut R, detail: Detail) -> Res<MediaInfo> {
-    summarize(&movie(r, detail)?, detail)
+    summarize(&movie(r, detail, false)?, detail)
+}
+
+/// Reads `p` with `video_format`.
+pub fn video_format_path(p: &Path) -> Res<Option<VideoFormat>> {
+    let mut f = std::fs::File::open(p).map_err(|e| Mp4Error::Io(e.to_string()))?;
+    video_format(&mut f)
+}
+
+/// The codec, bit depth and colour of the first video track's sample entry; `None` when
+/// there is no video track. Unlike `read_info` this accepts fragmented files, because
+/// the buffer's `vid_` segments carry the sample entry in their `moov`.
+pub fn video_format<R: Read + Seek>(r: &mut R) -> Res<Option<VideoFormat>> {
+    let m = movie(r, Detail::Summary, true)?;
+    Ok(m.tracks
+        .iter()
+        .find(|t| &t.handler == b"vide")
+        .map(|v| VideoFormat {
+            codec: v.codec,
+            bit_depth: if v.bit_depth == 0 { 8 } else { v.bit_depth },
+            colour: v.colour,
+        }))
 }
 
 /// The parsed `moov`, read whole into memory in `Keyframes` mode.
-fn movie<R: Read + Seek>(r: &mut R, detail: Detail) -> Res<Movie> {
+fn movie<R: Read + Seek>(r: &mut R, detail: Detail, allow_fragmented: bool) -> Res<Movie> {
     let len = r.seek(SeekFrom::End(0)).map_err(io_err)?;
     let mut pos = match header(r, 0, len) {
         Ok(Some(h)) if &h.kind == b"ftyp" => h.end,
@@ -173,7 +216,7 @@ fn movie<R: Read + Seek>(r: &mut R, detail: Detail) -> Res<Movie> {
         return Err(Mp4Error::NotMp4);
     };
     match detail {
-        Detail::Summary => parse_moov(r, body, end, detail),
+        Detail::Summary => parse_moov(r, body, end, detail, allow_fragmented),
         Detail::Keyframes => {
             let n = end - body;
             if n > MAX_MOOV {
@@ -182,7 +225,7 @@ fn movie<R: Read + Seek>(r: &mut R, detail: Detail) -> Res<Movie> {
             let mut buf = vec![0u8; n as usize];
             r.seek(SeekFrom::Start(body)).map_err(io_err)?;
             r.read_exact(&mut buf).map_err(io_err)?;
-            parse_moov(&mut Cursor::new(buf), 0, n, detail)
+            parse_moov(&mut Cursor::new(buf), 0, n, detail, allow_fragmented)
         }
     }
 }
@@ -356,6 +399,9 @@ struct Track {
     edits: Vec<Edit>,
     /// 0 until a codec configuration box gives it.
     bit_depth: u8,
+    /// The `hdlr` name.
+    name: String,
+    colour: Option<Colour>,
 }
 
 #[derive(Default)]
@@ -365,11 +411,17 @@ struct Movie {
     tracks: Vec<Track>,
 }
 
-fn parse_moov<R: Read + Seek>(r: &mut R, start: u64, end: u64, detail: Detail) -> Res<Movie> {
+fn parse_moov<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    detail: Detail,
+    allow_fragmented: bool,
+) -> Res<Movie> {
     let mut m = Movie::default();
     children(r, start, end, |r, h| {
         match &h.kind {
-            b"mvex" => return Err(Mp4Error::Fragmented),
+            b"mvex" if !allow_fragmented => return Err(Mp4Error::Fragmented),
             b"mvhd" => (m.timescale, m.duration) = time_header(&body(r, &h, 32)?)?,
             b"trak" => {
                 let mut t = Track::default();
@@ -405,10 +457,11 @@ fn parse_mdia<R: Read + Seek>(r: &mut R, mdia: &BoxHdr, detail: Detail, t: &mut 
         match &h.kind {
             b"mdhd" => (t.timescale, t.duration) = time_header(&body(r, &h, 32)?)?,
             b"hdlr" => {
-                let b = body(r, &h, 12)?;
+                let b = body(r, &h, HDLR_BYTES)?;
                 let mut b = Bytes::new(&b);
                 b.skip(8)?;
                 t.handler = b.take()?;
+                t.name = hdlr_name(&b.b[b.at..]);
             }
             b"minf" => children(r, h.body, h.end, |r, s| {
                 if &s.kind == b"stbl" {
@@ -476,6 +529,28 @@ fn parse_stbl<R: Read + Seek>(r: &mut R, stbl: &BoxHdr, detail: Detail, t: &mut 
     })
 }
 
+/// The name in an `hdlr` body after the handler type: 12 reserved bytes, then a
+/// NUL-terminated string.
+fn hdlr_name(after_type: &[u8]) -> String {
+    let name = after_type.get(12..).unwrap_or(&[]);
+    let name = name.split(|&c| c == 0).next().unwrap_or(&[]);
+    String::from_utf8_lossy(name).into_owned()
+}
+
+/// A `colr nclx` body.
+fn nclx(c: &[u8]) -> Option<Colour> {
+    if c.len() >= 11 && &c[..4] == b"nclx" {
+        Some(Colour {
+            primaries: u16::from_be_bytes([c[4], c[5]]),
+            transfer: u16::from_be_bytes([c[6], c[7]]),
+            matrix: u16::from_be_bytes([c[8], c[9]]),
+            full_range: c[10] & 0x80 != 0,
+        })
+    } else {
+        None
+    }
+}
+
 fn parse_tkhd(b: &[u8], t: &mut Track) -> Res<()> {
     let mut b = Bytes::new(b);
     let skip = if version(&mut b)? == 1 { 84 } else { 72 };
@@ -503,6 +578,7 @@ fn parse_stsd(b: &[u8], t: &mut Track) -> Res<()> {
     }
     if let Some(kids) = entry.get(VISUAL_ENTRY..) {
         t.bit_depth = config_bit_depth(kids);
+        t.colour = boxes(kids).find_map(|(k, c)| if &k == b"colr" { nclx(c) } else { None });
     }
     Ok(())
 }
@@ -619,7 +695,13 @@ fn summarize(m: &Movie, detail: Detail) -> Res<MediaInfo> {
     } else {
         (v.tkhd_width, v.tkhd_height)
     };
-    let audio_tracks = m.tracks.iter().filter(|t| &t.handler == b"soun").count() as u32;
+    let audio_names: Vec<String> = m
+        .tracks
+        .iter()
+        .filter(|t| &t.handler == b"soun")
+        .map(|t| t.name.clone())
+        .collect();
+    let audio_tracks = audio_names.len() as u32;
     Ok(MediaInfo {
         duration_100ns,
         width,
@@ -634,6 +716,8 @@ fn summarize(m: &Movie, detail: Detail) -> Res<MediaInfo> {
         frames: v.samples,
         bit_depth: if v.bit_depth == 0 { 8 } else { v.bit_depth },
         audio_tracks,
+        audio_names,
+        colour: v.colour,
     })
 }
 
@@ -716,7 +800,7 @@ pub fn read_frame_times_path(p: &Path) -> Res<Vec<i64>> {
 /// 100 ns: the times a decoder emits the frames at, in order. What verify compares a
 /// shrunk clip's decoded frames against without decoding the source.
 pub fn read_frame_times<R: Read + Seek>(r: &mut R) -> Res<Vec<i64>> {
-    let m = movie(r, Detail::Keyframes)?;
+    let m = movie(r, Detail::Keyframes, false)?;
     let v = m
         .tracks
         .iter()
@@ -1259,14 +1343,7 @@ fn sample_entry(stsd: &[u8], t: &mut TrackTable) -> Res<()> {
         match &k {
             b"av1C" => t.av1c = Some(c.to_vec()),
             b"esds" => t.asc = esds_asc(c),
-            b"colr" if c.len() >= 11 && &c[..4] == b"nclx" => {
-                t.colour = Some(Colour {
-                    primaries: u16::from_be_bytes([c[4], c[5]]),
-                    transfer: u16::from_be_bytes([c[6], c[7]]),
-                    matrix: u16::from_be_bytes([c[8], c[9]]),
-                    full_range: c[10] & 0x80 != 0,
-                });
-            }
+            b"colr" if nclx(c).is_some() => t.colour = nclx(c),
             _ => {}
         }
     }
@@ -1423,6 +1500,8 @@ mod tests {
         chunked: bool,
         /// The video sample entry; `avc1(1920, 1080)` when `None`.
         entry: Option<Vec<u8>>,
+        /// One extra named audio track per entry, before the video track.
+        names: Vec<&'static str>,
     }
 
     impl Default for Spec {
@@ -1442,6 +1521,7 @@ mod tests {
                 mdat: 64,
                 chunked: false,
                 entry: None,
+                names: Vec::new(),
             }
         }
     }
@@ -1536,6 +1616,27 @@ mod tests {
         bx(b"trak", &trak)
     }
 
+    fn hdlr_named(kind: &[u8; 4], name: &str) -> Vec<u8> {
+        let mut b = full(0, &[0; 4]);
+        b.extend_from_slice(kind);
+        b.extend_from_slice(&[0; 12]);
+        b.extend_from_slice(name.as_bytes());
+        b.push(0);
+        bx(b"hdlr", &b)
+    }
+
+    fn named_audio_trak(name: &str) -> Vec<u8> {
+        let mut stbl = stsd(&bx(b"mp4a", &[0; 28]));
+        stbl.extend(bx(b"stts", &full(0, &be32(&[1, 10, 1024]))));
+        stbl.extend(stsz(10));
+        let mut mdia = mdhd(48_000, 10_240);
+        mdia.extend(hdlr_named(b"soun", name));
+        mdia.extend(bx(b"minf", &bx(b"stbl", &stbl)));
+        let mut trak = tkhd(0, 0);
+        trak.extend(bx(b"mdia", &mdia));
+        bx(b"trak", &trak)
+    }
+
     fn audio_trak() -> Vec<u8> {
         let mut stbl = stsd(&bx(b"mp4a", &[0; 28]));
         stbl.extend(bx(b"stts", &full(0, &be32(&[1, 10, 1024]))));
@@ -1554,6 +1655,9 @@ mod tests {
         let mut b = bx(b"mvhd", &mvhd);
         if s.audio {
             b.extend(audio_trak());
+        }
+        for n in &s.names {
+            b.extend(named_audio_trak(n));
         }
         b.extend(video_trak(s));
         if s.mvex {
@@ -1593,6 +1697,8 @@ mod tests {
                 frames: 6,
                 bit_depth: 8,
                 audio_tracks: 0,
+                audio_names: Vec::new(),
+                colour: None,
             }
         );
     }
@@ -2161,5 +2267,171 @@ mod tests {
         assert_eq!(depth(visual(b"hvc1", &bx(b"hvcC", &hvcc))), 10);
         // No configuration box: 8.
         assert_eq!(depth(visual(b"av01", &[])), 8);
+    }
+
+    fn colr(p: u16, t: u16, m: u16, full_range: bool) -> Vec<u8> {
+        let mut b = b"nclx".to_vec();
+        b.extend(p.to_be_bytes());
+        b.extend(t.to_be_bytes());
+        b.extend(m.to_be_bytes());
+        b.push(if full_range { 0x80 } else { 0 });
+        bx(b"colr", &b)
+    }
+
+    fn with_entry(entry: Vec<u8>) -> Spec {
+        Spec {
+            entry: Some(entry),
+            ..Spec::default()
+        }
+    }
+
+    #[test]
+    fn audio_names_come_from_each_hdlr() {
+        let s = Spec {
+            names: vec!["Mix", "Game"],
+            ..Spec::default()
+        };
+        for d in [Detail::Summary, Detail::Keyframes] {
+            let i = info(&file(&s), d).unwrap();
+            assert_eq!(i.audio_names, ["Mix", "Game"]);
+            assert_eq!(i.audio_tracks, 2);
+        }
+        let mf = Spec {
+            names: vec!["SoundHandler"],
+            ..Spec::default()
+        };
+        assert_eq!(
+            info(&file(&mf), Detail::Summary).unwrap().audio_names,
+            ["SoundHandler"]
+        );
+        // The unnamed audio track of the older fixtures has an empty name.
+        let plain = Spec {
+            audio: true,
+            ..Spec::default()
+        };
+        let i = info(&file(&plain), Detail::Summary).unwrap();
+        assert_eq!(i.audio_names, [""]);
+        let none = info(&file(&Spec::default()), Detail::Summary).unwrap();
+        assert!(none.audio_names.is_empty());
+        // A long name is cut at the read bound, not an error.
+        let long: &'static str = Box::leak("x".repeat(300).into_boxed_str());
+        let l = Spec {
+            names: vec![long],
+            ..Spec::default()
+        };
+        let i = info(&file(&l), Detail::Summary).unwrap();
+        assert_eq!(i.audio_names, ["x".repeat(128)]);
+    }
+
+    #[test]
+    fn colour_comes_from_the_video_entry() {
+        let with = with_entry(visual(b"av01", &colr(9, 16, 9, false)));
+        for d in [Detail::Summary, Detail::Keyframes] {
+            let c = info(&file(&with), d).unwrap().colour.unwrap();
+            assert_eq!(
+                (c.primaries, c.transfer, c.matrix, c.full_range),
+                (9, 16, 9, false)
+            );
+        }
+        let full_range = with_entry(visual(b"av01", &colr(1, 1, 1, true)));
+        assert!(
+            info(&file(&full_range), Detail::Summary)
+                .unwrap()
+                .colour
+                .unwrap()
+                .full_range
+        );
+        let none = with_entry(visual(b"av01", &[]));
+        assert_eq!(info(&file(&none), Detail::Summary).unwrap().colour, None);
+    }
+
+    fn format_of(b: &[u8]) -> Res<Option<VideoFormat>> {
+        video_format(&mut Cursor::new(b))
+    }
+
+    #[test]
+    fn video_format_reads_depth_and_hdr() {
+        let ten = with_entry(visual(b"av01", &bx(b"av1C", &[0x81, 0x09, 0x4c, 0])));
+        let f = format_of(&file(&ten)).unwrap().unwrap();
+        assert_eq!((f.codec, f.bit_depth), (*b"av01", 10));
+        assert!(is_hdr(&f));
+        let eight = with_entry(visual(b"av01", &bx(b"av1C", &[0x81, 0x09, 0x0c, 0])));
+        let f = format_of(&file(&eight)).unwrap().unwrap();
+        assert_eq!(f.bit_depth, 8);
+        assert!(!is_hdr(&f));
+        // No configuration box reads as 8-bit.
+        let bare = format_of(&file(&Spec::default())).unwrap().unwrap();
+        assert_eq!(
+            (bare.codec, bare.bit_depth, bare.colour),
+            (*b"avc1", 8, None)
+        );
+        // A PQ or HLG transfer counts even at 8 bits; BT.709 does not.
+        for (t, hdr) in [(16, true), (18, true), (1, false)] {
+            let s = with_entry(visual(b"av01", &colr(9, t, 9, false)));
+            assert_eq!(is_hdr(&format_of(&file(&s)).unwrap().unwrap()), hdr);
+        }
+    }
+
+    #[test]
+    fn video_format_accepts_fragmented_files() {
+        for (entry, depth) in [
+            (visual(b"av01", &bx(b"av1C", &[0x81, 0x09, 0x4c, 0])), 10),
+            (visual(b"av01", &bx(b"av1C", &[0x81, 0x09, 0x0c, 0])), 8),
+        ] {
+            let s = Spec {
+                mvex: true,
+                entry: Some(entry),
+                ..Spec::default()
+            };
+            let f = file(&s);
+            assert_eq!(info(&f, Detail::Summary), Err(Mp4Error::Fragmented));
+            let v = format_of(&f).unwrap().unwrap();
+            assert_eq!(v.bit_depth, depth);
+            assert_eq!(is_hdr(&v), depth == 10);
+        }
+    }
+
+    #[test]
+    fn video_format_without_video_or_with_garbage() {
+        let mut audio_only = bx(b"ftyp", b"isom");
+        let mut m = bx(b"mvhd", &full(0, &be32(&[0, 0, 1000, 100, 0])));
+        m.extend(audio_trak());
+        audio_only.extend(bx(b"moov", &m));
+        assert_eq!(format_of(&audio_only), Ok(None));
+        assert_eq!(format_of(b"not an mp4"), Err(Mp4Error::NotMp4));
+        assert!(format_of(b"").is_err());
+        let f = file(&Spec {
+            mvex: true,
+            names: vec!["Mix"],
+            ..Spec::default()
+        });
+        for n in 0..f.len() {
+            let _ = format_of(&f[..n]);
+        }
+    }
+
+    #[test]
+    fn summary_with_names_and_colour_stays_small() {
+        let n = 50_000u32;
+        let s = Spec {
+            stts: vec![(1, 1500); n as usize],
+            stss: Some((1..=n).collect()),
+            names: vec!["Mix", "Game", "Microphone"],
+            entry: Some(visual(
+                b"av01",
+                &[bx(b"av1C", &[0x81, 0x09, 0x4c, 0]), colr(9, 16, 9, false)].concat(),
+            )),
+            mdat: 1 << 20,
+            ..Spec::default()
+        };
+        let f = file(&s);
+        let mut c = Counting {
+            inner: Cursor::new(&f),
+            read: 0,
+        };
+        let i = read_info(&mut c, Detail::Summary).unwrap();
+        assert_eq!(i.audio_names, ["Mix", "Game", "Microphone"]);
+        assert!(i.colour.is_some());
+        assert!(c.read < 64 * 1024, "summary read {} bytes", c.read);
     }
 }
