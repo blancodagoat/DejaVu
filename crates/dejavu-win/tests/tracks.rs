@@ -1,5 +1,23 @@
 //! Stage 4 tracks suite. Gated tests run with
 //! `cargo test -p dejavu-win --test tracks --locked -- --ignored --test-threads=1`.
+//!
+//! The `media_` tests keep spike A's answers (docs/superpowers/specs/
+//! 2026-11-06-dejavu-2-stage4-spikes.md, section A) as regression tests. Every tone is
+//! written to a file, never played.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use dejavu_core::mp4;
+use dejavu_core::mp4_tracks::{self, TrackPatch};
+use dejavu_win::com::ComGuard;
+use dejavu_win::mf::{self, measure_audio_level, measure_tone_level_track, probe_video};
+use dejavu_win::remux::concat;
+use dejavu_win::testutil::{
+    FixtureCodec, FixtureExtras, FixtureSpec, fixture_track_hz, write_fixture_ex,
+};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::core::HSTRING;
 
 #[test]
 fn smoke_suite_links() {
@@ -10,4 +28,244 @@ fn smoke_suite_links() {
 #[ignore = "gated: listed so the suite has a nextest entry"]
 fn smoke_gated_suite_links() {
     let _ = dejavu_win::paths::data_dir;
+}
+
+fn dir(test: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("dejavu-tracks-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn spec(frames: u32, fps: u32, w: u32, h: u32, fragmented: bool) -> FixtureSpec {
+    FixtureSpec {
+        width: w,
+        height: h,
+        frames,
+        fps,
+        luma: 100,
+        fragmented,
+        audio: true,
+    }
+}
+
+/// A 2 s 320x240 H.264 fixture with `tracks` AAC tracks, track `n` at
+/// `fixture_track_hz(n)`.
+fn tracks_fixture(path: &Path, tracks: u32, fragmented: bool) {
+    let extras = FixtureExtras {
+        audio_tracks: tracks,
+        ..Default::default()
+    };
+    write_fixture_ex(path, &spec(60, 30, 320, 240, fragmented), &extras).unwrap();
+}
+
+/// The MF source reader's audio stream count.
+fn reader_audio_streams(path: &Path) -> usize {
+    mf::ensure_started().unwrap();
+    let r = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None) }.unwrap();
+    (0u32..)
+        .map_while(|i| unsafe { r.GetNativeMediaType(i, 0) }.ok())
+        .filter(|t| unsafe { t.GetMajorType() }.ok() == Some(MFMediaType_Audio))
+        .count()
+}
+
+/// True when the `track`-th audio track (in `trak` order, as `measure_tone_level_track`
+/// maps it) carries its own tone and none of the others'.
+fn holds_own_tone(path: &Path, track: u32, tracks: u32) -> bool {
+    let own = measure_tone_level_track(path, fixture_track_hz(track), track).unwrap();
+    let others = (0..tracks)
+        .filter(|&t| t != track)
+        .map(|t| measure_tone_level_track(path, fixture_track_hz(t), track).unwrap())
+        .fold(0.0f64, f64::max);
+    println!("track {track}: own tone {own:.4}, loudest other {others:.4}");
+    own > 0.1 && others < 0.02
+}
+
+#[test]
+#[ignore = "media"]
+fn media_writer_accepts_six_audio_streams() {
+    let _com = ComGuard::mta();
+    let d = dir("six");
+    for fragmented in [false, true] {
+        let p = d.join(format!("six_{fragmented}.mp4"));
+        tracks_fixture(&p, 6, fragmented);
+        assert_eq!(reader_audio_streams(&p), 6, "fragmented {fragmented}");
+        for t in 0..6 {
+            assert!(
+                holds_own_tone(&p, t, 6),
+                "fragmented {fragmented}, track {t}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The MF source reader lists audio streams in reverse `trak` order (spike A, Q2), and
+/// `measure_tone_level_track` maps `trak` order onto it; named and grouped by the
+/// Task 7 patch (flags 3, then 2: not enabled), every track is still listed and maps
+/// to the `trak` of the same name.
+#[test]
+#[ignore = "media"]
+fn media_reader_order_matches_trak_order() {
+    let _com = ComGuard::mta();
+    let d = dir("order");
+    let p = d.join("named.mp4");
+    tracks_fixture(&p, 6, false);
+    let names = ["Mix", "Game", "Microphone", "Discord", "Chat", "Wave"];
+    mp4_tracks::patch_file(
+        &p,
+        &TrackPatch {
+            names: names.iter().map(|n| Some(n.to_string())).collect(),
+            group_audio: true,
+            colr: None,
+        },
+    )
+    .unwrap();
+    let read = mp4_tracks::read_track_names(&p).unwrap();
+    assert_eq!(
+        read,
+        names
+            .iter()
+            .map(|n| Some(n.to_string()))
+            .collect::<Vec<_>>()
+    );
+    let flags: Vec<_> = mp4::read_tracks_path(&p)
+        .unwrap()
+        .into_iter()
+        .filter(|t| &t.handler == b"soun")
+        .map(|t| (t.tkhd_flags, t.alternate_group))
+        .collect();
+    assert_eq!(flags, [(3, 1), (2, 1), (2, 1), (2, 1), (2, 1), (2, 1)]);
+    assert_eq!(reader_audio_streams(&p), 6);
+    for t in 0..6 {
+        assert!(holds_own_tone(&p, t, 6), "{}", names[t as usize]);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Writes `n` copies of `payload` as an audio-only MP4 declared with `reference`'s
+/// native AAC type, at `k x 1024 x 10^7 / 48000`.
+fn write_filler(reference: &Path, out: &Path, payload: &[u8], n: i64) {
+    unsafe {
+        let r = MFCreateSourceReaderFromURL(&HSTRING::from(reference), None).unwrap();
+        let t = (0u32..)
+            .map_while(|i| r.GetNativeMediaType(i, 0).ok())
+            .find(|t| t.GetMajorType().ok() == Some(MFMediaType_Audio))
+            .unwrap();
+        let attrs = mf::sink_writer_attrs(false, None, false);
+        let w = MFCreateSinkWriterFromURL(&HSTRING::from(out), None, &attrs).unwrap();
+        let s = w.AddStream(&t).unwrap();
+        w.SetInputMediaType(s, &t, None).unwrap();
+        w.BeginWriting().unwrap();
+        let at = |k: i64| k * 1024 * 10_000_000 / 48_000;
+        for k in 0..n {
+            let buffer = MFCreateMemoryBuffer(payload.len() as u32).unwrap();
+            let mut dest = std::ptr::null_mut();
+            buffer.Lock(&mut dest, None, None).unwrap();
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), dest, payload.len());
+            buffer.Unlock().unwrap();
+            buffer.SetCurrentLength(payload.len() as u32).unwrap();
+            let sample = MFCreateSample().unwrap();
+            sample.AddBuffer(&buffer).unwrap();
+            sample.SetSampleTime(at(k)).unwrap();
+            sample.SetSampleDuration(at(k + 1) - at(k)).unwrap();
+            w.WriteSample(s, &sample).unwrap();
+        }
+        w.Finalize().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "media"]
+fn media_silent_payload_decodes_as_silence() {
+    let _com = ComGuard::mta();
+    let d = dir("silent");
+    let payload = mf::silent_aac_payload().unwrap();
+    assert!(!payload.is_empty());
+    assert_eq!(mf::silent_aac_payload().unwrap(), payload, "deterministic");
+    let reference = d.join("ref.mp4");
+    tracks_fixture(&reference, 1, false);
+    // The filler is declared with a recorded-format track's type: its ASC must be the
+    // one the encoder gives that format.
+    let asc = mp4::read_tracks_path(&reference)
+        .unwrap()
+        .into_iter()
+        .find(|t| &t.handler == b"soun")
+        .and_then(|t| t.asc);
+    assert_eq!(asc.as_deref(), Some(&[0x11, 0x90][..]));
+    let out = d.join("silent.mp4");
+    write_filler(&reference, &out, &payload, 50);
+    assert_eq!(measure_audio_level(&out).unwrap(), 0.0);
+    let end = mf::audio_duration_100ns(&out).unwrap();
+    assert!(
+        (end - 50 * 1024 * 10_000_000 / 48_000).abs() < 1000,
+        "end {end}"
+    );
+    match Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&out)
+        .args(["-f", "s16le", "-ac", "1", "-"])
+        .output()
+    {
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(o.status.success() && err.trim().is_empty(), "ffmpeg: {err}");
+            let peak = o
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c).unsigned_abs())
+                .max();
+            assert_eq!(peak, Some(0), "ffmpeg decodes digital silence");
+        }
+        Err(_) => println!("SKIP: ffmpeg not on PATH (the MF decode was checked)"),
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+#[ignore = "media"]
+fn media_mixed_fps_concat_decodes() {
+    let _com = ComGuard::mta();
+    let d = dir("fps");
+    for codec in [FixtureCodec::H264, FixtureCodec::Av1] {
+        let make = |name: &str, fps: u32| {
+            let p = d.join(format!("{name}_{codec:?}.mp4"));
+            let extras = FixtureExtras {
+                gop: Some(fps),
+                codec,
+                ..Default::default()
+            };
+            write_fixture_ex(&p, &spec(fps, fps, 640, 360, true), &extras).map(|()| p)
+        };
+        let (f60, f120) = match (make("f60", 60), make("f120", 120)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) if e == "no AV1 encoder" => {
+                println!("SKIP: {codec:?}: no AV1 encoder on this PC");
+                continue;
+            }
+            (Err(e), _) | (_, Err(e)) => panic!("{codec:?} fixture: {e}"),
+        };
+        let out = d.join(format!("mixed_{codec:?}.mp4"));
+        concat(&[f60, f120], &out).unwrap();
+        let times = mp4::read_frame_times_path(&out).unwrap();
+        assert_eq!(times.len(), 180, "{codec:?}");
+        assert!(
+            times.windows(2).all(|w| w[1] > w[0]),
+            "{codec:?} times increase"
+        );
+        // Each part keeps its own frame interval: 1/60 s, then 1/120 s.
+        let near = |a: i64, b: i64| (a - b).abs() <= 1000;
+        assert!(
+            times[..60].windows(2).all(|w| near(w[1] - w[0], 166_667)),
+            "{codec:?} 60 fps part"
+        );
+        assert!(
+            times[60..].windows(2).all(|w| near(w[1] - w[0], 83_333)),
+            "{codec:?} 120 fps part"
+        );
+        assert_eq!(probe_video(&out, 100_000).unwrap().frames, 180, "{codec:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

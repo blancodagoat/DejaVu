@@ -22,8 +22,10 @@ use crate::tracks::{Track, TrackKind};
 pub struct TrackPatch {
     /// Per audio `trak`, in `trak` order: `Some` sets its `hdlr` name, `None` keeps it.
     pub names: Vec<Option<String>>,
-    /// Puts every audio `trak` in `alternate_group` 1, flags 3 on the first and 1 on the
-    /// rest (stage 3's `Mp4Writer` default).
+    /// Puts every audio `trak` in `alternate_group` 1, flags 3 (enabled, in movie) on the
+    /// first and 2 (in movie, not enabled) on the rest: ffmpeg's own convention, so
+    /// ffmpeg-based players mark only track 1 default (spike A, D-A5; with 1 every
+    /// enabled track reads as default). The MF source reader still lists every track.
     pub group_audio: bool,
     /// Adds or replaces a `colr nclx` in the video sample entry.
     pub colr: Option<Colour>,
@@ -393,7 +395,7 @@ fn patch_moov(body: &[u8], p: &TrackPatch) -> Result<Vec<u8>, String> {
                 audio += 1;
                 let e = TrakEdit {
                     name: p.names.get(i).and_then(|n| n.as_deref()),
-                    flags: p.group_audio.then_some(if i == 0 { 3 } else { 1 }),
+                    flags: p.group_audio.then_some(if i == 0 { 3 } else { 2 }),
                     colr: None,
                 };
                 if e.name.is_none() && e.flags.is_none() {
@@ -1116,7 +1118,7 @@ mod tests {
             soun.iter()
                 .map(|t| (t.tkhd_flags, t.alternate_group))
                 .collect::<Vec<_>>(),
-            [(3, 1), (1, 1)]
+            [(3, 1), (2, 1)]
         );
         let vide = t.iter().find(|t| &t.handler == b"vide").unwrap();
         assert_eq!((vide.tkhd_flags, vide.alternate_group), (3, 0));
@@ -1135,7 +1137,7 @@ mod tests {
             .filter(|t| &t.handler == b"soun")
             .map(|t| (t.tkhd_flags, t.alternate_group, t.track_id))
             .collect();
-        assert_eq!(soun, [(3, 1, 2), (1, 1, 3)]);
+        assert_eq!(soun, [(3, 1, 2), (2, 1, 3)]);
     }
 
     #[test]
