@@ -103,6 +103,13 @@ const SIDE_REALIGN_FRAMES: i64 = RATE as i64 * 3 / 2000;
 /// the next 100 ms or so. Every track is levelled to the mix's length at the end of the
 /// segment, so the hold costs nothing in the file.
 const SIDE_SETTLE_FRAMES: i64 = RATE as i64 * 60 / 1000;
+/// The largest move of the mix's stamp map the side captures follow (`restamp`). The
+/// measured moves are 9 to 17 ms; one past the frames held behind the mix cannot be
+/// followed anyway, and a lone packet with an outlier stamp (`TIMESTAMP_ERROR` not set)
+/// would otherwise push every side track off by the outlier and, with the move back
+/// on the next packet, leave it silent that long. Past this the side captures are
+/// not shifted and `read_side` re-places their next packets, as before `restamp`.
+const SIDE_RESTAMP_MAX_FRAMES: i64 = SIDE_SETTLE_FRAMES;
 /// How much later the process-loopback device stamps a frame than an endpoint loopback
 /// capture stamps the same frame. Measured on the second PC (default output through
 /// SteelSeries Sonar, a 660 Hz onset seen by both captures at once): 37.4, 38.4 and
@@ -721,7 +728,7 @@ impl AudioLoopback {
             sides,
             tee: Vec::new(),
             mic_copy: Vec::new(),
-            side_shift: 0,
+            side_shift: ShiftCarry::default(),
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -874,7 +881,7 @@ struct Pump {
     mic_copy: Vec<i16>,
     /// Frames the mix's stamp map has moved by and the side captures have not yet
     /// followed (`restamp_sides`).
-    side_shift: i64,
+    side_shift: ShiftCarry,
 }
 
 /// One track after the mix.
@@ -993,7 +1000,7 @@ impl Pump {
                 self.clock = Instant::now();
                 self.base = self.written;
                 self.timeline = qpc_now();
-                self.side_shift = 0;
+                self.side_shift.reset();
                 // Whatever the side captures held is from before the gap; they are
                 // placed afresh on the new timeline.
                 for side in &mut self.sides {
@@ -1115,15 +1122,12 @@ impl Pump {
 
     /// A mix packet's stamp is `d` frames off where the frames written before it said
     /// (its pacing wrote silence, or it lost frames): side frames held for positions from
-    /// here on follow the mix's content (`restamp`). Under `SIDE_REALIGN_FRAMES` the
-    /// difference is carried until it adds up, since stamp jitter cancels out packet by
-    /// packet.
+    /// here on follow the mix's content (`restamp`), as `ShiftCarry::push` decides.
     fn restamp_sides(&mut self, d: i64) {
-        self.side_shift += d;
-        if self.side_shift.abs() <= SIDE_REALIGN_FRAMES {
+        let Some(d) = self.side_shift.push(d) else {
             return;
-        }
-        let d = std::mem::take(&mut self.side_shift);
+        };
+        RESTAMPS.fetch_add(1, Ordering::SeqCst);
         let w = self.written;
         for side in &mut self.sides {
             if let Source::Capture(c) = &mut side.source
@@ -1605,6 +1609,38 @@ fn read_side(c: &mut SideCapture, written: i64, timeline: f64, at: i64) -> Resul
         c.dropped += drop as u64;
     }
     Ok(())
+}
+
+/// The mix's stamp moves the side captures have not followed yet.
+#[derive(Debug, Default)]
+struct ShiftCarry(i64);
+
+impl ShiftCarry {
+    /// Adds a mix packet's move `d` (frames, signed as `restamp` takes it) and returns
+    /// the move to apply now, if any. Up to `SIDE_REALIGN_FRAMES` in total it is carried,
+    /// since stamp jitter cancels out packet by packet. Past `SIDE_RESTAMP_MAX_FRAMES` it
+    /// is dropped unapplied (an outlier stamp, or a jump no hold can follow).
+    fn push(&mut self, d: i64) -> Option<i64> {
+        self.0 += d;
+        if self.0.abs() <= SIDE_REALIGN_FRAMES {
+            return None;
+        }
+        let d = std::mem::take(&mut self.0);
+        (d.abs() <= SIDE_RESTAMP_MAX_FRAMES).then_some(d)
+    }
+
+    /// Forgets what was carried (the pump resynced).
+    fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
+/// Process-wide count of mix stamp moves the side captures followed, for tests.
+static RESTAMPS: AtomicU32 = AtomicU32::new(0);
+
+#[doc(hidden)]
+pub fn restamps() -> u32 {
+    RESTAMPS.load(Ordering::SeqCst)
 }
 
 /// Moves a side capture's held frames when the mix's stamp-to-position map moves by
@@ -2281,5 +2317,69 @@ mod tests {
         let (mut s, mut p) = (100, held(2));
         assert_eq!(restamp(&mut s, &mut p, 104, 0), 0);
         assert_eq!((s, frames(&p)), (100, vec![1, 2]));
+    }
+
+    #[test]
+    fn shift_carry_adds_small_moves_until_they_count() {
+        let mut c = ShiftCarry::default();
+        // Moves of half the threshold are carried; once they add up past it they apply
+        // together, sign kept.
+        let half = SIDE_REALIGN_FRAMES / 2;
+        assert_eq!(c.push(half), None);
+        assert_eq!(c.push(half), None);
+        assert_eq!(c.push(half), Some(3 * half));
+        // Carried, then cancelled by jitter the other way: nothing to apply.
+        assert_eq!(c.push(-40), None);
+        assert_eq!(c.push(40), None);
+        // A pacing fill (2 ms, negative) applies with its sign.
+        assert_eq!(c.push(-96), Some(-96));
+        // A measured move (17 ms) applies in one go.
+        assert_eq!(c.push(816), Some(816));
+        assert_eq!(c.push(0), None);
+    }
+
+    #[test]
+    fn shift_carry_resets_what_it_carried() {
+        let mut c = ShiftCarry::default();
+        assert_eq!(c.push(50), None);
+        c.reset();
+        assert_eq!(c.push(50), None);
+        assert_eq!(c.push(-50), None);
+    }
+
+    #[test]
+    fn an_outlier_stamp_and_its_move_back_leave_held_frames_alone() {
+        // Held side frames at W-3000 (3000 held). One mix packet stamped 10 s ahead, the
+        // next one back on the real stamps: neither move is followed, so the held frames
+        // keep their place and the next side packets are placed by `read_side` afresh.
+        let w = 100_000;
+        let (mut s, mut p) = (w - 3000, held(3000));
+        let mut c = ShiftCarry::default();
+        for d in [10 * RATE as i64, -10 * RATE as i64] {
+            if let Some(d) = c.push(d) {
+                restamp(&mut s, &mut p, w, d);
+            }
+        }
+        assert_eq!((s, p.len()), (w - 3000, 6000));
+        // Just past the limit is dropped too; at the limit it applies.
+        assert_eq!(c.push(SIDE_RESTAMP_MAX_FRAMES + 1), None);
+        assert_eq!(
+            c.push(SIDE_RESTAMP_MAX_FRAMES),
+            Some(SIDE_RESTAMP_MAX_FRAMES)
+        );
+        assert_eq!(c.push(-SIDE_RESTAMP_MAX_FRAMES - 1), None);
+    }
+
+    #[test]
+    fn a_followed_move_and_its_move_back_end_where_they_began() {
+        // A 10 ms pacing fill, then the mix losing 10 ms: a held run past both changes
+        // moves on, then back.
+        let (mut s, mut p) = (2000, held(100));
+        let mut c = ShiftCarry::default();
+        for (w, d) in [(1000, -480), (1500, 480)] {
+            let d = c.push(d).expect("applied");
+            restamp(&mut s, &mut p, w, d);
+        }
+        assert_eq!((s, p.len()), (2000, 200));
     }
 }

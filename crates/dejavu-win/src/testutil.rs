@@ -969,6 +969,22 @@ pub fn child_tone_lead(hz: f64, ms: u32, lead_ms: u32) -> std::result::Result<Ch
     ])
 }
 
+/// A child that prints `playing` at once and, `wait_ms` later, opens a default-output
+/// WASAPI stream that renders `ms` of digital silence and closes: nothing is heard, but
+/// the audio engine sees an app open and close a stream, which moves a process-loopback
+/// capture's stamps.
+pub fn child_silent_stream(ms: u32, wait_ms: u32) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&[
+        "tone".to_string(),
+        "660".to_string(),
+        ms.to_string(),
+        "wait".to_string(),
+        wait_ms.to_string(),
+        "lead".to_string(),
+        "3000".to_string(),
+    ])
+}
+
 /// A silent child that stays alive for `ms` (at most 60 000). Returns once it printed
 /// `ready`.
 pub fn child_idle(ms: u32) -> std::result::Result<ChildProc, String> {

@@ -332,10 +332,10 @@ fn excluded_app_arriving_mid_segment_mutes_the_extra() {
 // ---- several tracks in one file (stage 4, Task 13) ----
 
 use dejavu_core::tracks::{Track, TrackKind, TrackSet};
-use dejavu_win::audio::{AudioPlan, activations};
+use dejavu_win::audio::{AudioPlan, activations, restamps};
 use dejavu_win::mf::{measure_tone_level_stream, stream_peaks};
 use dejavu_win::testutil::{
-    child_idle, child_tone, child_tone_after, child_tone_lead, child_tone_on,
+    child_idle, child_silent_stream, child_tone, child_tone_after, child_tone_lead, child_tone_on,
 };
 
 /// The second tone the tests play beside our 440 Hz one, from a child process.
@@ -567,18 +567,22 @@ fn onset(p: &[f64], from: usize, threshold: f64) -> Option<usize> {
 /// about 1 s in) against the mix (`mix_pid` 0: the default endpoint whole; else an
 /// exclude capture of `mix_pid`). `running`: the child's stream runs from the start and
 /// the tone begins inside it (a game's sound); else the child opens its stream with
-/// the tone. The onsets' difference in ms, or `None` (SKIP) when the tone does not
-/// stand out in the mix.
-fn alignment_ms(name: &str, mix_pid: u32, running: bool) -> Option<i64> {
+/// the tone. `mover`: a second child opens a silent stream that many ms after the
+/// first child starts, and closes it 300 ms later, so the mix's stamps move shortly
+/// before the onset. The onsets' difference in ms, or `None` (SKIP) when the tone does
+/// not stand out in the mix.
+fn alignment_ms(name: &str, mix_pid: u32, running: bool, mover: Option<u32>) -> Option<i64> {
     let child = if running {
         child_tone_lead(TONE_HZ, 3000, 1000)
     } else {
         child_tone_after(TONE_HZ, 2000, false, 1000)
     }
     .expect("child tone");
+    let mover = mover.map(|wait| child_silent_stream(300, wait).expect("silent stream child"));
     let p = plan(&[Track::mix(), Track::game()], mix_pid, false, child.pid, 0);
     let r = record(name, &p, 4000);
     drop(child);
+    drop(mover);
     const W: usize = 2;
     let game = peaks(&r, 1, W as i64);
     let mix = peaks(&r, 0, W as i64);
@@ -622,15 +626,23 @@ fn audio_tracks_stay_aligned() {
     // The mix and the game track both hear the child, from two different captures: a
     // whole-endpoint mix, whose packets are stamped earlier than the game's
     // process-loopback ones.
-    if let Some(diff) = alignment_ms("aligned.mp4", 0, true) {
-        assert!(diff <= 10, "endpoint mix: onsets differ by {diff} ms");
+    // Both cases run before either is judged, so one failing never hides the other.
+    let running = alignment_ms("aligned.mp4", 0, true, None);
+    let new_stream = alignment_ms("aligned_new_stream.mp4", 0, false, None);
+    let mut fails = Vec::new();
+    if let Some(diff) = running
+        && diff > 10
+    {
+        fails.push(format!("endpoint mix: onsets differ by {diff} ms"));
     }
-    if let Some(diff) = alignment_ms("aligned_new_stream.mp4", 0, false) {
-        assert!(
-            diff <= NEW_STREAM_MS,
+    if let Some(diff) = new_stream
+        && diff > NEW_STREAM_MS
+    {
+        fails.push(format!(
             "endpoint mix, new stream: onsets differ by {diff} ms"
-        );
+        ));
     }
+    assert!(fails.is_empty(), "{}", fails.join("; "));
 }
 
 /// The bound when the tone opens its own stream: the process-loopback device places a
@@ -650,19 +662,56 @@ fn audio_tracks_stay_aligned_vad_mix() {
         println!("SKIP alignment: no default render device");
         return;
     }
-    let idle = child_idle(8000).expect("child");
-    if let Some(diff) = alignment_ms("aligned_vad.mp4", idle.pid, true) {
-        assert!(
-            diff <= 10,
-            "process-loopback mix: onsets differ by {diff} ms"
-        );
+    let idle = child_idle(12000).expect("child");
+    let running = alignment_ms("aligned_vad.mp4", idle.pid, true, None);
+    let new_stream = alignment_ms("aligned_vad_new_stream.mp4", idle.pid, false, None);
+    let mut fails = Vec::new();
+    if let Some(diff) = running
+        && diff > 10
+    {
+        fails.push(format!("process-loopback mix: onsets differ by {diff} ms"));
     }
-    if let Some(diff) = alignment_ms("aligned_vad_new_stream.mp4", idle.pid, false) {
-        assert!(
-            diff <= NEW_STREAM_MS,
+    if let Some(diff) = new_stream
+        && diff > NEW_STREAM_MS
+    {
+        fails.push(format!(
             "process-loopback mix, new stream: onsets differ by {diff} ms"
-        );
+        ));
     }
+    assert!(fails.is_empty(), "{}", fails.join("; "));
+}
+
+/// `audio_tracks_stay_aligned_vad_mix` with the onset inside a stamp move: another app
+/// opens a stream about 100 to 150 ms before the tone starts (and closes it after), so
+/// the process-loopback mix's stamps move and its pacing fills right where the onset
+/// lands; the track must stay within 10 ms. Measured 8 runs each on the second PC:
+/// 0 to 6 ms with `restamp`, 0 to 8 ms with it off, 0 to 4 ms with its sign flipped.
+/// So this bounds the case end to end but cannot tell how `restamp` behaves; the unit
+/// tests in `audio.rs` (`restamp`, `ShiftCarry`) are what guard it.
+#[test]
+#[ignore = "desktop"]
+fn audio_tracks_stay_aligned_through_a_stamp_move() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP alignment: no default render device");
+        return;
+    }
+    let idle = child_idle(8000).expect("child");
+    let before = restamps();
+    let diff = alignment_ms("aligned_move.mp4", idle.pid, true, Some(800));
+    let moved = restamps() - before;
+    println!("alignment through a stamp move: {moved} moves followed");
+    let Some(diff) = diff else {
+        return;
+    };
+    if moved == 0 {
+        println!("SKIP alignment through a stamp move: the mix's stamps never moved");
+        return;
+    }
+    assert!(
+        diff <= 10,
+        "process-loopback mix, onset inside a stamp move: onsets differ by {diff} ms"
+    );
 }
 
 #[test]
