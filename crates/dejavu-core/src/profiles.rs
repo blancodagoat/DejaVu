@@ -57,13 +57,8 @@ pub fn pick_game_pid(fg_pid: u32, own_pid: u32, fg_name: Option<&str>, excluded:
     if excluded_name || shell { 0 } else { fg_pid }
 }
 
-/// HDR recording wish: whether to record HDR given the display and the game.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HdrWant {
-    Never,
-    IfGameHdr,
-    IfDisplayHdr,
-}
+/// HDR recording wish: one type, shared with the HDR decision.
+pub use crate::hdr_math::HdrWant;
 
 /// The settings a recording runs with: global values with a game's overrides applied.
 #[derive(Debug, Clone, PartialEq)]
