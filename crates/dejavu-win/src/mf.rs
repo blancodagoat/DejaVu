@@ -605,7 +605,7 @@ pub fn measure_tone_level_stream(
 /// peak is over half of the fixture tone's peak (8000 of 32768), in 100 ns on the
 /// stream's own clock. `None` when the stream never gets that loud. `hz` only names the
 /// tone the caller expects; the level is the stream's whole signal, so a test uses it on
-/// a stream that holds just that tone. Test instrumentation.
+/// a stream that holds just that tone; the argument is not used in the measurement. Test instrumentation.
 pub fn tone_onset_100ns(
     path: &Path,
     stream: usize,

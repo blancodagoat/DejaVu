@@ -364,11 +364,11 @@ fn media_fixture_has_named_tracks() {
     assert!(mf::measure_tone_level_stream(&p, 1, fixture_track_hz(1)).unwrap() > 0.1);
     assert!(mf::measure_tone_level_stream(&p, 1, fixture_track_hz(0)).unwrap() < 0.02);
     assert!(mf::measure_tone_level_stream(&p, 2, fixture_track_hz(2)).unwrap() < 0.005);
-    assert!(
-        mf::tone_onset_100ns(&p, 1, fixture_track_hz(1))
-            .unwrap()
-            .is_some()
-    );
+    // An unmarked tone is on from the first sample: the onset sits in the first windows.
+    let onset = mf::tone_onset_100ns(&p, 1, fixture_track_hz(1))
+        .unwrap()
+        .expect("tone present");
+    assert!(onset.abs() < 500_000, "onset {onset} (100 ns)");
     assert_eq!(
         mf::tone_onset_100ns(&p, 2, fixture_track_hz(2)).unwrap(),
         None
@@ -385,7 +385,7 @@ fn media_silent_payload_is_cached_and_silent() {
     assert_eq!(a, b);
     assert!(!a.is_empty());
     // 50 filler frames through the writer, measured by the decoder.
-    let d = dir("silent");
+    let d = dir("silent_cached");
     let p = d.join("silent.mp4");
     let extras = FixtureExtras {
         track_titles: vec!["Mix".into()],
@@ -395,6 +395,13 @@ fn media_silent_payload_is_cached_and_silent() {
     write_fixture_ex(&p, &spec(60, 30, 320, 240, false), &extras).unwrap();
     let level = measure_audio_level(&p).unwrap();
     assert!(level < 10f64.powf(-90.0 / 20.0), "level {level}");
+    // The cached payload itself: 50 copies through the writer, decoded.
+    let reference = d.join("ref.mp4");
+    tracks_fixture(&reference, 1, false);
+    let filler = d.join("filler.mp4");
+    write_filler(&reference, &filler, &a, 50);
+    let level = measure_audio_level(&filler).unwrap();
+    assert!(level < 10f64.powf(-90.0 / 20.0), "filler level {level}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
