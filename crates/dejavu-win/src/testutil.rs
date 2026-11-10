@@ -62,6 +62,12 @@ pub struct FixtureExtras {
     /// audio has an envelope a cross-correlation can lock onto (a plain sine repeats
     /// every few milliseconds).
     pub audio_marks: bool,
+    /// Track titles in `trak` order. When non-empty its length overrides `audio_tracks`,
+    /// and after writing the fixture is patched with `mp4_tracks::patch_file` (these
+    /// names, `group_audio: true`).
+    pub track_titles: Vec<String>,
+    /// `track_silent[n]` makes track `n` silence; tracks past the end keep their tone.
+    pub track_silent: Vec<bool>,
 }
 
 /// Length of one `audio_marks` block, in 48 kHz samples (100 ms).
@@ -76,7 +82,9 @@ pub fn fixture_audio_on(track: u32, n: u64) -> bool {
 impl FixtureExtras {
     /// The number of audio tracks the fixture gets.
     fn tracks(&self, spec: &FixtureSpec) -> u32 {
-        if self.audio_tracks == 0 {
+        if !self.track_titles.is_empty() {
+            self.track_titles.len() as u32
+        } else if self.audio_tracks == 0 {
             spec.audio as u32
         } else {
             self.audio_tracks
@@ -102,7 +110,16 @@ pub fn write_fixture_ex(
     if extras.codec == FixtureCodec::Av1 && !crate::engine::av1_available() {
         return Err("no AV1 encoder".into());
     }
-    write(path, spec, extras, None, 1_000_000).map_err(hr_text)
+    write(path, spec, extras, None, 1_000_000).map_err(hr_text)?;
+    if !extras.track_titles.is_empty() {
+        let patch = dejavu_core::mp4_tracks::TrackPatch {
+            names: extras.track_titles.iter().cloned().map(Some).collect(),
+            group_audio: true,
+            colr: None,
+        };
+        dejavu_core::mp4_tracks::patch_file(path, &patch)?;
+    }
+    Ok(())
 }
 
 /// Paints the whole NV12 frame `i` (Y plane, then interleaved UV).
@@ -458,7 +475,8 @@ fn write(
                 let mut pcm = Vec::with_capacity((to - from) as usize * 4);
                 for n in from..to {
                     let on = !extras.audio_marks || fixture_audio_on(track, n as u64);
-                    let amp = if on { 8000.0 } else { 0.0 };
+                    let silent = extras.track_silent.get(track as usize) == Some(&true);
+                    let amp = if on && !silent { 8000.0 } else { 0.0 };
                     let v = ((TAU * hz * n as f64 / RATE as f64).sin() * amp) as i16;
                     pcm.extend_from_slice(&v.to_le_bytes());
                     pcm.extend_from_slice(&v.to_le_bytes());
@@ -485,12 +503,22 @@ pub const TONE_PEAK: f64 = 327.0;
 /// Frequency of the loopback test tone; `mf::measure_tone_level` listens for it.
 pub const TONE_HZ: f64 = 440.0;
 
+/// Peak of the second tone when two play at once (a child process beside this one):
+/// half of `TONE_PEAK`, so the sum stays at `TONE_PEAK`.
+pub const TONE_PEAK_DUAL: f64 = TONE_PEAK / 2.0;
+
 /// 1 s of a 440 Hz tone (a whole number of cycles, so it loops without a click),
 /// 44100 Hz mono 16-bit at `TONE_PEAK`.
 pub fn tone_wav() -> Vec<u8> {
+    sine_wav(TONE_HZ, TONE_PEAK, 1000)
+}
+
+/// `ms` of a sine at `hz` and `peak`, 44100 Hz mono 16-bit, as a WAV file in memory.
+pub fn sine_wav(hz: f64, peak: f64, ms: u32) -> Vec<u8> {
     const RATE: u32 = 44100;
-    let samples: Vec<i16> = (0..RATE)
-        .map(|i| (TAU * TONE_HZ * i as f64 / RATE as f64).sin() * TONE_PEAK)
+    let count = (RATE as u64 * ms as u64 / 1000) as u32;
+    let samples: Vec<i16> = (0..count)
+        .map(|i| (TAU * hz * i as f64 / RATE as f64).sin() * peak)
         .map(|v| v as i16)
         .collect();
     let data_len = samples.len() as u32 * 2;
@@ -518,7 +546,17 @@ pub struct Tone(#[allow(dead_code)] Box<[u8]>);
 
 impl Tone {
     pub fn play() -> Tone {
-        let wav = tone_wav().into_boxed_slice();
+        Tone::start(tone_wav())
+    }
+
+    /// The same 440 Hz loop at `TONE_PEAK_DUAL`, for a test that plays a second tone
+    /// from a child process at the same time.
+    pub fn play_dual() -> Tone {
+        Tone::start(sine_wav(TONE_HZ, TONE_PEAK_DUAL, 1000))
+    }
+
+    fn start(wav: Vec<u8>) -> Tone {
+        let wav = wav.into_boxed_slice();
         unsafe {
             let _ = PlaySoundW(
                 PCWSTR(wav.as_ptr() as *const u16),
@@ -732,6 +770,95 @@ impl crate::swap::Journal for FileJournal {
         let name = p.file_name().ok_or("no file name")?;
         std::fs::rename(p, self.bin.join(name)).map_err(|e| e.to_string())
     }
+}
+
+/// A `dejavu-probe` child that is killed and waited on when dropped.
+pub struct ChildProc {
+    pub pid: u32,
+    child: std::process::Child,
+}
+
+impl ChildProc {
+    /// True while the child has not exited.
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Waits up to `limit` for the child to exit on its own.
+    pub fn wait_exit(&mut self, limit: std::time::Duration) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < limit {
+            if !self.alive() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        !self.alive()
+    }
+}
+
+impl Drop for ChildProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The `dejavu-probe` executable: cargo's `CARGO_BIN_EXE_dejavu-probe` in a test run,
+/// else next to the test executable's `deps` folder.
+fn probe_exe() -> std::result::Result<std::path::PathBuf, String> {
+    if let Some(p) = std::env::var_os("CARGO_BIN_EXE_dejavu-probe") {
+        return Ok(p.into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe
+        .parent()
+        .and_then(|d| d.parent())
+        .ok_or("no target dir")?;
+    let p = dir.join("dejavu-probe.exe");
+    if p.exists() {
+        Ok(p)
+    } else {
+        Err(format!("dejavu-probe not found at {}", p.display()))
+    }
+}
+
+/// Spawns `dejavu-probe <args>` and returns once it printed a line.
+fn spawn_probe(args: &[String]) -> std::result::Result<ChildProc, String> {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(probe_exe()?)
+        .args(args)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pid = child.id();
+    let out = child.stdout.take().ok_or("no stdout")?;
+    let mut line = String::new();
+    // The pipe is dropped after the first line: the child prints nothing else.
+    let read = std::io::BufReader::new(out).read_line(&mut line);
+    let proc = ChildProc { pid, child };
+    match read {
+        Ok(n) if n > 0 => Ok(proc),
+        Ok(_) => Err("the probe exited before printing".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A child process playing a `hz` sine for `ms` (at most 3000) at `TONE_PEAK`, or at
+/// `TONE_PEAK_DUAL` with `dual`. Returns once the child printed `playing`.
+pub fn child_tone(hz: f64, ms: u32, dual: bool) -> std::result::Result<ChildProc, String> {
+    let mut args = vec!["tone".to_string(), hz.to_string(), ms.to_string()];
+    if dual {
+        args.push("dual".into());
+    }
+    spawn_probe(&args)
+}
+
+/// A silent child that stays alive for `ms` (at most 60 000). Returns once it printed
+/// `ready`.
+pub fn child_idle(ms: u32) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&["idle".to_string(), ms.to_string()])
 }
 
 #[cfg(test)]

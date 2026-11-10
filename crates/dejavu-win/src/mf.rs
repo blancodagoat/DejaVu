@@ -572,6 +572,87 @@ pub fn measure_tone_level_track(
     run().map_err(hr_text)
 }
 
+/// The number of audio streams the source reader lists for `path`.
+pub fn audio_stream_count(path: &Path) -> std::result::Result<usize, String> {
+    let run = || -> Result<usize> {
+        ensure_started()?;
+        let reader = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None)? };
+        let mut count = 0;
+        for index in 0u32.. {
+            let Ok(t) = (unsafe { reader.GetNativeMediaType(index, 0) }) else {
+                break;
+            };
+            if unsafe { t.GetGUID(&MF_MT_MAJOR_TYPE)? } == MFMediaType_Audio {
+                count += 1;
+            }
+        }
+        Ok(count)
+    };
+    run().map_err(hr_text)
+}
+
+/// `measure_tone_level` on the `stream`-th audio stream in `trak` order (the reverse of
+/// the reader's own order, see `audio_stream_index`).
+pub fn measure_tone_level_stream(
+    path: &Path,
+    stream: usize,
+    hz: f64,
+) -> std::result::Result<f64, String> {
+    measure_tone_level_track(path, hz, stream as u32)
+}
+
+/// Start of the first 10 ms window of the `stream`-th audio stream (`trak` order) whose
+/// peak is over half of the fixture tone's peak (8000 of 32768), in 100 ns on the
+/// stream's own clock. `None` when the stream never gets that loud. `hz` only names the
+/// tone the caller expects; the level is the stream's whole signal, so a test uses it on
+/// a stream that holds just that tone. Test instrumentation.
+pub fn tone_onset_100ns(
+    path: &Path,
+    stream: usize,
+    hz: f64,
+) -> std::result::Result<Option<i64>, String> {
+    let _ = hz;
+    const WINDOW: i64 = 100_000;
+    const THRESHOLD: f64 = 4000.0;
+    let run = || -> Result<Option<i64>> {
+        ensure_started()?;
+        let probe = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None)? };
+        let index = audio_stream_index(&probe, stream as u32)?;
+        drop(probe);
+        let pcm = create_audio_type(&MFAudioFormat_PCM, 0, 0, 16, 0, 0)?;
+        let reader = open_reader(path, index, Some(pcm))?;
+        let (rate, channels) = unsafe {
+            let t = reader.GetCurrentMediaType(index)?;
+            (
+                t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)? as i64,
+                t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize,
+            )
+        };
+        let mut onset = None;
+        read_samples(&reader, index, |s, ts| {
+            with_bytes(s, |b| {
+                let samples: Vec<i16> = b
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c))
+                    .collect();
+                for (n, frame) in samples.chunks_exact(channels).enumerate() {
+                    let level = frame.iter().map(|&v| v as f64).sum::<f64>() / channels as f64;
+                    if level.abs() > THRESHOLD {
+                        let t = ts + n as i64 * 10_000_000 / rate;
+                        onset = Some(t.div_euclid(WINDOW) * WINDOW);
+                        return;
+                    }
+                }
+            })?;
+            Ok(onset.is_none())
+        })?;
+        Ok(onset)
+    };
+    run().map_err(hr_text)
+}
+
 /// The Goertzel core of `measure_tone_level` over interleaved 16-bit `samples`: the
 /// median over whole 100 ms blocks (none: 0). A Hann window keeps loud sound a few
 /// hundred Hz away from leaking into the bin. Public so tests can measure PCM another
@@ -677,6 +758,15 @@ const AAC_FRAME: usize = 1024;
 /// that the frame after it repeats byte for byte (a silent steady state). A save writes
 /// copies of it where a segment lacks a track (stage 4 spike A, question 6).
 pub fn silent_aac_payload() -> std::result::Result<Vec<u8>, String> {
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    if let Some(p) = CACHE.get() {
+        return Ok(p.clone());
+    }
+    let payload = silent_aac_payload_uncached()?;
+    Ok(CACHE.get_or_init(|| payload).clone())
+}
+
+fn silent_aac_payload_uncached() -> std::result::Result<Vec<u8>, String> {
     let frames = encode_silence(AAC_RATE as usize / AAC_FRAME + 1).map_err(hr_text)?;
     frames
         .windows(2)
