@@ -631,7 +631,7 @@ fn audio_tracks_stay_aligned() {
     let new_stream = alignment_ms("aligned_new_stream.mp4", 0, false, None);
     let mut fails = Vec::new();
     if let Some(diff) = running
-        && diff > 10
+        && diff > ENDPOINT_MIX_MS
     {
         fails.push(format!("endpoint mix: onsets differ by {diff} ms"));
     }
@@ -644,6 +644,12 @@ fn audio_tracks_stay_aligned() {
     }
     assert!(fails.is_empty(), "{}", fails.join("; "));
 }
+
+/// The bound against an endpoint mix (no Discord client running), owner decision
+/// 2026-11-11: the endpoint to process-loopback stamp lag inside a running stream
+/// measures 24 to 38 ms against the fixed `VAD_STAMP_LAG_FRAMES` (38 ms), so the game
+/// track can be up to 14 ms early (spike doc A7).
+const ENDPOINT_MIX_MS: i64 = 15;
 
 /// The bound when the tone opens its own stream: the process-loopback device places a
 /// new stream's first packets only to about one packet (0 or 12 ms measured against a
