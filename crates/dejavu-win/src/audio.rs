@@ -119,6 +119,15 @@ const SIDE_RESTAMP_MAX_FRAMES: i64 = SIDE_SETTLE_FRAMES;
 /// the lag measures 24 to 38 ms, so against an endpoint mix the track can be up to
 /// 14 ms early.
 const VAD_STAMP_LAG_FRAMES: i64 = RATE as i64 * 38 / 1000;
+/// How long track 1's system and extra-device part is held in memory before the mic is
+/// mixed in and it is written, while the mix guard runs: longer than one guard check
+/// (`DEFAULT_POLL`) plus a process snapshot, so the second before a check can never
+/// reach the file.
+pub const GUARD_HOLD: Duration = Duration::from_millis(1500);
+const GUARD_HOLD_FRAMES: i64 = RATE as i64 * GUARD_HOLD.as_millis() as i64 / 1000;
+/// How long `Drop` waits for the guard thread to see its stop.
+const GUARD_JOIN: Duration = Duration::from_millis(200);
+
 /// The code carried by the activation-timeout error, so its text is reported alone.
 const TIMEOUT_HR: HRESULT = ERROR_TIMEOUT.to_hresult();
 
@@ -161,6 +170,12 @@ pub struct AudioPlan {
     pub system: bool,
     pub mic: bool,
     pub extras: Extras,
+    /// The Discord clients the mix guard watches for. Not empty on a route that can
+    /// hear a Discord started after the segment began (everything but one excluded
+    /// tree, or the default device whole): the guard then checks once a second and
+    /// track 1's system part is held `GUARD_HOLD` before it is written. Empty: no
+    /// guard, track 1 is written as it is captured (the stage 1 and A3 behavior).
+    pub discord_names: Vec<String>,
 }
 
 impl AudioPlan {
@@ -177,6 +192,7 @@ impl AudioPlan {
             system,
             mic,
             extras: extras.clone(),
+            discord_names: Vec::new(),
         }
     }
 }
@@ -384,6 +400,78 @@ impl SideGuard {
     }
 }
 
+/// The mid-segment Discord check on track 1. The mix route is fixed for the segment, so
+/// a Discord client that starts (or restarts with a new pid) after the route was
+/// picked would be in the mix: on the exclude route a Discord-name process outside
+/// the excluded tree, on the default-device route any Discord-name process. One
+/// Toolhelp snapshot per check, on the guard's own thread, never on the pump's.
+#[derive(Debug, Clone)]
+struct MixGuard {
+    names: Vec<String>,
+    /// The excluded tree's root; 0 when the mix excludes nothing.
+    root: u32,
+}
+
+impl MixGuard {
+    /// Whether a Discord-name process now runs outside the excluded tree. A snapshot
+    /// that cannot be taken says nothing about Discord: the next check retries.
+    fn discord_outside(&self) -> bool {
+        let Some(rows) = crate::native::process_rows() else {
+            return false;
+        };
+        let discord = dejavu_core::procs::excluded_tree(&self.names, &rows);
+        if discord.is_empty() {
+            return false;
+        }
+        let allowed = if self.root != 0 {
+            dejavu_core::procs::pid_tree(self.root, &rows)
+        } else {
+            Vec::new()
+        };
+        discord.iter().any(|p| !allowed.contains(p))
+    }
+}
+
+/// Marks track 1's system part as lost for the rest of the segment, logged once.
+fn mark_guard_hit(hit: &AtomicBool) {
+    if !hit.swap(true, Ordering::SeqCst) {
+        log::write(
+            "audio: Discord appeared mid-segment; track 1 holds the microphone only until the next segment",
+        );
+    }
+}
+
+/// Runs `guard` now and then every `DEFAULT_POLL` until it hits or `stop` is dropped.
+fn spawn_mix_guard(guard: MixGuard, hit: Arc<AtomicBool>) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<()>();
+    let handle = spawn_mta("DejaVu audio guard", move || {
+        loop {
+            if guard.discord_outside() {
+                mark_guard_hit(&hit);
+                return;
+            }
+            match rx.recv_timeout(DEFAULT_POLL) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                _ => return,
+            }
+        }
+    });
+    (tx, handle)
+}
+
+/// Track 1's system and extra-device part (`sys`) and the mic samples for the same
+/// frames (`mic`), held `GUARD_HOLD` before they are mixed and written. Held frames
+/// count as written for the pacing; each is written at its own position.
+struct MixHold {
+    /// Mix position of the first held frame.
+    from: i64,
+    sys: VecDeque<i16>,
+    mic: VecDeque<i16>,
+    /// Set by the guard: every frame written from then on is the mic alone.
+    hit: Arc<AtomicBool>,
+    out: Vec<i16>,
+}
+
 /// The QPC clock now, in seconds (the unit of `stamp`).
 fn qpc_now() -> f64 {
     let (mut v, mut f) = (0i64, 0i64);
@@ -412,6 +500,13 @@ pub struct AudioLoopback {
     stopping: Arc<AtomicBool>,
     pump: Option<JoinHandle<()>>,
     finalized: bool,
+    /// The mix guard, when the route needs one (`AudioPlan::discord_names`).
+    mix_guard: Option<MixGuard>,
+    /// Dropped to stop the guard thread.
+    guard_stop: Option<mpsc::Sender<()>>,
+    guard_thread: Option<JoinHandle<()>>,
+    /// The guard found Discord in track 1's reach this segment.
+    guard_hit: Arc<AtomicBool>,
 }
 
 impl AudioLoopback {
@@ -470,6 +565,13 @@ impl AudioLoopback {
     /// The tracks this capture writes, in stream order.
     pub fn tracks(&self) -> TrackSet {
         self.tracks.clone()
+    }
+
+    /// True once the mix guard found a Discord client the route cannot keep out: the
+    /// buffer then starts the next segment early, whose route excludes it (or opens its
+    /// track). Never true without a guard.
+    pub fn wants_new_segment(&self) -> bool {
+        self.guard_hit.load(Ordering::SeqCst)
     }
 
     /// The extra devices this capture opened, by name, for the log and the tests.
@@ -705,6 +807,23 @@ impl AudioLoopback {
                 checked: Instant::now(),
             });
 
+        // Every route that hears more than one app's tree can hear a Discord started
+        // after this point; only an include capture of a non-Discord app cannot (the
+        // buffer never includes a Discord pid).
+        let guard_hit = Arc::new(AtomicBool::new(false));
+        let mix_guard = (system && !(include_only && pid > 0) && !plan.discord_names.is_empty())
+            .then(|| MixGuard {
+                names: plan.discord_names.clone(),
+                root: pid,
+            });
+        let hold = mix_guard.as_ref().map(|_| MixHold {
+            from: 0,
+            sys: VecDeque::new(),
+            mic: VecDeque::new(),
+            hit: Arc::clone(&guard_hit),
+            out: Vec::new(),
+        });
+
         let state = Arc::new(Mutex::new(MtaSend(Pump {
             writer,
             stream,
@@ -729,12 +848,20 @@ impl AudioLoopback {
             tee: Vec::new(),
             mic_copy: Vec::new(),
             side_shift: ShiftCarry::default(),
+            hold,
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
             let state = Arc::clone(&state);
             let stopping = Arc::clone(&stopping);
             spawn_mta("DejaVu audio pump", move || run_pump(&state, &stopping))
+        };
+        let (guard_stop, guard_thread) = match &mix_guard {
+            Some(g) => {
+                let (tx, h) = spawn_mix_guard(g.clone(), Arc::clone(&guard_hit));
+                (Some(tx), Some(h))
+            }
+            None => (None, None),
         };
 
         // Started: the sidecar belongs to the file from here on.
@@ -748,6 +875,10 @@ impl AudioLoopback {
             stopping,
             pump: Some(pump),
             finalized: false,
+            mix_guard,
+            guard_stop,
+            guard_thread,
+            guard_hit,
         })
     }
 }
@@ -759,6 +890,17 @@ impl Drop for AudioLoopback {
         }
         self.finalized = true;
         self.stopping.store(true, Ordering::SeqCst);
+        // The guard thread ends on the dropped sender; it is never waited on for long.
+        drop(self.guard_stop.take());
+        if let Some(h) = self.guard_thread.take() {
+            let deadline = Instant::now() + GUARD_JOIN;
+            while !h.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
 
         let pump = self.pump.take();
         let deadline = Instant::now() + PUMP_JOIN;
@@ -823,6 +965,15 @@ impl Drop for AudioLoopback {
             p.drain_sides()?;
             // Every track ends where the mix does.
             p.level_sides()?;
+            // The held part of track 1 is written now, after one last check, so the
+            // second since the guard's last one cannot carry a new Discord in either.
+            if let Some(g) = &self.mix_guard
+                && !self.guard_hit.load(Ordering::SeqCst)
+                && g.discord_outside()
+            {
+                mark_guard_hit(&self.guard_hit);
+            }
+            p.flush_hold(0)?;
             for side in &p.sides {
                 if let Source::Capture(c) = &side.source
                     && c.dropped > 0
@@ -882,6 +1033,8 @@ struct Pump {
     /// Frames the mix's stamp map has moved by and the side captures have not yet
     /// followed (`restamp_sides`).
     side_shift: ShiftCarry,
+    /// Track 1 held for the mix guard; `None` when no guard runs.
+    hold: Option<MixHold>,
 }
 
 /// One track after the mix.
@@ -1461,6 +1614,9 @@ impl Pump {
             .sides
             .iter()
             .any(|s| matches!(s.source, Source::MicTee));
+        if self.hold.is_some() {
+            return self.write_held(bytes, frames, time, system_tee, lockstep);
+        }
         if self.ring.is_none() && self.extras.is_empty() {
             self.emit(bytes, frames)?;
             if !lockstep {
@@ -1523,6 +1679,103 @@ impl Pump {
         }
         self.mic_copy = mic_copy;
         r
+    }
+
+    /// `write_frames` while the mix guard runs: the system frames and the extras go
+    /// into the hold, the mic samples for the same frames beside them, and only what
+    /// is older than `GUARD_HOLD` is written. The side tracks are written as without
+    /// the guard; they never carry the mix.
+    fn write_held(
+        &mut self,
+        bytes: Option<&[u8]>,
+        frames: i64,
+        time: f64,
+        system_tee: bool,
+        lockstep: bool,
+    ) -> Result<()> {
+        let samples = frames as usize * CHANNELS as usize;
+        self.mix.clear();
+        match bytes {
+            None => self.mix.resize(samples, 0),
+            Some(b) => self.mix.extend(
+                b[..samples * 2]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c)),
+            ),
+        }
+        if system_tee {
+            self.tee.clear();
+            self.tee.extend_from_slice(&self.mix);
+        }
+        for e in &mut self.extras {
+            e.mixer.mix_into(&mut self.mix, time);
+        }
+        // Mixed into silence, the mic ring hands over exactly the samples it consumed.
+        let mut mic = std::mem::take(&mut self.mic_copy);
+        mic.clear();
+        mic.resize(samples, 0);
+        let has_mic = match self.ring.as_mut() {
+            Some(ring) => {
+                ring.mix_into(&mut mic);
+                true
+            }
+            None => false,
+        };
+        if let Some(h) = self.hold.as_mut() {
+            h.sys.extend(self.mix.iter().copied());
+            h.mic.extend(mic.iter().copied());
+        }
+        self.written += frames;
+        self.timeline += frames as f64 / RATE as f64;
+        let mut r = Ok(());
+        if lockstep {
+            let tee = std::mem::take(&mut self.tee);
+            let system = (system_tee && bytes.is_some()).then_some(tee.as_slice());
+            r = self.emit_lockstep(system, has_mic.then_some(mic.as_slice()), frames);
+            self.tee = tee;
+        }
+        self.mic_copy = mic;
+        r?;
+        self.flush_hold(GUARD_HOLD_FRAMES)
+    }
+
+    /// Writes the held part of track 1 beyond the newest `keep` frames: the system part
+    /// plus the mic, or the mic alone once the guard hit.
+    fn flush_hold(&mut self, keep: i64) -> Result<()> {
+        let Some(h) = self.hold.as_mut() else {
+            return Ok(());
+        };
+        let ch = CHANNELS as usize;
+        let n = (h.sys.len() / ch) as i64 - keep;
+        if n <= 0 {
+            return Ok(());
+        }
+        let muted = h.hit.load(Ordering::SeqCst);
+        let k = n as usize * ch;
+        h.out.clear();
+        h.out
+            .extend(h.sys.drain(..k).zip(h.mic.drain(..k)).map(|(s, m)| {
+                if muted {
+                    m
+                } else {
+                    (s as i32 + m as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                }
+            }));
+        // SAFETY: an i16 slice viewed as its little-endian bytes (x64 only).
+        let raw =
+            unsafe { std::slice::from_raw_parts(h.out.as_ptr() as *const u8, h.out.len() * 2) };
+        mf::write_pcm(
+            &self.writer,
+            self.stream,
+            Some(raw),
+            (n * BLOCK_ALIGN as i64) as u32,
+            am::ts_100ns(h.from),
+            am::ts_100ns(n),
+        )?;
+        h.from += n;
+        Ok(())
     }
 
     fn emit(&mut self, data: Option<&[u8]>, frames: i64) -> Result<()> {

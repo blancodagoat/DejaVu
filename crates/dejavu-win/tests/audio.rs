@@ -362,6 +362,7 @@ fn plan(tracks: &[Track], mix_pid: u32, mix_include: bool, game: u32, discord: u
         system: true,
         mic: false,
         extras: Extras::default(),
+        discord_names: Vec::new(),
     }
 }
 

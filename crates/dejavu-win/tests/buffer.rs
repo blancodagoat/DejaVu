@@ -15,6 +15,7 @@ use dejavu_core::config::Config;
 use dejavu_core::exit::ExitReason;
 use dejavu_core::log;
 use dejavu_core::naming::segment_paths;
+use dejavu_core::tracks::TrackKind;
 use dejavu_win::buffer::{BufferStatus, ENGINE_OP_TIMEOUT, ReplayBuffer, SHUTDOWN_BUDGET, on_mta};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
@@ -1308,4 +1309,526 @@ fn a_failed_av1_self_test_starts_on_h264_and_saves() {
         failures.lock().unwrap()
     );
     b.shutdown();
+}
+
+// ---- Task 14: tracks in the buffer, with one Discord control ----
+
+/// The child's tone beside our 440 Hz one.
+const CHILD_HZ: f64 = 660.0;
+/// A dual tone under this is not measurable (a muted device or a chain that drops it).
+const DUAL_MEASURABLE: f64 = 0.0003;
+/// The Discord stand-in: the probe child's process name.
+const STAND_IN: &str = "dejavu-probe";
+
+type Shared = Arc<RwLock<Config>>;
+
+/// `buffer` with the Task 14 test config: system audio on, no microphone, no save
+/// sound, `edit` applied, and the Discord clients replaced by `discord`.
+fn audio_buffer(
+    d: &Path,
+    segment_seconds: u32,
+    discord: &[&str],
+    edit: impl FnOnce(&mut Config),
+) -> (ReplayBuffer, Failures, PathBuf, Shared) {
+    log_file();
+    let mut config = Config::defaults(d.join("clips"));
+    if let Some((_, device)) = native::list_displays().into_iter().next() {
+        config.capture_target = device;
+    }
+    config.system_audio = true;
+    config.microphone = false;
+    config.save_sound = false;
+    edit(&mut config);
+    let config = Arc::new(RwLock::new(config));
+    let failures: Failures = Arc::default();
+    let sink = failures.clone();
+    let buffer_dir = d.join("buffer");
+    let b = ReplayBuffer::new(
+        config.clone(),
+        buffer_dir.clone(),
+        segment_seconds,
+        Arc::new(move |m: String| sink.lock().unwrap().push(m)),
+    );
+    b.set_discord_names_for_test(discord.iter().map(|s| s.to_string()).collect());
+    (b, failures, buffer_dir, config)
+}
+
+fn audio_ready() -> bool {
+    if !dejavu_win::audio::output_devices()
+        .iter()
+        .any(|d| d.is_default)
+    {
+        println!("SKIP: no default render device");
+        return false;
+    }
+    desktop_ok()
+}
+
+fn clip_titles(clip: &Path) -> Vec<String> {
+    dejavu_core::mp4::read_info_path(clip, dejavu_core::mp4::Detail::Summary)
+        .expect("clip info")
+        .audio_names
+}
+
+fn stream_of(clip: &Path, title: &str) -> Option<usize> {
+    clip_titles(clip).iter().position(|t| t == title)
+}
+
+fn tone(clip: &Path, stream: usize, hz: f64) -> f64 {
+    dejavu_win::mf::measure_tone_level_stream(clip, stream, hz).expect("tone level")
+}
+
+fn tone_windows(clip: &Path, stream: usize, hz: f64, window_ms: u32) -> Vec<f64> {
+    dejavu_win::mf::stream_tone_windows(clip, stream, hz, window_ms).expect("tone windows")
+}
+
+fn save_one(b: &ReplayBuffer, name: &str) -> PathBuf {
+    let saved = b.save(name).expect("save");
+    assert_eq!(saved.clips().len(), 1, "one clip: {:?}", saved.split);
+    saved.newest().unwrap().to_path_buf()
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_off_never_activates() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("discord-off");
+    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let before = dejavu_win::audio::activations(TrackKind::Discord);
+    let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
+    let _ours = Tone::play_dual();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(ms(2200));
+    let clip = save_one(&b, "discordoff");
+    drop(child);
+    b.shutdown();
+    assert_eq!(dejavu_win::audio::activations(TrackKind::Discord), before);
+    let titles = clip_titles(&clip);
+    assert!(!titles.iter().any(|t| t == "Discord"), "{titles:?}");
+    let (m440, m660) = (tone(&clip, 0, TONE_HZ), tone(&clip, 0, CHILD_HZ));
+    println!("Discord off: mix 440 {m440:.5} 660 {m660:.5}; {titles:?}");
+    if m440 < DUAL_MEASURABLE {
+        println!("SKIP: our tone not measurable in the mix");
+        return;
+    }
+    assert!(m660 < m440 / 10.0, "the stand-in stays out of the mix");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_on_records_its_track() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("discord-on");
+    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = true);
+    let _ours = Tone::play_dual();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(ms(2200));
+    let last = b.last_audio_tracks();
+    let clip = save_one(&b, "discordon");
+    drop(child);
+    b.shutdown();
+    let titles = clip_titles(&clip);
+    assert_eq!(titles, ["Mix", "Game", "Discord"]);
+    assert_eq!(
+        last.iter().map(|t| t.title.clone()).collect::<Vec<_>>(),
+        titles
+    );
+    let (m440, m660) = (tone(&clip, 0, TONE_HZ), tone(&clip, 0, CHILD_HZ));
+    let d660 = tone(&clip, 2, CHILD_HZ);
+    println!("Discord on: mix 440 {m440:.5} 660 {m660:.5}; Discord 660 {d660:.5}");
+    if m440 < DUAL_MEASURABLE {
+        println!("SKIP: our tone not measurable in the mix");
+        return;
+    }
+    assert!(
+        d660 > DUAL_MEASURABLE,
+        "the Discord track holds the stand-in"
+    );
+    assert!(
+        m660 < d660 / 10.0,
+        "the stand-in stays out of the mix (20 dB)"
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_out_with_empty_exclude() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("empty-exclude");
+    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| {
+        c.audio_exclude = Vec::new();
+        c.discord_track = false;
+    });
+    let _ours = Tone::play_dual();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(ms(2200));
+    let clip = save_one(&b, "emptyexclude");
+    drop(child);
+    b.shutdown();
+    let titles = clip_titles(&clip);
+    assert!(!titles.iter().any(|t| t == "Discord"), "{titles:?}");
+    let (m440, m660) = (tone(&clip, 0, TONE_HZ), tone(&clip, 0, CHILD_HZ));
+    println!("empty exclude: mix 440 {m440:.5} 660 {m660:.5}");
+    if m440 < DUAL_MEASURABLE {
+        println!("SKIP: our tone not measurable in the mix");
+        return;
+    }
+    assert!(m660 < m440 / 10.0, "the stand-in stays out of the mix");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_custom_exclude_does_not_let_discord_in() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("custom-exclude");
+    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| {
+        c.audio_exclude = vec!["Custom".into()];
+        c.discord_track = true;
+    });
+    let _ours = Tone::play_dual();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(ms(2200));
+    let clip = save_one(&b, "customexclude");
+    drop(child);
+    b.shutdown();
+    assert!(
+        log_text()
+            .contains("audio: Custom are kept out of track 1 only while no Discord client runs")
+    );
+    let discord = stream_of(&clip, "Discord").expect("a Discord stream");
+    let (m440, m660) = (tone(&clip, 0, TONE_HZ), tone(&clip, 0, CHILD_HZ));
+    let d660 = tone(&clip, discord, CHILD_HZ);
+    println!("custom exclude: mix 440 {m440:.5} 660 {m660:.5}; Discord 660 {d660:.5}");
+    if m440 < DUAL_MEASURABLE {
+        println!("SKIP: our tone not measurable in the mix");
+        return;
+    }
+    assert!(
+        d660 > DUAL_MEASURABLE,
+        "the Discord track holds the stand-in"
+    );
+    assert!(
+        m660 < d660 / 10.0,
+        "the stand-in stays out of the mix (20 dB)"
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_extras_keep_discord_out_with_empty_exclude() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let Some(second) = dejavu_win::audio::output_devices()
+        .into_iter()
+        .find(|d| !d.is_default)
+    else {
+        println!("SKIP: only one output device");
+        return;
+    };
+    let _activity = Activity::start();
+    let d = dir("extras-keep-out");
+    let child = dejavu_win::testutil::child_tone_on(CHILD_HZ, 3000, true, Some(&second.id), None)
+        .expect("child");
+    let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| {
+        c.audio_exclude = Vec::new();
+        c.discord_track = false;
+        c.extra_audio_devices = vec![second.id.clone()];
+    });
+    let _ours = Tone::play_dual();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(ms(1500));
+    let (opened, muted) = b.current_audio_extras().expect("a live capture");
+    thread::sleep(ms(700));
+    let clip = save_one(&b, "extraskeepout");
+    drop(child);
+    b.shutdown();
+    println!(
+        "extras: opened {opened:?}, muted {muted:?} ({})",
+        second.name
+    );
+    assert!(
+        opened.is_empty() || muted.contains(&second.name),
+        "the device where the stand-in plays is kept out"
+    );
+    let (m440, m660) = (tone(&clip, 0, TONE_HZ), tone(&clip, 0, CHILD_HZ));
+    println!("extras: mix 440 {m440:.5} 660 {m660:.5}");
+    if m440 < DUAL_MEASURABLE {
+        println!("SKIP: our tone not measurable in the mix");
+        return;
+    }
+    assert!(
+        m660 < m440 / 10.0,
+        "the stand-in's device stays out of the mix"
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_game_track_follows_game_pid() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("game-pid");
+    // Discord is a name nothing runs here: the child is the game, not a stand-in.
+    let (b, failures, _, _) = audio_buffer(&d, 1, &["dejavu-no-such-client"], |c| {
+        c.discord_track = false;
+    });
+    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    b.set_game_pid_for_test(child.pid);
+    let _ours = Tone::play_dual();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    let began = Instant::now();
+    thread::sleep(ms(2200));
+    let clip = save_one(&b, "gamepid");
+    let tone_ms = began.elapsed().as_millis() as i64;
+    drop(child);
+    b.shutdown();
+    let game = stream_of(&clip, "Game").expect("a Game stream");
+    let (g440, g660) = (tone(&clip, game, TONE_HZ), tone(&clip, game, CHILD_HZ));
+    println!("game pid: Game 440 {g440:.5} 660 {g660:.5}");
+    if g660 < DUAL_MEASURABLE {
+        println!("SKIP: the child's tone is not measurable");
+        return;
+    }
+    assert!(g440 < g660 / 10.0, "the Game track is the child alone");
+    // Every 250 ms of the recorded span (the newest first, past the seams of a
+    // segment's own start) holds it.
+    let windows = tone_windows(&clip, game, CHILD_HZ, 250);
+    let span = (tone_ms / 250) as usize;
+    let tail: Vec<f64> = windows
+        .iter()
+        .rev()
+        .skip(1)
+        .take(span.saturating_sub(3))
+        .copied()
+        .collect();
+    println!("game windows (newest first): {tail:.4?}");
+    assert!(
+        tail.iter().all(|&l| l > g660 / 4.0),
+        "the Game track holds the child in every segment"
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_started_mid_segment_stays_out() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    for discord_track in [false, true] {
+        let d = dir(&format!("mid-segment-{discord_track}"));
+        let before = dejavu_win::audio::activations(TrackKind::Discord);
+        let (b, failures, buffer_dir, _) = audio_buffer(&d, 20, &[STAND_IN], |c| {
+            c.discord_track = discord_track;
+        });
+        let ours = Tone::play_dual();
+        b.start();
+        assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+        thread::sleep(secs(2));
+        // An unguarded capture of the same child, for the level it would leave.
+        let reference_path = d.join("reference.mp4");
+        let reference =
+            dejavu_win::audio::AudioLoopback::try_start(&reference_path, 0, false, true, false)
+                .expect("reference capture");
+        let child_at = chrono::Local::now().naive_local();
+        let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+        thread::sleep(ms(3500));
+        drop(reference);
+        drop(child);
+        thread::sleep(ms(1000));
+        let starts: Vec<_> = std::fs::read_dir(&buffer_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                // The live segment is still a `vid_` half; joined ones are `seg_`.
+                let name = e.file_name().to_string_lossy().into_owned();
+                let name = match name.strip_prefix("vid_") {
+                    Some(rest) => format!("seg_{rest}"),
+                    None => name,
+                };
+                dejavu_core::naming::parse_segment_start(Path::new(&name))
+            })
+            .collect();
+        let saved = b.save(&format!("midsegment{discord_track}")).expect("save");
+        drop(ours);
+        b.shutdown();
+        let early = starts
+            .iter()
+            .filter(|s| **s > child_at)
+            .map(|s| (*s - child_at).num_milliseconds())
+            .min();
+        println!(
+            "mid-segment ({discord_track}): segment starts {starts:?}, child at {child_at}, first after {early:?} ms"
+        );
+        assert!(
+            early.is_some_and(|e| e <= 2000),
+            "a new segment began within 2 s of the child's start"
+        );
+        assert!(log_text().contains(
+            "audio: Discord appeared mid-segment; track 1 holds the microphone only until the next segment"
+        ));
+        let reference_peak = tone_windows(&reference_path, 0, CHILD_HZ, 10)
+            .into_iter()
+            .fold(0.0, f64::max);
+        let (mut mix_peak, mut step_peak): (f64, f64) = (0.0, 0.0);
+        for clip in saved.clips() {
+            // A 10 ms window over a step of our own 440 Hz tone (where track 1 goes
+            // quiet at the guard's hit, or where our tone ends) spreads it into the
+            // 660 Hz bin: measured 0.14 to 0.19 of the 440 level there, with no stand-in
+            // in the file. Such windows are held to a third of the unguarded level (a
+            // leak would be about the whole of it); every other one to a tenth.
+            let w = tone_windows(clip, 0, CHILD_HZ, 10);
+            let ours = tone_windows(clip, 0, TONE_HZ, 10);
+            for (i, &l) in w.iter().enumerate() {
+                let near = [
+                    ours.get(i.wrapping_sub(1)).copied(),
+                    ours.get(i).copied(),
+                    ours.get(i + 1).copied(),
+                ];
+                let near: Vec<f64> = near.into_iter().flatten().collect();
+                let (lo, hi) = near
+                    .iter()
+                    .fold((f64::MAX, 0.0f64), |(a, b), &v| (a.min(v), b.max(v)));
+                if hi > 2.0 * lo + DUAL_MEASURABLE / 10.0 {
+                    step_peak = step_peak.max(l);
+                } else {
+                    mix_peak = mix_peak.max(l);
+                }
+            }
+        }
+        println!(
+            "mid-segment ({discord_track}): reference 660 peak {reference_peak:.5}, mix 660 peak {mix_peak:.5}, at our tone's steps {step_peak:.5}"
+        );
+        if reference_peak < DUAL_MEASURABLE {
+            println!("SKIP: the child's tone is not measurable unguarded");
+            continue;
+        }
+        assert!(
+            mix_peak < reference_peak / 10.0,
+            "no 10 ms window of track 1 holds the stand-in (20 dB)"
+        );
+        assert!(
+            step_peak < reference_peak / 3.0,
+            "no window at a step of our tone holds the stand-in"
+        );
+        if discord_track {
+            let clip = saved.newest().unwrap();
+            let discord = stream_of(clip, "Discord").expect("a Discord stream");
+            let peak = tone_windows(clip, discord, CHILD_HZ, 100)
+                .into_iter()
+                .fold(0.0, f64::max);
+            println!("mid-segment: Discord 660 peak {peak:.5}");
+            assert!(
+                peak > DUAL_MEASURABLE,
+                "the next segment's Discord track holds it"
+            );
+        } else {
+            assert_eq!(dejavu_win::audio::activations(TrackKind::Discord), before);
+        }
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_profile_game_pid_is_refused() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("refused-game");
+    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let before = dejavu_win::audio::activations(TrackKind::Game);
+    let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
+    b.set_game_pid_for_test(child.pid);
+    let _ours = Tone::play_dual();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(ms(2200));
+    let clip = save_one(&b, "refusedgame");
+    drop(child);
+    b.shutdown();
+    assert_eq!(dejavu_win::audio::activations(TrackKind::Game), before);
+    assert!(log_text().contains(&format!("audio: the Game track will not record {STAND_IN}")));
+    let (m440, m660) = (tone(&clip, 0, TONE_HZ), tone(&clip, 0, CHILD_HZ));
+    let game = stream_of(&clip, "Game").expect("a Game stream");
+    let g660 = tone(&clip, game, CHILD_HZ);
+    println!("refused game: mix 440 {m440:.5} 660 {m660:.5}; Game 660 {g660:.5}");
+    if m440 < DUAL_MEASURABLE {
+        println!("SKIP: our tone not measurable in the mix");
+        return;
+    }
+    assert!(m660 < m440 / 10.0, "the stand-in stays out of the mix");
+    assert!(g660 < m440 / 10.0, "the Game track does not record it");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_toggle_mid_buffer_saves_one_clip() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("toggle");
+    let (b, failures, _, config) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(ms(2500));
+    config.write().unwrap().discord_track = true;
+    b.restart();
+    thread::sleep(ms(2500));
+    let clip = save_one(&b, "toggle");
+    b.shutdown();
+    assert_eq!(clip_titles(&clip), ["Mix", "Game", "Discord"]);
+    let video = dejavu_win::mf::probe_video(&clip, 100_000)
+        .expect("probe")
+        .duration_100ns
+        / 10_000;
+    for k in 0..3 {
+        let len = dejavu_win::mf::stream_peaks(&clip, k, 10_000)
+            .unwrap()
+            .len() as i64;
+        println!("toggle: stream {k} {len} ms, video {video} ms");
+        assert!(
+            (len - video).abs() <= 150,
+            "stream {k} is as long as the video"
+        );
+    }
+    let discord = dejavu_win::mf::stream_peaks(&clip, 2, 1_000_000).unwrap();
+    assert!(
+        discord.iter().take(2).all(|&p| p < 0.001),
+        "the Discord track is silent filler before the toggle: {discord:?}"
+    );
 }

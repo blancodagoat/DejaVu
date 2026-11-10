@@ -716,20 +716,29 @@ pub fn stream_peaks(
 /// hundred Hz away from leaking into the bin. Public so tests can measure PCM another
 /// decoder (ffmpeg) produced by the same rule.
 pub fn tone_amplitude(samples: &[i16], channels: usize, rate: u32, hz: f64) -> f64 {
-    let block = (rate / 10) as usize;
+    let mut levels = tone_blocks(samples, channels, rate, hz, (rate / 10) as usize);
+    if levels.is_empty() {
+        return 0.0;
+    }
+    levels.sort_by(f64::total_cmp);
+    levels[levels.len() / 2]
+}
+
+/// The Hann-windowed Goertzel level of `hz` in each whole block of `block` frames.
+fn tone_blocks(samples: &[i16], channels: usize, rate: u32, hz: f64, block: usize) -> Vec<f64> {
     let frames: Vec<f64> = samples
-        .chunks_exact(channels)
-        .map(|f| f.iter().map(|&v| v as f64).sum::<f64>() / channels as f64)
+        .chunks_exact(channels.max(1))
+        .map(|f| f.iter().map(|&v| v as f64).sum::<f64>() / channels.max(1) as f64)
         .collect();
     if block == 0 || frames.len() < block {
-        return 0.0;
+        return Vec::new();
     }
     let window: Vec<f64> = (0..block)
         .map(|n| 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / block as f64).cos())
         .collect();
     let gain: f64 = window.iter().sum();
     let coeff = 2.0 * (std::f64::consts::TAU * hz / rate as f64).cos();
-    let mut levels: Vec<f64> = frames
+    frames
         .chunks_exact(block)
         .map(|b| {
             let (mut s1, mut s2) = (0.0, 0.0);
@@ -741,9 +750,43 @@ pub fn tone_amplitude(samples: &[i16], channels: usize, rate: u32, hz: f64) -> f
             let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
             2.0 * power.sqrt() / gain / 32768.0
         })
-        .collect();
-    levels.sort_by(f64::total_cmp);
-    levels[levels.len() / 2]
+        .collect()
+}
+
+/// The level of `hz` (as `measure_tone_level` reads it) in each `window_ms` window of
+/// the `stream`-th audio stream (`trak` order), in decode order from its first sample.
+/// Test instrumentation.
+pub fn stream_tone_windows(
+    path: &Path,
+    stream: usize,
+    hz: f64,
+    window_ms: u32,
+) -> std::result::Result<Vec<f64>, String> {
+    let run = || -> Result<Vec<f64>> {
+        ensure_started()?;
+        let probe = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None)? };
+        let index = audio_stream_index(&probe, stream as u32)?;
+        drop(probe);
+        let pcm = create_audio_type(&MFAudioFormat_PCM, 0, 0, 16, 0, 0)?;
+        let reader = open_reader(path, index, Some(pcm))?;
+        let (rate, channels) = unsafe {
+            let t = reader.GetCurrentMediaType(index)?;
+            (
+                t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
+                t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize,
+            )
+        };
+        let mut samples = Vec::new();
+        read_samples(&reader, index, |s, _| {
+            with_bytes(s, |b| {
+                samples.extend(b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)));
+            })?;
+            Ok(true)
+        })?;
+        let block = (rate as u64 * window_ms as u64 / 1000) as usize;
+        Ok(tone_blocks(&samples, channels, rate, hz, block))
+    };
+    run().map_err(hr_text)
 }
 
 /// The fallback keyframe scan for files `mp4::read_info` can't index (fragmented

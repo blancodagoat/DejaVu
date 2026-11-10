@@ -29,10 +29,11 @@ use dejavu_core::naming::{
     path_too_long, prune_keep, prune_victims, segment_halves, segment_paths, select_segments,
     tracks_sidecar, unique_clip_path, unique_clip_paths,
 };
+use dejavu_core::tracks::{TrackInputs, TrackKind, TrackSet, plan_tracks};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
 
-use crate::audio::{AudioLoopback, Extras};
+use crate::audio::{AudioLoopback, AudioPlan, Extras};
 use crate::com::{MtaSend, lock, lock_for, spawn_mta};
 use crate::engine::{self, CaptureEngine, CaptureFormat, EngineOptions, Target};
 use crate::remux::Saved;
@@ -315,6 +316,10 @@ pub(crate) struct Inner {
     game_pid_pinned: AtomicBool,
     // Replaces `DEFAULT_AUDIO_EXCLUDE` in the Discord-name wrappers (tests only).
     discord_override: RwLock<Option<Vec<String>>>,
+    // The tracks of the last audio capture started; for tests and the log.
+    last_tracks: Mutex<TrackSet>,
+    // Audio notes already logged this session (one line each, not one per segment).
+    audio_notes: Mutex<Vec<String>>,
     sources: Sources,
     pub(crate) policy_wake: Arc<policy::Wake>,
     state: Mutex<State>,
@@ -401,6 +406,8 @@ impl ReplayBuffer {
             game_pid: AtomicU32::new(0),
             game_pid_pinned: AtomicBool::new(false),
             discord_override: RwLock::new(None),
+            last_tracks: Mutex::new(TrackSet::default()),
+            audio_notes: Mutex::new(Vec::new()),
             sources: Sources::default(),
             policy_wake: Arc::new(policy::Wake::default()),
             state: Mutex::new(State {
@@ -738,6 +745,133 @@ impl ReplayBuffer {
         }
     }
 
+    /// The tracks of the last audio capture started (empty before the first). For tests.
+    #[doc(hidden)]
+    pub fn last_audio_tracks(&self) -> TrackSet {
+        lock(&self.inner.last_tracks).clone()
+    }
+
+    /// The running capture's opened extra devices and the ones muted since, by name;
+    /// `None` while no capture runs. For tests.
+    #[doc(hidden)]
+    pub fn current_audio_extras(&self) -> Option<(Vec<String>, Vec<String>)> {
+        let st = self.state();
+        st.current_audio
+            .as_ref()
+            .map(|a| (a.0.extra_names(), a.0.muted_extras()))
+    }
+
+    /// Whether the running capture's mix guard asked for a new segment. Never waits:
+    /// false while a start, stop or rotation holds the state lock.
+    fn audio_wants_new_segment(&self) -> bool {
+        let st = match self.inner.state.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        st.current_audio
+            .as_ref()
+            .is_some_and(|a| a.0.wants_new_segment())
+    }
+
+    /// Logs `line` the first time this buffer sees it.
+    fn note_once(&self, line: String) {
+        let mut notes = lock(&self.inner.audio_notes);
+        if notes.contains(&line) {
+            return;
+        }
+        notes.push(line.clone());
+        drop(notes);
+        log::write(&line);
+    }
+
+    /// What one segment's audio records, from the config and the captured window.
+    /// Every Discord-name decision goes through the buffer's wrappers, so a test's
+    /// stand-in names reach it. Takes a process snapshot or two; never holds a lock
+    /// across them.
+    fn audio_plan(&self, window: isize) -> AudioPlan {
+        let c = self.config().clone();
+        let discord = self.discord_names();
+        let mix_exclude = self.mix_exclude(&c);
+        let custom = config::custom_excludes(&c);
+        if !custom.is_empty() {
+            self.note_once(format!(
+                "audio: {} are kept out of track 1 only while no Discord client runs",
+                custom.join(", ")
+            ));
+        }
+        let app_window = c.app_audio_only && window != 0;
+        let tracks = plan_tracks(&TrackInputs {
+            system: c.system_audio,
+            mic: c.microphone,
+            app_only_window: app_window,
+            discord_track: c.discord_track,
+            device_tracks: &[],
+        });
+        let mut plan = AudioPlan {
+            tracks,
+            mix_pid: 0,
+            mix_include: false,
+            game_pid: 0,
+            discord_pid: 0,
+            system: c.system_audio,
+            mic: c.microphone,
+            extras: Extras {
+                devices: config::mixed_devices(&c),
+                keep_out: mix_exclude.clone(),
+            },
+            discord_names: discord.clone(),
+        };
+        // App-only mode needs a single process: the captured window's. Monitor and
+        // auto targets (and a window whose process is gone) record the mix minus the
+        // excluded tree.
+        let app_pid = if app_window {
+            native::resolve_audio_pid(window)
+        } else {
+            0
+        };
+        if app_pid != 0 {
+            let name = native::process_name(app_pid);
+            if name.as_deref().is_some_and(|n| named_in(&discord, n)) {
+                // Including Discord's tree would put it in track 1: no system audio.
+                self.note_once(
+                    "audio: the captured window is Discord; it stays out of track 1".into(),
+                );
+                plan.system = false;
+                plan.mix_include = true;
+            } else {
+                plan.mix_pid = app_pid;
+                plan.mix_include = true;
+                // The Game track is a tee of the mix (no second activation).
+                plan.game_pid = app_pid;
+            }
+        } else {
+            plan.mix_pid = native::find_exclude_pid(&mix_exclude);
+            plan.game_pid = self.checked_game_pid(&self.game_excluded(&c));
+        }
+        if plan.tracks.contains_kind(TrackKind::Discord) {
+            plan.discord_pid = native::find_exclude_pid(&discord);
+        }
+        plan
+    }
+
+    /// `game_pid()` re-checked here, whatever decided it upstream: a process that is
+    /// gone, or one named like Discord or an excluded app, records no Game track.
+    fn checked_game_pid(&self, excluded: &[String]) -> u32 {
+        let pid = self.game_pid();
+        if pid == 0 {
+            return 0;
+        }
+        match native::process_name(pid) {
+            Some(name) if !named_in(excluded, &name) => pid,
+            Some(name) => {
+                self.note_once(format!("audio: the Game track will not record {name}"));
+                0
+            }
+            None => 0,
+        }
+    }
+
     /// Starts the audio capture for the current segment. Call it OUTSIDE the state
     /// lock and off the cycle thread: device activation can block for seconds, and
     /// holding the lock through it freezes the tray menu and hotkey saves.
@@ -765,43 +899,14 @@ impl ReplayBuffer {
                 (p.audio.clone(), st.engine_window)
             };
 
-            // App-only mode needs a single process: the captured window's. Monitor and
-            // auto targets fall back to the usual mix-minus-exclusions.
-            let (app_only, exclude, system, mic, extras) = {
-                let c = self.config();
-                (
-                    c.app_audio_only,
-                    c.audio_exclude.clone(),
-                    c.system_audio,
-                    c.microphone,
-                    Extras {
-                        devices: c.extra_audio_devices.clone(),
-                        keep_out: c.audio_exclude.clone(),
-                    },
-                )
-            };
-            let audio = if app_only && window != 0 {
-                AudioLoopback::try_start_with(
-                    &path,
-                    native::resolve_audio_pid(window),
-                    true,
-                    system,
-                    mic,
-                    &extras,
-                )
-            } else {
-                AudioLoopback::try_start_with(
-                    &path,
-                    native::find_exclude_pid(&exclude),
-                    false,
-                    system,
-                    mic,
-                    &extras,
-                )
-            };
+            let plan = self.audio_plan(window);
+            let audio = AudioLoopback::try_start_plan(&path, &plan);
             let route = audio
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |a| a.route().to_string());
+            if let Some(a) = &audio {
+                *lock(&self.inner.last_tracks) = a.tracks();
+            }
 
             let warn = {
                 let mut st = self.state();
@@ -1733,12 +1838,35 @@ impl ReplayBuffer {
     }
 }
 
+/// Whether `name` (a process name, `.exe` or not) is one of `names`, in any case.
+fn named_in(names: &[String], name: &str) -> bool {
+    fn stem(n: &str) -> &str {
+        let n = n.trim();
+        match n.len().checked_sub(4) {
+            Some(i) if n.is_char_boundary(i) && n[i..].eq_ignore_ascii_case(".exe") => &n[..i],
+            _ => n,
+        }
+    }
+    let name = stem(name);
+    names.iter().any(|n| stem(n).eq_ignore_ascii_case(name))
+}
+
+/// How often the cycle thread asks the running capture whether its mix guard wants a
+/// new segment. An atomic read under a `try_lock`, so it costs nothing.
+const GUARD_POLL: Duration = Duration::from_millis(250);
+/// Early rotations are at least this far apart, so a Discord that keeps restarting
+/// cannot spin the segment cycle.
+const EARLY_ROTATION_GAP: Duration = Duration::from_secs(5);
+
 fn timer_loop(rx: mpsc::Receiver<TimerCmd>, inner: Weak<Inner>, period: Duration) {
     let mut due: Option<Instant> = None;
+    let mut last_early: Option<Instant> = None;
     loop {
         let cmd = match due {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            Some(at) => {
+                rx.recv_timeout(at.saturating_duration_since(Instant::now()).min(GUARD_POLL))
+            }
         };
         match cmd {
             Ok(TimerCmd::Arm) => due = Some(Instant::now() + period),
@@ -1748,9 +1876,25 @@ fn timer_loop(rx: mpsc::Receiver<TimerCmd>, inner: Weak<Inner>, period: Duration
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
-                // The period runs from the tick, not from the end of a slow cycle.
-                due = due.map(|at| (at + period).max(Instant::now()));
-                dejavu_core::panic::contained("cycle", || ReplayBuffer { inner }.cycle());
+                let b = ReplayBuffer { inner };
+                let timed = due.is_some_and(|at| Instant::now() >= at);
+                // A Discord the segment's route cannot keep out: the same rotation as a
+                // timed one, now, so the next segment's route excludes it.
+                let early = !timed
+                    && last_early.is_none_or(|t| t.elapsed() >= EARLY_ROTATION_GAP)
+                    && b.audio_wants_new_segment();
+                if !timed && !early {
+                    continue;
+                }
+                if early {
+                    last_early = Some(Instant::now());
+                    log::write("audio: starting a new segment early to keep Discord out");
+                    due = Some(Instant::now() + period);
+                } else {
+                    // The period runs from the tick, not from the end of a slow cycle.
+                    due = due.map(|at| (at + period).max(Instant::now()));
+                }
+                dejavu_core::panic::contained("cycle", || b.cycle());
             }
         }
     }
