@@ -52,7 +52,7 @@ pub struct AudioTrack {
     pub handler: String,
     pub edits: Vec<Edit>,
     /// The source's `tkhd` flags and `alternate_group`, kept by a shrink. `None` gives
-    /// flags 3 to the first audio track and 1 to the rest, all in group 1.
+    /// flags 3 to the first audio track and 2 (in the movie, not enabled) to the rest, all in group 1.
     pub tkhd: Option<(u32, u16)>,
 }
 
@@ -531,7 +531,7 @@ fn trak(t: &Track, id: u32, base: u64, first_audio: bool) -> (Vec<u8>, u64) {
     let (flags, group, volume, w, h) = match &t.kind {
         Kind::Video(v) => (3, 0, 0, v.width, v.height),
         Kind::Audio(a) => {
-            let (flags, group) = a.tkhd.unwrap_or((if first_audio { 3 } else { 1 }, 1));
+            let (flags, group) = a.tkhd.unwrap_or((if first_audio { 3 } else { 2 }, 1));
             (flags, group, 0x0100, 0, 0)
         }
     };
@@ -834,7 +834,7 @@ mod tests {
         let names: Vec<_> = tables.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, [VIDEO_HANDLER, "Game", "Mic"]);
         let flags: Vec<_> = tables.iter().map(|t| t.tkhd_flags).collect();
-        assert_eq!(flags, [3, 3, 1]);
+        assert_eq!(flags, [3, 3, 2]);
         let groups: Vec<_> = tables.iter().map(|t| t.alternate_group).collect();
         assert_eq!(groups, [0, 1, 1]);
         assert_eq!(tables[0].av1c, Some(video().av1c));

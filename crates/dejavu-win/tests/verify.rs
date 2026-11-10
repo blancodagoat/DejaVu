@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dejavu_core::mp4::{self, Detail, Edit, TrackTable};
+use dejavu_core::mp4_tracks::{TrackPatch, patch_file};
 use dejavu_core::mp4_write::{AudioTrack, MdatMode, Mp4Writer, VideoTrack};
 use dejavu_core::size_policy::encode_threads;
 use dejavu_win::com::ComGuard;
@@ -66,6 +67,10 @@ struct Damage {
     /// Added to every audio sample after the first.
     audio_gap_ms: u64,
     swap_audio: bool,
+    /// Index of an audio track to leave out.
+    drop_track: Option<usize>,
+    /// Index and new `hdlr` name of a renamed audio track.
+    rename_track: Option<(usize, String)>,
     no_marker: bool,
 }
 
@@ -76,6 +81,9 @@ fn rebuild(good: &Path, out: &Path, d: &Damage) {
     let mut audio: Vec<&TrackTable> = t.iter().filter(|t| &t.handler == b"soun").collect();
     if d.drop_audio {
         audio.clear();
+    }
+    if let Some(i) = d.drop_track {
+        audio.remove(i);
     }
     if d.swap_audio {
         audio.reverse();
@@ -90,7 +98,7 @@ fn rebuild(good: &Path, out: &Path, d: &Damage) {
         edits: v.edits.clone(),
     });
     let mut ids = Vec::new();
-    for a in &audio {
+    for (i, a) in audio.iter().enumerate() {
         let media_ms =
             a.samples.iter().map(|s| s.duration as u64).sum::<u64>() * 1000 / a.timescale as u64;
         let mut edits = if d.audio_dts_shift_ms > 0 {
@@ -121,7 +129,10 @@ fn rebuild(good: &Path, out: &Path, d: &Damage) {
             asc: a.asc.clone().unwrap(),
             avg_bitrate: 192_000,
             max_bitrate: 192_000,
-            handler: a.name.clone(),
+            handler: match &d.rename_track {
+                Some((r, n)) if *r == i => n.clone(),
+                _ => a.name.clone(),
+            },
             edits,
             tkhd: Some((a.tkhd_flags, a.alternate_group)),
         }));
@@ -322,6 +333,88 @@ fn damaged_outputs_fail() {
         },
     );
     fails_with(&src2, &swapped, "track order");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A named 3-track source whose shrink passes, then the same output with one track
+/// dropped, renamed, or two tracks swapped: each is refused.
+fn named_pair(d: &Path) -> (PathBuf, PathBuf) {
+    let src = d.join("named_src.mp4");
+    write_detail_fixture(&src, 1280, 720, 60, 6, 3).unwrap();
+    patch_file(
+        &src,
+        &TrackPatch {
+            names: ["Mix", "Game", "Microphone"]
+                .iter()
+                .map(|n| Some(n.to_string()))
+                .collect(),
+            group_audio: true,
+            colr: None,
+        },
+    )
+    .unwrap();
+    let out = d.join("named_good.mp4");
+    shrink(&src, &out, 32);
+    (src, out)
+}
+
+#[test]
+#[ignore = "media"]
+fn media_lost_track_is_refused() {
+    let _com = ComGuard::mta();
+    let d = dir("lost");
+    let (src, good) = named_pair(&d);
+    assert!(verify(&src, &good).ok, "the undamaged copy must pass");
+    for i in 0..3 {
+        let p = d.join(format!("lost{i}.mp4"));
+        rebuild(
+            &good,
+            &p,
+            &Damage {
+                drop_track: Some(i),
+                ..Damage::default()
+            },
+        );
+        fails_with(&src, &p, "audio tracks");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+#[ignore = "media"]
+fn media_renamed_track_is_refused() {
+    let _com = ComGuard::mta();
+    let d = dir("renamed");
+    let (src, good) = named_pair(&d);
+    let p = d.join("renamed.mp4");
+    rebuild(
+        &good,
+        &p,
+        &Damage {
+            rename_track: Some((1, "Discord".into())),
+            ..Damage::default()
+        },
+    );
+    fails_with(&src, &p, "track order");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+#[ignore = "media"]
+fn media_reordered_tracks_are_refused() {
+    let _com = ComGuard::mta();
+    let d = dir("reordered");
+    let (src, good) = named_pair(&d);
+    let p = d.join("reordered.mp4");
+    rebuild(
+        &good,
+        &p,
+        &Damage {
+            swap_audio: true,
+            ..Damage::default()
+        },
+    );
+    fails_with(&src, &p, "track order");
     let _ = std::fs::remove_dir_all(d);
 }
 
