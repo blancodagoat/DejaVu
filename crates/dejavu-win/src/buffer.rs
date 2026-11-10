@@ -1256,6 +1256,23 @@ impl ReplayBuffer {
                     };
                     self.build_engine(target, opts, &on_error, &paths.video, false)
                 }
+                // Anything else failed an Hdr10 engine, such as one refused 10-bit
+                // writer open after a verified segment (`HdrGate` counts it, but only a
+                // streak rules HDR out). Nothing would retry a failed start, so record
+                // SDR now without ruling HDR out: the policy sees SDR running against an
+                // HDR wish and switches back, and a second refusal then poisons HDR.
+                Err(Built::Other(why)) if matches!(opts.format, CaptureFormat::Hdr10 { .. }) => {
+                    log::write(&format!(
+                        "hdr: recording SDR for now (HDR start failed): {why}"
+                    ));
+                    // `start_format` with `true` maps, it rules nothing out.
+                    params.format = start_format(params.format, true);
+                    let opts = EngineOptions {
+                        format: params.format,
+                        ..opts
+                    };
+                    self.build_engine(target, opts, &on_error, &paths.video, false)
+                }
                 other => other,
             };
             let engine = match started {
@@ -1608,13 +1625,29 @@ impl ReplayBuffer {
     /// HDR10 was ruled out for the session after its engine started (a late self-test
     /// failure, or the writer through `on_engine_error`). Not a failure to count: the
     /// policy hears of it, and the restart comes back up in SDR (`start_format`).
+    /// Several reports can arrive for one engine (a late self-test failure and its
+    /// writer's error, a sink error and a rotation's): only a restart that still finds
+    /// an Hdr10 engine running, once it holds `engine_op`, restarts.
     fn on_hdr_rejected(&self) {
         policy::wake(&self.inner);
         if self.running() {
             log::write("hdr: the HDR encoder failed; restarting in SDR");
             let me = self.clone();
-            spawn_mta("DejaVu restart", move || me.restart());
+            spawn_mta("DejaVu restart", move || {
+                let _op = lock(&me.inner.engine_op);
+                if !matches!(me.engine_format(), Some(CaptureFormat::Hdr10 { .. })) {
+                    log::write("hdr: already off HDR10; no second restart");
+                    return;
+                }
+                me.restart_locked();
+            });
         }
+    }
+
+    /// Runs the HDR-rejected path as an engine report would. For tests.
+    #[doc(hidden)]
+    pub fn debug_on_hdr_rejected(&self) {
+        self.on_hdr_rejected();
     }
 
     fn on_engine_error(&self, message: String) {

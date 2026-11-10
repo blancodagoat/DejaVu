@@ -1087,6 +1087,7 @@ impl HdrHooks {
         engine::reset_hdr_gate();
         engine::force_hdr10_self_test_failure(false);
         engine::force_hdr10_write_failure(false);
+        engine::force_hdr10_open_failure(false);
         HdrHooks
     }
 }
@@ -1095,6 +1096,7 @@ impl Drop for HdrHooks {
     fn drop(&mut self) {
         engine::force_hdr10_self_test_failure(false);
         engine::force_hdr10_write_failure(false);
+        engine::force_hdr10_open_failure(false);
         engine::reset_hdr_gate();
     }
 }
@@ -1484,6 +1486,129 @@ fn audio_hdr_poison_falls_back() {
     assert!(b.running());
     let av1 = engine::av1_gate();
     assert!(av1.allows(true) && !av1.rejected(), "{av1:?}");
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+/// An HDR10 buffer on the probe's profile with a verified HDR segment, or `None`
+/// (printed SKIP or failed).
+fn verified_hdr10(d: &Path) -> Option<(ReplayBuffer, Child0, Arc<AtomicU32>)> {
+    let b = hdr_buffer(d, Some(HdrPref::On), |_| {});
+    b.set_display_source(Box::new(|_| FAKE_HDR));
+    if !started_or_skip(&b) {
+        return None;
+    }
+    let mark = log_text().len();
+    let (child, fg) = child_in_front(&b);
+    assert!(
+        wait_until(switch_limit() + RESTART_WORST_CASE, || on_the_profile(&b)
+            && is_hdr10(b.engine_format())),
+        "no switch into HDR10: {:?}
+{}",
+        b.active(),
+        log_since(mark)
+    );
+    // The first finalized HDR10 segment is read back at a rotation (2 s segments).
+    assert!(
+        wait_until(secs(10), || engine::hdr_gate().verified()),
+        "no verified HDR10 segment: {}",
+        log_since(mark)
+    );
+    Some((b, child, fg))
+}
+
+/// One refused 10-bit writer open at a restart, after a verified segment, keeps the
+/// buffer recording (SDR for now), counts no failure, and HDR comes back.
+#[test]
+#[ignore = "desktop"]
+fn audio_hdr_open_failure_at_restart_keeps_recording() {
+    if !desktop_ok() || !ten_bit_or_skip() {
+        return;
+    }
+    let _hooks = HdrHooks::reset();
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("hdr-open-restart");
+    let Some((b, _child, _fg)) = verified_hdr10(&d) else {
+        return;
+    };
+    let mark = log_text().len();
+    engine::force_hdr10_open_failure(true);
+    b.restart();
+    engine::force_hdr10_open_failure(false);
+    let text = log_since(mark);
+    assert!(b.running(), "the buffer stopped: {text}");
+    assert_eq!(b.consecutive_failures(), 0, "{text}");
+    assert!(!engine::hdr_rejected(), "one refusal is no streak: {text}");
+    assert!(
+        text.contains("hdr: recording SDR for now (HDR start failed)"),
+        "{text}"
+    );
+    assert!(!text.contains("capture could not start"), "{text}");
+    assert!(!is_hdr10(b.engine_format()), "{text}");
+    // The policy sees SDR against the HDR wish and switches back.
+    assert!(
+        wait_until(switch_limit() + RESTART_WORST_CASE, || is_hdr10(
+            b.engine_format()
+        ) && b.running()),
+        "HDR10 never came back: {}",
+        log_since(mark)
+    );
+    assert_eq!(b.consecutive_failures(), 0);
+    b.shutdown();
+    assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+/// Several HDR-rejected reports for one engine restart it once.
+#[test]
+#[ignore = "desktop"]
+fn audio_hdr_rejected_twice_restarts_once() {
+    if !desktop_ok() || !ten_bit_or_skip() {
+        return;
+    }
+    let _hooks = HdrHooks::reset();
+    let _com = ComGuard::mta();
+    let _activity = Activity::start();
+    let d = dir("hdr-rejected-twice");
+    let Some((b, _child, _fg)) = verified_hdr10(&d) else {
+        return;
+    };
+    let mark = log_text().len();
+    // The header error poisons a verified HDR at once; then two more reports.
+    engine::force_hdr10_write_failure(true);
+    assert!(
+        wait_until(secs(10), engine::hdr_rejected),
+        "no poison: {}",
+        log_since(mark)
+    );
+    assert!(
+        wait_until(RESTART_WORST_CASE, || b.running()
+            && b.engine_format().is_some()
+            && !is_hdr10(b.engine_format())),
+        "no SDR engine: {}",
+        log_since(mark)
+    );
+    // Late reports for the HDR10 engine (a late self-test failure, a rotation's error)
+    // find SDR running and restart nothing. Called while running: a report between a
+    // restart's stop and start spawns nothing anyway.
+    let late = log_text().len();
+    b.debug_on_hdr_rejected();
+    b.debug_on_hdr_rejected();
+    // Let any queued restart run.
+    thread::sleep(secs(4));
+    let text = log_since(mark);
+    let late_text = log_since(late);
+    assert_eq!(started(&text), 1, "{text}");
+    assert_eq!(started(&late_text), 0, "{late_text}");
+    assert_eq!(
+        late_text
+            .matches("hdr: already off HDR10; no second restart")
+            .count(),
+        2,
+        "{late_text}"
+    );
+    assert_eq!(b.consecutive_failures(), 0);
+    assert!(b.running());
     b.shutdown();
     assert!(wait_until(secs(2), || engine::live_engines() == 0));
 }
