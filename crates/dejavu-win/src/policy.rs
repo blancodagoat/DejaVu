@@ -1,17 +1,21 @@
 //! The capture-policy thread (stage 4, profiles lane).
 //!
 //! One `DejaVu policy` thread per buffer. Every [`POLICY_POLL`], or at once on
-//! [`wake`], it reads the foreground process, keeps the buffer's game pid and switches
-//! the recording to a game's profile and back. It owns no COM objects and takes no
-//! buffer lock: process queries only, the config read lock for one clone per poll, and
-//! restarts go through `ReplayBuffer::policy_restart` on a thread of their own, so the
-//! poll never waits behind a save or an engine op.
+//! [`wake`], it reads the foreground process and the recorded display's colour state,
+//! keeps the buffer's game pid, and switches the recording to a game's profile and back
+//! and between HDR and SDR. It owns no COM objects and never waits on a buffer lock:
+//! process and display queries, the config read lock for one clone per poll, a
+//! `try_lock` for the engine's monitor, and restarts go through
+//! `ReplayBuffer::policy_restart` on a thread of their own, so the poll never waits
+//! behind a save or an engine op.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use dejavu_core::capture_math::CONVERT_SDR_ON_HDR;
 use dejavu_core::config::{Config, GameProfileCfg};
+use dejavu_core::hdr_math::{AdvancedColor, decide_hdr};
 use dejavu_core::library_store::game_id;
 use dejavu_core::log;
 use dejavu_core::naming::sanitise;
@@ -23,7 +27,7 @@ use dejavu_core::profiles::{
 
 use crate::buffer::{Inner, ReplayBuffer, StartParams};
 use crate::com::{lock, spawn_mta};
-use crate::engine::CaptureFormat;
+use crate::engine::{self, CaptureFormat};
 use crate::native;
 
 /// The wake-up flag. Shared with the buffer through an `Arc`, so the thread waits
@@ -177,16 +181,61 @@ fn running_policy(a: &StartParams, hdr: HdrWant) -> Policy {
     }
 }
 
-/// The start parameters for a wanted policy; `None` is the global config, so a later
-/// settings change applies without the policy.
-fn wanted_params(want: &Policy) -> Option<StartParams> {
-    want.eff.profile.as_ref().map(|id| StartParams {
+/// The start parameters for a wanted policy; `None` is the global config on the stage 1
+/// path, so a later settings change applies without the policy. Any other format needs a
+/// wish of its own even without a profile, or the start would build `Sdr` and the want
+/// would never match. `sdr_white_nits` is the recorded display's white level.
+fn wanted_params(want: &Policy, sdr_white_nits: f32) -> Option<StartParams> {
+    let format = match want.capture {
+        CaptureKind::Sdr => CaptureFormat::Sdr,
+        CaptureKind::SdrFromHdr => CaptureFormat::SdrFromHdrDisplay { sdr_white_nits },
+        CaptureKind::Hdr10 => CaptureFormat::Hdr10 { sdr_white_nits },
+    };
+    if want.eff.profile.is_none() && format == CaptureFormat::Sdr {
+        return None;
+    }
+    Some(StartParams {
         fps: want.eff.fps,
         quality: want.eff.quality,
-        // The HDR decision fills this in (stage 4, Task 24).
-        format: CaptureFormat::Sdr,
-        profile: Some(id.clone()),
+        format,
+        profile: want.eff.profile.clone(),
     })
+}
+
+/// The capture for a resolved HDR want on `display`, and why it is not HDR10 (`None`
+/// when it is). `av1_10bit` is asked only when it decides. Under the D-B1 fallback there
+/// is no game-HDR signal, so `IfGameHdr` never records HDR. An HDR display records the
+/// stage 1 `Sdr` path unless `CONVERT_SDR_ON_HDR` (D-B5 shipped no-go).
+fn decide_capture(
+    record_hdr: bool,
+    want: HdrWant,
+    display: AdvancedColor,
+    av1_10bit: &dyn Fn() -> bool,
+    rejected: bool,
+) -> (CaptureKind, Option<&'static str>) {
+    if !display.hdr_on {
+        return (CaptureKind::Sdr, Some("display not in HDR"));
+    }
+    if !record_hdr {
+        return (CaptureKind::Sdr, Some("turned off"));
+    }
+    let why = if want != HdrWant::IfDisplayHdr {
+        "not set to On for this game"
+    } else if rejected {
+        "HDR encoder failed"
+    } else if !av1_10bit() {
+        "no AV1 10-bit encoder"
+    } else if decide_hdr(want, display, false, true, false) {
+        return (CaptureKind::Hdr10, None);
+    } else {
+        "not set to On for this game"
+    };
+    let kind = if CONVERT_SDR_ON_HDR {
+        CaptureKind::SdrFromHdr
+    } else {
+        CaptureKind::Sdr
+    };
+    (kind, Some(why))
 }
 
 /// What one policy thread remembers between polls.
@@ -199,6 +248,12 @@ struct State {
     pinned: Option<String>,
     /// A profile switch thread is still running.
     switching: Arc<AtomicBool>,
+    /// The recorded display's colour state as last read: kept while the engine's monitor
+    /// cannot be read (no engine, or a start holds the buffer's lock).
+    display: AdvancedColor,
+    /// What was last logged, so each line is written once per change.
+    logged_display: Option<AdvancedColor>,
+    logged_capture: Option<(CaptureKind, Option<&'static str>)>,
 }
 
 impl State {
@@ -210,6 +265,9 @@ impl State {
             cache: ExeCache::default(),
             pinned: None,
             switching: Arc::new(AtomicBool::new(false)),
+            display: AdvancedColor::SDR,
+            logged_display: None,
+            logged_capture: None,
         }
     }
 }
@@ -301,21 +359,37 @@ fn poll(buffer: &ReplayBuffer, st: &mut State) {
         buffer.set_game_pid(game);
     }
 
-    let want = Policy {
-        eff: resolve(&c, profile, false),
-        // The HDR decision fills this in (stage 4, Task 24).
-        capture: CaptureKind::Sdr,
-    };
+    let eff = resolve(&c, profile, false);
+    let display = read_display(buffer, st);
+    let (capture, why) = decide_capture(
+        c.record_hdr,
+        eff.hdr,
+        display,
+        &engine::av1_10bit_available,
+        engine::hdr_rejected(),
+    );
+    if st.logged_capture != Some((capture, why)) {
+        st.logged_capture = Some((capture, why));
+        log::write(&match why {
+            None => "hdr: recording HDR".to_owned(),
+            Some(why) => format!("hdr: recording SDR ({why})"),
+        });
+    }
+    let want = Policy { eff, capture };
     let running = running_policy(&buffer.active(), want.eff.hdr);
+    let switching = st.switching.load(Ordering::SeqCst);
     // Only noted while a switch cannot run, so the debounce stays armed, keeps its
     // dwell start current and fires on the first poll it can. `saves_in_flight` only
     // saves a poll; the restart itself waits for `engine_op`, which every save holds.
-    if !buffer.running()
-        || buffer.closed()
-        || buffer.saves_in_flight() > 0
-        || st.switching.load(Ordering::SeqCst)
-    {
+    if !buffer.running() || buffer.closed() || buffer.saves_in_flight() > 0 || switching {
         st.debounce.note(now, &want, &running);
+        // Paused or given up: no restart, but the start that ends it uses this wish.
+        if !buffer.running() && !buffer.closed() && buffer.saves_in_flight() == 0 && !switching {
+            let params = wanted_params(&want, display.sdr_white_nits);
+            if buffer.wanted() != params {
+                buffer.set_wanted(params);
+            }
+        }
         return;
     }
     if !st.debounce.offer(now, &want, &running) {
@@ -326,13 +400,62 @@ fn poll(buffer: &ReplayBuffer, st: &mut State) {
             .map_or(id.as_str(), |(k, _)| k)
             .to_owned()
     });
-    switch(buffer, &want, label.as_deref(), st.switching.clone());
+    switch(
+        buffer,
+        &want,
+        &running,
+        display.sdr_white_nits,
+        label.as_deref(),
+        st.switching.clone(),
+    );
+}
+
+/// The recorded display's colour state: for a window target the window's monitor (every
+/// poll: a window moves), else the running engine's. Without a monitor to ask (no
+/// engine, or a start holds the buffer's lock), the last reading stands; monitor 0 is
+/// never asked about.
+fn read_display(buffer: &ReplayBuffer, st: &mut State) -> AdvancedColor {
+    let window = buffer.window_target();
+    let monitor = if window != 0 {
+        Some(buffer.window_monitor(window))
+    } else {
+        buffer.engine_monitor_now()
+    };
+    if let Some(m) = monitor.filter(|&m| m != 0) {
+        st.display = buffer.display_color(m);
+    }
+    let d = st.display;
+    if st.logged_display != Some(d) {
+        st.logged_display = Some(d);
+        log::write(&format!(
+            "hdr: display {}, sdr white {} nits",
+            if d.hdr_on { "on" } else { "off" },
+            d.sdr_white_nits.round()
+        ));
+    }
+    d
 }
 
 /// Records the wish and restarts on a thread of its own: the restart waits for
 /// `engine_op` (a save in flight) for up to `RESTART_WORST_CASE`, and the poll must not.
-fn switch(buffer: &ReplayBuffer, want: &Policy, label: Option<&str>, switching: Arc<AtomicBool>) {
+fn switch(
+    buffer: &ReplayBuffer,
+    want: &Policy,
+    running: &Policy,
+    sdr_white_nits: f32,
+    label: Option<&str>,
+    switching: Arc<AtomicBool>,
+) {
     let why = match (&want.eff.profile, label) {
+        // Only the capture differs: an HDR switch, not a profile one.
+        _ if want.eff == running.eff => format!(
+            "hdr: switching to {}",
+            if want.capture == CaptureKind::Hdr10 {
+                "HDR"
+            } else {
+                "SDR"
+            }
+        ),
         (Some(id), label) => format!(
             "profile: switching to {} ({} fps, quality {:?})",
             label.unwrap_or(id),
@@ -342,7 +465,7 @@ fn switch(buffer: &ReplayBuffer, want: &Policy, label: Option<&str>, switching: 
         (None, _) => "profile: back to global settings".to_owned(),
     };
     log::write(&why);
-    buffer.set_wanted(wanted_params(want));
+    buffer.set_wanted(wanted_params(want, sdr_white_nits));
     let me = buffer.clone();
     spawn_mta(
         "DejaVu profile switch",
@@ -379,6 +502,7 @@ fn guarded(flag: Arc<AtomicBool>, job: impl FnOnce()) -> impl FnOnce() {
 mod tests {
     use super::*;
     use dejavu_core::config::{HdrPref, Quality};
+    use dejavu_core::hdr_math::AdvancedColor;
     use std::cell::Cell;
     use std::path::PathBuf;
 
@@ -523,7 +647,7 @@ mod tests {
             profile: None,
         };
         assert_eq!(running_policy(&active, want.eff.hdr), want);
-        assert_eq!(wanted_params(&want), None);
+        assert_eq!(wanted_params(&want, 80.0), None);
         let hdr = StartParams {
             format: CaptureFormat::Hdr10 {
                 sdr_white_nits: 80.0,
@@ -549,7 +673,7 @@ mod tests {
             capture: CaptureKind::Sdr,
         };
         assert_eq!(
-            wanted_params(&want),
+            wanted_params(&want, 80.0),
             Some(StartParams {
                 fps: 30,
                 quality: Quality::Low,
@@ -557,5 +681,156 @@ mod tests {
                 profile: Some("dejavu-probe".into()),
             })
         );
+    }
+
+    const HDR_ON: AdvancedColor = AdvancedColor {
+        hdr_on: true,
+        sdr_white_nits: 240.0,
+    };
+
+    fn decide(
+        record_hdr: bool,
+        want: HdrWant,
+        display: AdvancedColor,
+        ten: bool,
+        rejected: bool,
+    ) -> (CaptureKind, Option<&'static str>) {
+        let asked = Cell::new(false);
+        let r = decide_capture(
+            record_hdr,
+            want,
+            display,
+            &|| {
+                asked.set(true);
+                ten
+            },
+            rejected,
+        );
+        // The encoder probe runs only when it decides.
+        if !display.hdr_on || !record_hdr || want != HdrWant::IfDisplayHdr || rejected {
+            assert!(!asked.get(), "probed the encoder for nothing");
+        }
+        r
+    }
+
+    #[test]
+    fn hdr_needs_the_display_and_a_profile_set_to_on() {
+        use HdrWant::*;
+        let sdr = CaptureKind::Sdr;
+        assert_eq!(
+            decide(true, IfDisplayHdr, HDR_ON, true, false),
+            (CaptureKind::Hdr10, None)
+        );
+        assert_eq!(
+            decide(true, IfDisplayHdr, AdvancedColor::SDR, true, false),
+            (sdr, Some("display not in HDR"))
+        );
+        assert_eq!(
+            decide(false, IfDisplayHdr, HDR_ON, true, false),
+            (sdr, Some("turned off"))
+        );
+        assert_eq!(
+            decide(true, Never, HDR_ON, true, false),
+            (sdr, Some("not set to On for this game"))
+        );
+        // D-B1 fallback: no game-HDR signal, so Auto never records HDR.
+        assert_eq!(
+            decide(true, IfGameHdr, HDR_ON, true, false),
+            (sdr, Some("not set to On for this game"))
+        );
+        assert_eq!(
+            decide(true, IfDisplayHdr, HDR_ON, false, false),
+            (sdr, Some("no AV1 10-bit encoder"))
+        );
+        assert_eq!(
+            decide(true, IfDisplayHdr, HDR_ON, true, true),
+            (sdr, Some("HDR encoder failed"))
+        );
+    }
+
+    #[test]
+    fn an_hdr_display_records_on_the_stage1_path_until_verified() {
+        // `CONVERT_SDR_ON_HDR` is false (D-B5): never `SdrFromHdr`.
+        assert!(!std::hint::black_box(
+            dejavu_core::capture_math::CONVERT_SDR_ON_HDR
+        ));
+        for want in [HdrWant::Never, HdrWant::IfGameHdr, HdrWant::IfDisplayHdr] {
+            for (ten, rejected) in [(true, true), (false, false)] {
+                let (kind, _) = decide(true, want, HDR_ON, ten, rejected);
+                assert_ne!(kind, CaptureKind::SdrFromHdr);
+            }
+        }
+    }
+
+    #[test]
+    fn wished_formats_carry_the_white_level() {
+        let mut c = cfg();
+        c.game_profiles.insert(
+            "g".into(),
+            GameProfileCfg {
+                fps: None,
+                quality: None,
+                hdr: HdrPref::On,
+            },
+        );
+        let eff = resolve(&c, profile_for(&c, "g"), false);
+        let hdr = Policy {
+            eff: eff.clone(),
+            capture: CaptureKind::Hdr10,
+        };
+        assert_eq!(
+            wanted_params(&hdr, 240.0).map(|p| p.format),
+            Some(CaptureFormat::Hdr10 {
+                sdr_white_nits: 240.0
+            })
+        );
+        let tone = Policy {
+            eff,
+            capture: CaptureKind::SdrFromHdr,
+        };
+        assert_eq!(
+            wanted_params(&tone, 240.0).map(|p| p.format),
+            Some(CaptureFormat::SdrFromHdrDisplay {
+                sdr_white_nits: 240.0
+            })
+        );
+        // The global settings on a non-stage-1 path still need a wish of their own, or
+        // the start would use `StartParams::global` (Sdr) and never match.
+        let global = Policy {
+            eff: resolve(&c, None, false),
+            capture: CaptureKind::SdrFromHdr,
+        };
+        let p = wanted_params(&global, 240.0).expect("a wish");
+        assert_eq!(p.profile, None);
+        assert_eq!(
+            p.format,
+            CaptureFormat::SdrFromHdrDisplay {
+                sdr_white_nits: 240.0
+            }
+        );
+        let plain = Policy {
+            eff: resolve(&c, None, false),
+            capture: CaptureKind::Sdr,
+        };
+        assert_eq!(wanted_params(&plain, 240.0), None);
+    }
+
+    #[test]
+    fn running_matches_an_hdr_wish() {
+        let mut c = cfg();
+        c.game_profiles.insert(
+            "g".into(),
+            GameProfileCfg {
+                fps: None,
+                quality: None,
+                hdr: HdrPref::On,
+            },
+        );
+        let want = Policy {
+            eff: resolve(&c, profile_for(&c, "g"), false),
+            capture: CaptureKind::Hdr10,
+        };
+        let active = wanted_params(&want, 80.0).unwrap();
+        assert_eq!(running_policy(&active, want.eff.hdr), want);
     }
 }

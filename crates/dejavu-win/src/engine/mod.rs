@@ -119,6 +119,17 @@ pub fn reset_hdr_gate() {
     *lock(&HDR) = HdrGate::NEW;
 }
 
+/// An HDR10 start failed and recorded SDR. True when this call ruled HDR out for the
+/// session (`HDR_START_FAILURE_LIMIT` in a row).
+pub fn hdr_start_failed() -> bool {
+    lock(&HDR).on_start_failure()
+}
+
+/// An HDR10 engine started: the start-failure streak starts over.
+pub fn hdr_started() {
+    lock(&HDR).on_started();
+}
+
 /// True for the one start that should run the 10-bit self-test this session.
 pub fn claim_hdr10_self_test() -> bool {
     lock(&HDR).try_claim_self_test()

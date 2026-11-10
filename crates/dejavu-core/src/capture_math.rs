@@ -356,6 +356,7 @@ pub struct HdrGate {
     verified: bool,
     self_test_claimed: bool,
     open_failures: u32,
+    start_failures: u32,
 }
 
 /// Consecutive 10-bit writers that refuse to open, after a verified segment, that rule
@@ -363,12 +364,19 @@ pub struct HdrGate {
 /// writer that keeps refusing would otherwise fail every restart until the give-up.
 pub const HDR_OPEN_FAILURE_LIMIT: u32 = 2;
 
+/// Consecutive HDR10 starts that fail for any reason the writer gates never see (an FP16
+/// capture that will not start, say) that rule HDR out for the session. Each such start
+/// records SDR at once, but the policy keeps wishing HDR10 and would retry it at every
+/// switch gap for as long as the profile asks.
+pub const HDR_START_FAILURE_LIMIT: u32 = 2;
+
 impl HdrGate {
     pub const NEW: HdrGate = HdrGate {
         rejected: false,
         verified: false,
         self_test_claimed: false,
         open_failures: 0,
+        start_failures: 0,
     };
 
     pub fn allows(&self) -> bool {
@@ -422,6 +430,25 @@ impl HdrGate {
     /// A 10-bit writer opened: the open-failure streak starts over.
     pub fn on_writer_opened(&mut self) {
         self.open_failures = 0;
+    }
+
+    /// An HDR10 start failed and recorded SDR instead. True when this call poisoned HDR
+    /// (`HDR_START_FAILURE_LIMIT` in a row).
+    pub fn on_start_failure(&mut self) -> bool {
+        if self.rejected {
+            return false;
+        }
+        self.start_failures += 1;
+        if self.start_failures >= HDR_START_FAILURE_LIMIT {
+            self.rejected = true;
+            return true;
+        }
+        false
+    }
+
+    /// An HDR10 engine started: the start-failure streak starts over.
+    pub fn on_started(&mut self) {
+        self.start_failures = 0;
     }
 
     /// HDR is out for the session (a failed self-test). True only for the call that
@@ -964,6 +991,24 @@ mod tests {
         assert!(v.on_writer_open_failure());
         assert!(v.rejected());
         assert!(!v.on_writer_open_failure(), "already out");
+    }
+
+    #[test]
+    fn hdr_start_failures() {
+        // A streak of HDR_START_FAILURE_LIMIT failed HDR10 starts rules HDR out; a
+        // started HDR10 engine in between resets it, verified or not.
+        let mut g = HdrGate::default();
+        for _ in 1..HDR_START_FAILURE_LIMIT {
+            assert!(!g.on_start_failure());
+        }
+        g.on_started();
+        for _ in 1..HDR_START_FAILURE_LIMIT {
+            assert!(!g.on_start_failure());
+        }
+        assert!(!g.rejected());
+        assert!(g.on_start_failure());
+        assert!(g.rejected());
+        assert!(!g.on_start_failure(), "already out");
     }
 
     #[test]

@@ -16,7 +16,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, NaiveDateTime};
 use dejavu_core::buffer_logic::{FailureState, buffered_secs, parse_test_fill, status_window_secs};
-use dejavu_core::capture_math::{AV1_SELF_TEST_TIMEOUT, AV1_SELF_TEST_WORST_CASE, Codec};
+use dejavu_core::capture_math::{
+    AV1_SELF_TEST_TIMEOUT, AV1_SELF_TEST_WORST_CASE, Codec, HDR10_SELF_TEST_TIMEOUT,
+    SelfTestAnswer, is_hdr_poison,
+};
 use dejavu_core::config::{self, Config, Quality};
 use dejavu_core::exit::{ExitReason, emergency_save_wanted};
 use dejavu_core::hdr_math::AdvancedColor;
@@ -45,7 +48,10 @@ pub const ENGINE_OP_TIMEOUT: Duration = Duration::from_secs(6);
 pub const SHUTDOWN_BUDGET: Duration = Duration::from_secs(8);
 
 /// The longest one restart holds `engine_op`, so the longest a save waits on it: the
-/// stop and the start are separate engine ops, and the start may run the AV1 self-test.
+/// stop and the start are separate engine ops, and the start may run one self-test,
+/// never two: the AV1 one, or for an `Hdr10` engine the 10-bit one instead (the HDR10
+/// timeout is at most the AV1 worst case). A start whose 10-bit self-test failed builds
+/// its SDR engine in the same op without an 8-bit self-test.
 pub const RESTART_WORST_CASE: Duration = ENGINE_OP_TIMEOUT
     .saturating_mul(2)
     .saturating_add(AV1_SELF_TEST_WORST_CASE);
@@ -182,19 +188,43 @@ impl StartParams {
     }
 }
 
-/// Until the HDR capture path exists, `CaptureEngine::new` refuses every format but
-/// `Sdr`, and a refused start ends in the give-up cool-down with no footage. A wished
-/// HDR format is recorded as SDR instead; true means it was changed. The HDR path's
-/// task removes this.
-fn sdr_until_hdr_lands(mut params: StartParams) -> (StartParams, bool) {
-    let refused = params.format != CaptureFormat::Sdr;
-    params.format = CaptureFormat::Sdr;
-    (params, refused)
+/// The format a start builds for a wished one: once HDR is rejected this session, a
+/// wished `Hdr10` becomes the SDR format of the display rule, whatever the policy still
+/// asks, so no restart rebuilds a poisoned HDR10 writer.
+fn start_format(format: CaptureFormat, hdr_rejected: bool) -> CaptureFormat {
+    match format {
+        CaptureFormat::Hdr10 { sdr_white_nits } if hdr_rejected => {
+            engine::sdr_format_for(sdr_white_nits)
+        }
+        f => f,
+    }
+}
+
+/// Why `build_engine` built nothing: HDR10 was ruled out on the way (the start then
+/// builds the SDR engine), or anything else.
+enum Built {
+    Hdr(String),
+    Other(String),
+}
+
+impl From<String> for Built {
+    fn from(msg: String) -> Built {
+        if is_hdr_poison(&msg) {
+            Built::Hdr(msg)
+        } else {
+            Built::Other(msg)
+        }
+    }
+}
+
+/// An engine error that is the HDR10 encoder being ruled out (`HDR_POISON_TAG`), also
+/// behind the rotation's `rotate: ` prefix.
+fn hdr_poisoned(message: &str) -> bool {
+    is_hdr_poison(message.strip_prefix("rotate: ").unwrap_or(message))
 }
 
 type ForegroundSource = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
 type DisplaySource = Arc<dyn Fn(isize) -> AdvancedColor + Send + Sync>;
-type LuminanceSource = Arc<dyn Fn() -> Option<f32> + Send + Sync>;
 type WindowMonitorSource = Arc<dyn Fn(isize) -> isize + Send + Sync>;
 
 /// Test stand-ins for what the policy thread reads from the system. Unset is the real
@@ -202,12 +232,7 @@ type WindowMonitorSource = Arc<dyn Fn(isize) -> isize + Send + Sync>;
 #[derive(Default)]
 struct Sources {
     foreground: RwLock<Option<ForegroundSource>>,
-    // Stored now; the HDR inputs of the policy read them (stage 4, Task 24).
-    #[allow(dead_code)]
     display: RwLock<Option<DisplaySource>>,
-    #[allow(dead_code)]
-    luminance: RwLock<Option<LuminanceSource>>,
-    #[allow(dead_code)]
     window_monitor: RwLock<Option<WindowMonitorSource>>,
 }
 
@@ -288,8 +313,6 @@ pub(crate) struct Inner {
     game_pid: AtomicU32,
     // Set by `set_game_pid_for_test`: the policy thread leaves `game_pid` alone.
     game_pid_pinned: AtomicBool,
-    // Set once a wished HDR format was recorded as SDR, so that is logged once.
-    hdr_refused: AtomicBool,
     // Replaces `DEFAULT_AUDIO_EXCLUDE` in the Discord-name wrappers (tests only).
     discord_override: RwLock<Option<Vec<String>>>,
     sources: Sources,
@@ -377,7 +400,6 @@ impl ReplayBuffer {
             wanted: RwLock::new(None),
             game_pid: AtomicU32::new(0),
             game_pid_pinned: AtomicBool::new(false),
-            hdr_refused: AtomicBool::new(false),
             discord_override: RwLock::new(None),
             sources: Sources::default(),
             policy_wake: Arc::new(policy::Wake::default()),
@@ -421,6 +443,11 @@ impl ReplayBuffer {
     /// config. Takes effect at the next start or restart.
     pub fn set_wanted(&self, w: Option<StartParams>) {
         write(&self.inner.wanted, w);
+    }
+
+    /// The policy's current wish; `None` is the global config.
+    pub(crate) fn wanted(&self) -> Option<StartParams> {
+        read(&self.inner.wanted)
     }
 
     /// Saves registered right now (policy restarts not counted). A cheap hint for the
@@ -503,12 +530,6 @@ impl ReplayBuffer {
         write(&self.inner.sources.display, Some(Arc::from(f)));
     }
 
-    /// The captured frames' luminance, instead of the engine's statistics.
-    #[doc(hidden)]
-    pub fn set_luminance_source(&self, f: Box<dyn Fn() -> Option<f32> + Send + Sync>) {
-        write(&self.inner.sources.luminance, Some(Arc::from(f)));
-    }
-
     /// The monitor a window is on, instead of `MonitorFromWindow`.
     #[doc(hidden)]
     pub fn set_window_monitor_source(&self, f: Box<dyn Fn(isize) -> isize + Send + Sync>) {
@@ -521,6 +542,51 @@ impl ReplayBuffer {
             Some(f) => f().unwrap_or(0),
             None => native::foreground_pid(),
         }
+    }
+
+    /// A monitor's colour state: the test source when one is set, else the display's.
+    pub(crate) fn display_color(&self, monitor: isize) -> AdvancedColor {
+        match read(&self.inner.sources.display) {
+            Some(f) => f(monitor),
+            None => crate::display::advanced_color(monitor),
+        }
+    }
+
+    /// The monitor a window is on: the test source when one is set, else the real one.
+    pub(crate) fn window_monitor(&self, window: isize) -> isize {
+        match read(&self.inner.sources.window_monitor) {
+            Some(f) => f(window),
+            None => crate::display::monitor_of_window(window),
+        }
+    }
+
+    /// The monitor the running engine records, without waiting: `None` while a start,
+    /// stop or rotation holds the state lock (the policy keeps its last reading), 0
+    /// while no engine runs.
+    pub(crate) fn engine_monitor_now(&self) -> Option<isize> {
+        let st = match self.inner.state.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(if st.engine.is_some() {
+            st.engine_monitor
+        } else {
+            0
+        })
+    }
+
+    /// The format the running engine records (what it built, which can be less than
+    /// what was asked); `None` while none runs. For tests.
+    #[doc(hidden)]
+    pub fn engine_format(&self) -> Option<CaptureFormat> {
+        self.state().engine.as_ref().map(CaptureEngine::format)
+    }
+
+    /// Engine errors in a row toward the give-up. For tests.
+    #[doc(hidden)]
+    pub fn consecutive_failures(&self) -> u32 {
+        self.state().failure.consecutive_failures
     }
 
     /// A restart the capture policy asked for (a profile or HDR switch). Registered
@@ -536,9 +602,23 @@ impl ReplayBuffer {
         if !self.running() || self.closed() {
             return false;
         }
+        // A save that ran between the policy's check and here already started the
+        // wished engine (its start reads the wish): one restart, not two.
+        if self.active() == self.wished_params() {
+            log::write(&format!("policy: {why}: already running as wished"));
+            return true;
+        }
         log::write(&format!("policy: {why}"));
         self.restart_locked();
         true
+    }
+
+    /// What the next start uses: the policy's wish or the global config, with the
+    /// format mapped as `start_core` maps it.
+    fn wished_params(&self) -> StartParams {
+        let mut p = read(&self.inner.wanted).unwrap_or_else(|| StartParams::global(&self.config()));
+        p.format = start_format(p.format, engine::hdr_rejected());
+        p
     }
 
     /// A snapshot, deliberately lock-free.
@@ -1138,10 +1218,8 @@ impl ReplayBuffer {
                     c.capture_backend == "duplication",
                 )
             };
-            let (params, refused) = sdr_until_hdr_lands(params);
-            if refused && !self.inner.hdr_refused.swap(true, Ordering::SeqCst) {
-                log::write("capture: HDR capture is not available yet; recording SDR");
-            }
+            let mut params = params;
+            params.format = start_format(params.format, engine::hdr_rejected());
             let (fps, quality) = (params.fps, params.quality.value());
             let opts = EngineOptions {
                 fps,
@@ -1165,41 +1243,52 @@ impl ReplayBuffer {
             // Inside the guard on purpose: encoder negotiation happens in `start`, not
             // in `new`, and an unguarded failure there is a silently dead buffer with
             // the red dot still lit.
-            let started = CaptureEngine::new(target, opts, on_error).and_then(|engine| {
-                let weak = Arc::downgrade(&self.inner);
-                engine.on_codec_rejected(Arc::new(move || {
-                    if let Some(inner) = weak.upgrade() {
-                        ReplayBuffer { inner }.on_codec_rejected();
-                    }
-                }));
-                // Once per session, before AV1's first writer and at this engine's
-                // size, fps and quality (#9, #10). Bounded by
-                // `AV1_SELF_TEST_WORST_CASE`, inside the engine op. An explicit
-                // failure means H.264, which `start` then picks up; no answer keeps
-                // AV1 and leaves the verdict to the runtime gate, except that a
-                // failure arriving late still rebuilds this engine on H.264.
-                if engine.codec() == Codec::Av1 && engine::claim_av1_self_test() {
-                    let (w, h) = engine.size();
-                    let weak = Arc::downgrade(&self.inner);
-                    let _ = engine::self_test_av1(
-                        w,
-                        h,
-                        fps,
-                        quality,
-                        AV1_SELF_TEST_TIMEOUT,
-                        move || {
-                            if let Some(inner) = weak.upgrade() {
-                                ReplayBuffer { inner }.on_codec_rejected();
-                            }
-                        },
-                    );
+            let started = match self.build_engine(target, opts, &on_error, &paths.video, true) {
+                // HDR10 was ruled out while this engine was built (its self-test, its
+                // sink or its first writer): the SDR engine in the same op, with no
+                // second self-test, so one start stays inside one engine op.
+                Err(Built::Hdr(why)) => {
+                    log::write(&format!("hdr: recording SDR (HDR encoder failed): {why}"));
+                    params.format = start_format(params.format, true);
+                    let opts = EngineOptions {
+                        format: params.format,
+                        ..opts
+                    };
+                    self.build_engine(target, opts, &on_error, &paths.video, false)
                 }
-                engine.start(&paths.video).map(|()| engine)
-            });
+                // Anything else failed an Hdr10 engine, such as one refused 10-bit
+                // writer open after a verified segment (`HdrGate` counts it, but only a
+                // streak rules HDR out). Nothing would retry a failed start, so record
+                // SDR now without ruling HDR out: the policy sees SDR running against an
+                // HDR wish and switches back, and a second refusal then poisons HDR.
+                Err(Built::Other(why)) if matches!(opts.format, CaptureFormat::Hdr10 { .. }) => {
+                    log::write(&format!(
+                        "hdr: recording SDR for now (HDR start failed): {why}"
+                    ));
+                    if engine::hdr_start_failed() {
+                        log::write(
+                            "hdr: HDR start failed twice in a row; recording SDR this session",
+                        );
+                    }
+                    // `start_format` with `true` maps, it rules nothing out.
+                    params.format = start_format(params.format, true);
+                    let opts = EngineOptions {
+                        format: params.format,
+                        ..opts
+                    };
+                    self.build_engine(target, opts, &on_error, &paths.video, false)
+                }
+                other => other,
+            };
             let engine = match started {
-                Ok(engine) => engine,
-                Err(msg) => {
-                    // The engine (if any) was dropped inside `and_then`.
+                Ok(engine) => {
+                    if matches!(params.format, CaptureFormat::Hdr10 { .. }) {
+                        engine::hdr_started();
+                    }
+                    engine
+                }
+                Err(Built::Hdr(msg) | Built::Other(msg)) => {
+                    // The engine (if any) was dropped inside `build_engine`.
                     self.inner.running.store(false, Ordering::SeqCst);
                     log::write(&format!("capture could not start: {msg}"));
                     (self.inner.on_failed)(format!("Capture could not start: {msg}"));
@@ -1207,7 +1296,7 @@ impl ReplayBuffer {
                 }
             };
             log::write(&format!(
-                "buffering started: codec {}, target {}{}, {fps} fps, quality {quality}, profile {}",
+                "buffering started: codec {}, target {}{}, {fps} fps, quality {quality}, profile {}{}",
                 if engine.codec() == Codec::Av1 {
                     "AV1"
                 } else {
@@ -1220,6 +1309,11 @@ impl ReplayBuffer {
                     ""
                 },
                 params.profile.as_deref().unwrap_or("global"),
+                if matches!(engine.format(), CaptureFormat::Hdr10 { .. }) {
+                    ", HDR10"
+                } else {
+                    ""
+                },
             ));
             write(&self.inner.active, params);
             self.inner
@@ -1236,6 +1330,68 @@ impl ReplayBuffer {
         // seconds on a wedged audio service.
         let me = self.clone();
         spawn_mta("DejaVu audio", move || me.start_audio());
+    }
+
+    /// Builds and starts one engine for `start_core`, under its state lock. With
+    /// `self_tests`, the session's one self-test for the engine's writer runs first: the
+    /// 10-bit one for an `Hdr10` engine (never also the 8-bit one), else the AV1 one.
+    fn build_engine(
+        &self,
+        target: Target,
+        opts: EngineOptions,
+        on_error: &Arc<dyn Fn(String) + Send + Sync>,
+        video: &Path,
+        self_tests: bool,
+    ) -> Result<CaptureEngine, Built> {
+        let engine = CaptureEngine::new(target, opts, on_error.clone()).map_err(Built::from)?;
+        let weak = Arc::downgrade(&self.inner);
+        engine.on_codec_rejected(Arc::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                ReplayBuffer { inner }.on_codec_rejected();
+            }
+        }));
+        let (fps, quality) = (opts.fps, opts.quality);
+        let hdr10 = matches!(engine.format(), CaptureFormat::Hdr10 { .. });
+        if self_tests && hdr10 {
+            // Once per session, before the first HDR10 writer, at this engine's size,
+            // fps and quality. An explicit failure rules HDR out (`HdrGate` only); no
+            // answer leaves the verdict to the first-verified-segment rule, and a late
+            // failure takes the HDR-poison path.
+            if engine::claim_hdr10_self_test() {
+                let (w, h) = engine.size();
+                let weak = Arc::downgrade(&self.inner);
+                let answer = engine::self_test_hdr10(
+                    w,
+                    h,
+                    fps,
+                    quality,
+                    HDR10_SELF_TEST_TIMEOUT,
+                    move || {
+                        if let Some(inner) = weak.upgrade() {
+                            ReplayBuffer { inner }.on_hdr_rejected();
+                        }
+                    },
+                );
+                if answer == SelfTestAnswer::Failed {
+                    return Err(Built::Hdr("the HDR self-test failed".into()));
+                }
+            }
+        } else if self_tests && engine.codec() == Codec::Av1 && engine::claim_av1_self_test() {
+            // Once per session, before AV1's first writer and at this engine's size,
+            // fps and quality (#9, #10). Bounded by `AV1_SELF_TEST_WORST_CASE`, inside
+            // the engine op. An explicit failure means H.264, which `start` then picks
+            // up; no answer keeps AV1 and leaves the verdict to the runtime gate,
+            // except that a failure arriving late still rebuilds this engine on H.264.
+            let (w, h) = engine.size();
+            let weak = Arc::downgrade(&self.inner);
+            let _ = engine::self_test_av1(w, h, fps, quality, AV1_SELF_TEST_TIMEOUT, move || {
+                if let Some(inner) = weak.upgrade() {
+                    ReplayBuffer { inner }.on_codec_rejected();
+                }
+            });
+        }
+        engine.start(video).map_err(Built::from)?;
+        Ok(engine)
     }
 
     fn stop_core(&self) {
@@ -1476,8 +1632,41 @@ impl ReplayBuffer {
         }
     }
 
+    /// HDR10 was ruled out for the session after its engine started (a late self-test
+    /// failure, or the writer through `on_engine_error`). Not a failure to count: the
+    /// policy hears of it, and the restart comes back up in SDR (`start_format`).
+    /// Several reports can arrive for one engine (a late self-test failure and its
+    /// writer's error, a sink error and a rotation's): only a restart that still finds
+    /// an Hdr10 engine running, once it holds `engine_op`, restarts.
+    fn on_hdr_rejected(&self) {
+        policy::wake(&self.inner);
+        if self.running() {
+            log::write("hdr: the HDR encoder failed; restarting in SDR");
+            let me = self.clone();
+            spawn_mta("DejaVu restart", move || {
+                let _op = lock(&me.inner.engine_op);
+                if !matches!(me.engine_format(), Some(CaptureFormat::Hdr10 { .. })) {
+                    log::write("hdr: already off HDR10; no second restart");
+                    return;
+                }
+                me.restart_locked();
+            });
+        }
+    }
+
+    /// Runs the HDR-rejected path as an engine report would. For tests.
+    #[doc(hidden)]
+    pub fn debug_on_hdr_rejected(&self) {
+        self.on_hdr_rejected();
+    }
+
     fn on_engine_error(&self, message: String) {
         log::write(&format!("engine error: {message}"));
+        // Never toward the give-up or the display fallback: recording goes on in SDR.
+        if hdr_poisoned(&message) {
+            self.on_hdr_rejected();
+            return;
+        }
         let give_up = {
             let mut st = self.state();
             let action = st.failure.on_engine_error();
@@ -1928,28 +2117,36 @@ mod tests {
     }
 
     #[test]
-    fn a_wished_hdr_format_records_sdr() {
-        let sdr = StartParams {
-            fps: 60,
-            quality: Quality::High,
-            format: CaptureFormat::Sdr,
-            profile: Some("game".into()),
+    fn a_rejected_hdr_wish_starts_the_display_rule_sdr_format() {
+        let hdr = CaptureFormat::Hdr10 {
+            sdr_white_nits: 240.0,
         };
-        assert_eq!(sdr_until_hdr_lands(sdr.clone()), (sdr.clone(), false));
-        for format in [
-            CaptureFormat::Hdr10 {
-                sdr_white_nits: 80.0,
-            },
-            CaptureFormat::SdrFromHdrDisplay {
-                sdr_white_nits: 80.0,
-            },
-        ] {
-            let wished = StartParams {
-                format,
-                ..sdr.clone()
-            };
-            assert_eq!(sdr_until_hdr_lands(wished), (sdr.clone(), true));
+        let tone = CaptureFormat::SdrFromHdrDisplay {
+            sdr_white_nits: 240.0,
+        };
+        // HDR allowed: every wish is built as asked.
+        for f in [CaptureFormat::Sdr, tone, hdr] {
+            assert_eq!(start_format(f, false), f);
         }
+        // HDR rejected: no restart rebuilds a poisoned `Hdr10`, whatever the wish says.
+        assert_eq!(start_format(hdr, true), engine::sdr_format_for(240.0));
+        assert_eq!(
+            start_format(hdr, true),
+            CaptureFormat::Sdr,
+            "D-B5 ships no-go"
+        );
+        assert_eq!(start_format(tone, true), tone);
+        assert_eq!(start_format(CaptureFormat::Sdr, true), CaptureFormat::Sdr);
+    }
+
+    #[test]
+    fn an_hdr_poison_is_told_apart_from_other_engine_errors() {
+        use dejavu_core::capture_math::HDR_POISON_TAG;
+        assert!(hdr_poisoned(&format!("{HDR_POISON_TAG}write: 0xC00D4A45")));
+        // The rotation path prefixes its own stage.
+        assert!(hdr_poisoned(&format!("rotate: {HDR_POISON_TAG}writer: x")));
+        assert!(!hdr_poisoned("rotate: writer: x"));
+        assert!(!hdr_poisoned("capture size changed to 10x10"));
     }
 
     #[test]
