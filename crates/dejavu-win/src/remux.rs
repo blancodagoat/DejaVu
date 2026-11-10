@@ -168,7 +168,7 @@ pub fn concat_runs(
     }
     let meta = opened
         .iter()
-        .map(|(_, r)| scan(r))
+        .map(|(p, r)| scan(r, Some(p)))
         .collect::<Result<Vec<_>>>()
         .map_err(hr_text)?;
     let runs = split_runs(&meta);
@@ -208,13 +208,18 @@ pub fn concat_runs(
     Ok(Saved { runs: out, split })
 }
 
-/// Pre-scans one reader: the last video stream wins, any audio stream counts.
-fn scan(reader: &IMFSourceReader) -> Result<StreamInfo> {
+/// Pre-scans one reader: the last video stream wins, any audio stream counts. `path` is
+/// the file behind the reader, used for the HDR flag from the sample entry; `None` or
+/// any read error means SDR (every stage 1 to 3 file is 8-bit).
+fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<StreamInfo> {
     let mut info = StreamInfo {
         has_video: false,
         subtype: 0,
         frame_size: 0,
         has_audio: false,
+        hdr: path
+            .and_then(|p| dejavu_core::mp4::video_format_path(p).ok())
+            .is_some_and(|f| f.as_ref().is_some_and(dejavu_core::mp4::is_hdr)),
     };
     for (_, t) in native_types(reader) {
         let major = unsafe { t.GetMajorType()? };
@@ -246,7 +251,7 @@ fn write_all(
     // format, so nothing drops there.
     let meta = readers
         .iter()
-        .map(scan)
+        .map(|r| scan(r, None))
         .collect::<Result<Vec<_>>>()
         .map_err(hr_text)?;
     let plan = plan_concat(&meta);

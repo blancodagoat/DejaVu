@@ -12,6 +12,8 @@ pub struct StreamInfo {
     /// `MF_MT_FRAME_SIZE` (width << 32 | height).
     pub frame_size: u64,
     pub has_audio: bool,
+    /// The video is HDR (10-bit or PQ/HLG). HDR and SDR never share a clip.
+    pub hdr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,9 +54,9 @@ pub fn plan_concat(r: &[StreamInfo]) -> ConcatPlan {
 /// it joins the run it sits in, or the first run when it leads.
 pub fn split_runs(r: &[StreamInfo]) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
-    let mut format: Option<(u128, u64)> = None;
+    let mut format: Option<(u128, u64, bool)> = None;
     for (i, m) in r.iter().enumerate() {
-        let this = m.has_video.then_some((m.subtype, m.frame_size));
+        let this = m.has_video.then_some((m.subtype, m.frame_size, m.hdr));
         match runs.last_mut() {
             Some(run) if this.is_none() || format.is_none() || this == format => run.end = i + 1,
             _ => runs.push(i..i + 1),
@@ -71,6 +73,8 @@ pub fn split_runs(r: &[StreamInfo]) -> Vec<Range<usize>> {
 pub enum RunSplit {
     /// At least one seam changed the frame size.
     Size,
+    /// No size change, but a seam switched between HDR and SDR.
+    Hdr,
     /// Only the codec changed.
     Format,
 }
@@ -90,7 +94,15 @@ pub fn split_reason(r: &[StreamInfo], runs: &[Range<usize>]) -> Option<RunSplit>
     if sizes.windows(2).any(|w| w[0] != w[1]) {
         Some(RunSplit::Size)
     } else {
-        Some(RunSplit::Format)
+        let hdrs: Vec<_> = runs
+            .iter()
+            .map(|run| r[run.clone()].iter().find(|m| m.has_video).map(|m| m.hdr))
+            .collect();
+        if hdrs.windows(2).any(|w| w[0] != w[1]) {
+            Some(RunSplit::Hdr)
+        } else {
+            Some(RunSplit::Format)
+        }
     }
 }
 
@@ -98,6 +110,7 @@ pub fn split_reason(r: &[StreamInfo], runs: &[Range<usize>]) -> Option<RunSplit>
 pub fn runs_text(written: usize, total: usize, split: Option<RunSplit>) -> String {
     let why = match split {
         Some(RunSplit::Size) | None => "the capture size changed",
+        Some(RunSplit::Hdr) => "the recording switched between HDR and SDR",
         Some(RunSplit::Format) => "the capture format changed",
     };
     if written >= total {
@@ -153,6 +166,7 @@ mod tests {
             subtype: H264,
             frame_size,
             has_audio,
+            hdr: false,
         }
     }
 
@@ -172,6 +186,7 @@ mod tests {
             subtype: 0,
             frame_size: 0,
             has_audio: true,
+            hdr: false,
         };
         let p = plan_concat(&[audio_only, v(B, false)]);
         assert_eq!(p.newest, Some(1));
@@ -192,6 +207,7 @@ mod tests {
             subtype: 0,
             frame_size: 0,
             has_audio: false,
+            hdr: false,
         };
         let p = plan_concat(&[a, a]);
         assert_eq!(p.newest, None);
@@ -207,6 +223,7 @@ mod tests {
             subtype: 0,
             frame_size: 0,
             has_audio: true,
+            hdr: false,
         }
     }
 
@@ -243,6 +260,22 @@ mod tests {
         assert_eq!(split_reason(&r, &split_runs(&r)), Some(RunSplit::Format));
         // Any boundary that changed the size makes it a size change.
         let r = [v(A, false), hevc, v(B, false)];
+        assert_eq!(split_reason(&r, &split_runs(&r)), Some(RunSplit::Size));
+    }
+
+    #[test]
+    fn hdr_change_splits_runs() {
+        let mut hdr = v(A, false);
+        hdr.hdr = true;
+        let r = [v(A, false), hdr];
+        assert_eq!(split_runs(&r), vec![0..1, 1..2]);
+        assert_eq!(split_reason(&r, &split_runs(&r)), Some(RunSplit::Hdr));
+        assert_eq!(
+            runs_text(2, 2, Some(RunSplit::Hdr)),
+            "Saved 2 clips: the recording switched between HDR and SDR."
+        );
+        // A size change at another seam wins.
+        let r = [v(A, false), hdr, v(B, false)];
         assert_eq!(split_reason(&r, &split_runs(&r)), Some(RunSplit::Size));
     }
 

@@ -8,7 +8,9 @@ use dejavu_core::remux_plan::RunSplit;
 use dejavu_win::com::ComGuard;
 use dejavu_win::mf::{measure_audio_level, probe_video};
 use dejavu_win::remux::{concat, concat_runs, mux_parallel};
-use dejavu_win::testutil::{FixtureSpec, write_fixture};
+use dejavu_win::testutil::{
+    FixtureCodec, FixtureExtras, FixtureSpec, write_fixture, write_fixture_ex,
+};
 
 fn dir(test: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("dejavu-remux-{}-{test}", std::process::id()));
@@ -289,4 +291,39 @@ fn mux_parallel_missing_audio() {
     let v = fixture(&d, "v.mp4", &spec(320, 240, false));
     let out = d.join("clip.mp4");
     assert!(mux_parallel(&v, &v, &out).is_err());
+}
+
+#[test]
+#[ignore = "media"]
+fn hdr_change_splits_runs() {
+    if !dejavu_win::engine::av1_available() {
+        eprintln!(
+            "SKIP hdr_change_splits_runs: no AV1 encoder, the av1C patch path was not exercised"
+        );
+        return;
+    }
+    let _g = ComGuard::mta();
+    let d = dir("hdr");
+    let extras = FixtureExtras {
+        codec: FixtureCodec::Av1,
+        ..Default::default()
+    };
+    let a = d.join("a.mp4");
+    let b = d.join("b.mp4");
+    write_fixture_ex(&a, &spec(320, 240, false), &extras).unwrap();
+    write_fixture_ex(&b, &spec(320, 240, false), &extras).unwrap();
+    // A synthetic 10-bit flag: av1C byte 2 holds high_bitdepth (0x40).
+    let mut bytes = std::fs::read(&b).unwrap();
+    let at = bytes
+        .windows(4)
+        .position(|w| w == b"av1C")
+        .expect("av1C box");
+    bytes[at + 4 + 2] |= 0x40;
+    std::fs::write(&b, bytes).unwrap();
+    let saved = concat_runs(&[a.clone(), b.clone()], &|n| {
+        (1..=n).map(|i| d.join(format!("clip_{i}.mp4"))).collect()
+    })
+    .unwrap();
+    assert_eq!(saved.runs.len(), 2);
+    assert_eq!(saved.split, Some(RunSplit::Hdr));
 }
