@@ -7,7 +7,7 @@
 //! restarts go through `ReplayBuffer::policy_restart` on a thread of their own, so the
 //! poll never waits behind a save or an engine op.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -54,17 +54,36 @@ impl Wake {
     }
 }
 
-/// Exe path reads (`native::process_image_path`) made by every policy thread in this
-/// process. Tests check that a pid is opened once, not once per poll.
-static IMAGE_PATH_LOOKUPS: AtomicU32 = AtomicU32::new(0);
+/// Exe path reads (`native::process_image_path`) per pid, by every policy thread in
+/// this process, for the last [`LOOKUP_PIDS`] pids read. Tests check that a pid is
+/// opened once, not once per poll; counting per pid keeps parallel tests, each with a
+/// child of its own, out of each other's counts.
+static IMAGE_PATH_LOOKUPS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+const LOOKUP_PIDS: usize = 64;
 
+/// How often `pid`'s exe path was read (0 once it fell out of the last 64 pids).
 #[doc(hidden)]
-pub fn image_path_lookups() -> u32 {
-    IMAGE_PATH_LOOKUPS.load(Ordering::SeqCst)
+pub fn image_path_lookups(pid: u32) -> u32 {
+    lock(&IMAGE_PATH_LOOKUPS)
+        .iter()
+        .find(|(p, _)| *p == pid)
+        .map_or(0, |(_, n)| *n)
+}
+
+fn count_lookup(pid: u32) {
+    let mut seen = lock(&IMAGE_PATH_LOOKUPS);
+    let n = match seen.iter().position(|(p, _)| *p == pid) {
+        Some(i) => seen.remove(i).1,
+        None => 0,
+    };
+    if seen.len() >= LOOKUP_PIDS {
+        seen.remove(0);
+    }
+    seen.push((pid, n + 1));
 }
 
 fn image_path(pid: u32) -> Option<String> {
-    IMAGE_PATH_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+    count_lookup(pid);
     native::process_image_path(pid).map(|p| p.to_string_lossy().into_owned())
 }
 
@@ -110,6 +129,20 @@ impl ExeCache {
         };
         self.seen.push(s.clone());
         s
+    }
+}
+
+/// The looked-up foreground: only a game candidate with a snapshot name is opened, so
+/// an excluded app, DejaVu or no foreground at all opens nothing.
+fn look(
+    cache: &mut ExeCache,
+    candidate: u32,
+    name: Option<&str>,
+    exe: &dyn Fn(u32) -> Option<String>,
+) -> Option<Seen> {
+    match (candidate, name) {
+        (0, _) | (_, None) => None,
+        (pid, Some(n)) => Some(cache.get(pid, n, exe)),
     }
 }
 
@@ -238,10 +271,7 @@ fn poll(buffer: &ReplayBuffer, st: &mut State) {
         st.cache
             .prune(&|pid, n| name_of(pid).is_some_and(|cur| cur == n));
     }
-    let seen = match (candidate, name.as_deref()) {
-        (0, _) | (_, None) => None,
-        (pid, Some(n)) => Some(st.cache.get(pid, n, &image_path)),
-    };
+    let seen = look(&mut st.cache, candidate, name.as_deref(), &image_path);
     let front = seen
         .as_ref()
         .map(|s| (game_id(&s.key, s.exe.as_deref()), s.pid));
@@ -276,17 +306,18 @@ fn poll(buffer: &ReplayBuffer, st: &mut State) {
         // The HDR decision fills this in (stage 4, Task 24).
         capture: CaptureKind::Sdr,
     };
-    // Not offered at all while a switch cannot run, so the debounce stays armed and
-    // fires on the first poll it can. `saves_in_flight` only saves a poll; the restart
-    // itself waits for `engine_op`, which every save holds.
+    let running = running_policy(&buffer.active(), want.eff.hdr);
+    // Only noted while a switch cannot run, so the debounce stays armed, keeps its
+    // dwell start current and fires on the first poll it can. `saves_in_flight` only
+    // saves a poll; the restart itself waits for `engine_op`, which every save holds.
     if !buffer.running()
         || buffer.closed()
         || buffer.saves_in_flight() > 0
         || st.switching.load(Ordering::SeqCst)
     {
+        st.debounce.note(now, &want, &running);
         return;
     }
-    let running = running_policy(&buffer.active(), want.eff.hdr);
     if !st.debounce.offer(now, &want, &running) {
         return;
     }
@@ -312,22 +343,36 @@ fn switch(buffer: &ReplayBuffer, want: &Policy, label: Option<&str>, switching: 
     };
     log::write(&why);
     buffer.set_wanted(wanted_params(want));
-    switching.store(true, Ordering::SeqCst);
     let me = buffer.clone();
-    spawn_mta("DejaVu profile switch", move || {
-        struct Done(Arc<AtomicBool>);
-        impl Drop for Done {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+    spawn_mta(
+        "DejaVu profile switch",
+        guarded(switching, move || {
+            // False is not a finished switch: the wish stays set, the next start uses
+            // it, and the policy keeps comparing against what actually runs.
+            if !me.policy_restart("profile switch") {
+                log::write(
+                    "profile: the switch waits for the next start (the buffer is not running)",
+                );
             }
+        }),
+    );
+}
+
+/// Sets `flag` and returns `job` holding the guard that clears it, so the flag clears
+/// when the job ends, panics, or is dropped unrun (a thread that could not be made).
+fn guarded(flag: Arc<AtomicBool>, job: impl FnOnce()) -> impl FnOnce() {
+    struct Done(Arc<AtomicBool>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
         }
-        let _done = Done(switching);
-        // False is not a finished switch: the wish stays set, the next start uses it,
-        // and the policy keeps comparing against what actually runs.
-        if !me.policy_restart("profile switch") {
-            log::write("profile: the switch waits for the next start (the buffer is not running)");
-        }
-    });
+    }
+    flag.store(true, Ordering::SeqCst);
+    let done = Done(flag);
+    move || {
+        let _done = done;
+        job();
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +433,55 @@ mod tests {
         assert_eq!(c.seen.len(), ExeCache::MAX);
         assert_eq!(c.seen[0].pid, 5);
         assert_eq!(c.seen[15].pid, 20);
+    }
+
+    #[test]
+    fn no_candidate_opens_nothing() {
+        let calls = Cell::new(0);
+        let exe = |_: u32| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        let mut c = ExeCache::default();
+        assert_eq!(look(&mut c, 0, Some("game"), &exe), None);
+        assert_eq!(look(&mut c, 10, None, &exe), None);
+        assert_eq!(calls.get(), 0);
+        assert!(c.seen.is_empty());
+        assert_eq!(
+            look(&mut c, 10, Some("game"), &exe).map(|s| s.pid),
+            Some(10)
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn lookups_count_per_pid() {
+        // Pids no process has: no policy thread ever reads them.
+        let (a, b) = (u32::MAX - 6, u32::MAX - 10);
+        count_lookup(a);
+        count_lookup(a);
+        count_lookup(b);
+        assert_eq!(image_path_lookups(a), 2);
+        assert_eq!(image_path_lookups(b), 1);
+        assert_eq!(image_path_lookups(u32::MAX - 14), 0);
+    }
+
+    #[test]
+    fn a_switch_flag_clears_even_when_its_thread_never_runs() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        let job = guarded(flag.clone(), move || r.store(true, Ordering::SeqCst));
+        assert!(flag.load(Ordering::SeqCst));
+        drop(job);
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(!ran.load(Ordering::SeqCst));
+        let r = ran.clone();
+        let job = guarded(flag.clone(), move || r.store(true, Ordering::SeqCst));
+        assert!(flag.load(Ordering::SeqCst));
+        job();
+        assert!(ran.load(Ordering::SeqCst));
+        assert!(!flag.load(Ordering::SeqCst));
     }
 
     #[test]

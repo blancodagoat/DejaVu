@@ -260,16 +260,8 @@ impl PolicyDebounce {
     }
 
     pub fn offer(&mut self, now: Instant, want: &Policy, running: &Policy) -> bool {
-        if want == running {
-            self.pending = None;
+        let Some(since) = self.track(now, want, running) else {
             return false;
-        }
-        let since = match &self.pending {
-            Some((p, since)) if p == want => *since,
-            _ => {
-                self.pending = Some((want.clone(), now));
-                now
-            }
         };
         let held = now.saturating_duration_since(since) >= self.dwell;
         let gap_ok = self
@@ -280,6 +272,29 @@ impl PolicyDebounce {
             return true;
         }
         false
+    }
+
+    /// The pending bookkeeping of [`offer`](Self::offer) for a poll that cannot switch
+    /// (a save or a switch in flight): a wish that changes meanwhile starts its dwell
+    /// when it began, not at the first offer after the block. Never fires and never
+    /// spends the gap.
+    pub fn note(&mut self, now: Instant, want: &Policy, running: &Policy) {
+        self.track(now, want, running);
+    }
+
+    /// Since when `want` has been pending, or `None` when it is what runs.
+    fn track(&mut self, now: Instant, want: &Policy, running: &Policy) -> Option<Instant> {
+        if want == running {
+            self.pending = None;
+            return None;
+        }
+        Some(match &self.pending {
+            Some((p, since)) if p == want => *since,
+            _ => {
+                self.pending = Some((want.clone(), now));
+                now
+            }
+        })
     }
 }
 
@@ -505,6 +520,33 @@ mod tests {
         for i in 0..10 {
             assert!(!d.offer(t0 + secs(i * 10), &running, &running));
         }
+    }
+
+    #[test]
+    fn debounce_note_keeps_the_dwell_honest_while_blocked() {
+        let t0 = Instant::now();
+        let running = pol(60, CaptureKind::Sdr);
+        let a = pol(30, CaptureKind::Sdr);
+        let b = pol(45, CaptureKind::Sdr);
+        let mut d = PolicyDebounce::new(PROFILE_DWELL, MIN_SWITCH_GAP);
+        assert!(!d.offer(t0, &a, &running));
+        // Blocked (a save) for longer than the dwell; the wish changes meanwhile.
+        d.note(t0 + secs(2), &a, &running);
+        d.note(t0 + secs(10), &b, &running);
+        // The first offer after the block counts from when `b` began, not from `a`.
+        assert!(!d.offer(t0 + secs(12), &b, &running));
+        assert!(d.offer(t0 + secs(16), &b, &running));
+        // A wish that held through the block fires at once, and `note` never fires or
+        // spends the gap.
+        let mut d = PolicyDebounce::new(PROFILE_DWELL, MIN_SWITCH_GAP);
+        d.note(t0, &a, &running);
+        d.note(t0 + secs(8), &a, &running);
+        assert!(d.offer(t0 + secs(9), &a, &running));
+        // Matching what runs clears the pending wish.
+        let mut d = PolicyDebounce::new(PROFILE_DWELL, MIN_SWITCH_GAP);
+        d.note(t0, &a, &running);
+        d.note(t0 + secs(3), &running, &running);
+        assert!(!d.offer(t0 + secs(7), &a, &running));
     }
 
     #[test]

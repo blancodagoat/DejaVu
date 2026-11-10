@@ -742,13 +742,16 @@ fn shell_pid() -> Option<u32> {
 }
 
 #[test]
-fn image_path_lookups_start_at_zero_for_a_buffer_with_no_foreground() {
+fn dejavu_in_front_opens_no_process() {
     let d = dir("no-lookups");
-    let before = policy::image_path_lookups();
+    let own = std::process::id();
+    let before = policy::image_path_lookups(own);
     let b = profiled_buffer(&d);
-    b.set_foreground_source(Box::new(|| None));
+    b.set_foreground_source(Box::new(move || Some(own)));
     thread::sleep(POLICY_POLL + ms(500));
-    assert_eq!(policy::image_path_lookups(), before);
+    // DejaVu itself is never a game: its process is never opened. (That no candidate
+    // opens nothing at all is the unit test `no_candidate_opens_nothing`.)
+    assert_eq!(policy::image_path_lookups(own), before);
     assert_eq!(b.game_pid(), 0);
     b.shutdown();
 }
@@ -855,8 +858,8 @@ fn audio_discord_profile_never_becomes_game_pid() {
         return;
     }
     let mark = log_text().len();
-    let lookups = policy::image_path_lookups();
     let child = Child0::spawn();
+    let lookups = policy::image_path_lookups(child.pid());
     let (_fg, src) = front(child.pid());
     b.set_foreground_source(src);
     let until = Instant::now() + PROFILE_DWELL + 3 * POLICY_POLL;
@@ -869,7 +872,7 @@ fn audio_discord_profile_never_becomes_game_pid() {
     assert!(!text.contains("profile: switching"), "{text}");
     assert_eq!(b.active().profile, None);
     assert_eq!(
-        policy::image_path_lookups(),
+        policy::image_path_lookups(child.pid()),
         lookups,
         "an excluded app's process was opened"
     );
@@ -961,13 +964,13 @@ fn audio_profile_exe_path_is_cached() {
     let d = dir("exe-cache");
     let b = profiled_buffer(&d);
     let child = Child0::spawn();
-    let before = policy::image_path_lookups();
+    let before = policy::image_path_lookups(child.pid());
     let (_fg, src) = front(child.pid());
     b.set_foreground_source(src);
     thread::sleep(10 * POLICY_POLL);
     assert_eq!(b.game_pid(), child.pid());
     assert_eq!(
-        policy::image_path_lookups() - before,
+        policy::image_path_lookups(child.pid()) - before,
         1,
         "the exe path was read more than once for one pid"
     );
