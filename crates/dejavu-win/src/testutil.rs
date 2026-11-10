@@ -632,9 +632,16 @@ fn render_tone(
         device: Some(id.to_string()),
         until: None,
     }];
-    render_sine(&legs, TONE_HZ, TONE_PEAK, stop, &mut || {
-        let _ = started.send(Ok(()));
-    })
+    render_sine(
+        &legs,
+        TONE_HZ,
+        TONE_PEAK,
+        std::time::Duration::ZERO,
+        stop,
+        &mut || {
+            let _ = started.send(Ok(()));
+        },
+    )
 }
 
 /// One stretch of `render_sine`: the output device (`None`: the default one) and when,
@@ -647,11 +654,14 @@ pub struct SineLeg {
 
 /// Renders a `hz` sine at `peak` through shared-mode WASAPI, leg by leg (a move from
 /// one output device to another keeps the phase), until the last leg ends or `stop` is
-/// set. `started` runs once the first leg's stream is running.
+/// set. The first `lead` of the stream is digital silence, so the sound starts inside a
+/// stream that is already running. `started` runs once the first leg's stream is
+/// running.
 pub fn render_sine(
     legs: &[SineLeg],
     hz: f64,
     peak: f64,
+    lead: std::time::Duration,
     stop: &std::sync::atomic::AtomicBool,
     started: &mut dyn FnMut(),
 ) -> Result<()> {
@@ -668,6 +678,7 @@ pub fn render_sine(
     let format = Format(waveformatex());
     let begun = std::time::Instant::now();
     let mut n: u64 = 0;
+    let lead = (lead.as_secs_f64() * RATE as f64) as u64;
     let mut first = true;
     for leg in legs {
         unsafe {
@@ -700,7 +711,11 @@ pub fn render_sine(
                 if free > 0 {
                     let data = render.GetBuffer(free)? as *mut i16;
                     for f in 0..free as usize {
-                        let v = ((TAU * hz * n as f64 / RATE as f64).sin() * peak) as i16;
+                        let v = if n < lead {
+                            0
+                        } else {
+                            ((TAU * hz * (n - lead) as f64 / RATE as f64).sin() * peak) as i16
+                        };
                         *data.add(2 * f) = v;
                         *data.add(2 * f + 1) = v;
                         n += 1;
@@ -938,6 +953,20 @@ pub fn child_tone_after(
     }
     args.extend(["wait".to_string(), wait_ms.to_string()]);
     spawn_probe(&args)
+}
+
+/// A child that prints `playing` and starts a default-output WASAPI stream at once, which
+/// renders `lead_ms` of digital silence and then a `hz` sine of `ms`: the sound's onset
+/// falls inside a running stream, as a game's does (a new stream's first packets are
+/// placed only to about one packet by the process-loopback device).
+pub fn child_tone_lead(hz: f64, ms: u32, lead_ms: u32) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&[
+        "tone".to_string(),
+        hz.to_string(),
+        ms.to_string(),
+        "lead".to_string(),
+        lead_ms.to_string(),
+    ])
 }
 
 /// A silent child that stays alive for `ms` (at most 60 000). Returns once it printed

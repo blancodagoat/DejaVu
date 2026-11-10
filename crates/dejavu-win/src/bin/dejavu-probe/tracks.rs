@@ -41,20 +41,23 @@ pub fn run(args: &[String]) -> ExitCode {
         (Some("idle"), Some(ms)) => idle(ms),
         _ => {
             eprintln!(
-                "usage: tracksspike <dir> | tone <hz> <ms> [dual] [device <id>] [move <id> <ms>] [wait <ms>] | idle <ms>"
+                "usage: tracksspike <dir> | tone <hz> <ms> [dual] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>] | idle <ms>"
             );
             ExitCode::from(2)
         }
     }
 }
 
-/// `tone <hz> <ms> [dual] [device <id>] [move <id> <ms>] [wait <ms>]`: plays a sine at `TONE_PEAK`
+/// `tone <hz> <ms> [dual] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>]`: plays a sine at `TONE_PEAK`
 /// (`TONE_PEAK_DUAL` with `dual`) for `ms` (at most 3000), printing `playing` first.
 /// Plain, it plays through `PlaySoundW`. With `device` (an endpoint ID, or `default`)
 /// it renders through WASAPI shared mode on that output; with `move` it moves to the
 /// second output after that many ms, in one process, so a capture of this pid sees one
 /// app change devices mid-segment. With `wait` it prints `playing` at once and starts
-/// the sound that many ms later (at most 3000), so a capture can be running first.
+/// the sound that many ms later (at most 3000), so a capture can be running first. With
+/// `lead` the stream starts at once and renders that many ms (at most 3000) of silence
+/// before the sine, so the onset falls inside a running stream. `ms` counts from the
+/// stream's start.
 fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_SYNC};
     use windows::core::PCWSTR;
@@ -67,6 +70,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
     let mut device: Option<Option<String>> = None;
     let mut moved: Option<(String, u32)> = None;
     let mut wait = None;
+    let mut lead = 0u64;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -91,6 +95,14 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
                 };
                 wait = Some(w.min(3000));
             }
+            "lead" if i + 1 < rest.len() => {
+                i += 1;
+                let Ok(l) = rest[i].parse::<u64>() else {
+                    eprintln!("lead needs <ms>");
+                    return ExitCode::from(2);
+                };
+                lead = l.min(3000);
+            }
             other => {
                 eprintln!("unknown tone option {other}");
                 return ExitCode::from(2);
@@ -103,7 +115,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
     } else {
         testutil::TONE_PEAK
     };
-    if device.is_none() && moved.is_none() && wait.is_none() {
+    if device.is_none() && moved.is_none() && wait.is_none() && lead == 0 {
         let wav = testutil::sine_wav(hz, peak, ms).into_boxed_slice();
         println!("playing");
         unsafe {
@@ -145,7 +157,8 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
         say();
         std::thread::sleep(std::time::Duration::from_millis(w));
     }
-    let r = testutil::render_sine(&legs, hz, peak, &stop, &mut || {
+    let lead = std::time::Duration::from_millis(lead);
+    let r = testutil::render_sine(&legs, hz, peak, lead, &stop, &mut || {
         if wait.is_none() {
             say();
         }

@@ -96,11 +96,21 @@ const SIDE_HOLD_MAX_FRAMES: usize = RATE as usize / 2;
 /// stamp that jumped). Under this the packet just follows on, so stamp jitter never
 /// cuts or pads the audio. 1.5 ms: the mix's own stamps wander by up to about 1 ms.
 const SIDE_REALIGN_FRAMES: i64 = RATE as i64 * 3 / 2000;
+/// How far behind the mix a side capture's frames are held before they are written,
+/// so a move of the mix's stamp map (`restamp`) still finds them held. Measured on the
+/// second PC with a process-loopback mix: when an app opens or closes a stream the mix
+/// loses 9 to 17 ms against its stamps, then its pacing fills 1.5 to 2 ms at a time for
+/// the next 100 ms or so. Every track is levelled to the mix's length at the end of the
+/// segment, so the hold costs nothing in the file.
+const SIDE_SETTLE_FRAMES: i64 = RATE as i64 * 60 / 1000;
 /// How much later the process-loopback device stamps a frame than an endpoint loopback
 /// capture stamps the same frame. Measured on the second PC (default output through
 /// SteelSeries Sonar, a 660 Hz onset seen by both captures at once): 37.4, 38.4 and
 /// 39.3 ms; two process-loopback captures agree within a few ms. A side track and a mix
-/// of different kinds are offset by it, so their onsets line up in the file.
+/// of different kinds are offset by it, so their onsets line up in the file. Known gap
+/// (stage 4 spikes, A7): that was measured at a stream start; inside a running stream
+/// the lag measures 24 to 38 ms, so against an endpoint mix the track can be up to
+/// 14 ms early.
 const VAD_STAMP_LAG_FRAMES: i64 = RATE as i64 * 38 / 1000;
 /// The code carried by the activation-timeout error, so its text is reported alone.
 const TIMEOUT_HR: HRESULT = ERROR_TIMEOUT.to_hresult();
@@ -711,6 +721,7 @@ impl AudioLoopback {
             sides,
             tee: Vec::new(),
             mic_copy: Vec::new(),
+            side_shift: 0,
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -861,6 +872,9 @@ struct Pump {
     tee: Vec<i16>,
     /// The mic samples the last mix write consumed.
     mic_copy: Vec<i16>,
+    /// Frames the mix's stamp map has moved by and the side captures have not yet
+    /// followed (`restamp_sides`).
+    side_shift: i64,
 }
 
 /// One track after the mix.
@@ -898,8 +912,8 @@ struct SideCapture {
     /// when only this side is a process-loopback capture, negative when only the mix
     /// is, 0 when both are of one kind).
     lag: i64,
-    /// Frames cut this segment: held past `SIDE_HOLD_MAX_FRAMES`, or late past
-    /// silence already written.
+    /// Frames cut this segment: held past `SIDE_HOLD_MAX_FRAMES`, late past silence
+    /// already written, or held for time the mix lost (`restamp`).
     dropped: u64,
     /// The routed Game track's Discord re-check; `None` elsewhere.
     guard: Option<SideGuard>,
@@ -979,6 +993,7 @@ impl Pump {
                 self.clock = Instant::now();
                 self.base = self.written;
                 self.timeline = qpc_now();
+                self.side_shift = 0;
                 // Whatever the side captures held is from before the gap; they are
                 // placed afresh on the new timeline.
                 for side in &mut self.sides {
@@ -995,8 +1010,9 @@ impl Pump {
             PaceAction::None => {}
         }
         // A side capture that delivers nothing (its app is quiet) is filled with
-        // silence, but only past `JITTER_FRAMES` (plus its stamp lag) behind the mix,
-        // and never over frames it holds: a packet that is merely late keeps its place.
+        // silence, but only past `SIDE_SETTLE_FRAMES` and `JITTER_FRAMES` (plus its stamp
+        // lag) behind the mix, and never over frames it holds: a packet that is merely
+        // late keeps its place.
         for (i, action) in actions.iter().enumerate().skip(1) {
             let Source::Capture(c) = &self.sides[i - 1].source else {
                 continue;
@@ -1004,7 +1020,7 @@ impl Pump {
             let PaceAction::Write(k) = *action else {
                 continue;
             };
-            let mut fill = k - JITTER_FRAMES - c.lag.max(0);
+            let mut fill = k - SIDE_SETTLE_FRAMES - JITTER_FRAMES - c.lag.max(0);
             if !c.pending.is_empty() {
                 fill = fill.min(c.start - self.sides[i - 1].clock.written);
             }
@@ -1014,8 +1030,8 @@ impl Pump {
     }
 
     /// Reads every pending packet of each side capture and writes it, holding back
-    /// whatever would put the track more than `JITTER_FRAMES` ahead of the mix. A
-    /// failing source records silence for the rest of the segment.
+    /// whatever falls within `SIDE_SETTLE_FRAMES` of the mix's end. A failing source
+    /// records silence for the rest of the segment.
     fn drain_sides(&mut self) -> Result<()> {
         let check = self.sides.iter().any(|s| {
             matches!(&s.source, Source::Capture(c)
@@ -1052,7 +1068,7 @@ impl Pump {
                 self.side_silence(i, behind)?;
                 continue;
             }
-            self.side_pending(i, self.written + JITTER_FRAMES)?;
+            self.side_pending(i, self.written - SIDE_SETTLE_FRAMES)?;
         }
         Ok(())
     }
@@ -1095,6 +1111,27 @@ impl Pump {
         self.side_silence(i, gap)?;
         let frames = (samples.len() / CHANNELS as usize) as i64;
         self.emit_side(i, Some(&samples), frames)
+    }
+
+    /// A mix packet's stamp is `d` frames off where the frames written before it said
+    /// (its pacing wrote silence, or it lost frames): side frames held for positions from
+    /// here on follow the mix's content (`restamp`). Under `SIDE_REALIGN_FRAMES` the
+    /// difference is carried until it adds up, since stamp jitter cancels out packet by
+    /// packet.
+    fn restamp_sides(&mut self, d: i64) {
+        self.side_shift += d;
+        if self.side_shift.abs() <= SIDE_REALIGN_FRAMES {
+            return;
+        }
+        let d = std::mem::take(&mut self.side_shift);
+        let w = self.written;
+        for side in &mut self.sides {
+            if let Source::Capture(c) = &mut side.source
+                && c.anchored
+            {
+                c.dropped += restamp(&mut c.start, &mut c.pending, w, d);
+            }
+        }
     }
 
     /// `frames` of synthesized silence on side `i`.
@@ -1334,6 +1371,9 @@ impl Pump {
             if !mic {
                 let t = stamp(qpc, flags);
                 if !t.is_nan() {
+                    if !self.timeline.is_nan() {
+                        self.restamp_sides(((t - self.timeline) * RATE as f64).round() as i64);
+                    }
                     self.main_next_time = t;
                     self.timeline = t;
                 }
@@ -1565,6 +1605,48 @@ fn read_side(c: &mut SideCapture, written: i64, timeline: f64, at: i64) -> Resul
         c.dropped += drop as u64;
     }
     Ok(())
+}
+
+/// Moves a side capture's held frames when the mix's stamp-to-position map moves by
+/// `d` frames at mix position `w`: a mix packet stamped `d` frames past where the frames
+/// written before it said (`d > 0`, the mix lost those frames) or before it (`d < 0`,
+/// the mix's pacing wrote silence its stamps do not account for). Held frames were
+/// placed by the old map; the new one puts every stamp from that packet on `d` frames
+/// earlier. So for `d > 0` the frames held for positions `[w, w + d)` (time the mix no
+/// longer has) are cut and the rest move back; for `d < 0` silence is inserted at
+/// `w + d` and the rest move on. `start` is the mix position of the first held frame
+/// (or, with none held, where the next one goes). Returns the frames cut.
+fn restamp(start: &mut i64, pending: &mut VecDeque<i16>, w: i64, d: i64) -> u64 {
+    let ch = CHANNELS as usize;
+    let s = *start;
+    let held = (pending.len() / ch) as i64;
+    if d > 0 {
+        let (from, to) = (s.max(w), (s + held).min(w + d));
+        let mut cut = 0;
+        if to > from {
+            pending.drain((from - s) as usize * ch..(to - s) as usize * ch);
+            cut = (to - from) as u64;
+        }
+        if s >= w + d {
+            *start = s - d;
+        } else if s >= w {
+            *start = w;
+        }
+        cut
+    } else if d < 0 {
+        let (n, q) = (-d, w + d);
+        if s >= q {
+            *start = s + n;
+        } else if s + held > q {
+            let at = (q - s) as usize * ch;
+            let tail = pending.split_off(at);
+            pending.extend(std::iter::repeat_n(0i16, n as usize * ch));
+            pending.extend(tail);
+        }
+        0
+    } else {
+        0
+    }
 }
 
 // ---- activation ----
@@ -2141,4 +2223,63 @@ pub fn dump_audio_sessions() -> String {
         Ok(lines.join("\r\n"))
     };
     run().unwrap_or_else(|e| format!("audio session dump failed: {}", hr_text(e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Held frames numbered 1.. (one value per frame, both channels).
+    fn held(frames: i16) -> VecDeque<i16> {
+        (1..=frames).flat_map(|f| [f, f]).collect()
+    }
+
+    fn frames(p: &VecDeque<i16>) -> Vec<i16> {
+        p.iter().step_by(2).copied().collect()
+    }
+
+    #[test]
+    fn restamp_silence_the_mix_wrote_moves_held_frames_on() {
+        // Held at 100..110; the mix wrote 4 frames of silence its stamps do not count,
+        // seen at its position 105: frames from 101 on (stamps from the new packet)
+        // move 4 later.
+        let (mut s, mut p) = (100, held(10));
+        assert_eq!(restamp(&mut s, &mut p, 105, -4), 0);
+        assert_eq!(s, 100);
+        assert_eq!(frames(&p), [1, 0, 0, 0, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        // All held frames past the change: the start moves.
+        let (mut s, mut p) = (120, held(3));
+        restamp(&mut s, &mut p, 105, -4);
+        assert_eq!((s, frames(&p)), (124, vec![1, 2, 3]));
+        // Nothing held: the next frame's place moves.
+        let (mut s, mut p) = (110, VecDeque::new());
+        restamp(&mut s, &mut p, 110, -4);
+        assert_eq!(s, 114);
+        // Held frames all before the change keep their place.
+        let (mut s, mut p) = (80, held(5));
+        restamp(&mut s, &mut p, 105, -4);
+        assert_eq!((s, frames(&p)), (80, vec![1, 2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn restamp_frames_the_mix_lost_are_cut() {
+        // Held at 100..110; the mix lost 3 frames at its position 104: the frames held
+        // for 104..107 go, the rest move back.
+        let (mut s, mut p) = (100, held(10));
+        assert_eq!(restamp(&mut s, &mut p, 104, 3), 3);
+        assert_eq!(s, 100);
+        assert_eq!(frames(&p), [1, 2, 3, 4, 8, 9, 10]);
+        // Held from inside the lost span: its head goes, the rest start at the change.
+        let (mut s, mut p) = (105, held(10));
+        assert_eq!(restamp(&mut s, &mut p, 104, 3), 2);
+        assert_eq!((s, frames(&p)), (104, vec![3, 4, 5, 6, 7, 8, 9, 10]));
+        // Held past it: they move back whole.
+        let (mut s, mut p) = (120, held(2));
+        assert_eq!(restamp(&mut s, &mut p, 104, 3), 0);
+        assert_eq!((s, frames(&p)), (117, vec![1, 2]));
+        // No change, no move.
+        let (mut s, mut p) = (100, held(2));
+        assert_eq!(restamp(&mut s, &mut p, 104, 0), 0);
+        assert_eq!((s, frames(&p)), (100, vec![1, 2]));
+    }
 }
