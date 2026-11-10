@@ -49,9 +49,11 @@ impl SyncData for File {
     }
 }
 
-/// Top-level box types a file of ours may hold.
-const KNOWN_TOP: [&[u8; 4]; 7] = [
-    b"ftyp", b"moov", b"mdat", b"free", b"skip", b"moof", b"mfra",
+/// Top-level box types that are walked, kept by `repair_tail` and safe to append after:
+/// what our writers emit plus the other legal top-level boxes a muxer may add.
+const KNOWN_TOP: [&[u8; 4]; 14] = [
+    b"ftyp", b"moov", b"mdat", b"free", b"skip", b"moof", b"mfra", b"uuid", b"meta", b"udta",
+    b"sidx", b"styp", b"pdin", b"prft",
 ];
 /// The `hdlr` name Media Foundation gives an audio track.
 const MF_SOUND_NAME: &str = "SoundHandler";
@@ -582,7 +584,8 @@ pub fn patch_file(path: &Path, patch: &TrackPatch) -> Result<(), String> {
 
 /// Truncates `path` to the end of the last top-level box with a known type, a non-zero
 /// size and an end inside the file. `true` when it truncated. Refuses (`Err`, file
-/// unchanged) when no `moov` would be left, so an unfinished recording is never emptied.
+/// unchanged) when no `moov` would be left, so an unfinished recording is never emptied,
+/// or when the first `moov` has a sample past the cut.
 /// Our own files only.
 pub fn repair_tail(path: &Path) -> Result<bool, String> {
     let mut f = File::open(path).map_err(io)?;
@@ -600,6 +603,19 @@ pub fn repair_tail(path: &Path) -> Result<bool, String> {
     }
     if !w.boxes.iter().any(|b| &b.kind == b"moov" && b.end <= good) {
         return Err("no moov box before the torn tail".into());
+    }
+    // A moov written before its mdat survives a torn mdat; cutting would then delete
+    // media that moov still points at.
+    let moov = first_moov(&w)?;
+    let mb = read_box(&mut f, &moov)?;
+    if !is_fragmented(&mb, moov.hlen)? {
+        let past = tables_of(&mb)?
+            .iter()
+            .flat_map(|t| &t.samples)
+            .any(|s| s.offset.saturating_add(s.size as u64) > good);
+        if past {
+            return Err("the moov points at samples in the torn tail".into());
+        }
     }
     drop(f);
     if std::fs::metadata(path)
@@ -839,6 +855,8 @@ mod tests {
         large_mdat: bool,
         fragmented: bool,
         tkhd_v1: bool,
+        /// `ftyp`, `moov`, `mdat`, as `Mp4Writer` lays a file out.
+        moov_first: bool,
     }
 
     impl Default for Spec {
@@ -848,11 +866,13 @@ mod tests {
                 large_mdat: false,
                 fragmented: false,
                 tkhd_v1: false,
+                moov_first: false,
             }
         }
     }
 
-    /// `ftyp`, `mdat` (video then each audio track, one chunk each), `moov`.
+    /// `ftyp`, `mdat` (video then each audio track, one chunk each), `moov`; or `ftyp`,
+    /// `moov`, `mdat` with `moov_first`.
     fn build(s: &Spec) -> Vec<u8> {
         let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isomav01");
         let mut tracks = vec![T {
@@ -886,12 +906,15 @@ mod tests {
             .map(|i| (i * 7 + 3) as u8)
             .collect();
         let hdr = if s.large_mdat { 16 } else { 8 };
-        let mut at = (ftyp.len() + hdr) as u64;
-        let mut traks = Vec::new();
-        for t in &tracks {
-            traks.extend(trak(t, at));
-            at += t.sizes.iter().sum::<u32>() as u64;
-        }
+        let make_traks = |base: u64| {
+            let mut at = base;
+            let mut traks = Vec::new();
+            for t in &tracks {
+                traks.extend(trak(t, at));
+                at += t.sizes.iter().sum::<u32>() as u64;
+            }
+            traks
+        };
         let mvhd = full(
             b"mvhd",
             0,
@@ -909,18 +932,29 @@ mod tests {
                 .u32(10)
                 .0,
         );
-        let mut moov = [mvhd, traks].concat();
-        if s.fragmented {
-            let trex = full(
-                b"trex",
-                0,
-                0,
-                &B::default().u32(1).u32(1).u32(0).u32(0).u32(0).0,
-            );
-            moov.extend(bx(b"mvex", &trex));
-        }
+        let moov_box = |traks: Vec<u8>| {
+            let mut moov = [mvhd.clone(), traks].concat();
+            if s.fragmented {
+                let trex = full(
+                    b"trex",
+                    0,
+                    0,
+                    &B::default().u32(1).u32(1).u32(0).u32(0).u32(0).0,
+                );
+                moov.extend(bx(b"mvex", &trex));
+            }
+            bx(b"moov", &moov)
+        };
         let mdat = make_box(b"mdat", &payload, s.large_mdat);
-        [ftyp, mdat, bx(b"moov", &moov)].concat()
+        if s.moov_first {
+            // stco is 32-bit, so the moov's size does not depend on the offsets.
+            let len = moov_box(make_traks(0)).len();
+            let moov = moov_box(make_traks((ftyp.len() + len + hdr) as u64));
+            [ftyp, moov, mdat].concat()
+        } else {
+            let moov = moov_box(make_traks((ftyp.len() + hdr) as u64));
+            [ftyp, mdat, moov].concat()
+        }
     }
 
     fn tops(b: &[u8]) -> Vec<([u8; 4], usize, usize)> {
@@ -1490,6 +1524,54 @@ mod tests {
         perm.set_readonly(false);
         std::fs::set_permissions(&p, perm).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), src);
+    }
+
+    #[test]
+    fn torn_mdat_after_moov_is_kept() {
+        let src = build(&Spec {
+            moov_first: true,
+            ..Spec::default()
+        });
+        assert_eq!(tops(&src)[1].0, *b"moov");
+        mp4::read_tracks(&mut Cursor::new(src.clone())).unwrap();
+        // The mdat's size says more than was written.
+        let cut = src[..src.len() - 5].to_vec();
+        let p = file_with("moov-first-torn", &cut);
+        assert!(repair_tail(&p).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), cut);
+        assert!(patch_file(&p, &mix_game()).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), cut);
+        // Whole, it patches like any other file.
+        let p = file_with("moov-first", &src);
+        assert!(!repair_tail(&p).unwrap());
+        patch_file(&p, &mix_game()).unwrap();
+        let out = std::fs::read(&p).unwrap();
+        assert_eq!(names_of(&out), ["Mix", "Game"]);
+        assert_eq!(offsets(&out), offsets(&src));
+    }
+
+    #[test]
+    fn legal_top_level_boxes_are_kept() {
+        let src = build(&Spec::default());
+        for kind in [b"uuid", b"meta", b"udta", b"sidx", b"prft"] {
+            let extra = [&[0u8, 0, 0, 24][..], kind, &[7u8; 16]].concat();
+            let name = String::from_utf8_lossy(kind).to_string();
+            // Trailing: repair_tail keeps it and the patch goes after it.
+            let data = [src.clone(), extra.clone()].concat();
+            let p = file_with(&format!("tail-{name}"), &data);
+            assert!(!repair_tail(&p).unwrap(), "{name}");
+            patch_file(&p, &mix_game()).unwrap();
+            let out = std::fs::read(&p).unwrap();
+            assert_eq!(&out[src.len()..data.len()], &extra[..], "{name}");
+            assert_eq!(names_of(&out), ["Mix", "Game"], "{name}");
+            // Mid-file, between ftyp and mdat: the patch is not refused. The offsets
+            // then point 24 bytes early, which the patch never reads.
+            let ftyp = tops(&src)[0].2;
+            let mid = [&src[..ftyp], &extra[..], &src[ftyp..]].concat();
+            let mut m = Mem::new(mid.clone());
+            patch(&mut m, mid.len() as u64, &mix_game()).unwrap();
+            assert_eq!(names_of(&m.data), ["Mix", "Game"], "{name}");
+        }
     }
 
     #[test]
