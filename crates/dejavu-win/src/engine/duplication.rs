@@ -350,8 +350,9 @@ fn copy_desktop(s: &State, resource: Option<IDXGIResource>) -> Result<()> {
 /// live cursor handle; DrawIconEx already handles monochrome and masked shapes.
 fn draw_cursor(s: &mut State) {
     if s.fp16 {
-        // GDI cannot draw on an FP16 surface; WGC draws its own cursor, this source
-        // does not.
+        // GDI cannot draw on an FP16 surface, so this source records no pointer. The
+        // engine never builds it outside tests (`allow_fp16_duplication`) until the
+        // pointer is drawn in the converter pass; WGC draws its own.
         if !s.cursor_warned {
             s.cursor_warned = true;
             log::write(

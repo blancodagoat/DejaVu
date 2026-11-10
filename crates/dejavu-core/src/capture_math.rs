@@ -355,13 +355,20 @@ pub struct HdrGate {
     rejected: bool,
     verified: bool,
     self_test_claimed: bool,
+    open_failures: u32,
 }
+
+/// Consecutive 10-bit writers that refuse to open, after a verified segment, that rule
+/// HDR out for the session. HDR10 has no in-sink fallback (8-bit AV1 has H.264), so a
+/// writer that keeps refusing would otherwise fail every restart until the give-up.
+pub const HDR_OPEN_FAILURE_LIMIT: u32 = 2;
 
 impl HdrGate {
     pub const NEW: HdrGate = HdrGate {
         rejected: false,
         verified: false,
         self_test_claimed: false,
+        open_failures: 0,
     };
 
     pub fn allows(&self) -> bool {
@@ -395,6 +402,26 @@ impl HdrGate {
             return true;
         }
         false
+    }
+
+    /// A 10-bit writer refused to open (`create_writer`). Before the first verified
+    /// segment that poisons HDR at once; afterwards `HDR_OPEN_FAILURE_LIMIT` in a row do.
+    /// True when this call poisoned it.
+    pub fn on_writer_open_failure(&mut self) -> bool {
+        if self.rejected {
+            return false;
+        }
+        self.open_failures += 1;
+        if !self.verified || self.open_failures >= HDR_OPEN_FAILURE_LIMIT {
+            self.rejected = true;
+            return true;
+        }
+        false
+    }
+
+    /// A 10-bit writer opened: the open-failure streak starts over.
+    pub fn on_writer_opened(&mut self) {
+        self.open_failures = 0;
     }
 
     /// HDR is out for the session (a failed self-test). True only for the call that
@@ -915,6 +942,28 @@ mod tests {
             !hdr.on_writer_failure(MF_E_SINK_HEADERS_NOT_FOUND, 3),
             "already out"
         );
+    }
+
+    #[test]
+    fn hdr_writer_open_failures() {
+        // Before the first verified segment one refusal is enough.
+        let mut g = HdrGate::default();
+        assert!(g.on_writer_open_failure());
+        assert!(g.rejected());
+        // Afterwards a streak of HDR_OPEN_FAILURE_LIMIT poisons; an open in between resets it.
+        let mut v = HdrGate::default();
+        v.on_segment_verified();
+        for _ in 1..HDR_OPEN_FAILURE_LIMIT {
+            assert!(!v.on_writer_open_failure());
+        }
+        v.on_writer_opened();
+        for _ in 1..HDR_OPEN_FAILURE_LIMIT {
+            assert!(!v.on_writer_open_failure());
+        }
+        assert!(!v.rejected());
+        assert!(v.on_writer_open_failure());
+        assert!(v.rejected());
+        assert!(!v.on_writer_open_failure(), "already out");
     }
 
     #[test]

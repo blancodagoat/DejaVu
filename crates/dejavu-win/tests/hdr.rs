@@ -116,7 +116,7 @@ use std::sync::{Arc, Mutex};
 use dejavu_core::capture_math::{Codec, HDR_POISON_TAG, HDR10_SELF_TEST_TIMEOUT, SelfTestAnswer};
 use dejavu_core::remux_plan::{RunSplit, runs_text};
 use dejavu_win::com::ComGuard;
-use dejavu_win::engine::{self, CaptureEngine, CaptureFormat, EngineOptions, Target};
+use dejavu_win::engine::{self, CaptureEngine, CaptureFormat, EngineOptions, RotateError, Target};
 use dejavu_win::mf;
 use dejavu_win::native::primary_monitor;
 use dejavu_win::testutil::{FixtureCodec, FixtureExtras, FixtureSpec, write_fixture_ex};
@@ -194,12 +194,149 @@ impl Drop for Activity {
     }
 }
 
+/// A white, topmost, never-activated popup at a known physical-pixel rectangle of the
+/// primary display, so a live capture has a region of known content.
+struct WhitePatch(
+    Arc<std::sync::atomic::AtomicBool>,
+    Option<std::thread::JoinHandle<()>>,
+);
+
+/// Where `WhitePatch` sits (x, y, size) and the interior crop the checks read.
+const PATCH: (i32, i32, i32) = (640, 120, 320);
+const PATCH_CROP: (i32, i32, i32) = (700, 180, 200);
+
+unsafe extern "system" fn patch_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    w: windows::Win32::Foundation::WPARAM,
+    l: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, w, l) }
+}
+
+impl WhitePatch {
+    fn show() -> WhitePatch {
+        use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, WHITE_BRUSH};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || unsafe {
+            // Physical pixels whatever the display scale, so the crop is exact.
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let module = GetModuleHandleW(None).unwrap();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(patch_proc),
+                hInstance: module.into(),
+                hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
+                lpszClassName: w!("DejaVuHdrWhitePatch"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let (x, y, size) = PATCH;
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("DejaVuHdrWhitePatch"),
+                w!("dejavu hdr white patch"),
+                WS_POPUP,
+                x,
+                y,
+                size,
+                size,
+                None,
+                None,
+                Some(module.into()),
+                None,
+            )
+            .unwrap();
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = tx.send(());
+            while !flag.load(Ordering::SeqCst) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = DestroyWindow(hwnd);
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Composed before the capture starts.
+        std::thread::sleep(Duration::from_millis(300));
+        WhitePatch(stop, Some(t))
+    }
+}
+
+impl Drop for WhitePatch {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        if let Some(t) = self.1.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Mean Y, U and V (in the stream's own bit depth) of the first `frames` decoded frames,
+/// optionally of a crop `(x, y, size)`, by ffmpeg's signalstats. `None` without ffmpeg.
+fn yuv_means(path: &Path, crop: Option<(i32, i32, i32)>, frames: u32) -> Option<(f64, f64, f64)> {
+    let filter = match crop {
+        Some((x, y, s)) => format!("crop={s}:{s}:{x}:{y},signalstats,metadata=print:file=-"),
+        None => "signalstats,metadata=print:file=-".to_owned(),
+    };
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            &frames.to_string(),
+            "-vf",
+            &filter,
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        panic!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mean = |key: &str| {
+        let prefix = format!("lavfi.signalstats.{key}=");
+        let v: Vec<f64> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(prefix.as_str()))
+            .filter_map(|v| v.trim().parse().ok())
+            .collect();
+        assert!(!v.is_empty(), "no {key} in ffmpeg output: {text}");
+        v.iter().sum::<f64>() / v.len() as f64
+    };
+    Some((mean("YAVG"), mean("UAVG"), mean("VAVG")))
+}
+
+/// SMPTE ST 2084 of `nits`, as a 10-bit limited-range luma code (white has no chroma).
+fn pq_code(nits: f64) -> f64 {
+    let (m1, m2) = (0.159_301_757_812_5, 78.843_75);
+    let (c1, c2, c3) = (0.835_937_5, 18.851_562_5, 18.687_5);
+    let y = (nits / 10_000.0).powf(m1);
+    let e = ((c1 + c2 * y) / (1.0 + c3 * y)).powf(m2);
+    64.0 + 876.0 * e
+}
+
 /// Every hook off and every gate fresh, so tests never see each other's state.
 fn fresh() {
     engine::reset_av1_gate();
     engine::reset_hdr_gate();
     engine::force_av1_failure(None);
     engine::force_dup1_failure(false);
+    engine::allow_fp16_duplication(false);
+    engine::force_convert_failure(false);
+    engine::force_hdr10_open_failure(false);
     engine::force_hdr10_write_failure(false);
     engine::force_hdr10_self_test_failure(false);
     engine::stall_hdr10_self_test(None);
@@ -352,6 +489,8 @@ fn enc_hdr10_writes_pq_av1() {
         return;
     }
     let d = dir("hdr10");
+    let _activity = Activity::start();
+    let _patch = WhitePatch::show();
     let (e, errors) = build(
         CaptureFormat::Hdr10 {
             sdr_white_nits: white(),
@@ -388,6 +527,69 @@ fn enc_hdr10_writes_pq_av1() {
         }
         None => println!("SKIP: ffprobe absent (MP4 sample entry and MF decode still checked)"),
     }
+    // Content, not just tags: a converter that wrote black or tinted P010 passed the
+    // checks above. The desktop around the patch is whatever it is, so only the patch
+    // (SDR white, scRGB 1.0 = 80 nits on an SDR display) has an expected code.
+    match yuv_means(&p, None, 30) {
+        Some((y, _, _)) => {
+            println!("whole frame: Y {y:.1}");
+            assert!(
+                y > 64.0,
+                "the frame decodes above limited-range black: Y {y:.1}"
+            );
+        }
+        None => println!("SKIP: ffmpeg absent; the decoded PQ content was not checked"),
+    }
+    if let Some((y, u, v)) = yuv_means(&p, Some(PATCH_CROP), 30) {
+        let want = pq_code(80.0);
+        println!("white patch: Y {y:.1} U {u:.1} V {v:.1} (PQ 80 nits = {want:.1})");
+        assert!(
+            (y - want).abs() <= 12.0,
+            "white patch luma {y:.1}, want {want:.1}"
+        );
+        assert!(
+            (u - 512.0).abs() <= 4.0 && (v - 512.0).abs() <= 4.0,
+            "white patch chroma {u:.1} {v:.1}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn enc_hdr_fixture_is_pq_gray() {
+    let _com = ComGuard::mta();
+    fresh();
+    if !engine::av1_10bit_available() {
+        println!("SKIP: no AV1 10-bit encoder; the fixture's PQ content was not checked");
+        return;
+    }
+    let d = dir("fixture-pq");
+    let p = d.join("vid_gray.mp4");
+    let spec = FixtureSpec {
+        width: 640,
+        height: 360,
+        frames: 30,
+        fps: 30,
+        luma: 0,
+        fragmented: true,
+        audio: false,
+    };
+    dejavu_win::testutil_hdr::write_hdr_fixture(&p, &spec).unwrap();
+    let Some((y, u, v)) = yuv_means(&p, None, 30) else {
+        println!("SKIP: ffmpeg absent; the fixture's PQ content was not checked");
+        return;
+    };
+    let want = pq_code(203.0);
+    println!("fixture: Y {y:.1} U {u:.1} V {v:.1} (PQ 203 nits = {want:.1})");
+    assert!(
+        (want - 572.0).abs() < 1.5,
+        "the reference itself: {want:.2}"
+    );
+    assert!((y - 572.0).abs() <= 4.0, "gray luma {y:.1}");
+    assert!(
+        (u - 512.0).abs() <= 4.0 && (v - 512.0).abs() <= 4.0,
+        "gray chroma {u:.1} {v:.1}"
+    );
 }
 
 #[test]
@@ -404,7 +606,9 @@ fn cap_duplication_fp16_without_manifest() {
             sdr_white_nits: white(),
         }
     };
+    engine::allow_fp16_duplication(true);
     let (e, errors) = build(want, true);
+    engine::allow_fp16_duplication(false);
     assert!(e.using_duplication());
     assert_eq!(
         e.format(),
@@ -425,6 +629,7 @@ fn cap_duplication_fp16_falls_back() {
     let _com = ComGuard::mta();
     fresh();
     engine::force_dup1_failure(true);
+    engine::allow_fp16_duplication(true);
     let (e, _) = build(
         CaptureFormat::SdrFromHdrDisplay {
             sdr_white_nits: 80.0,
@@ -432,12 +637,138 @@ fn cap_duplication_fp16_falls_back() {
         true,
     );
     engine::force_dup1_failure(false);
+    engine::allow_fp16_duplication(false);
     assert!(e.using_duplication());
     assert_eq!(e.format(), CaptureFormat::Sdr);
     assert!(!e.debug_has_converter());
     assert_eq!(e.debug_input_subtype(), MFVideoFormat_ARGB32);
     let d = dir("dup1-fallback");
     assert!(record(&e, &d.join("a.mp4"), 1.0) > 0);
+}
+
+/// The FP16 duplication source draws no pointer yet, and 1.x clips always had one: a
+/// duplication engine asked for a non-`Sdr` format builds the stage 1 `Sdr` path.
+#[test]
+#[ignore = "desktop"]
+fn cap_duplication_hdr_keeps_cursor() {
+    let _com = ComGuard::mta();
+    fresh();
+    let compiled = engine::shader_compiles();
+    for want in [
+        CaptureFormat::Hdr10 {
+            sdr_white_nits: white(),
+        },
+        CaptureFormat::SdrFromHdrDisplay {
+            sdr_white_nits: white(),
+        },
+    ] {
+        let (e, _) = build(want, true);
+        assert!(e.using_duplication());
+        assert_eq!(e.format(), CaptureFormat::Sdr, "{want:?} on duplication");
+        assert!(!e.debug_has_converter());
+        assert_eq!(e.debug_input_subtype(), MFVideoFormat_ARGB32);
+    }
+    assert_eq!(
+        engine::shader_compiles(),
+        compiled,
+        "the Sdr path compiles nothing"
+    );
+    // WGC keeps the asked format: its frames carry the pointer.
+    let (w, _) = build(
+        CaptureFormat::SdrFromHdrDisplay {
+            sdr_white_nits: white(),
+        },
+        false,
+    );
+    assert!(!w.using_duplication());
+    assert!(w.debug_has_converter());
+}
+
+/// A converter failure on an 8-bit engine is an engine error, not an AV1 verdict.
+#[test]
+#[ignore = "desktop"]
+fn cap_convert_failure_keeps_av1() {
+    let _com = ComGuard::mta();
+    fresh();
+    if !engine::av1_available() {
+        println!(
+            "SKIP: no AV1 encoder; the 8-bit AV1 routing of a convert error was not exercised"
+        );
+        return;
+    }
+    let _activity = Activity::start();
+    let (e, errors) = build(
+        CaptureFormat::SdrFromHdrDisplay {
+            sdr_white_nits: white(),
+        },
+        false,
+    );
+    assert_eq!(e.codec(), Codec::Av1);
+    assert!(
+        !engine::av1_gate().verified(),
+        "no verified AV1 segment yet"
+    );
+    engine::force_convert_failure(true);
+    let d = dir("convert-fail");
+    e.start(&d.join("a.mp4")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while errors.lock().unwrap().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    engine::force_convert_failure(false);
+    drop(e);
+    let errs = errors.lock().unwrap().clone();
+    assert!(errs.iter().any(|m| m.starts_with("convert")), "{errs:?}");
+    let g = engine::av1_gate();
+    assert!(g.allows(true), "AV1 stays allowed");
+    assert!(!g.rejected());
+}
+
+/// A 10-bit writer that refuses to open at a rotation goes to `HdrGate`, tagged, as in
+/// `start`.
+#[test]
+#[ignore = "desktop"]
+fn enc_hdr10_rotate_open_failure_poisons_hdr() {
+    let _com = ComGuard::mta();
+    fresh();
+    if !engine::av1_10bit_available() {
+        println!("SKIP: no AV1 10-bit encoder; the HDR10 rotation was not exercised");
+        return;
+    }
+    let _activity = Activity::start();
+    let (e, _) = build(
+        CaptureFormat::Hdr10 {
+            sdr_white_nits: white(),
+        },
+        false,
+    );
+    let d = dir("rotate-open");
+    e.start(&d.join("a.mp4")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    engine::force_hdr10_open_failure(true);
+    let r = e.rotate(&d.join("b.mp4"), Box::new(|_| {}));
+    engine::force_hdr10_open_failure(false);
+    match r {
+        Err(RotateError::Failed(m)) => assert!(m.starts_with(HDR_POISON_TAG), "{m}"),
+        Err(other) => panic!("{other}"),
+        Ok(()) => panic!("the rotation opened a writer"),
+    }
+    assert!(engine::hdr_rejected());
+    assert!(engine::av1_gate().allows(true));
+    e.stop();
+}
+
+/// A degenerate size never reaches `HdrGate`: the 10-bit self-test is inconclusive.
+#[test]
+#[ignore = "desktop"]
+fn enc_hdr10_self_test_tiny_size_is_inconclusive() {
+    let _com = ComGuard::mta();
+    fresh();
+    for (w, h) in [(1, 720), (1280, 1), (0, 0)] {
+        let a = engine::self_test_hdr10(w, h, 60, 70, HDR10_SELF_TEST_TIMEOUT, || {});
+        assert_ne!(a, SelfTestAnswer::Failed, "{w}x{h}");
+        assert!(!engine::hdr_rejected(), "{w}x{h}");
+    }
 }
 
 #[test]
@@ -686,13 +1017,12 @@ fn split_case(test: &str, colr: bool) {
     assert!(runs_text(2, 2, saved.split).contains("the recording switched between HDR and SDR"));
     assert_eq!(depth(&saved.runs[0].path), 8);
     assert_eq!(depth(&saved.runs[1].path), 10);
-    if has_colr(&saved.runs[1].path) {
-        println!("HDR clip carries a colr box");
-    } else {
-        println!(
-            "NOTE: the HDR clip has no colr box (the Task 11 colr patch is not on this branch)"
-        );
-    }
+    // Measured on this branch (no Task 11 patch): the saved HDR clip carries a colr box
+    // in both cases, also when no input had one.
+    assert!(
+        has_colr(&saved.runs[1].path),
+        "the HDR clip carries a colr box"
+    );
 }
 
 #[test]

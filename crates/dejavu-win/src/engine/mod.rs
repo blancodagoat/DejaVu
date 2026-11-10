@@ -224,6 +224,60 @@ pub fn force_dup1_failure(on: bool) {
     duplication::force_dup1_failure(on);
 }
 
+/// Test hook: lets a duplication engine build a non-`Sdr` format (FP16, no pointer).
+static ALLOW_FP16_DUP: AtomicBool = AtomicBool::new(false);
+/// Test hook: every converter pass on an engine fails as a `convert` stage error.
+static CONVERT_FAIL: AtomicBool = AtomicBool::new(false);
+/// Test hook: every 10-bit `create_writer` (start and rotate) is refused.
+static HDR10_OPEN_FAIL: AtomicBool = AtomicBool::new(false);
+
+/// Lets a duplication engine build `Hdr10` or `SdrFromHdrDisplay` (true), which records
+/// with no mouse pointer; shipped code never does, so the FP16 source stays tested until
+/// it draws the pointer. Only tests call it.
+#[doc(hidden)]
+pub fn allow_fp16_duplication(on: bool) {
+    ALLOW_FP16_DUP.store(on, Ordering::SeqCst);
+}
+
+/// Makes every converter pass fail as a `convert` stage error (true) or not. Only tests
+/// call it.
+#[doc(hidden)]
+pub fn force_convert_failure(on: bool) {
+    CONVERT_FAIL.store(on, Ordering::SeqCst);
+}
+
+/// Makes every 10-bit writer refuse to open (true) or not. Only tests call it.
+#[doc(hidden)]
+pub fn force_hdr10_open_failure(on: bool) {
+    HDR10_OPEN_FAIL.store(on, Ordering::SeqCst);
+}
+
+/// Opens the sink's next writer; a 10-bit one goes through the open-failure hook and,
+/// on success, restarts `HdrGate`'s open-failure streak.
+fn open_writer(sink: &mut Sink, depth: Depth, path: &Path) -> Result<(), String> {
+    if depth != Depth::Ten {
+        return sink.create_writer(path);
+    }
+    if HDR10_OPEN_FAIL.load(Ordering::SeqCst) {
+        return Err("test hook: the 10-bit writer refused to open".into());
+    }
+    sink.create_writer(path)?;
+    lock(&HDR).on_writer_opened();
+    Ok(())
+}
+
+/// A 10-bit writer that refused to open, fed to `HdrGate` (never to `Av1Gate`). True when
+/// this call poisoned HDR for the session.
+fn hdr_writer_open_failed(why: &str) -> bool {
+    let poisoned = lock(&HDR).on_writer_open_failure();
+    if poisoned {
+        log::write(&format!(
+            "HDR encoder failed; recording SDR this session ({why})"
+        ));
+    }
+    poisoned
+}
+
 /// How many times this process compiled the converter's shaders (at most once).
 #[doc(hidden)]
 pub fn shader_compiles() -> u32 {
@@ -522,6 +576,8 @@ impl Inner {
             };
             let r = if forced && g.0.frames_in_segment() >= 3 {
                 Err(("write", HRESULT(MF_E_SINK_HEADERS_NOT_FOUND).into()))
+            } else if CONVERT_FAIL.load(Ordering::SeqCst) && g.0.has_converter() {
+                Err(("convert", E_FAIL.into()))
             } else {
                 g.0.write_frame(texture, now)
             };
@@ -549,6 +605,15 @@ impl Inner {
             );
             if first {
                 (self.on_error)(hdr_message(format!("{stage}: {msg}")));
+            }
+            return;
+        }
+        // A failed converter pass or pool copy is not the encoder failing: it never
+        // reaches `Av1Gate`, or a device reset on an 8-bit engine could rule AV1 (or its
+        // colour tags) out for the session although the writer was fine.
+        if matches!(stage, "convert" | "copy") {
+            if first {
+                (self.on_error)(format!("{stage}: {msg}"));
             }
             return;
         }
@@ -606,6 +671,8 @@ impl CaptureEngine {
     /// `Hdr10` without a hardware AV1 Main 10 encoder, or after HDR was ruled out this
     /// session, records the SDR format of the display rule (`sdr_format_for`); a converter
     /// that does not compile, or a duplication that cannot deliver FP16, records `Sdr`.
+    /// A duplication target always records `Sdr`: the FP16 duplication source draws no
+    /// mouse pointer yet, and every 1.x duplication clip has one.
     pub fn new(
         target: Target,
         opts: EngineOptions,
@@ -617,7 +684,22 @@ impl CaptureEngine {
             duplicate,
             format,
         } = opts;
-        let format = buildable(format);
+        let format = match target {
+            Target::Monitor(_)
+                if duplicate
+                    && format != CaptureFormat::Sdr
+                    && !ALLOW_FP16_DUP.load(Ordering::SeqCst) =>
+            {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+                if !LOGGED.swap(true, Ordering::SeqCst) {
+                    log::write(
+                        "hdr: desktop duplication records SDR (its FP16 source draws no mouse pointer yet)",
+                    );
+                }
+                CaptureFormat::Sdr
+            }
+            _ => buildable(format),
+        };
         let gpu = GpuDevice::create()?;
         let codec = pick_codec(av1_available(), av1_rejected());
         let mut format = format;
@@ -729,10 +811,10 @@ impl CaptureEngine {
     pub fn start(&self, path: &Path) -> Result<(), String> {
         {
             let mut g = lock(&self.inner.sink);
-            if let Err(e) = g.0.create_writer(path) {
+            if let Err(e) = open_writer(&mut g.0, self.inner.depth, path) {
                 if self.inner.depth == Depth::Ten {
                     drop(g);
-                    hdr_writer_failed(&format!("writer: {e}"), E_FAIL.0, 0);
+                    hdr_writer_open_failed(&format!("writer: {e}"));
                     return Err(hdr_message(e));
                 }
                 return Err(e);
@@ -811,9 +893,16 @@ impl CaptureEngine {
         let old_tagged = sink.colour_tagged();
         let old_path = sink.current_path().map(Path::to_path_buf);
         let old = sink.take_writer();
-        if let Err(e) = sink.create_writer(next) {
+        if let Err(e) = open_writer(sink, self.inner.depth, next) {
             sink.restore_writer(old, old_path);
             self.inner.sync(sink);
+            if self.inner.depth == Depth::Ten {
+                // As in `start`: HDR10 has no in-sink fallback, so a writer that keeps
+                // refusing must end in SDR, not in the give-up streak.
+                drop(g);
+                hdr_writer_open_failed(&format!("writer: {e}"));
+                return Err(RotateError::Failed(hdr_message(e)));
+            }
             return Err(RotateError::Failed(e));
         }
         sink.reset_segment();
@@ -1033,6 +1122,14 @@ pub fn self_test_hdr10(
     timeout: Duration,
     on_late_reject: impl FnOnce() + Send + 'static,
 ) -> SelfTestAnswer {
+    // P010 needs an even size of at least 2x2; a degenerate target (a collapsed window)
+    // says nothing about the encoder, so it never reaches `HdrGate`.
+    if width < 2 || height < 2 {
+        log::write(&format!(
+            "HDR self-test skipped: {width}x{height} is too small; the runtime check decides"
+        ));
+        return SelfTestAnswer::NoAnswer;
+    }
     let clock = Instant::now();
     let path = hdr10_self_test_path();
     let (tx, rx) = mpsc::channel::<Result<(), String>>();

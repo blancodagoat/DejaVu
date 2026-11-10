@@ -190,6 +190,9 @@ impl Sink {
         codec: Codec,
         input: SinkInput,
     ) -> std::result::Result<Sink, String> {
+        if input.hdr10() && (width < 2 || height < 2) {
+            return Err(format!("{width}x{height} is too small for a P010 sink"));
+        }
         let (width, height, codec) = if input.hdr10() {
             (width & !1, height & !1, Codec::Av1)
         } else {
