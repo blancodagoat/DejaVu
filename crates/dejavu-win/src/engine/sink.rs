@@ -19,7 +19,39 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HSTRING, Interface, Result};
 
 use super::device::GpuDevice;
+use super::hdr::{ConvertOut, Converter};
 use crate::mf::{hr_text, sink_writer_attrs};
+
+/// What the sink takes in and how it gets into the encoder's pool texture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SinkInput {
+    /// The stage 1 path: a B8G8R8A8 capture texture copied into an ARGB32 pool texture.
+    Argb,
+    /// An FP16 capture drawn as 8-bit sRGB into an ARGB32 pool texture (an HDR display
+    /// recorded as SDR).
+    Fp16ToArgb { sdr_white_nits: f32 },
+    /// An FP16 capture drawn as P010 BT.2020 PQ into a P010 pool texture, encoded as AV1
+    /// Main 10 with HDR10 tags.
+    Fp16ToP010 { sdr_white_nits: f32 },
+}
+
+impl SinkInput {
+    pub fn hdr10(&self) -> bool {
+        matches!(self, SinkInput::Fp16ToP010 { .. })
+    }
+
+    fn convert(&self) -> Option<ConvertOut> {
+        match *self {
+            SinkInput::Argb => None,
+            SinkInput::Fp16ToArgb { sdr_white_nits } => Some(ConvertOut::Bgra8 { sdr_white_nits }),
+            SinkInput::Fp16ToP010 { sdr_white_nits } => Some(ConvertOut::P010Pq { sdr_white_nits }),
+        }
+    }
+}
+
+/// `MF_MT_VIDEO_PROFILE` for AV1 Main (4:2:0, 10-bit): the bindings lack the
+/// `eAVEncAV1VProfile` enum. Without it the encoder also takes 8-bit input.
+pub const AV1_PROFILE_MAIN_10: u32 = 2;
 
 /// Set once an encoder refused the BT.709 colour tags: later writers in this process
 /// go without them, so a tag refusal never costs a writer or AV1.
@@ -113,6 +145,11 @@ pub struct Sink {
     /// long static gap collapses that gap, and the video track ends up shorter than the
     /// audio.
     held: Option<Held>,
+    /// What comes in; `Argb` is the stage 1 path.
+    input: SinkInput,
+    /// Draws FP16 captures into the pool texture instead of `CopyResource`; `None` on the
+    /// stage 1 path.
+    converter: Option<Converter>,
 }
 
 /// A copied frame waiting for its duration.
@@ -139,13 +176,44 @@ impl Sink {
         quality: u32,
         codec: Codec,
     ) -> std::result::Result<Sink, String> {
+        Self::new_with(gpu, width, height, fps, quality, codec, SinkInput::Argb)
+    }
+
+    /// `new` for any input. `Fp16ToP010` always encodes AV1 Main 10 (`codec` is ignored)
+    /// at the capture size rounded down to even; the converter inputs are FP16.
+    pub fn new_with(
+        gpu: &GpuDevice,
+        width: u32,
+        height: u32,
+        fps: u32,
+        quality: u32,
+        codec: Codec,
+        input: SinkInput,
+    ) -> std::result::Result<Sink, String> {
+        let (width, height, codec) = if input.hdr10() {
+            (width & !1, height & !1, Codec::Av1)
+        } else {
+            (width, height, codec)
+        };
+        let converter = match input.convert() {
+            Some(out) => Some(Converter::new(gpu, width, height, out)?),
+            None => None,
+        };
+        let render_target = windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0 as u32;
         let run = || -> Result<Sink> {
-            // ARGB32, deliberately: MF maps it to B8G8R8A8, the exact format of WGC
-            // frame textures. RGB32 would map to B8G8R8X8, and CopyResource silently
-            // no-ops on a format mismatch, encoding untouched (black) pool textures.
-            let input_type = video_type(&MFVideoFormat_ARGB32, width, height, fps, |t| unsafe {
-                t.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)
-            })?;
+            let input_type = if input.hdr10() {
+                video_type(&MFVideoFormat_P010, width, height, fps, |t| unsafe {
+                    t.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 2)?;
+                    set_hdr10_tags(t)
+                })?
+            } else {
+                // ARGB32, deliberately: MF maps it to B8G8R8A8, the exact format of WGC
+                // frame textures. RGB32 would map to B8G8R8X8, and CopyResource silently
+                // no-ops on a format mismatch, encoding untouched (black) pool textures.
+                video_type(&MFVideoFormat_ARGB32, width, height, fps, |t| unsafe {
+                    t.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)
+                })?
+            };
 
             // GPU-backed sample pool with hard backpressure: initial 2, max 6 in
             // flight. A slow encoder empties the pool and frames drop; memory stays flat.
@@ -154,9 +222,27 @@ impl Sink {
                 MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
                 IMFVideoSampleAllocatorEx::from_raw(raw)
             };
+            // The converter draws into the pool textures, so they must be render
+            // targets; the stage 1 path keeps the allocator's defaults untouched.
+            let pool_attrs = match converter {
+                Some(_) => unsafe {
+                    let mut a = None;
+                    MFCreateAttributes(&mut a, 1)?;
+                    let a: IMFAttributes =
+                        a.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+                    a.SetUINT32(&MF_SA_D3D11_BINDFLAGS, render_target)?;
+                    Some(a)
+                },
+                None => None,
+            };
             unsafe {
                 allocator.SetDirectXManager(&gpu.manager)?;
-                allocator.InitializeSampleAllocatorEx(2, POOL_MAX, None, &input_type)?;
+                allocator.InitializeSampleAllocatorEx(
+                    2,
+                    POOL_MAX,
+                    pool_attrs.as_ref(),
+                    &input_type,
+                )?;
             }
             Ok(Sink {
                 context: gpu.context.clone(),
@@ -183,15 +269,86 @@ impl Sink {
                 gop_refusal_logged: false,
                 force_refusal_logged: false,
                 held: None,
+                input,
+                converter: None,
             })
         };
-        run().map_err(hr_text)
+        let mut sink = run().map_err(hr_text)?;
+        if let Some(c) = converter {
+            // A pool texture the converter cannot draw into would encode black frames
+            // that look healthy (the CopyResource hazard again): refuse it here.
+            let pool = sink.pool_texture_desc().map_err(hr_text)?;
+            let want = c.out().format();
+            if pool.Format != want || pool.BindFlags & render_target == 0 {
+                return Err(format!(
+                    "the encoder's sample pool is format {} (bind 0x{:x}), the converter writes {}",
+                    pool.Format.0, pool.BindFlags, want.0
+                ));
+            }
+            sink.converter = Some(c);
+        }
+        Ok(sink)
+    }
+
+    /// The description of one pool texture (allocated and handed straight back).
+    fn pool_texture_desc(
+        &self,
+    ) -> Result<windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC> {
+        unsafe {
+            let sample = self.allocator.AllocateSample()?;
+            let buffer = sample.GetBufferByIndex(0)?;
+            let dxgi: IMFDXGIBuffer = buffer.cast()?;
+            let mut raw = std::ptr::null_mut();
+            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+            let t = ID3D11Texture2D::from_raw(raw);
+            let mut d = Default::default();
+            t.GetDesc(&mut d);
+            Ok(d)
+        }
+    }
+
+    /// What this sink takes in.
+    pub fn input(&self) -> SinkInput {
+        self.input
+    }
+
+    /// True when frames go through the FP16 converter.
+    pub fn has_converter(&self) -> bool {
+        self.converter.is_some()
+    }
+
+    /// The encoder input subtype: `MFVideoFormat_ARGB32`, or `MFVideoFormat_P010` for
+    /// HDR10.
+    pub fn input_subtype(&self) -> GUID {
+        unsafe { self.input_type.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default()
     }
 
     /// Opens a writer on `path` and makes it current. On failure the current writer,
     /// if any, is untouched. An AV1 writer that fails falls back to H.264, sticky for
     /// this sink and the process, so every later segment matches.
     pub fn create_writer(&mut self, path: &Path) -> std::result::Result<(), String> {
+        if self.input.hdr10() {
+            // HDR10 cannot drop its colour tags and has no H.264 to fall back to: a
+            // refusal is the caller's to route to the HDR gate.
+            let writer = self
+                .create_writer_for(path, Codec::Av1, true)
+                .map_err(hr_text)?;
+            self.tagged = true;
+            self.codec_api = codec_api(&writer, self.stream);
+            self.writer = Some(writer);
+            self.path = Some(path.to_path_buf());
+            if !self.rate_logged {
+                self.rate_logged = true;
+                let line = rate_control_line(
+                    self.codec,
+                    self.rate_control,
+                    bitrate_for(self.quality),
+                    self.quality,
+                );
+                log::write(&format!("{line} (AV1 Main 10, HDR10)"));
+            }
+            return Ok(());
+        }
         // The startup self-test can rule AV1 out between this sink's creation and its
         // first writer.
         if self.codec == Codec::Av1 && super::av1_rejected() {
@@ -257,9 +414,14 @@ impl Sink {
         let quality = self.quality;
         // Encoders want a bitrate even in quality mode, and if quality mode is refused
         // this becomes the actual rate.
+        let hdr10 = self.input.hdr10();
+        let (ew, eh) = if hdr10 { (ew & !1, eh & !1) } else { (ew, eh) };
         let output = video_type(&subtype(codec), ew, eh, self.fps, |t| unsafe {
             t.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_for(quality))?;
-            if tags {
+            if hdr10 {
+                t.SetUINT32(&MF_MT_VIDEO_PROFILE, AV1_PROFILE_MAIN_10)?;
+                set_hdr10_tags(t)?;
+            } else if tags {
                 try_set_colour_tags(t)?;
             }
             Ok(())
@@ -325,11 +487,19 @@ impl Sink {
             dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)
                 .map_err(at("buffer-resource"))?;
             let dest = ID3D11Texture2D::from_raw(raw);
-            self.context.CopyResource(&dest, src);
+            match &mut self.converter {
+                None => self.context.CopyResource(&dest, src),
+                Some(c) => c
+                    .run(src, &dest)
+                    .map_err(|e| windows::core::Error::new(E_FAIL, e))
+                    .map_err(at("convert"))?,
+            }
             // DXGI-backed buffers report zero length until told otherwise, and the
-            // writer rejects zero-length samples.
+            // writer rejects zero-length samples. P010 is 12 bits per pixel in 16-bit
+            // words: 3 bytes per pixel.
+            let bytes = if self.input.hdr10() { 3 } else { 4 };
             buffer
-                .SetCurrentLength(self.width * self.height * 4)
+                .SetCurrentLength(self.width * self.height * bytes)
                 .map_err(at("copy"))?;
             sample.SetSampleTime(time).map_err(at("timestamps"))?;
         }
@@ -453,6 +623,8 @@ impl Sink {
 
 impl Drop for Sink {
     fn drop(&mut self) {
+        // Converter first (the engine's drop order: source, converter, sink).
+        self.converter = None;
         if let Some(w) = self.take_writer() {
             Sink::finalize(w);
         }
@@ -527,6 +699,21 @@ fn try_set_colour_tags(t: &IMFMediaType) -> Result<()> {
         t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
         t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
         t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)
+    }
+}
+
+/// HDR10 tags: BT.2020 primaries and matrix, PQ, limited range, and the light levels
+/// (`MaxCLL` at the default, since the display peak is not read; `MaxFALL`). MF writes
+/// the `colr` box from these itself.
+fn set_hdr10_tags(t: &IMFMediaType) -> Result<()> {
+    use dejavu_core::hdr_math::{DEFAULT_MAX_CLL_NITS, MAX_FALL_NITS};
+    unsafe {
+        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0 as u32)?;
+        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0 as u32)?;
+        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+        t.SetUINT32(&MF_MT_MAX_LUMINANCE_LEVEL, DEFAULT_MAX_CLL_NITS)?;
+        t.SetUINT32(&MF_MT_MAX_FRAME_AVERAGE_LUMINANCE_LEVEL, MAX_FALL_NITS)
     }
 }
 

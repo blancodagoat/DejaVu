@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use dejavu_core::capture_math::{
-    AV1_SELF_TEST_FRAMES, Av1Failure, Av1Gate, Codec, ErrorLatch, HdrGate,
-    MF_E_SINK_HEADERS_NOT_FOUND, SelfTestAnswer, frame_ticks, pick_codec,
+    AV1_SELF_TEST_FRAMES, Av1Failure, Av1Gate, CONVERT_SDR_ON_HDR, Codec, Depth, ErrorLatch,
+    FailureGate, HDR_POISON_TAG, HdrGate, MF_E_SINK_HEADERS_NOT_FOUND, SelfTestAnswer, frame_ticks,
+    pick_codec, route_failure,
 };
 use dejavu_core::log;
 use windows::Win32::Foundation::E_FAIL;
@@ -24,12 +25,12 @@ use crate::com::{MtaSend, lock, lock_for, spawn_mta};
 use crate::mf::{self, hr_text};
 use device::GpuDevice;
 use duplication::Duplication;
-use sink::Sink;
+use sink::{Sink, SinkInput};
 use wgc::{Frame, Wgc};
 
 pub mod device;
 mod duplication;
-mod hdr;
+pub mod hdr;
 pub mod sink;
 mod wgc;
 
@@ -116,6 +117,117 @@ pub fn hdr_rejected() -> bool {
 #[doc(hidden)]
 pub fn reset_hdr_gate() {
     *lock(&HDR) = HdrGate::NEW;
+}
+
+/// True for the one start that should run the 10-bit self-test this session.
+pub fn claim_hdr10_self_test() -> bool {
+    lock(&HDR).try_claim_self_test()
+}
+
+/// The SDR format an HDR display records on when HDR10 is not what it records: the
+/// stage 1 path until a display in HDR verified the converter (D-B5).
+pub fn sdr_format_for(sdr_white_nits: f32) -> CaptureFormat {
+    if CONVERT_SDR_ON_HDR {
+        CaptureFormat::SdrFromHdrDisplay { sdr_white_nits }
+    } else {
+        CaptureFormat::Sdr
+    }
+}
+
+/// Feeds a 10-bit writer failure to `HdrGate` (never to `Av1Gate`). True when this call
+/// poisoned HDR for the session.
+fn hdr_writer_failed(why: &str, hresult: i32, frames: u32) -> bool {
+    debug_assert_eq!(route_failure(Depth::Ten), FailureGate::Hdr);
+    let poisoned = lock(&HDR).on_writer_failure(hresult, frames);
+    if poisoned {
+        log::write(&format!(
+            "HDR encoder failed; recording SDR this session ({why})"
+        ));
+    }
+    poisoned
+}
+
+/// `msg` with `HDR_POISON_TAG` in front once HDR is out, so the buffer can tell an HDR
+/// poisoning from any other engine error.
+fn hdr_message(msg: String) -> String {
+    if hdr_rejected() {
+        format!("{HDR_POISON_TAG}{msg}")
+    } else {
+        msg
+    }
+}
+
+/// The 10-bit twin of `verify_first_av1_segment`: until one HDR10 segment has been
+/// read back, a finalized one is the evidence. True when it poisoned HDR.
+fn verify_first_hdr_segment(path: Option<&Path>, frames: u32) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    {
+        let g = lock(&HDR);
+        if frames == 0 || g.verified() || g.rejected() {
+            return false;
+        }
+    }
+    match mf::probe_video(path, 1) {
+        Ok(p) if p.frames > 0 => {
+            lock(&HDR).on_segment_verified();
+            log::write("HDR segment read back; HDR stays on");
+            false
+        }
+        Ok(_) => hdr_writer_failed(
+            "the first HDR segment decoded to no frames",
+            MF_E_SINK_HEADERS_NOT_FOUND,
+            frames,
+        ),
+        Err(e) => hdr_writer_failed(
+            &format!("the first HDR segment did not read back: {e}"),
+            MF_E_SINK_HEADERS_NOT_FOUND,
+            frames,
+        ),
+    }
+}
+
+/// Test hook: 10-bit capture writers take three frames, then fail with the header error.
+static HDR10_WRITE_FAIL: AtomicBool = AtomicBool::new(false);
+/// Test hook: the 10-bit self-test's writer fails that way.
+static HDR10_SELF_TEST_FAIL: AtomicBool = AtomicBool::new(false);
+/// Test hook: the 10-bit self-test waits this long before it starts. 0 is off.
+static HDR10_SELF_TEST_STALL_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Makes every 10-bit capture writer fail after three frames (true) or not. Only tests
+/// call it.
+#[doc(hidden)]
+pub fn force_hdr10_write_failure(on: bool) {
+    HDR10_WRITE_FAIL.store(on, Ordering::SeqCst);
+}
+
+/// Makes the 10-bit self-test's writer fail as `MF_E_SINK_HEADERS_NOT_FOUND` after a
+/// few frames (true) or not. Only tests call it.
+#[doc(hidden)]
+pub fn force_hdr10_self_test_failure(on: bool) {
+    HDR10_SELF_TEST_FAIL.store(on, Ordering::SeqCst);
+}
+
+/// Makes the next 10-bit self-tests wait `stall` before they start (`None` turns it
+/// off). Only tests call it.
+#[doc(hidden)]
+pub fn stall_hdr10_self_test(stall: Option<Duration>) {
+    let ms = stall.map_or(0, |d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX));
+    HDR10_SELF_TEST_STALL_MS.store(ms, Ordering::SeqCst);
+}
+
+/// Makes every FP16 desktop duplication fail as if `DuplicateOutput1` refused it, so
+/// the duplication backend falls back to the stage 1 path. Only tests call it.
+#[doc(hidden)]
+pub fn force_dup1_failure(on: bool) {
+    duplication::force_dup1_failure(on);
+}
+
+/// How many times this process compiled the converter's shaders (at most once).
+#[doc(hidden)]
+pub fn shader_compiles() -> u32 {
+    hdr::shader_compiles()
 }
 
 /// True once AV1 has been ruled out in this process; never reset outside tests.
@@ -290,8 +402,7 @@ pub fn hang_next_av1_write(hold: Option<Duration>) {
     HANG_AV1_WRITE_MS.store(ms, Ordering::SeqCst);
 }
 
-/// How the engine captures and encodes. Only `Sdr` is built so far; the HDR formats
-/// come with the HDR capture path (stage 4, Task 23).
+/// How the engine captures and encodes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CaptureFormat {
     /// The stage 1 path: an 8-bit desktop, 8-bit encode.
@@ -312,9 +423,6 @@ pub struct EngineOptions {
     pub duplicate: bool,
     pub format: CaptureFormat,
 }
-
-/// What `CaptureEngine::new` answers for a format it cannot build yet.
-pub const HDR_NOT_AVAILABLE: &str = "HDR capture is not available yet";
 
 // Engines built and not yet dropped, process-wide.
 static LIVE_ENGINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -350,6 +458,8 @@ struct Inner {
     /// rebuilds, and the new engine runs without what failed.
     on_rejected: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     rejected_raised: AtomicBool,
+    /// `Ten` for an HDR10 engine: its failures go to `HdrGate` only, never to `Av1Gate`.
+    depth: Depth,
 }
 
 impl Inner {
@@ -394,7 +504,9 @@ impl Inner {
     fn write(&self, texture: &ID3D11Texture2D, now: i64) {
         let result = {
             let mut g = lock(&self.sink);
-            if g.0.codec() == Codec::Av1
+            let eight = self.depth == Depth::Eight;
+            if eight
+                && g.0.codec() == Codec::Av1
                 && g.0.frames_in_segment() >= 3
                 && HANG_AV1_WRITE_MS.load(Ordering::SeqCst) > 0
             {
@@ -403,10 +515,12 @@ impl Inner {
             }
             // The #9/#10 failure, forced on the capture path only (the self-test has its
             // own hook): a few AV1 frames accepted, then the header error.
-            let r = if g.0.codec() == Codec::Av1
-                && g.0.frames_in_segment() >= 3
-                && forced_av1_failure() == Some(Av1Fail::Write)
-            {
+            let forced = if eight {
+                g.0.codec() == Codec::Av1 && forced_av1_failure() == Some(Av1Fail::Write)
+            } else {
+                HDR10_WRITE_FAIL.load(Ordering::SeqCst)
+            };
+            let r = if forced && g.0.frames_in_segment() >= 3 {
                 Err(("write", HRESULT(MF_E_SINK_HEADERS_NOT_FOUND).into()))
             } else {
                 g.0.write_frame(texture, now)
@@ -423,6 +537,20 @@ impl Inner {
         let first = lock(&self.latch).trip();
         if first {
             log::write(&format!("engine error detail ({stage}): {msg}"));
+        }
+        if self.depth == Depth::Ten {
+            // HDR10 has its own gate: a failure here never touches AV1. A poisoning is
+            // still reported through `on_error`, tagged, so the owner restarts in SDR
+            // without counting it as a failure.
+            hdr_writer_failed(
+                &format!("{stage}: {msg}"),
+                hresult,
+                self.frames.load(Ordering::SeqCst),
+            );
+            if first {
+                (self.on_error)(hdr_message(format!("{stage}: {msg}")));
+            }
+            return;
         }
         // The sink takes the first few AV1 frames and only then fails (#9, #10), so
         // "before its first frame" never fired and every rebuild chose AV1 again. The
@@ -470,8 +598,14 @@ pub struct CaptureEngine {
 
 impl CaptureEngine {
     /// `opts.duplicate` asks for the Desktop Duplication source, which is ignored for a
-    /// window target because DXGI duplicates outputs, not windows. Any format but
-    /// `Sdr` is refused before anything is created.
+    /// window target because DXGI duplicates outputs, not windows.
+    ///
+    /// `Sdr` is the stage 1 path exactly: B8G8R8A8 capture, `CopyResource`, ARGB32 input,
+    /// no converter. The other formats capture FP16 and draw it through the converter.
+    /// What gets built can be less than what was asked, and `format()` says what it is:
+    /// `Hdr10` without a hardware AV1 Main 10 encoder, or after HDR was ruled out this
+    /// session, records the SDR format of the display rule (`sdr_format_for`); a converter
+    /// that does not compile, or a duplication that cannot deliver FP16, records `Sdr`.
     pub fn new(
         target: Target,
         opts: EngineOptions,
@@ -483,16 +617,19 @@ impl CaptureEngine {
             duplicate,
             format,
         } = opts;
-        if format != CaptureFormat::Sdr {
-            return Err(HDR_NOT_AVAILABLE.into());
-        }
+        let format = buildable(format);
         let gpu = GpuDevice::create()?;
         let codec = pick_codec(av1_available(), av1_rejected());
+        let mut format = format;
+        let fp16 = format != CaptureFormat::Sdr;
         // A live duplication is a limited system resource: every early return below
         // drops it (RAII), so a failed engine never leaks one.
         let (dup, item, width, height) = match target {
             Target::Monitor(monitor) if duplicate => {
-                let d = Duplication::new(&gpu, monitor, fps)?;
+                let d = Duplication::new(&gpu, monitor, fps, fp16)?;
+                if fp16 && !d.fp16() {
+                    format = CaptureFormat::Sdr;
+                }
                 let (w, h) = (d.width() as i32, d.height() as i32);
                 (Some(d), None, w, h)
             }
@@ -506,7 +643,27 @@ impl CaptureEngine {
             return Err("The capture target has no visible size (minimized window?).".into());
         }
         let (width, height) = (width as u32, height as u32);
-        let sink = Sink::new(&gpu, width, height, fps, quality, codec)?;
+        let input = match format {
+            CaptureFormat::Sdr => SinkInput::Argb,
+            CaptureFormat::SdrFromHdrDisplay { sdr_white_nits } => {
+                SinkInput::Fp16ToArgb { sdr_white_nits }
+            }
+            CaptureFormat::Hdr10 { sdr_white_nits } => SinkInput::Fp16ToP010 { sdr_white_nits },
+        };
+        let depth = if input.hdr10() {
+            Depth::Ten
+        } else {
+            Depth::Eight
+        };
+        let sink = match Sink::new_with(&gpu, width, height, fps, quality, codec, input) {
+            Ok(s) => s,
+            Err(e) if depth == Depth::Ten => {
+                hdr_writer_failed(&format!("sink: {e}"), E_FAIL.0, 0);
+                return Err(hdr_message(e));
+            }
+            Err(e) => return Err(e),
+        };
+        let codec = sink.codec();
         let inner = Arc::new(Inner {
             sink: Mutex::new(MtaSend(sink)),
             latch: Mutex::new(ErrorLatch::default()),
@@ -518,6 +675,7 @@ impl CaptureEngine {
             on_error,
             on_rejected: OnceLock::new(),
             rejected_raised: AtomicBool::new(false),
+            depth,
         });
         let wgc = match item {
             Some(item) => {
@@ -528,11 +686,17 @@ impl CaptureEngine {
                     Width: width as i32,
                     Height: height as i32,
                 };
-                let wgc = Wgc::new(&gpu.winrt, &item, size, move |frame| {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.on_frame(frame);
-                    }
-                })
+                let wgc = Wgc::new(
+                    &gpu.winrt,
+                    &item,
+                    size,
+                    format != CaptureFormat::Sdr,
+                    move |frame| {
+                        if let Some(inner) = weak.upgrade() {
+                            inner.on_frame(frame);
+                        }
+                    },
+                )
                 .map_err(hr_text)?;
                 Some(MtaSend(wgc))
             }
@@ -565,7 +729,14 @@ impl CaptureEngine {
     pub fn start(&self, path: &Path) -> Result<(), String> {
         {
             let mut g = lock(&self.inner.sink);
-            g.0.create_writer(path)?;
+            if let Err(e) = g.0.create_writer(path) {
+                if self.inner.depth == Depth::Ten {
+                    drop(g);
+                    hdr_writer_failed(&format!("writer: {e}"), E_FAIL.0, 0);
+                    return Err(hdr_message(e));
+                }
+                return Err(e);
+            }
             g.0.reset_segment();
             self.inner.sync(&g.0);
             lock(&self.inner.latch).reset();
@@ -612,6 +783,10 @@ impl CaptureEngine {
         // (#5). Failing hands the engine to the caller's restart machinery.
         let Some(mut g) = lock_for(&self.inner.sink, ROTATE_WAIT) else {
             let why = "the encoder stopped responding".to_owned();
+            if self.inner.depth == Depth::Ten {
+                hdr_writer_failed(&why, E_FAIL.0, self.inner.frames.load(Ordering::SeqCst));
+                return Err(RotateError::Failed(hdr_message(why)));
+            }
             // An AV1 path that stalls instead of failing: before the first verified AV1
             // segment it rules AV1 out, or every rebuilt engine would be AV1 and wedge
             // again (1.5's guard was its self-test timeout).
@@ -660,6 +835,21 @@ impl CaptureEngine {
                     let _g = lock(&inner.sink);
                     Sink::try_finalize(old.0)
                 };
+                if inner.depth == Depth::Ten {
+                    let poisoned = match finalized {
+                        Ok(()) => verify_first_hdr_segment(old_path.as_deref(), frames),
+                        Err(e) => {
+                            let why = format!("finalize: {}", hr_text(e.clone()));
+                            log::write(&format!("segment {why}"));
+                            hdr_writer_failed(&why, e.code().0, frames)
+                        }
+                    };
+                    if poisoned && lock(&inner.latch).trip() {
+                        (inner.on_error)(hdr_message("the HDR segment did not finalize".into()));
+                    }
+                    on_finalized(frames);
+                    return;
+                }
                 // Off the sink lock: the decode check needs no writer.
                 let rejected = match finalized {
                     Ok(()) => {
@@ -700,6 +890,21 @@ impl CaptureEngine {
         };
         // Off the lock. A save inside the first segment lands here, not in rotate; the
         // owner is already stopping or restarting, so no codec-rejected callback.
+        if self.inner.depth == Depth::Ten {
+            match finalized {
+                Ok(()) => {
+                    verify_first_hdr_segment(path.as_deref(), frames);
+                }
+                Err(e) => {
+                    hdr_writer_failed(
+                        &format!("finalize: {}", hr_text(e.clone())),
+                        e.code().0,
+                        frames,
+                    );
+                }
+            }
+            return;
+        }
         match finalized {
             Ok(()) => {
                 verify_first_av1_segment(path.as_deref(), frames, codec, tagged);
@@ -735,6 +940,18 @@ impl CaptureEngine {
         self.dup.is_some()
     }
 
+    /// True when frames go through the FP16 converter (never on `Sdr`).
+    #[doc(hidden)]
+    pub fn debug_has_converter(&self) -> bool {
+        lock(&self.inner.sink).0.has_converter()
+    }
+
+    /// The encoder input subtype (`MFVideoFormat_ARGB32` or `MFVideoFormat_P010`).
+    #[doc(hidden)]
+    pub fn debug_input_subtype(&self) -> windows::core::GUID {
+        lock(&self.inner.sink).0.input_subtype()
+    }
+
     #[doc(hidden)]
     pub fn inner_weak(&self) -> Weak<impl Send + Sync + use<>> {
         Arc::downgrade(&self.inner)
@@ -752,6 +969,217 @@ impl Drop for CaptureEngine {
         // The sample allocator is uninitialized and released when the last `Inner`
         // reference goes (`Sink::drop`), after any in-flight frame callback.
     }
+}
+
+/// What `new` can build for `format` on this PC this session (see `new`).
+fn buildable(format: CaptureFormat) -> CaptureFormat {
+    static NO_ENCODER_LOGGED: AtomicBool = AtomicBool::new(false);
+    static REJECTED_LOGGED: AtomicBool = AtomicBool::new(false);
+    static NO_CONVERTER_LOGGED: AtomicBool = AtomicBool::new(false);
+    let format = match format {
+        CaptureFormat::Hdr10 { sdr_white_nits } if !av1_10bit_available() => {
+            if !NO_ENCODER_LOGGED.swap(true, Ordering::SeqCst) {
+                log::write("HDR needs a hardware AV1 encoder; recording SDR");
+            }
+            sdr_format_for(sdr_white_nits)
+        }
+        CaptureFormat::Hdr10 { sdr_white_nits } if hdr_rejected() => {
+            if !REJECTED_LOGGED.swap(true, Ordering::SeqCst) {
+                log::write("hdr: recording SDR (HDR encoder failed)");
+            }
+            sdr_format_for(sdr_white_nits)
+        }
+        f => f,
+    };
+    if format == CaptureFormat::Sdr {
+        return format;
+    }
+    match hdr::available() {
+        Ok(()) => format,
+        Err(e) => {
+            if !NO_CONVERTER_LOGGED.swap(true, Ordering::SeqCst) {
+                log::write(&format!(
+                    "hdr: the converter is unavailable ({e}); recording SDR"
+                ));
+            }
+            CaptureFormat::Sdr
+        }
+    }
+}
+
+/// The 10-bit self-test's temp file, unique per call.
+pub fn hdr10_self_test_path() -> std::path::PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("dejavu_hdr10test_{}_{n}.mp4", std::process::id()))
+}
+
+/// The 10-bit self-test, once per session before the first `Hdr10` writer (the caller
+/// claims it with `claim_hdr10_self_test`): `AV1_SELF_TEST_FRAMES` P010 PQ frames, drawn
+/// by the converter from an FP16 gray, through the `Hdr10` sink at the engine's size, fps
+/// and quality into a temp file, which is finalized, decoded back and deleted. Its own
+/// MTA thread under `panic::contained`.
+///
+/// One attempt only: HDR cannot drop its colour tags, so there is no untagged retry. An
+/// explicit failure poisons HDR for the session (`HdrGate` only; never `Av1Gate`, the
+/// AV1 self-test or the colour tags). No answer within `timeout` is inconclusive: HDR
+/// stays allowed and the first-verified-segment rule decides. A late explicit failure
+/// poisons HDR and calls `on_late_reject` once; a late pass changes nothing.
+pub fn self_test_hdr10(
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: u32,
+    timeout: Duration,
+    on_late_reject: impl FnOnce() + Send + 'static,
+) -> SelfTestAnswer {
+    let clock = Instant::now();
+    let path = hdr10_self_test_path();
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    let abandoned = Arc::new(Mutex::new(false));
+    let gave_up = Arc::clone(&abandoned);
+    spawn_mta("DejaVu HDR10 self-test", move || {
+        let stall = HDR10_SELF_TEST_STALL_MS.load(Ordering::SeqCst);
+        if stall > 0 {
+            std::thread::sleep(Duration::from_millis(u64::from(stall)));
+        }
+        let result = write_hdr10_self_test(&path, width, height, fps, quality).and_then(|()| {
+            match mf::probe_video(&path, AV1_SELF_TEST_FRAMES) {
+                Ok(p) if p.frames > 0 => Ok(()),
+                Ok(_) => Err("the test file decoded to no frames".into()),
+                Err(e) => Err(e),
+            }
+        });
+        let _ = std::fs::remove_file(&path);
+        let late = lock(&gave_up);
+        if !*late {
+            let _ = tx.send(result);
+            return;
+        }
+        drop(late);
+        let ms = clock.elapsed().as_millis();
+        match result {
+            Err(e) => {
+                if lock(&HDR).reject() {
+                    log::write(&format!(
+                        "HDR self-test failed late, after {ms} ms: {e}; recording SDR this session"
+                    ));
+                    on_late_reject();
+                }
+            }
+            Ok(()) => log::write(&format!(
+                "HDR self-test answered late, after {ms} ms: passed; the runtime check decides"
+            )),
+        }
+    });
+    let got = match rx.recv_timeout(timeout) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            // An answer sent just before the timeout still counts.
+            let mut gone = lock(&abandoned);
+            match rx.try_recv() {
+                Ok(r) => Ok(r),
+                Err(_) => {
+                    *gone = true;
+                    Err(e)
+                }
+            }
+        }
+    };
+    match got {
+        Ok(Ok(())) => {
+            log::write(&format!(
+                "HDR self-test passed in {} ms ({width}x{height}, {fps} fps)",
+                clock.elapsed().as_millis()
+            ));
+            SelfTestAnswer::Passed
+        }
+        Ok(Err(why)) => {
+            lock(&HDR).reject();
+            log::write(&format!(
+                "HDR self-test failed: {why}; recording SDR this session"
+            ));
+            SelfTestAnswer::Failed
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            log::write(&format!(
+                "HDR self-test inconclusive: no answer within {} ms; HDR stays allowed and the runtime check decides",
+                timeout.as_millis()
+            ));
+            SelfTestAnswer::NoAnswer
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            log::write(
+                "HDR self-test inconclusive: the test panicked; HDR stays allowed and the runtime check decides",
+            );
+            SelfTestAnswer::Panicked
+        }
+    }
+}
+
+/// The 10-bit self-test's encode: an `Hdr10` sink with no capture source behind it.
+fn write_hdr10_self_test(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: u32,
+) -> Result<(), String> {
+    let forced = HDR10_SELF_TEST_FAIL.load(Ordering::SeqCst);
+    write_hdr10_frames(
+        path,
+        width,
+        height,
+        fps,
+        quality,
+        AV1_SELF_TEST_FRAMES,
+        &|i| forced && i >= 3,
+    )
+}
+
+/// `frames` frames of 203-nit gray (scRGB 2.5375) through the converter and an `Hdr10`
+/// sink into `path` (fragmented, like a `vid_` segment), finalized. `fail_at(i)` true
+/// fails frame `i` with the header error (test hooks).
+pub(crate) fn write_hdr10_frames(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: u32,
+    frames: u32,
+    fail_at: &dyn Fn(u32) -> bool,
+) -> Result<(), String> {
+    let gpu = GpuDevice::create()?;
+    let input = SinkInput::Fp16ToP010 {
+        sdr_white_nits: 80.0,
+    };
+    let mut sink = Sink::new_with(&gpu, width, height, fps, quality, Codec::Av1, input)?;
+    let tex = hdr::solid_fp16(&gpu, width, height, 203.0 / 80.0)?;
+    sink.create_writer(path)?;
+    let tick = frame_ticks(fps);
+    let mut now = 0i64;
+    for i in 0..frames {
+        if fail_at(i) {
+            return Err(hr_text(HRESULT(MF_E_SINK_HEADERS_NOT_FOUND).into()));
+        }
+        let mut waits = 0;
+        loop {
+            let before = sink.frames_in_segment();
+            sink.write_frame(&tex, now)
+                .map_err(|(stage, e)| format!("{stage}: {}", hr_text(e)))?;
+            now += tick;
+            if sink.frames_in_segment() > before {
+                break;
+            }
+            waits += 1;
+            if waits == 200 {
+                return Err("the encoder never released a sample".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let w = sink.take_writer().ok_or("no writer")?;
+    Sink::try_finalize(w).map_err(hr_text)
 }
 
 /// Holds the self-test for this long before its first attempt (test-hooks only: tests

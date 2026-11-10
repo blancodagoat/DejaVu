@@ -46,21 +46,24 @@ pub(crate) struct Wgc {
 }
 
 impl Wgc {
-    /// Pool and session for `item`. `on_frame` runs on the pool's thread for every
+    /// Pool and session for `item`, FP16 frames when `fp16`. `on_frame` runs on the pool's thread for every
     /// frame (a frame that cannot be read arrives as `Err`); the pool is never
     /// recreated, so a size change is the handler's problem.
     pub(crate) fn new(
         device: &IDirect3DDevice,
         item: &GraphicsCaptureItem,
         size: SizeInt32,
+        fp16: bool,
         on_frame: impl Fn(std::result::Result<Frame, String>) + Send + 'static,
     ) -> Result<Wgc> {
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
-            size,
-        )?;
+        // FP16 (scRGB) for the HDR formats, which the converter turns into the encoder's
+        // input; B8G8R8A8 on the stage 1 path, copied as it is.
+        let format = if fp16 {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(device, format, 2, size)?;
         let session = pool.CreateCaptureSession(item)?;
         session.SetIsCursorCaptureEnabled(true)?;
         // Windows 11 (or Server 2022) only: below it the property does not exist and

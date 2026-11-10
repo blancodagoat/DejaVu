@@ -29,18 +29,23 @@ use windows::Win32::Foundation::{E_POINTER, RECT};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice,
-    IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, IDXGISurface1,
+    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource, IDXGISurface1,
 };
 use windows::Win32::Graphics::Gdi::{DeleteObject, HMONITOR};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, HCURSOR, HICON,
     ICONINFO,
 };
-use windows::core::{Interface, Result};
+use windows::core::{IUnknown, Interface, Result};
 
 use super::device::GpuDevice;
 use crate::com::{MtaSend, lock, spawn_mta};
@@ -50,6 +55,14 @@ use crate::mf::hr_text;
 const PUMP_JOIN: Duration = Duration::from_secs(2);
 /// Sleep between attempts to re-open a lost duplication.
 const RECOVER_RETRY: Duration = Duration::from_millis(200);
+
+/// Test hook: every FP16 duplication attempt fails as if `DuplicateOutput1` refused it.
+static FAIL_DUP1: AtomicBool = AtomicBool::new(false);
+
+/// Makes `DuplicateOutput1` fail (true) or behave (false). Only tests call it.
+pub(crate) fn force_dup1_failure(on: bool) {
+    FAIL_DUP1.store(on, Ordering::SeqCst);
+}
 
 type OnFrame = Box<dyn FnMut(&ID3D11Texture2D, i64) + Send>;
 type OnFailed = Box<dyn Fn(String) + Send>;
@@ -72,6 +85,8 @@ struct State {
     hotspot_for: isize,
     hotspot: (i32, i32),
     cursor_warned: bool,
+    /// FP16 (scRGB) desktop through `DuplicateOutput1`; the staging texture is FP16 too.
+    fp16: bool,
 }
 
 pub(crate) struct Duplication {
@@ -82,16 +97,21 @@ pub(crate) struct Duplication {
     fps: u32,
     width: u32,
     height: u32,
+    fp16: bool,
 }
 
 impl Duplication {
     /// The output whose HMONITOR is `monitor`, on the engine device's own adapter, with
     /// its staging texture and an open duplication. Every failure is a user-facing
     /// message.
+    ///
+    /// `fp16` asks for an FP16 desktop (`DuplicateOutput1`); when that fails the source is
+    /// the stage 1 B8G8R8A8 one, logged once, and `fp16()` says so.
     pub(crate) fn new(
         gpu: &GpuDevice,
         monitor: isize,
         fps: u32,
+        fp16: bool,
     ) -> std::result::Result<Duplication, String> {
         let output = find_output(&gpu.device, monitor)?;
         let rect = describe(&output).map_err(hr_text)?;
@@ -100,8 +120,28 @@ impl Duplication {
         if width < 2 || height < 2 {
             return Err("The display reports no usable size.".into());
         }
-        let staging = create_staging(&gpu.device, width, height)?;
-        let duplication = duplicate(&output, &gpu.device)?;
+        let fp16_dup = if fp16 {
+            match duplicate(&output, &gpu.device, true) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::SeqCst) {
+                        log::write(&format!(
+                            "hdr: desktop duplication cannot capture FP16 here; recording SDR ({e})"
+                        ));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let fp16 = fp16_dup.is_some();
+        let staging = create_staging(&gpu.device, width, height, fp16)?;
+        let duplication = match fp16_dup {
+            Some(d) => d,
+            None => duplicate(&output, &gpu.device, false)?,
+        };
         Ok(Duplication {
             state: std::sync::Mutex::new(Some(MtaSend(State {
                 device: gpu.device.clone(),
@@ -115,12 +155,14 @@ impl Duplication {
                 hotspot_for: 0,
                 hotspot: (0, 0),
                 cursor_warned: false,
+                fp16,
             }))),
             stopping: Arc::new(AtomicBool::new(false)),
             exited: std::sync::Mutex::new(None),
             fps,
             width,
             height,
+            fp16,
         })
     }
 
@@ -149,6 +191,11 @@ impl Duplication {
 
     pub(crate) fn height(&self) -> u32 {
         self.height
+    }
+
+    /// True when the frames are FP16 (scRGB), false on the stage 1 B8G8R8A8 path.
+    pub(crate) fn fp16(&self) -> bool {
+        self.fp16
     }
 }
 
@@ -283,7 +330,7 @@ fn try_recover(s: &mut State, stopping: &AtomicBool, on_failed: &OnFailed) -> bo
         on_failed(format!("capture size changed to {w}x{h}"));
         return false;
     }
-    match duplicate(&s.output, &s.device) {
+    match duplicate(&s.output, &s.device, s.fp16) {
         Ok(d) => {
             s.duplication = Some(d);
             true
@@ -302,6 +349,17 @@ fn copy_desktop(s: &State, resource: Option<IDXGIResource>) -> Result<()> {
 /// The duplicated desktop has no cursor. Drawn through the surface's GDI DC with the
 /// live cursor handle; DrawIconEx already handles monochrome and masked shapes.
 fn draw_cursor(s: &mut State) {
+    if s.fp16 {
+        // GDI cannot draw on an FP16 surface; WGC draws its own cursor, this source
+        // does not.
+        if !s.cursor_warned {
+            s.cursor_warned = true;
+            log::write(
+                "cursor overlay unavailable on an FP16 duplication; this display records without a pointer",
+            );
+        }
+        return;
+    }
     let mut info = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
@@ -379,7 +437,11 @@ fn describe(output: &IDXGIOutput1) -> Result<RECT> {
 fn duplicate(
     output: &IDXGIOutput1,
     device: &ID3D11Device,
+    fp16: bool,
 ) -> std::result::Result<IDXGIOutputDuplication, String> {
+    if fp16 {
+        return duplicate_fp16(output, device);
+    }
     // 0x887A0022 (NOT_CURRENTLY_AVAILABLE) means the machine already has the maximum
     // number of duplications open; anything else is a driver saying no.
     unsafe { output.DuplicateOutput(device) }.map_err(|e| {
@@ -388,6 +450,28 @@ fn duplicate(
             e.code().0 as u32
         )
     })
+}
+
+/// `DuplicateOutput1` with an FP16 desktop. It fails `DXGI_ERROR_UNSUPPORTED` in a
+/// thread that is not per-monitor DPI aware v2 (a process without DejaVu's manifest, such
+/// as every test binary), so the call runs under that thread context, restored after.
+fn duplicate_fp16(
+    output: &IDXGIOutput1,
+    device: &ID3D11Device,
+) -> std::result::Result<IDXGIOutputDuplication, String> {
+    if FAIL_DUP1.load(Ordering::SeqCst) {
+        return Err("DuplicateOutput1 failed (test hook)".into());
+    }
+    let output5: IDXGIOutput5 = output
+        .cast()
+        .map_err(|e| format!("no IDXGIOutput5 (0x{:08X})", e.code().0 as u32))?;
+    let device: IUnknown = device.cast().map_err(hr_text)?;
+    let old = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let r = unsafe { output5.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT]) };
+    if !old.is_invalid() {
+        unsafe { SetThreadDpiAwarenessContext(old) };
+    }
+    r.map_err(|e| format!("DuplicateOutput1 failed (0x{:08X})", e.code().0 as u32))
 }
 
 /// The output whose HMONITOR matches the target, walked from the adapter the engine's
@@ -422,7 +506,34 @@ fn create_staging(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    fp16: bool,
 ) -> std::result::Result<ID3D11Texture2D, String> {
+    if fp16 {
+        // The converter reads it; GDI never touches it (no cursor overlay on FP16).
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0x8, // SHADER_RESOURCE
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        return match unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) } {
+            Ok(()) => texture.ok_or_else(|| "no FP16 capture texture".to_owned()),
+            Err(e) => Err(format!(
+                "Could not allocate a {width}x{height} FP16 capture texture (0x{:08X}).",
+                e.code().0 as u32
+            )),
+        };
+    }
     // GDI_COMPATIBLE is what makes IDXGISurface1::GetDC legal, and it comes with
     // conditions: B8G8R8A8_UNORM, render-target bindable, one mip, one slice, no
     // multisampling. All of which the encoder's input format already is.
