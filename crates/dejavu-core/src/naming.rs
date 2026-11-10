@@ -375,6 +375,7 @@ pub fn recovery_plan(snapshot: &[PathBuf], buffer_dir: &Path) -> RecoveryPlan {
         };
         if name.starts_with(SEGMENT_PREFIX) {
             plan.owned.insert(owned_key(file));
+            plan.owned.insert(owned_key(&tracks_sidecar(file)));
         } else if name.starts_with("vid_") {
             let stem = file
                 .file_stem()
@@ -387,10 +388,65 @@ pub fn recovery_plan(snapshot: &[PathBuf], buffer_dir: &Path) -> RecoveryPlan {
                 segment: segment_path(buffer_dir, stamp),
             };
             plan.owned.insert(owned_key(&join.segment));
+            plan.owned.insert(owned_key(&tracks_sidecar(&join.audio)));
+            plan.owned.insert(owned_key(&tracks_sidecar(&join.segment)));
             plan.joins.push(join);
         }
     }
     plan
+}
+
+/// The track sidecar of a buffer file: `aud_<ts>.tracks` next to `aud_<ts>.mp4`, and
+/// `seg_<ts>.tracks` next to a `seg_` whose names could not be patched in.
+pub fn tracks_sidecar(media: &Path) -> PathBuf {
+    media.with_extension(TRACKS_EXT)
+}
+
+const TRACKS_EXT: &str = "tracks";
+/// What a sidecar is written as before its rename.
+pub const TRACKS_PART_SUFFIX: &str = ".tracks.part";
+
+/// The `<ts>` of a buffer file name `vid_`/`aud_`/`seg_` + `<ts>` + `.ext...`.
+fn buffer_stamp(name: &str) -> Option<&str> {
+    let rest = ["vid_", "aud_", SEGMENT_PREFIX]
+        .iter()
+        .find_map(|p| name.strip_prefix(p))?;
+    rest.split('.').next().filter(|s| !s.is_empty())
+}
+
+/// The track files in a startup `snapshot` of the buffer that nothing will read again:
+/// a sidecar (`aud_`/`seg_` + `<ts>.tracks`) whose `aud_<ts>.mp4` and `seg_<ts>.mp4` are
+/// both gone, every `.tracks.part` (a write cut off before its rename) and every stale
+/// `seg_` part file (`seg_<ts>.mp4.part.mp4`, a join cut off before its rename).
+pub fn stale_track_files(snapshot: &[PathBuf]) -> Vec<PathBuf> {
+    let names: HashSet<String> = snapshot
+        .iter()
+        .filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .collect();
+    snapshot
+        .iter()
+        .filter(|p| {
+            let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
+                return false;
+            };
+            if name.ends_with(TRACKS_PART_SUFFIX) {
+                return buffer_stamp(&name).is_some();
+            }
+            if name.starts_with(SEGMENT_PREFIX) && is_part_file(p) {
+                return true;
+            }
+            let Some(stamp) = name.strip_suffix(".tracks").and_then(buffer_stamp) else {
+                return false;
+            };
+            if name.starts_with("vid_") {
+                return false;
+            }
+            !names.contains(&format!("aud_{stamp}.mp4"))
+                && !names.contains(&format!("{SEGMENT_PREFIX}{stamp}.mp4"))
+        })
+        .cloned()
+        .collect()
 }
 
 /// System.IO handles long paths; the Media Foundation URL APIs do not, and fail with a
@@ -734,12 +790,82 @@ mod tests {
             }]
         );
         let want: HashSet<String> = [
-            owned_key(&dir.join("seg_20260811_140000000.mp4")),
-            owned_key(&dir.join("seg_20260811_143052123.mp4")),
+            "seg_20260811_140000000.mp4",
+            "seg_20260811_140000000.tracks",
+            "seg_20260811_143052123.mp4",
+            "seg_20260811_143052123.tracks",
+            "aud_20260811_143052123.tracks",
         ]
+        .map(|f| owned_key(&dir.join(f)))
         .into_iter()
         .collect();
         assert_eq!(plan.owned, want);
+    }
+
+    #[test]
+    fn sidecars_belong_to_their_segment() {
+        let dir = p(r"C:\Buf");
+        assert_eq!(
+            tracks_sidecar(&dir.join("aud_20260811_143052123.mp4")),
+            dir.join("aud_20260811_143052123.tracks")
+        );
+        let snap = [
+            dir.join("vid_20260811_143052123.mp4"),
+            dir.join("aud_20260811_143052123.mp4"),
+            dir.join("aud_20260811_143052123.tracks"),
+            dir.join("seg_20260811_140000000.mp4"),
+            dir.join("seg_20260811_140000000.tracks"),
+        ];
+        let plan = recovery_plan(&snap, &dir);
+        for f in [
+            "aud_20260811_143052123.tracks",
+            "seg_20260811_143052123.tracks",
+            "seg_20260811_140000000.tracks",
+        ] {
+            assert!(plan.owned.contains(&owned_key(&dir.join(f))), "{f}");
+        }
+    }
+
+    #[test]
+    fn stale_track_files_are_found() {
+        let dir = p(r"C:\Buf");
+        let snap: Vec<PathBuf> = [
+            "aud_20260811_143052123.mp4",
+            "aud_20260811_143052123.tracks",
+            "seg_20260811_140000000.mp4",
+            "seg_20260811_140000000.tracks",
+            "aud_20260811_150000000.tracks",
+            "seg_20260811_150100000.tracks",
+            "seg_20260811_150200000.tracks.part",
+            "aud_20260811_150300000.tracks.part",
+            "seg_20260811_150400000.mp4.part.mp4",
+            "vid_20260811_150500000.mp4",
+            "junk.tracks",
+        ]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+        let mut got: Vec<String> = stale_track_files(&snap)
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "aud_20260811_150000000.tracks",
+                "aud_20260811_150300000.tracks.part",
+                "seg_20260811_150100000.tracks",
+                "seg_20260811_150200000.tracks.part",
+                "seg_20260811_150400000.mp4.part.mp4",
+            ]
+        );
+        // An `aud_` sidecar stays while its joined `seg_` exists (crash after the rename).
+        let joined = [
+            dir.join("seg_20260811_143052123.mp4"),
+            dir.join("aud_20260811_143052123.tracks"),
+        ];
+        assert!(stale_track_files(&joined).is_empty());
     }
 
     #[test]

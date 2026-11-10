@@ -162,6 +162,52 @@ pub fn plan_tracks(i: &TrackInputs) -> TrackSet {
     set
 }
 
+/// The `aud_<ts>.tracks` sidecar line: the titles in stream (`trak`) order, joined by
+/// `,`, with `\` and `,` in a title escaped as `\\` and `\,`.
+pub fn sidecar_text(set: &TrackSet) -> String {
+    let mut out = String::new();
+    for (i, t) in set.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        for c in t.title.chars() {
+            if c == ',' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Reads a sidecar line back. Strict: `None` unless every title is non-empty and
+/// distinct, the first is `Mix` and the titles are already in canonical order (so the
+/// set's order is the stream order), with no dangling escape.
+pub fn parse_sidecar(text: &str) -> Option<TrackSet> {
+    let line = text.trim_end_matches(['\r', '\n']);
+    let mut titles: Vec<String> = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => titles.last_mut()?.push(chars.next()?),
+            ',' => titles.push(String::new()),
+            c => titles.last_mut()?.push(c),
+        }
+    }
+    let tracks: Vec<Track> = titles
+        .iter()
+        .map(|t| (!t.trim().is_empty()).then(|| Track::from_title(t)))
+        .collect::<Option<_>>()?;
+    if tracks.first() != Some(&Track::mix()) {
+        return None;
+    }
+    let mut set = TrackSet::default();
+    for t in &tracks {
+        set.insert(t.clone());
+    }
+    (set.iter().eq(tracks.iter())).then_some(set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +226,49 @@ mod tests {
             device_tracks: &dev,
         });
         titles(&set).into_iter().map(String::from).collect()
+    }
+
+    fn set_of(tracks: &[Track]) -> TrackSet {
+        let mut s = TrackSet::default();
+        for t in tracks {
+            s.insert(t.clone());
+        }
+        s
+    }
+
+    #[test]
+    fn sidecar_round_trips_with_escapes() {
+        let s = set_of(&[
+            Track::mix(),
+            Track::game(),
+            Track::discord(),
+            Track::device("Chat, Sonar"),
+            Track::device("A\\B"),
+        ]);
+        let text = sidecar_text(&s);
+        assert_eq!(text, "Mix,Game,Discord,Chat\\, Sonar,A\\\\B");
+        assert_eq!(parse_sidecar(&text), Some(s.clone()));
+        assert_eq!(parse_sidecar(&format!("{text}\r\n")), Some(s));
+        let plain = set_of(&[Track::mix(), Track::device("Chat (Sonar)")]);
+        assert_eq!(sidecar_text(&plain), "Mix,Chat (Sonar)");
+    }
+
+    #[test]
+    fn sidecar_is_strict() {
+        for bad in [
+            "",
+            "Game,Mix",
+            "Mix,Mix",
+            "Mix,,Game",
+            "Mix,Game\\",
+            "Mix,Discord,Game",
+            "Mix,Chat,Chat",
+            "Mix, ",
+        ] {
+            assert_eq!(parse_sidecar(bad), None, "{bad:?}");
+        }
+        let one = parse_sidecar("Mix").unwrap();
+        assert_eq!(titles(&one), ["Mix"]);
     }
 
     #[test]

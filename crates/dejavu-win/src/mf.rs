@@ -521,6 +521,17 @@ pub fn measure_tone_level(path: &Path, hz: f64) -> std::result::Result<f64, Stri
 /// identifiers are just 1, 2, 3 in that listing), so the last audio index is track 0.
 /// `fixture_two_audio_tracks` (tests/media.rs) pins this down.
 pub(crate) fn audio_stream_index(reader: &IMFSourceReader, track: u32) -> Result<u32> {
+    audio_streams_in_trak_order(reader)?
+        .get(track as usize)
+        .copied()
+        .ok_or_else(|| windows::core::Error::from(MF_E_INVALIDSTREAMNUMBER))
+}
+
+/// The reader's audio stream indices in `trak` order: entry `k` is the `k`-th audio
+/// `trak`. The reader lists audio streams in reverse `trak` order (spike A, Q2), so this
+/// is its own list reversed. Every pairing of a reader stream with a track title goes
+/// through this rule.
+pub(crate) fn audio_streams_in_trak_order(reader: &IMFSourceReader) -> Result<Vec<u32>> {
     let mut audio = Vec::new();
     for index in 0u32.. {
         // Past the last stream this fails with MF_E_INVALIDSTREAMNUMBER.
@@ -531,12 +542,8 @@ pub(crate) fn audio_stream_index(reader: &IMFSourceReader, track: u32) -> Result
             audio.push(index);
         }
     }
-    audio
-        .iter()
-        .rev()
-        .nth(track as usize)
-        .copied()
-        .ok_or_else(|| windows::core::Error::from(MF_E_INVALIDSTREAMNUMBER))
+    audio.reverse();
+    Ok(audio)
 }
 
 /// `measure_tone_level` on the file's `track`-th audio stream (0-based). An error when
@@ -649,6 +656,57 @@ pub fn tone_onset_100ns(
             Ok(onset.is_none())
         })?;
         Ok(onset)
+    };
+    run().map_err(hr_text)
+}
+
+/// The peak level (0..1 of full scale, channels averaged) of the `stream`-th audio
+/// stream (`trak` order) in each `window_100ns` window of the stream's own clock, from
+/// time 0: entry `n` covers `[n * window, (n + 1) * window)`. Test instrumentation.
+pub fn stream_peaks(
+    path: &Path,
+    stream: usize,
+    window_100ns: i64,
+) -> std::result::Result<Vec<f64>, String> {
+    let window = window_100ns.max(1);
+    let run = || -> Result<Vec<f64>> {
+        ensure_started()?;
+        let probe = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None)? };
+        let index = audio_stream_index(&probe, stream as u32)?;
+        drop(probe);
+        let pcm = create_audio_type(&MFAudioFormat_PCM, 0, 0, 16, 0, 0)?;
+        let reader = open_reader(path, index, Some(pcm))?;
+        let (rate, channels) = unsafe {
+            let t = reader.GetCurrentMediaType(index)?;
+            (
+                t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)? as i64,
+                t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize,
+            )
+        };
+        let mut peaks: Vec<f64> = Vec::new();
+        read_samples(&reader, index, |s, ts| {
+            with_bytes(s, |b| {
+                let samples: Vec<i16> = b
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c))
+                    .collect();
+                for (n, frame) in samples.chunks_exact(channels).enumerate() {
+                    let level = frame.iter().map(|&v| v as f64).sum::<f64>() / channels as f64;
+                    let t = ts + n as i64 * 10_000_000 / rate.max(1);
+                    let Ok(w) = usize::try_from(t.div_euclid(window)) else {
+                        continue;
+                    };
+                    if peaks.len() <= w {
+                        peaks.resize(w + 1, 0.0);
+                    }
+                    peaks[w] = peaks[w].max(level.abs() / 32768.0);
+                }
+            })?;
+            Ok(true)
+        })?;
+        Ok(peaks)
     };
     run().map_err(hr_text)
 }

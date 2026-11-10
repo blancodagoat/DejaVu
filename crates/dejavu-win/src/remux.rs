@@ -8,19 +8,24 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use dejavu_core::mp4::{FragmentKeys, fragment_keys_path};
+use dejavu_core::mp4_tracks::{self, TrackPatch};
 use dejavu_core::remux_plan::{
-    ConcatPlan, Retimer, RunSplit, StreamInfo, mux_take_video, plan_concat, runs_text,
-    split_reason, split_runs,
+    ConcatPlan, Retimer, RunSplit, StreamInfo, filler_times, fills, mux_pick, plan_concat,
+    runs_text, split_reason, split_runs,
 };
-use dejavu_core::tracks::{Track, TrackSet};
+use dejavu_core::tracks::{Track, TrackSet, parse_sidecar};
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{GUID, HSTRING, Result};
 
-use crate::mf::{EOS, ensure_started, hr_text, read_sample, sink_writer_attrs};
+use crate::mf::{
+    EOS, audio_streams_in_trak_order, ensure_started, hr_text, read_sample, sink_writer_attrs,
+};
 
 const ANY_STREAM: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
 const ALL_STREAMS: u32 = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
 const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+#[cfg(test)]
 const FIRST_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
 /// MF URLs are wide strings; a path never goes through ANSI.
@@ -54,9 +59,14 @@ pub fn concat(inputs: &[PathBuf], output: &Path) -> std::result::Result<(), Stri
     if opened.is_empty() {
         return Err(NONE_READABLE.to_string());
     }
+    let scans = opened
+        .iter()
+        .map(|(p, r)| scan(r, Some(p)))
+        .collect::<Result<Vec<_>>>()
+        .map_err(hr_text)?;
     let readers: Vec<IMFSourceReader> = opened.iter().map(|(_, r)| r.clone()).collect();
     let keys: Vec<Option<FragmentKeys>> = opened.iter().map(|(p, _)| true_keys(p)).collect();
-    write_clip(&readers, &keys, output)
+    write_clip(&readers, &scans, &keys, output)
 }
 
 /// The real sync samples of a fragmented input (every engine segment), so a save
@@ -79,21 +89,56 @@ fn open_all(inputs: &[PathBuf]) -> Vec<(&PathBuf, IMFSourceReader)> {
         .collect()
 }
 
+/// `<output>.part.mp4`: where a file is written before its rename.
+pub(crate) fn part_path(output: &Path) -> PathBuf {
+    let mut temp = OsString::from(output.as_os_str());
+    temp.push(dejavu_core::naming::PART_SUFFIX);
+    PathBuf::from(temp)
+}
+
+/// Names the audio tracks of the part file `part` (`titles` in `trak` order), puts them
+/// in one group with only the first enabled, and tags HDR video with the HDR10 colour
+/// box. Only ever called on a part file before its rename (Task 7's rule). Nothing to
+/// do for a video-only SDR file.
+#[doc(hidden)]
+pub fn name_part(part: &Path, titles: &[String], hdr: bool) -> std::result::Result<(), String> {
+    if titles.is_empty() && !hdr {
+        return Ok(());
+    }
+    mp4_tracks::patch_file(
+        part,
+        &TrackPatch {
+            names: titles.iter().cloned().map(Some).collect(),
+            group_audio: !titles.is_empty(),
+            colr: hdr.then_some(mp4_tracks::HDR10),
+        },
+    )
+}
+
+fn titles_of<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> Vec<String> {
+    tracks.into_iter().map(|t| t.title.clone()).collect()
+}
+
 /// Writes one clip from `readers` through a part file, renamed into place only when
-/// whole. On failure neither the part file nor the clip is left behind.
+/// whole. On failure neither the part file nor the clip is left behind. A clip whose
+/// tracks could not be named is still renamed: unnamed tracks lose labels, never the
+/// clip.
 fn write_clip(
     readers: &[IMFSourceReader],
+    scans: &[Scan],
     keys: &[Option<FragmentKeys>],
     output: &Path,
 ) -> std::result::Result<(), String> {
     // Write aside, move once: the save root can be a OneDrive-synced folder, and the
     // sync engine grabs a growing MP4 that has no moov box yet — uploading garbage
     // and sometimes holding the handle mid-write.
-    let mut temp = OsString::from(output.as_os_str());
-    temp.push(dejavu_core::naming::PART_SUFFIX);
-    let temp = PathBuf::from(temp);
-    let result = write_all(readers, keys, &temp)
-        .and_then(|()| std::fs::rename(&temp, output).map_err(|e| e.to_string()));
+    let temp = part_path(output);
+    let result = write_all(readers, scans, keys, &temp).and_then(|(layout, hdr)| {
+        if let Err(e) = name_part(&temp, &titles_of(layout.iter()), hdr) {
+            dejavu_core::log::write(&format!("save: could not name audio tracks: {e}"));
+        }
+        std::fs::rename(&temp, output).map_err(|e| e.to_string())
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
         // A partial MP4 is unplayable.
@@ -167,11 +212,12 @@ pub fn concat_runs(
     if opened.is_empty() {
         return Err(NONE_READABLE.to_string());
     }
-    let meta = opened
+    let scans = opened
         .iter()
         .map(|(p, r)| scan(r, Some(p)))
         .collect::<Result<Vec<_>>>()
         .map_err(hr_text)?;
+    let meta: Vec<StreamInfo> = scans.iter().map(|s| s.info.clone()).collect();
     let runs = split_runs(&meta);
     let split = split_reason(&meta, &runs);
     let paths = names(runs.len());
@@ -196,7 +242,7 @@ pub fn concat_runs(
             .iter()
             .map(|(p, _)| true_keys(p))
             .collect();
-        let error = write_clip(&readers, &keys, &path).err();
+        let error = write_clip(&readers, &scans[run.clone()], &keys, &path).err();
         if let Some(e) = &error {
             dejavu_core::log::write(&format!("save: could not write {}: {e}", path.display()));
         }
@@ -209,11 +255,19 @@ pub fn concat_runs(
     Ok(Saved { runs: out, split })
 }
 
-/// Pre-scans one reader: the last video stream wins, any audio stream makes the one
-/// `Mix` track (Task 11 reads names). `path` is the file behind the reader, used for
-/// the HDR flag from the sample entry; `None` or any read error means SDR (every
-/// stage 1 to 3 file is 8-bit).
-fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<StreamInfo> {
+/// One reader's pre-scan: its [`StreamInfo`] and its audio tracks in `trak` order
+/// (`tracks[k]` is the `k`-th audio `trak`, which the reader lists `k`-th from the end).
+#[derive(Debug, Clone)]
+struct Scan {
+    info: StreamInfo,
+    tracks: Vec<Track>,
+}
+
+/// Pre-scans one reader: the last video stream wins, and the audio streams get their
+/// track titles (see [`reader_tracks`]). `path` is the file behind the reader, used for
+/// the HDR flag from the sample entry and the track names; `None` or any read error
+/// means SDR (every stage 1 to 3 file is 8-bit).
+fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<Scan> {
     let mut info = StreamInfo {
         has_video: false,
         subtype: 0,
@@ -224,6 +278,7 @@ fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<StreamInfo> {
             .and_then(|p| dejavu_core::mp4::video_format_path(p).ok())
             .is_some_and(|f| f.as_ref().is_some_and(dejavu_core::mp4::is_hdr)),
     };
+    let mut audio = 0;
     for (_, t) in native_types(reader) {
         let major = unsafe { t.GetMajorType()? };
         if major == MFMediaType_Video {
@@ -231,32 +286,84 @@ fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<StreamInfo> {
             info.subtype = unsafe { t.GetGUID(&MF_MT_SUBTYPE)? }.to_u128();
             info.frame_size = unsafe { t.GetUINT64(&MF_MT_FRAME_SIZE)? };
         } else if major == MFMediaType_Audio {
-            info.audio.insert(Track::mix());
+            audio += 1;
         }
     }
-    Ok(info)
+    let tracks = reader_tracks(audio, path);
+    for t in &tracks {
+        info.audio.insert(t.clone());
+    }
+    Ok(Scan { info, tracks })
 }
 
-/// The writer is dropped before this returns, so the part file is closed for the
-/// rename or the delete.
+/// The sidecar next to `media`, when it parses.
+fn read_sidecar(media: &Path) -> Option<TrackSet> {
+    let text = std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(media)).ok()?;
+    parse_sidecar(&text)
+}
+
+/// The titles of a file's `count` audio streams, in `trak` order: (1) the `hdlr` names
+/// when every audio track is named (our clips and patched `seg_` files); (2) the
+/// sidecar (`aud_` files, and a `seg_` whose patch failed); (3) one stream is the `Mix`
+/// (1.4 and stage 1 to 3). Anything else keeps every stream, the first as `Mix` and the
+/// rest as `Output N`, never guessing a role.
+fn reader_tracks(count: usize, path: Option<&Path>) -> Vec<Track> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let names = path
+        .and_then(|p| mp4_tracks::read_track_names(p).ok())
+        .filter(|n| n.len() == count);
+    if let Some(n) = &names
+        && n.iter().all(Option::is_some)
+    {
+        return mp4_tracks::audio_tracks(n);
+    }
+    if let Some(set) = path.and_then(read_sidecar)
+        && set.len() == count
+    {
+        return set.iter().cloned().collect();
+    }
+    if count == 1 {
+        return vec![Track::mix()];
+    }
+    let file = path
+        .and_then(|p| p.file_name())
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    dejavu_core::log::write(&format!(
+        "remux: track roles lost for {file}; keeping every stream unlabelled"
+    ));
+    mp4_tracks::audio_tracks(&names.unwrap_or_else(|| vec![None; count]))
+}
+
+/// The reader's native stream index of its `k`-th audio `trak`.
+fn trak_stream(reader: &IMFSourceReader, k: usize) -> Result<u32> {
+    audio_streams_in_trak_order(reader)?
+        .get(k)
+        .copied()
+        .ok_or_else(|| windows::core::Error::from(MF_E_INVALIDSTREAMNUMBER))
+}
+
+/// Writes the clip and returns its audio layout (output audio stream `k` is layout
+/// track `k`) and whether its video is HDR. The writer is dropped before this returns,
+/// so the part file is closed for the patch, the rename or the delete.
 fn write_all(
     readers: &[IMFSourceReader],
+    scans: &[Scan],
     keys: &[Option<FragmentKeys>],
     output: &Path,
-) -> std::result::Result<(), String> {
-    // Pre-scan every input before declaring the writer's streams. Declaring from the
-    // first input broke two real-world ways: audio appearing in a later segment
+) -> std::result::Result<(TrackSet, bool), String> {
+    // Every input is pre-scanned before the writer's streams are declared. Declaring
+    // from the first input broke two real-world ways: audio appearing in a later segment
     // (autostart before the endpoint wakes → AddStream after BeginWriting throws and
     // the save fails), and a resolution change mid-buffer (auto mode crossing
     // mixed-resolution monitors → the clip decodes as garbage past the seam). Video is
     // declared from the NEWEST segment's type; older segments with a different video
     // format are dropped — recent footage wins. A run from `concat_runs` holds one
-    // format, so nothing drops there.
-    let meta = readers
-        .iter()
-        .map(|r| scan(r, None))
-        .collect::<Result<Vec<_>>>()
-        .map_err(hr_text)?;
+    // format, so nothing drops there. Audio is one stream per track of the union of the
+    // inputs' tracks, each declared from the first input that holds it.
+    let meta: Vec<StreamInfo> = scans.iter().map(|s| s.info.clone()).collect();
     let plan = plan_concat(&meta);
     if plan.dropped > 0 {
         dejavu_core::log::write(&format!(
@@ -266,53 +373,151 @@ fn write_all(
     }
 
     let writer = file_writer(output).map_err(hr_text)?;
-    let declare = |r: Option<usize>, major| match r {
-        Some(r) => declare_stream(&writer, &readers[r], major),
-        None => Ok(None),
+    let video_out = match plan.newest {
+        Some(r) => declare_stream(&writer, &readers[r], MFMediaType_Video).map_err(hr_text)?,
+        None => None,
     };
-    let video_out = declare(plan.newest, MFMediaType_Video).map_err(hr_text)?;
-    let audio_out = declare(plan.audio_from, MFMediaType_Audio).map_err(hr_text)?;
-    if video_out.is_none() && audio_out.is_none() {
+    let mut audio_out = Vec::with_capacity(plan.declare_from.len());
+    for (track, from) in &plan.declare_from {
+        let k = scans[*from]
+            .tracks
+            .iter()
+            .position(|t| t == track)
+            .ok_or_else(|| format!("no {} stream to declare", track.title))?;
+        let declared = trak_stream(&readers[*from], k)
+            .and_then(|i| unsafe { readers[*from].GetNativeMediaType(i, 0) })
+            .and_then(|t| add_stream(&writer, &t))
+            .map_err(hr_text)?;
+        audio_out.push(declared);
+    }
+    if video_out.is_none() && audio_out.is_empty() {
         return Err("None of the buffered segments hold usable streams.".to_string());
     }
-    copy_all(readers, keys, &plan, &writer, video_out, audio_out).map_err(hr_text)
+    let fills = fills(&meta, &plan.include, &plan.layout);
+    let silence = if fills.iter().any(|f| !f.is_empty()) {
+        match crate::mf::silent_aac_payload() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                // The gap is left to the player, as stage 1 did.
+                dejavu_core::log::write(&format!("save: no silent AAC frame for the gaps: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let out = Outputs {
+        video: video_out,
+        audio: &audio_out,
+        silence: silence.as_deref(),
+    };
+    copy_all(readers, scans, keys, &plan, &fills, &writer, &out).map_err(hr_text)?;
+    let hdr = plan.newest.is_some_and(|n| meta[n].hdr);
+    Ok((plan.layout, hdr))
+}
+
+/// The writer's streams: video, one audio stream per layout track, and the silent AAC
+/// frame that fills a track an input lacks.
+struct Outputs<'a> {
+    video: Option<u32>,
+    audio: &'a [u32],
+    silence: Option<&'a [u8]>,
+}
+
+/// One silent AAC sample at `time` for `duration` (100 ns).
+fn silent_sample(payload: &[u8], time: i64, duration: i64) -> Result<IMFSample> {
+    let len = u32::try_from(payload.len()).map_err(|_| windows::core::Error::from(E_FAIL))?;
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(len)?;
+        let mut dest = std::ptr::null_mut();
+        buffer.Lock(&mut dest, None, None)?;
+        // The buffer was created with room for `len` bytes.
+        std::ptr::copy_nonoverlapping(payload.as_ptr(), dest, payload.len());
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(len)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(time)?;
+        sample.SetSampleDuration(duration)?;
+        sample.SetUINT32(&MFSampleExtension_CleanPoint, 1)?;
+        Ok(sample)
+    }
 }
 
 fn copy_all(
     readers: &[IMFSourceReader],
+    scans: &[Scan],
     keys: &[Option<FragmentKeys>],
     plan: &ConcatPlan,
+    fills: &[Vec<Track>],
     writer: &IMFSinkWriter,
-    video_out: Option<u32>,
-    audio_out: Option<u32>,
+    out: &Outputs,
 ) -> Result<()> {
     unsafe { writer.BeginWriting()? };
     let mut retimer = Retimer::default();
-    let inputs = readers.iter().zip(keys).zip(&plan.include);
-    for ((reader, keys), _) in inputs.filter(|(_, inc)| **inc) {
+    for (i, reader) in readers.iter().enumerate() {
+        if !plan.include[i] {
+            continue;
+        }
+        let keys = &keys[i];
         unsafe { reader.SetStreamSelection(ALL_STREAMS, true)? };
 
         let mut stream_map = HashMap::new();
-        for (i, t) in native_types(reader) {
-            let major = unsafe { t.GetMajorType()? };
-            let out = if major == MFMediaType_Video {
-                video_out
-            } else if major == MFMediaType_Audio {
-                audio_out
-            } else {
-                None
-            };
-            if let Some(o) = out {
-                stream_map.insert(i, o);
+        for (index, t) in native_types(reader) {
+            if unsafe { t.GetMajorType()? } == MFMediaType_Video
+                && let Some(o) = out.video
+            {
+                stream_map.insert(index, o);
+            }
+        }
+        // The k-th audio trak is the k-th track of this input; its output stream is
+        // that track's place in the layout.
+        for (k, index) in audio_streams_in_trak_order(reader)?.into_iter().enumerate() {
+            let place = scans[i].tracks.get(k).and_then(|t| plan.layout.index_of(t));
+            if let Some(o) = place.and_then(|p| out.audio.get(p)) {
+                stream_map.insert(index, *o);
             }
         }
         if stream_map.is_empty() {
             continue;
         }
 
-        copy_file(reader, &stream_map, |out, sample| unsafe {
+        // Silence for the layout tracks this input lacks, over its whole duration,
+        // written in time order between its own samples.
+        let mut gaps: Vec<(i64, i64, u32)> = Vec::new();
+        if out.silence.is_some() {
+            for t in &fills[i] {
+                if let Some(o) = plan.layout.index_of(t).and_then(|p| out.audio.get(p)) {
+                    gaps.extend(
+                        filler_times(scans[i].info.duration_100ns)
+                            .into_iter()
+                            .map(|(time, d)| (time, d, *o)),
+                    );
+                }
+            }
+            gaps.sort_by_key(|g| g.0);
+        }
+        let mut next_gap = 0;
+        // A filler counts as zero length toward the file end: its last frame may run
+        // past the input's own end, and the next input must not move by it.
+        let write_gaps = |upto: i64, next: &mut usize, retimer: &mut Retimer| -> Result<()> {
+            let Some(payload) = out.silence else {
+                return Ok(());
+            };
+            while let Some(&(time, d, o)) = gaps.get(*next)
+                && time <= upto
+            {
+                let s = silent_sample(payload, retimer.sample(time, 0), d)?;
+                unsafe { writer.WriteSample(o, &s)? };
+                *next += 1;
+            }
+            Ok(())
+        };
+
+        copy_file(reader, &stream_map, |o, sample| unsafe {
             let time = sample.GetSampleTime()?;
-            if Some(out) == video_out
+            write_gaps(time, &mut next_gap, &mut retimer)?;
+            if Some(o) == out.video
                 && let Some(k) = keys
             {
                 let said = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
@@ -321,8 +526,9 @@ fn copy_all(
             // Duration is optional on compressed samples; absent counts as zero.
             let duration = sample.GetSampleDuration().unwrap_or(0);
             sample.SetSampleTime(retimer.sample(time, duration))?;
-            writer.WriteSample(out, sample)
+            writer.WriteSample(o, sample)
         })?;
+        write_gaps(i64::MAX, &mut next_gap, &mut retimer)?;
         retimer.end_file();
     }
     unsafe { writer.Finalize() }
@@ -373,40 +579,80 @@ fn add_stream(writer: &IMFSinkWriter, t: &IMFMediaType) -> Result<u32> {
     }
 }
 
-/// Joins a video-only file and an audio-only file onto one timeline, timestamps
-/// untouched. Samples are fed in timestamp order so the sink writer interleaves as it
-/// goes instead of buffering a whole stream.
+/// Joins a video-only file and an audio file onto one timeline, timestamps untouched,
+/// through a part file renamed into place once written and named. Every audio stream is
+/// kept (see [`mux_parallel_part`]). On failure neither the part file nor `output` is
+/// left behind.
 pub fn mux_parallel(video: &Path, audio: &Path, output: &Path) -> std::result::Result<(), String> {
-    let run = || -> Result<()> {
+    let part = part_path(output);
+    let _ = std::fs::remove_file(&part);
+    let result = mux_parallel_part(video, audio, &part).and_then(|tracks| {
+        if let Err(e) = name_part(&part, &titles_of(&tracks), false) {
+            dejavu_core::log::write(&format!("save: could not name audio tracks: {e}"));
+        }
+        std::fs::rename(&part, output).map_err(|e| e.to_string())
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+/// Writes `video`'s video and every audio stream of `audio` to `part`, which must be a
+/// part file: output audio stream `k` is `audio`'s `k`-th audio `trak` (the reader lists
+/// them in reverse), so the returned titles (the `aud_` sidecar's, or `Mix` for one
+/// stream, see [`reader_tracks`]) name the output in `trak` order. Samples are fed in
+/// timestamp order so the sink writer interleaves as it goes instead of buffering a
+/// whole stream. The writer is closed before this returns; the caller names and
+/// renames the part file.
+#[doc(hidden)]
+pub fn mux_parallel_part(
+    video: &Path,
+    audio: &Path,
+    part: &Path,
+) -> std::result::Result<Vec<Track>, String> {
+    let audio_path = audio;
+    let run = || -> Result<Vec<Track>> {
         ensure_started()?;
         let video = open(video)?;
-        let audio = open(audio)?;
-        let writer = file_writer(output)?;
+        let audio = open(audio_path)?;
+        let streams = audio_streams_in_trak_order(&audio)?;
+        if streams.is_empty() {
+            return Err(windows::core::Error::from(MF_E_INVALIDSTREAMNUMBER));
+        }
+        let tracks = reader_tracks(streams.len(), Some(audio_path));
+        let writer = file_writer(part)?;
         unsafe {
             let video_out = add_stream(&writer, &video.GetNativeMediaType(FIRST_VIDEO, 0)?)?;
-            let audio_out = add_stream(&writer, &audio.GetNativeMediaType(FIRST_AUDIO, 0)?)?;
+            audio.SetStreamSelection(ALL_STREAMS, false)?;
+            let mut outs = vec![video_out];
+            for &s in &streams {
+                audio.SetStreamSelection(s, true)?;
+                outs.push(add_stream(&writer, &audio.GetNativeMediaType(s, 0)?)?);
+            }
             writer.BeginWriting()?;
 
-            let mut next_video = read(&video, FIRST_VIDEO)?;
-            let mut next_audio = read(&audio, FIRST_AUDIO)?;
-            while let Some(take_video) = mux_take_video(
-                next_video.as_ref().map(|s| s.1),
-                next_audio.as_ref().map(|s| s.1),
-            ) {
-                if take_video {
-                    if let Some((s, _)) = next_video.take() {
-                        writer.WriteSample(video_out, &s)?;
-                    }
-                    next_video = read(&video, FIRST_VIDEO)?;
-                } else {
-                    if let Some((s, _)) = next_audio.take() {
-                        writer.WriteSample(audio_out, &s)?;
-                    }
-                    next_audio = read(&audio, FIRST_AUDIO)?;
-                }
+            // Slot 0 is the video; slot k + 1 the k-th audio trak.
+            let mut next = vec![read(&video, FIRST_VIDEO)?];
+            for &s in &streams {
+                next.push(read(&audio, s)?);
             }
-            writer.Finalize()
+            loop {
+                let times: Vec<Option<i64>> =
+                    next.iter().map(|n| n.as_ref().map(|s| s.1)).collect();
+                let Some(i) = mux_pick(&times) else { break };
+                if let Some((s, _)) = next[i].take() {
+                    writer.WriteSample(outs[i], &s)?;
+                }
+                next[i] = if i == 0 {
+                    read(&video, FIRST_VIDEO)?
+                } else {
+                    read(&audio, streams[i - 1])?
+                };
+            }
+            writer.Finalize()?;
         }
+        Ok(tracks)
     };
     run().map_err(hr_text)
 }

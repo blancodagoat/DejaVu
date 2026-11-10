@@ -34,9 +34,6 @@ pub struct ConcatPlan {
     pub include: Vec<bool>,
     /// Older segments dropped for a different video format.
     pub dropped: usize,
-    /// The first included reader with audio declares the audio stream (the `Mix`
-    /// entry of `declare_from`; Task 11 removes it).
-    pub audio_from: Option<usize>,
     /// The union of the included readers' audio tracks.
     pub layout: TrackSet,
     /// The first included reader holding each layout track.
@@ -67,16 +64,10 @@ pub fn plan_concat(r: &[StreamInfo]) -> ConcatPlan {
             (t.clone(), from)
         })
         .collect();
-    let audio_from = declare_from
-        .iter()
-        .find(|(t, _)| *t == Track::mix())
-        .or(declare_from.first())
-        .map(|(_, i)| *i);
     ConcatPlan {
         newest,
         include,
         dropped,
-        audio_from,
         layout,
         declare_from,
     }
@@ -212,15 +203,6 @@ impl Retimer {
     }
 }
 
-/// `MuxParallel` interleave: `None` when both streams ended; ties go to video.
-pub fn mux_take_video(video: Option<i64>, audio: Option<i64>) -> Option<bool> {
-    match (video, audio) {
-        (None, None) => None,
-        (Some(v), Some(a)) => Some(v <= a),
-        (v, _) => Some(v.is_some()),
-    }
-}
-
 /// The stream whose next sample is earliest; ties go to the lowest index (video is 0).
 pub fn mux_pick(next: &[Option<i64>]) -> Option<usize> {
     let mut best: Option<(usize, i64)> = None;
@@ -265,6 +247,14 @@ mod tests {
         }
     }
 
+    /// The reader that declares the `Mix` stream (stage 1's single audio source).
+    fn mix_from(p: &ConcatPlan) -> Option<usize> {
+        p.declare_from
+            .iter()
+            .find(|(t, _)| *t == Track::mix())
+            .map(|(_, i)| *i)
+    }
+
     fn with(tracks: &[Track]) -> StreamInfo {
         let mut i = v(A, false);
         i.audio = set(tracks);
@@ -277,7 +267,7 @@ mod tests {
         assert_eq!(p.newest, Some(2));
         assert_eq!(p.include, vec![false, true, true]);
         assert_eq!(p.dropped, 1);
-        assert_eq!(p.audio_from, Some(2));
+        assert_eq!(mix_from(&p), Some(2));
     }
 
     #[test]
@@ -294,12 +284,12 @@ mod tests {
         assert_eq!(p.newest, Some(1));
         assert_eq!(p.include, vec![true, true]);
         assert_eq!(p.dropped, 0);
-        assert_eq!(p.audio_from, Some(0));
+        assert_eq!(mix_from(&p), Some(0));
 
         let p = plan_concat(&[]);
         assert_eq!(p.newest, None);
         assert!(p.include.is_empty());
-        assert_eq!(p.audio_from, None);
+        assert_eq!(mix_from(&p), None);
     }
 
     #[test]
@@ -315,7 +305,7 @@ mod tests {
         let p = plan_concat(&[a.clone(), a]);
         assert_eq!(p.newest, None);
         assert_eq!(p.include, vec![true, true]);
-        assert_eq!(p.audio_from, None);
+        assert_eq!(mix_from(&p), None);
     }
 
     const HEVC: u128 = 0x4356_4548_0000_0010_8000_00AA_0038_9B71;
@@ -431,16 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn mux_order_ties_to_video() {
-        assert_eq!(mux_take_video(Some(5), Some(5)), Some(true));
-        assert_eq!(mux_take_video(Some(4), Some(5)), Some(true));
-        assert_eq!(mux_take_video(Some(6), Some(5)), Some(false));
-        assert_eq!(mux_take_video(Some(6), None), Some(true));
-        assert_eq!(mux_take_video(None, Some(1)), Some(false));
-        assert_eq!(mux_take_video(None, None), None);
-    }
-
-    #[test]
     fn layout_is_the_union_with_first_holders() {
         let (g, m, d) = (Track::game(), Track::mic(), Track::discord());
         let r = [
@@ -454,7 +434,7 @@ mod tests {
         let from = |t: &Track| p.declare_from.iter().find(|(x, _)| x == t).unwrap().1;
         assert_eq!(from(&g), 1);
         assert_eq!(from(&d), 2);
-        assert_eq!(p.audio_from, Some(0));
+        assert_eq!(mix_from(&p), Some(0));
         let f = fills(&r, &p.include, &p.layout);
         assert_eq!(f[0], vec![g.clone(), m.clone(), d.clone()]);
         assert_eq!(f[1], vec![d]);
@@ -488,7 +468,7 @@ mod tests {
         let p = plan_concat(&r);
         assert!(p.layout.is_empty());
         assert!(p.declare_from.is_empty());
-        assert_eq!(p.audio_from, None);
+        assert_eq!(mix_from(&p), None);
         assert!(fills(&r, &p.include, &p.layout).iter().all(Vec::is_empty));
     }
 
