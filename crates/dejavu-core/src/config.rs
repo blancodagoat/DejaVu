@@ -204,15 +204,20 @@ pub fn is_discord_name(name: &str) -> bool {
         .any(|d| d.eq_ignore_ascii_case(name))
 }
 
-/// The non-Discord entries of `audio_exclude`, blanks and repeats (any case) dropped,
-/// first spelling kept.
+/// The non-Discord entries of `audio_exclude`, blanks and repeats dropped, first
+/// spelling kept. A repeat is the same trimmed name in any case: `Spotify.exe` and
+/// `Spotify` both stay, because the process matcher compares names exactly and only
+/// the second one matches, as in 1.x.
 pub fn custom_excludes(c: &Config) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in &c.audio_exclude {
         if stem(name).is_empty() || is_discord_name(name) {
             continue;
         }
-        if !out.iter().any(|o| stem(o).eq_ignore_ascii_case(stem(name))) {
+        if !out
+            .iter()
+            .any(|o| o.trim().eq_ignore_ascii_case(name.trim()))
+        {
             out.push(name.clone());
         }
     }
@@ -400,28 +405,47 @@ fn parse_profile(v: &Value) -> Option<GameProfileCfg> {
 
 /// `gameProfiles`: an object of objects keyed by game id. A non-object value is ignored
 /// and an entry that is not an object is skipped, each logged; neither resets the file.
-/// Two keys that normalise to one id keep the later one.
+/// Two keys that normalise to one id keep the later one, logged.
 fn parse_profiles(k: &Keys) -> BTreeMap<String, GameProfileCfg> {
-    let mut out = BTreeMap::new();
     let Some(map) = k.lenient("gameProfiles", Value::as_object) else {
-        return out;
+        return BTreeMap::new();
     };
+    let (out, notes) = parse_profile_map(map);
+    for n in &notes {
+        crate::log::write(n);
+    }
+    out
+}
+
+/// The profiles in a `gameProfiles` object and the log lines its load writes.
+fn parse_profile_map(
+    map: &serde_json::Map<String, Value>,
+) -> (BTreeMap<String, GameProfileCfg>, Vec<String>) {
+    let mut out = BTreeMap::new();
+    let mut raw: BTreeMap<String, &str> = BTreeMap::new();
+    let mut notes = Vec::new();
     let mut skipped: Vec<&str> = Vec::new();
     for (id, v) in map {
         match parse_profile(v) {
             Some(p) => {
-                out.insert(profile_key(id), p);
+                let key = profile_key(id);
+                if let Some(old) = raw.insert(key.clone(), id) {
+                    notes.push(format!(
+                        "config: gameProfiles {old} and {id} are one game; keeping {id}"
+                    ));
+                }
+                out.insert(key, p);
             }
             None => skipped.push(id),
         }
     }
     if !skipped.is_empty() {
-        crate::log::write(&format!(
+        notes.push(format!(
             "config: ignoring gameProfiles entries that are not objects: {}",
             skipped.join(", ")
         ));
     }
-    out
+    (out, notes)
 }
 
 /// 1.5's clean-up of a hand-edited device list: blanks dropped, and repeats dropped
@@ -528,7 +552,13 @@ fn parse_object(
         None => {
             // 1.x put Discord in clips when its exclude list named no Discord client
             // (its "Keep Discord out" off wrote []). Keep recording it, on its own track.
-            let recorded = !c.audio_exclude.iter().any(|n| is_discord_name(n));
+            // 1.x matched each name exactly (any case) against process names without
+            // `.exe`, so "Discord.exe" or " Discord" never kept Discord out.
+            let recorded = !c.audio_exclude.iter().any(|n| {
+                DEFAULT_AUDIO_EXCLUDE
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(n))
+            });
             if recorded {
                 crate::log::write(
                     "config: Discord was recorded in 1.x clips; recording it on its own track",
@@ -1220,6 +1250,16 @@ mod tests {
                 .discord_track
         );
         assert!(!p(&with(json!(DEFAULT_AUDIO_EXCLUDE), None)).0.discord_track);
+        // 1.x matched names exactly (any case) against process names without `.exe`,
+        // so these never kept Discord out of a 1.x clip: Discord was recorded.
+        for ex in [
+            json!(["Discord.exe"]),
+            json!([" Discord"]),
+            json!(["vesktop.EXE"]),
+        ] {
+            assert!(p(&with(ex.clone(), None)).0.discord_track, "{ex}");
+        }
+        assert!(!p(&with(json!(["vesktop"]), None)).0.discord_track);
         // Explicit wins.
         let (c, r) = p(&with(json!([]), Some(json!(false))));
         assert!(!c.discord_track);
@@ -1308,6 +1348,22 @@ mod tests {
             ["Spotify"]
         );
         assert!(custom_excludes(&with_exclude(&DEFAULT_AUDIO_EXCLUDE, false)).is_empty());
+    }
+
+    #[test]
+    fn custom_excludes_keep_every_spelling_the_matcher_can_hit() {
+        // 1.x: "Spotify.exe" never matches a process, "Spotify" does. Both stay, so
+        // Spotify is still kept out of track 1, as it was.
+        let names = custom_excludes(&with_exclude(&["Spotify.exe", "Spotify"], false));
+        assert_eq!(names, ["Spotify.exe", "Spotify"]);
+        let names = mix_exclude(&with_exclude(&["Spotify.exe", "Spotify"], false));
+        let spotify = [(10, "Spotify".to_string(), Some(1))];
+        assert_eq!(crate::procs::pick_exclude_pid(&names, &spotify), 10);
+        // Repeats of one exact name (any case, outer blanks ignored) are one entry.
+        assert_eq!(
+            custom_excludes(&with_exclude(&["Spotify", " spotify ", "SPOTIFY"], false)),
+            ["Spotify"]
+        );
     }
 
     #[test]
@@ -1412,6 +1468,19 @@ mod tests {
         ));
         assert_eq!(c.game_profiles.len(), 1);
         assert!(c.game_profiles.contains_key("game"));
+        assert_eq!(c.game_profiles["game"].fps, Some(90));
+        let map = json!({"Game.exe": {"fps": 30}, "game": {"fps": 90}, "Other": {}});
+        let (out, notes) = parse_profile_map(map.as_object().unwrap());
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            notes,
+            ["config: gameProfiles Game.exe and game are one game; keeping game"]
+        );
+        let (_, notes) = parse_profile_map(json!({"a": {}, "b": 1}).as_object().unwrap());
+        assert_eq!(
+            notes,
+            ["config: ignoring gameProfiles entries that are not objects: b"]
+        );
     }
 
     #[test]
