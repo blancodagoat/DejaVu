@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
-use dejavu_core::config::{self, Config, Quality};
+use dejavu_core::config::{self, Config, GameProfileCfg, HdrPref, Quality};
 use dejavu_core::exit::{ExitReason, names_the_game};
 use dejavu_core::hotkey::HotkeyBinding;
 use dejavu_core::log;
@@ -24,7 +24,7 @@ use dejavu_core::ui::{
     BACKENDS, BalloonState, Click, INDICATOR_CHOICES, apply_indicator_choice, backend_label,
     display_label, indicator_choice, target_checked, tray_tip, window_label,
 };
-use dejavu_win::buffer::{BufferStatus, ReplayBuffer};
+use dejavu_win::buffer::{BufferStatus, ReplayBuffer, StartParams};
 use dejavu_win::com::{ComGuard, lock, spawn_mta};
 use dejavu_win::{native, paths, shellops};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -534,6 +534,13 @@ impl App {
             SEGMENT_SECONDS,
             Arc::new(|msg: String| failure_balloon("Recording failed", &msg, Icon::Error)),
         );
+        // The profile switch log names the game as the library does.
+        buffer.set_game_namer(Some(Arc::new(|key: &str| {
+            library::global().map_or_else(
+                || dejavu_core::library::display_game_fallback(key),
+                |lib| lib.game_name_for_key(key),
+            )
+        })));
         App {
             settings,
             fps_choices: Arc::new(config::build_fps_choices(native::max_display_refresh())),
@@ -929,6 +936,12 @@ impl AppLink {
     /// read lock. Never waits behind an engine op.
     pub(crate) fn status(&self) -> BufferStatus {
         self.buffer.status()
+    }
+
+    /// What the running recording was started with (the profile's fps and quality while
+    /// one is in force). Never takes the engine lock.
+    pub(crate) fn active(&self) -> StartParams {
+        self.buffer.active()
     }
 
     /// The title bar's save: the hotkey's save, run from the shell thread. With the
@@ -1679,6 +1692,17 @@ pub(crate) enum Command {
     /// Ticks or unticks one extra output device by endpoint ID (`extraAudioDevices`).
     /// The settings page's only; not a menu item (id 0).
     ExtraDevice(String),
+    /// Sets one game's profile (`id` is a game id as the Games rows hold it). `None`
+    /// follows the global setting; never a copy of it. The policy thread picks the
+    /// change up, so no restart. The settings page's only; not a menu item (id 0).
+    SetProfile {
+        id: String,
+        fps: Option<u32>,
+        quality: Option<Quality>,
+        hdr: HdrPref,
+    },
+    /// Removes one game's profile. The settings page's only; not a menu item (id 0).
+    ClearProfile(String),
 }
 
 fn position<T: PartialEq>(items: &[T], x: &T) -> Option<u32> {
@@ -1711,7 +1735,11 @@ impl Command {
                 ID_CAPTURE,
                 u32::try_from(*i).ok().filter(|&i| i < CAPTURE_IDS),
             ),
-            Command::CaptureDisplay(_) | Command::CaptureWindow(_) | Command::ExtraDevice(_) => 0,
+            Command::CaptureDisplay(_)
+            | Command::CaptureWindow(_)
+            | Command::ExtraDevice(_)
+            | Command::SetProfile { .. }
+            | Command::ClearProfile(_) => 0,
         }
     }
 
@@ -1959,8 +1987,45 @@ pub(crate) fn apply(cmd: &Command, c: &mut Config) -> bool {
                 dejavu_core::audio_devices::toggle_device(&c.extra_audio_devices, id);
             true
         }
+        // No restart: the policy thread reads the config at its next poll and switches
+        // the running recording itself (debounced).
+        Command::SetProfile {
+            id,
+            fps,
+            quality,
+            hdr,
+        } => {
+            let slot = profile_slot(c, id);
+            c.game_profiles.remove(&slot);
+            c.game_profiles.insert(
+                slot,
+                GameProfileCfg {
+                    fps: *fps,
+                    quality: *quality,
+                    hdr: *hdr,
+                },
+            );
+            false
+        }
+        Command::ClearProfile(id) => {
+            let slot = profile_slot(c, id);
+            c.game_profiles.remove(&slot);
+            false
+        }
         _ => false,
     }
+}
+
+/// The `game_profiles` key a game's profile is kept under: the entry the policy finds
+/// for the id (full id first, else the process name), else the normalised id. Setting
+/// or clearing it there never leaves a second profile for the same game behind.
+pub(crate) fn profile_slot(c: &Config, id: &str) -> String {
+    let (key, exe) = match id.split_once('|') {
+        Some((k, e)) => (k, Some(e)),
+        None => (id, None),
+    };
+    dejavu_core::profiles::find_profile(c, key, exe)
+        .map_or_else(|| config::profile_key(id), |(slot, _)| slot.to_owned())
 }
 
 /// One capture-submenu entry.
@@ -3549,5 +3614,102 @@ mod tests {
         post(move || l.store(true, Ordering::SeqCst));
         assert!(lock(&QUEUE).is_empty());
         assert!(!late.load(Ordering::SeqCst));
+    }
+
+    fn set_profile(id: &str, fps: Option<u32>, quality: Option<Quality>, hdr: HdrPref) -> Command {
+        Command::SetProfile {
+            id: id.into(),
+            fps,
+            quality,
+            hdr,
+        }
+    }
+
+    fn reparsed(c: &Config) -> Config {
+        config::parse(&config::to_json(c), &|s| s.to_string(), Path::new(r"C:\V")).0
+    }
+
+    #[test]
+    fn set_profile_round_trips() {
+        let mut c = cfg();
+        let cmd = set_profile("eldenring", Some(120), Some(Quality::Low), HdrPref::On);
+        assert!(!apply(&cmd, &mut c), "a profile never restarts from the UI");
+        let want = GameProfileCfg {
+            fps: Some(120),
+            quality: Some(Quality::Low),
+            hdr: HdrPref::On,
+        };
+        assert_eq!(c.game_profiles["eldenring"], want);
+        let back = reparsed(&c);
+        assert_eq!(back.game_profiles["eldenring"], want);
+        assert_eq!(back.game_profiles.len(), 1);
+        // Setting it again replaces it, under one key, whatever the id's spelling.
+        let again = set_profile("EldenRing.exe", None, None, HdrPref::Off);
+        apply(&again, &mut c);
+        assert_eq!(c.game_profiles.len(), 1, "{:?}", c.game_profiles);
+    }
+
+    /// `Global` is `None`, never a copy of the global value.
+    #[test]
+    fn global_writes_none() {
+        let mut c = cfg();
+        c.fps = 60;
+        c.quality = Quality::High;
+        apply(&set_profile("g", None, None, HdrPref::Off), &mut c);
+        let p = &reparsed(&c).game_profiles["g"];
+        assert_eq!((p.fps, p.quality), (None, None));
+        // Changing the global setting later moves the game with it.
+        c.fps = 120;
+        let resolved =
+            dejavu_core::profiles::resolve(&c, Some(("g", &c.game_profiles["g"])), false);
+        assert_eq!(resolved.fps, 120);
+    }
+
+    #[test]
+    fn profile_hdr_on_off_persists() {
+        let mut c = cfg();
+        for hdr in [HdrPref::On, HdrPref::Off] {
+            apply(&set_profile("g", None, None, hdr), &mut c);
+            assert_eq!(reparsed(&c).game_profiles["g"].hdr, hdr);
+        }
+    }
+
+    #[test]
+    fn clear_profile_removes_it() {
+        let mut c = cfg();
+        apply(
+            &set_profile(r"a|c:\x.exe", Some(30), None, HdrPref::On),
+            &mut c,
+        );
+        apply(&set_profile("b", Some(30), None, HdrPref::Off), &mut c);
+        assert!(!apply(&Command::ClearProfile(r"a|C:\X.exe".into()), &mut c));
+        assert_eq!(c.game_profiles.len(), 1);
+        assert!(c.game_profiles.contains_key("b"));
+        assert!(!reparsed(&c).game_profiles.contains_key(r"a|c:\x.exe"));
+    }
+
+    #[test]
+    fn profile_commands_are_not_menu_items() {
+        let fps = [30, 60];
+        assert_eq!(set_profile("g", None, None, HdrPref::Off).id(&fps), 0);
+        assert_eq!(Command::ClearProfile("g".into()).id(&fps), 0);
+    }
+
+    /// The profile switch log names the game as the library does.
+    #[test]
+    fn game_namer_names_the_game() {
+        let dir = std::env::temp_dir().join(format!("dejavu-namer-{}", std::process::id()));
+        let settings = Settings::new(cfg(), dir.join("config.json"), true);
+        let buffer = ReplayBuffer::new(
+            settings.config.clone(),
+            dir.join("buffer"),
+            SEGMENT_SECONDS,
+            Arc::new(|_: String| {}),
+        );
+        assert_eq!(buffer.game_label("eldenring"), "eldenring");
+        buffer.set_game_namer(Some(Arc::new(|k: &str| format!("Name of {k}"))));
+        assert_eq!(buffer.game_label("eldenring"), "Name of eldenring");
+        buffer.set_game_namer(None);
+        assert_eq!(buffer.game_label("x"), "x");
     }
 }

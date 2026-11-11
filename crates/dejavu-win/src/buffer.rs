@@ -112,6 +112,9 @@ fn payload_text(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "(non-string panic payload)".into())
 }
 
+/// A game key to its display name (the library's), set by the bin at startup.
+pub type GameNamer = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// What the window's title bar shows, read without the engine lock (see
 /// [`ReplayBuffer::status`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -315,6 +318,8 @@ pub(crate) struct Inner {
     game_pid_pinned: AtomicBool,
     // Replaces `DEFAULT_AUDIO_EXCLUDE` in the Discord-name wrappers (tests only).
     discord_override: RwLock<Option<Vec<String>>>,
+    // The bin's library names, for the profile switch log; `None` logs the game key.
+    game_namer: RwLock<Option<GameNamer>>,
     sources: Sources,
     pub(crate) policy_wake: Arc<policy::Wake>,
     state: Mutex<State>,
@@ -401,6 +406,7 @@ impl ReplayBuffer {
             game_pid: AtomicU32::new(0),
             game_pid_pinned: AtomicBool::new(false),
             discord_override: RwLock::new(None),
+            game_namer: RwLock::new(None),
             sources: Sources::default(),
             policy_wake: Arc::new(policy::Wake::default()),
             state: Mutex::new(State {
@@ -473,6 +479,19 @@ impl ReplayBuffer {
     pub fn set_game_pid_for_test(&self, pid: u32) {
         self.inner.game_pid_pinned.store(true, Ordering::SeqCst);
         self.inner.game_pid.store(pid, Ordering::SeqCst);
+    }
+
+    /// Registers how a game key becomes the name the library shows (`None` removes it).
+    /// The policy log reads it; it never takes a lock the hook might take.
+    pub fn set_game_namer(&self, f: Option<GameNamer>) {
+        write(&self.inner.game_namer, f);
+    }
+
+    /// The display name of a game key: the registered hook's, else the key itself. The
+    /// hook runs with no buffer lock held.
+    pub fn game_label(&self, key: &str) -> String {
+        let hook = read(&self.inner.game_namer);
+        hook.map_or_else(|| key.to_owned(), |f| f(key))
     }
 
     /// The Discord clients (`config::discord_names`), or a test's stand-in names.

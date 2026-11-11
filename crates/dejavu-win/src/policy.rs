@@ -395,11 +395,9 @@ fn poll(buffer: &ReplayBuffer, st: &mut State) {
     if !st.debounce.offer(now, &want, &running) {
         return;
     }
-    let label = active.as_ref().map(|(id, _)| {
-        id.split_once('|')
-            .map_or(id.as_str(), |(k, _)| k)
-            .to_owned()
-    });
+    let label = active
+        .as_ref()
+        .map(|(id, _)| buffer.game_label(id.split_once('|').map_or(id.as_str(), |(k, _)| k)));
     switch(
         buffer,
         &want,

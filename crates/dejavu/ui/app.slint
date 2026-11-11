@@ -46,6 +46,8 @@ export global SettingsVm {
     callback change-folder;
     callback rename-game(string, string);
     callback reset-game(string);
+    callback toggle-profile(string);
+    callback pick-profile(string, int, int);
     callback report-problem;
 }
 
@@ -464,6 +466,8 @@ export component AppWindow inherits Window {
                         change-folder => { SettingsVm.change-folder(); }
                         rename-game(key, name) => { SettingsVm.rename-game(key, name); }
                         reset-game(key) => { SettingsVm.reset-game(key); }
+                        toggle-profile(key) => { SettingsVm.toggle-profile(key); }
+                        pick-profile(key, field, i) => { SettingsVm.pick-profile(key, field, i); }
                         report-problem => { SettingsVm.report-problem(); }
                         back => { root.leave-view(); }
                     }

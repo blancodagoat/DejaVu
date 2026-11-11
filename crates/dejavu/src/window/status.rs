@@ -18,7 +18,7 @@ use dejavu_core::config::{Config, Quality};
 use dejavu_core::library::{StatusFacts, status_line};
 use dejavu_core::naming::UNKNOWN;
 use dejavu_core::panic;
-use dejavu_win::buffer::BufferStatus;
+use dejavu_win::buffer::{BufferStatus, StartParams};
 
 use crate::ui::AppLink;
 
@@ -132,11 +132,13 @@ impl<V> Coalesce<V> {
     }
 }
 
-/// The view model for one reading. `name_of` turns a process-name key into the
-/// library's display name for it.
+/// The view model for one reading. `active` is what the recording runs with (a game
+/// profile's fps and quality while one is in force), not the global setting. `name_of`
+/// turns a process-name key into the library's display name for it.
 pub fn build(
     status: &BufferStatus,
     config: &Config,
+    active: &StartParams,
     game_key: Option<&str>,
     name_of: impl Fn(&str) -> String,
 ) -> StatusVm {
@@ -155,7 +157,7 @@ pub fn build(
         text,
         detail,
         game,
-        codec: codec_text(status.codec, config.quality),
+        codec: run_text(status.codec, active, &name_of),
         save_label: format!("Save last {} min", config.buffer_minutes),
         keys: config
             .save_hotkey
@@ -165,6 +167,23 @@ pub fn build(
             .collect(),
         jobs: String::new(),
         jobs_running: false,
+    }
+}
+
+/// The codec and quality of what runs; under a game profile also its frame rate and the
+/// game, `AV1 High 120 fps, Elden Ring`. Empty with no codec running.
+fn run_text(
+    codec: Option<Codec>,
+    active: &StartParams,
+    name_of: &dyn Fn(&str) -> String,
+) -> String {
+    let base = codec_text(codec, active.quality);
+    match (&active.profile, base.is_empty()) {
+        (Some(id), false) => {
+            let key = id.split_once('|').map_or(id.as_str(), |(k, _)| k);
+            format!("{base} {} fps, {}", active.fps, name_of(key))
+        }
+        _ => base,
     }
 }
 
@@ -189,12 +208,18 @@ fn codec_text(codec: Option<Codec>, quality: Quality) -> String {
 /// One reading from the shell.
 fn read(link: &AppLink) -> StatusVm {
     let key = link.last_game_key();
-    let mut vm = build(&link.status(), &link.config(), key.as_deref(), |k| {
-        crate::library::global().map_or_else(
-            || dejavu_core::library::display_game_fallback(k),
-            |lib| lib.game_name_for_key(k),
-        )
-    });
+    let mut vm = build(
+        &link.status(),
+        &link.config(),
+        &link.active(),
+        key.as_deref(),
+        |k| {
+            crate::library::global().map_or_else(
+                || dejavu_core::library::display_game_fallback(k),
+                |lib| lib.game_name_for_key(k),
+            )
+        },
+    );
     (vm.jobs, vm.jobs_running) = jobs();
     vm
 }
@@ -403,7 +428,13 @@ mod tests {
     fn a_stale_reading_never_rolls_the_jobs_text_back() {
         init();
         let ui = AppWindow::new().unwrap();
-        let mut stale = build(&status(true, false, None), &config(), None, name_of);
+        let mut stale = build(
+            &status(true, false, None),
+            &config(),
+            &active(None),
+            None,
+            name_of,
+        );
         (stale.jobs, stale.jobs_running) = ("Re-encoding 1 clip · 94%".into(), true);
         set_jobs("Re-encoding 1 clip · 96%".into(), true);
         apply(&ui, &with_current_jobs(stale));
@@ -417,6 +448,7 @@ mod tests {
         let vm = build(
             &status(true, false, Some(Codec::Av1)),
             &config(),
+            &active(None),
             Some("eldenring"),
             name_of,
         );
@@ -438,12 +470,24 @@ mod tests {
 
     #[test]
     fn paused_and_stopped_read_their_words() {
-        let vm = build(&status(false, true, None), &config(), None, name_of);
+        let vm = build(
+            &status(false, true, None),
+            &config(),
+            &active(None),
+            None,
+            name_of,
+        );
         assert_eq!(
             (vm.state, vm.text.as_str(), vm.detail.as_str()),
             (2, "Paused", "· 14:32 buffered")
         );
-        let vm = build(&status(false, false, None), &config(), None, name_of);
+        let vm = build(
+            &status(false, false, None),
+            &config(),
+            &active(None),
+            None,
+            name_of,
+        );
         assert_eq!(
             (vm.state, vm.text.as_str(), vm.detail.as_str()),
             (3, "Not recording", "")
@@ -454,13 +498,55 @@ mod tests {
     fn game_is_omitted_when_none_or_unknown() {
         let c = config();
         let s = status(true, false, None);
-        assert_eq!(build(&s, &c, None, name_of).game, "");
-        assert_eq!(build(&s, &c, Some("unknown"), name_of).game, "");
-        assert_eq!(build(&s, &c, Some(""), name_of).game, "");
+        assert_eq!(build(&s, &c, &active(None), None, name_of).game, "");
         assert_eq!(
-            build(&s, &c, Some("valorant"), name_of).game,
+            build(&s, &c, &active(None), Some("unknown"), name_of).game,
+            ""
+        );
+        assert_eq!(build(&s, &c, &active(None), Some(""), name_of).game, "");
+        assert_eq!(
+            build(&s, &c, &active(None), Some("valorant"), name_of).game,
             "Other detected"
         );
+    }
+
+    fn active(profile: Option<&str>) -> StartParams {
+        StartParams {
+            fps: if profile.is_some() { 30 } else { 60 },
+            quality: if profile.is_some() {
+                Quality::Low
+            } else {
+                Quality::High
+            },
+            format: dejavu_win::engine::CaptureFormat::Sdr,
+            profile: profile.map(str::to_owned),
+        }
+    }
+
+    /// Global High with a running profile at Low shows the profile's Low and fps, not
+    /// the global High and not `Other(50)` (the encoder value of Low).
+    #[test]
+    fn status_shows_active_profile() {
+        let s = status(true, false, Some(Codec::Av1));
+        let vm = build(&s, &config(), &active(Some("eldenring")), None, name_of);
+        assert_eq!(vm.codec, "AV1 Low 30 fps, Elden Ring");
+        assert!(!vm.codec.contains("High") && !vm.codec.contains("quality"));
+        // The exe path half of a tracker id never reaches the name lookup.
+        let vm = build(
+            &s,
+            &config(),
+            &active(Some(r"eldenring|c:\g\er.exe")),
+            None,
+            name_of,
+        );
+        assert_eq!(vm.codec, "AV1 Low 30 fps, Elden Ring");
+        // No profile: the plain codec and quality, as before.
+        let vm = build(&s, &config(), &active(None), None, name_of);
+        assert_eq!(vm.codec, "AV1 High");
+        // Stopped: nothing, profile or not.
+        let s = status(true, false, None);
+        let vm = build(&s, &config(), &active(Some("eldenring")), None, name_of);
+        assert_eq!(vm.codec, "");
     }
 
     #[test]
@@ -483,7 +569,7 @@ mod tests {
         let mut c = config();
         c.buffer_minutes = 5;
         c.save_hotkey = HotkeyBinding::parse("Ctrl+Shift+F9").unwrap();
-        let vm = build(&status(true, false, None), &c, None, name_of);
+        let vm = build(&status(true, false, None), &c, &active(None), None, name_of);
         assert_eq!(vm.save_label, "Save last 5 min");
         assert_eq!(vm.keys, ["Ctrl", "Shift", "F9"]);
     }
@@ -606,6 +692,7 @@ mod tests {
         build(
             &status(running, paused, codec),
             &config(),
+            &active(None),
             Some("eldenring"),
             name_of,
         )

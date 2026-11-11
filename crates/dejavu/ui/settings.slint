@@ -9,7 +9,9 @@
 // Saving ends with the shrink switch, the only shrink control. About's Licenses button
 // shows THIRD-PARTY-NOTICES.md in place of the page.
 //
-// Reserved: the Stage 4 per-game profiles go in each Games row, after the name.
+// Each Games row ends with a Profile disclosure (closed by default): a frame rate,
+// a quality and an HDR choice for that game, where `Global` means "follow the setting
+// above" and is stored as nothing. Rust owns which row is open (`GameSetting.open`).
 
 import { Theme } from "theme.slint";
 import { Button, ButtonKind, Switch, Segmented, Kbd, Divider, FocusRing, ScrollArea } from "widgets.slint";
@@ -79,6 +81,41 @@ export struct GameSetting {
     renamed: bool,
     icon: image,
     has-icon: bool,
+    // False for an app DejaVu never treats as a game (Discord, an excluded app): no
+    // profile, and `note` says why.
+    can-profile: bool,
+    note: string,
+    // The Profile disclosure is open.
+    open: bool,
+    // Dim words before the Profile button while the game has one: `120 fps, Low`.
+    summary: string,
+    // `Global` then the frame rates; the picks are indexes into these.
+    fps-options: [string],
+    fps-selected: int,
+    // `Global`, Low, Medium, High.
+    quality-selected: int,
+    // Off, On.
+    hdr-selected: int,
+    // False when this PC cannot record HDR or Record HDR is off; `hdr-note` says why.
+    hdr-enabled: bool,
+    hdr-note: string,
+}
+
+// One labelled choice inside a game's Profile panel.
+component ProfileRow inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 16px;
+    height: 36px;
+    Text {
+        width: 96px;
+        text: root.label;
+        font-family: Theme.font-text;
+        font-size: Theme.body;
+        color: Theme.dim;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    @children
 }
 
 // A section heading: 15px semibold, 26px above (none above the first), 6px below.
@@ -417,6 +454,11 @@ export component SettingsPage {
     callback change-folder;
     callback rename-game(string, string);
     callback reset-game(string);
+    // Opens or closes one game's Profile panel.
+    callback toggle-profile(string);
+    // A pick in one game's Profile panel: the game, the field (0 frame rate, 1 quality,
+    // 2 HDR) and the index into that field's options.
+    callback pick-profile(string, int, int);
     callback report-problem;
     callback toggle-shrink;
     callback back;
@@ -804,6 +846,120 @@ export component SettingsPage {
                                         root.game-focus = "reset " + game.key;
                                     } else if (root.game-focus == "reset " + game.key) {
                                         root.game-focus = "";
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if game.can-profile && game.summary != "": VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: game.summary;
+                                    font-family: Theme.font-figures;
+                                    font-size: Theme.meta;
+                                    color: Theme.dim;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    max-width: 160px;
+                                }
+                            }
+                            if game.can-profile: disclose := Button {
+                                kind: ButtonKind.quiet;
+                                text: game.open ? "Hide profile" : "Profile";
+                                clicked => { root.toggle-profile(game.key); }
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        root.game-focus = "profile " + game.key;
+                                    } else if (root.game-focus == "profile " + game.key) {
+                                        root.game-focus = "";
+                                    }
+                                }
+                            }
+                            if !game.can-profile: VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: game.note;
+                                    font-family: Theme.font-text;
+                                    font-size: Theme.meta;
+                                    color: Theme.dim;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                        // The panel opens ease-out about 200 ms and closes about 160 ms,
+                        // from the row. Hidden while shut, so Tab never lands in it. The
+                        // body fades with the height instead of being clipped, because a
+                        // clipped panel is skipped by Tab.
+                        panel := Rectangle {
+                            visible: self.height > 0;
+                            height: game.can-profile && game.open ? panel-body.preferred-height : 0px;
+                            animate height {
+                                duration: game.open ? 200ms : 160ms;
+                                easing: ease-out;
+                            }
+                            panel-body := VerticalLayout {
+                                y: 0;
+                                opacity: min(1.0, panel.height / max(1px, self.preferred-height));
+                                padding-left: 28px;
+                                padding-bottom: 10px;
+                                spacing: 2px;
+                                ProfileRow {
+                                    label: "Frame rate";
+                                    Segmented {
+                                        label: "Frame rate for " + game.name;
+                                        controlled: true;
+                                        options: game.fps-options;
+                                        selected: game.fps-selected;
+                                        picked(n) => { root.pick-profile(game.key, 0, n); }
+                                        changed has-focus => {
+                                            if (self.has-focus) {
+                                                root.game-focus = "fps " + game.key;
+                                            } else if (root.game-focus == "fps " + game.key) {
+                                                root.game-focus = "";
+                                            }
+                                        }
+                                    }
+                                }
+                                ProfileRow {
+                                    label: "Quality";
+                                    Segmented {
+                                        label: "Quality for " + game.name;
+                                        controlled: true;
+                                        options: ["Global", "Low", "Medium", "High"];
+                                        selected: game.quality-selected;
+                                        picked(n) => { root.pick-profile(game.key, 1, n); }
+                                        changed has-focus => {
+                                            if (self.has-focus) {
+                                                root.game-focus = "quality " + game.key;
+                                            } else if (root.game-focus == "quality " + game.key) {
+                                                root.game-focus = "";
+                                            }
+                                        }
+                                    }
+                                }
+                                ProfileRow {
+                                    label: "HDR";
+                                    if game.hdr-enabled: Segmented {
+                                        label: "HDR for " + game.name;
+                                        controlled: true;
+                                        options: ["Off", "On"];
+                                        selected: game.hdr-selected;
+                                        picked(n) => { root.pick-profile(game.key, 2, n); }
+                                        changed has-focus => {
+                                            if (self.has-focus) {
+                                                root.game-focus = "hdr " + game.key;
+                                            } else if (root.game-focus == "hdr " + game.key) {
+                                                root.game-focus = "";
+                                            }
+                                        }
+                                    }
+                                    if !game.hdr-enabled: Text {
+                                        text: "Off. " + game.hdr-note;
+                                        font-family: Theme.font-text;
+                                        font-size: Theme.meta;
+                                        color: Theme.dim;
+                                        vertical-alignment: center;
+                                        accessible-role: text;
                                     }
                                 }
                             }

@@ -16,7 +16,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use dejavu_core::audio_devices::{OutputDevice, device_rows};
-use dejavu_core::config::{self, Config, Quality};
+use dejavu_core::config::{self, Config, GameProfileCfg, HdrPref, Quality};
 use dejavu_core::ui::{
     BACKENDS, INDICATOR_CHOICES, display_label, indicator_choice, target_checked, window_label,
 };
@@ -59,6 +59,8 @@ pub trait Host {
     fn set_shrink(&self, on: bool);
     /// This PC decodes AV1 in hardware; `true` until the service has probed it.
     fn shrink_available(&self) -> bool;
+    /// This PC has a hardware AV1 Main 10 encoder (what HDR recording needs).
+    fn hdr_available(&self) -> bool;
 }
 
 /// The note on a PC without hardware AV1 decode.
@@ -208,6 +210,10 @@ impl Host for Live {
             .unwrap_or(true)
     }
 
+    fn hdr_available(&self) -> bool {
+        dejavu_win::engine::av1_10bit_available()
+    }
+
     fn icon(&self, path: &Path) -> Option<Image> {
         let mut out = None;
         super::with_home(|h| out = h.icon(path));
@@ -328,6 +334,153 @@ pub enum Pick {
     Indicator,
 }
 
+/// The row note of an app DejaVu never treats as a game.
+pub const NOT_A_GAME: &str = "DejaVu never treats this app as a game.";
+/// Why the HDR choice is disabled on a PC without a hardware AV1 Main 10 encoder.
+pub const NO_HDR_GPU: &str = "This PC's GPU cannot record HDR.";
+/// Why the HDR choice is disabled while `recordHdr` is off in the config file.
+pub const HDR_OFF: &str = "Record HDR is off.";
+
+/// What a pick in a game's Profile panel changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileField {
+    Fps,
+    Quality,
+    Hdr,
+}
+
+impl ProfileField {
+    /// The field index `SettingsPage.pick-profile` sends.
+    pub fn from_index(i: i32) -> Option<ProfileField> {
+        match i {
+            0 => Some(ProfileField::Fps),
+            1 => Some(ProfileField::Quality),
+            2 => Some(ProfileField::Hdr),
+            _ => None,
+        }
+    }
+}
+
+/// A game id's process key and exe path, as the policy splits a tracker id.
+fn split_id(id: &str) -> (&str, Option<&str>) {
+    match id.split_once('|') {
+        Some((k, e)) => (k, Some(e)),
+        None => (id, None),
+    }
+}
+
+/// The profile the policy would apply to this game id, if one is stored.
+fn stored_profile(c: &Config, id: &str) -> Option<GameProfileCfg> {
+    let (key, exe) = split_id(id);
+    dejavu_core::profiles::find_profile(c, key, exe).map(|(_, p)| p.clone())
+}
+
+/// Whether the game id is an app that never counts as a game (every Discord client and
+/// every `audioExclude` entry), so its row offers no profile.
+pub fn game_excluded(c: &Config, id: &str) -> bool {
+    let key = dejavu_core::naming::sanitise(Some(split_id(id).0));
+    config::game_excluded(c)
+        .iter()
+        .any(|e| dejavu_core::naming::sanitise(Some(e)) == key)
+}
+
+/// What a game's Profile panel shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSelection {
+    /// Index into `Global` then the frame rates; -1 for a rate the choices lack.
+    pub fps: i32,
+    /// Index into `Global`, Low, Medium, High; -1 for a custom value.
+    pub quality: i32,
+    /// 0 Off, 1 On. `Auto` shows as Off: HDR records only on an explicit On.
+    pub hdr: i32,
+    /// The dim words before the Profile button; empty without a profile.
+    pub summary: String,
+}
+
+/// The panel's selection for `id`. `hdr_enabled` false shows HDR as Off whatever is
+/// stored, since the recording never uses it then.
+pub fn profile_selection(c: &Config, id: &str, fps: &[u32], hdr_enabled: bool) -> ProfileSelection {
+    let p = stored_profile(c, id).unwrap_or_default();
+    let fps_i = p.fps.map_or(0, |f| {
+        fps.iter()
+            .position(|&x| x == f)
+            .map_or(-1, |i| i as i32 + 1)
+    });
+    let quality_i = p.quality.map_or(0, |q| {
+        QUALITIES
+            .iter()
+            .position(|&x| x == q)
+            .map_or(-1, |i| i as i32 + 1)
+    });
+    let hdr_on = hdr_enabled && p.hdr == HdrPref::On;
+    let mut parts = Vec::new();
+    if let Some(f) = p.fps {
+        parts.push(format!("{f} fps"));
+    }
+    if let Some(q) = p.quality {
+        parts.push(quality_label(q));
+    }
+    if hdr_on {
+        parts.push("HDR".to_owned());
+    }
+    ProfileSelection {
+        fps: fps_i,
+        quality: quality_i,
+        hdr: i32::from(hdr_on),
+        summary: parts.join(", "),
+    }
+}
+
+/// The command for pick `i` in one field of a game's profile: the other fields keep
+/// what is stored, `Global` (index 0) writes `None`, and a profile left with nothing
+/// set is cleared instead of stored empty. `None` for an excluded app or a bad index.
+pub fn profile_command(
+    c: &Config,
+    id: &str,
+    field: ProfileField,
+    i: i32,
+    fps: &[u32],
+) -> Option<Command> {
+    if game_excluded(c, id) {
+        return None;
+    }
+    let i = usize::try_from(i).ok()?;
+    let mut p = stored_profile(c, id).unwrap_or_default();
+    match field {
+        ProfileField::Fps => {
+            p.fps = match i {
+                0 => None,
+                n => Some(*fps.get(n - 1)?),
+            }
+        }
+        ProfileField::Quality => {
+            p.quality = match i {
+                0 => None,
+                n => Some(*QUALITIES.get(n - 1)?),
+            }
+        }
+        ProfileField::Hdr => {
+            p.hdr = match i {
+                0 => HdrPref::Off,
+                1 => HdrPref::On,
+                _ => return None,
+            }
+        }
+    }
+    Some(
+        if p.fps.is_none() && p.quality.is_none() && p.hdr != HdrPref::On {
+            Command::ClearProfile(id.to_owned())
+        } else {
+            Command::SetProfile {
+                id: id.to_owned(),
+                fps: p.fps,
+                quality: p.quality,
+                hdr: p.hdr,
+            }
+        },
+    )
+}
+
 struct Inner {
     ui: slint::Weak<AppWindow>,
     host: Rc<dyn Host>,
@@ -349,6 +502,9 @@ struct Inner {
     /// `Host::shrink`, with a click shown at once.
     shrink: Option<(bool, u32, u64, bool)>,
     shrink_available: bool,
+    hdr_available: bool,
+    /// The game whose Profile panel is open, if any.
+    profile_open: Option<String>,
 }
 
 /// The settings page's Rust side; the window keeps one for its life.
@@ -383,6 +539,8 @@ impl SettingsView {
             games: Vec::new(),
             shrink: None,
             shrink_available: true,
+            hdr_available: true,
+            profile_open: None,
         }));
         let view = SettingsView { inner };
         view.wire(&window.global::<SettingsVm>());
@@ -467,6 +625,30 @@ impl SettingsView {
         vm.on_reset_game(move |key| {
             if let Some(inner) = w.upgrade() {
                 rename(&inner, key.to_string(), None);
+            }
+        });
+        let w = Rc::downgrade(&self.inner);
+        vm.on_toggle_profile(move |key| {
+            let Some(inner) = w.upgrade() else { return };
+            let mut i = inner.borrow_mut();
+            let key = key.to_string();
+            i.profile_open = if i.profile_open.as_deref() == Some(key.as_str()) {
+                None
+            } else {
+                Some(key)
+            };
+            i.render();
+        });
+        let w = Rc::downgrade(&self.inner);
+        vm.on_pick_profile(move |key, field, pick| {
+            let Some(inner) = w.upgrade() else { return };
+            let cmd = {
+                let i = inner.borrow();
+                ProfileField::from_index(field)
+                    .and_then(|f| profile_command(&i.config, key.as_str(), f, pick, &i.fps))
+            };
+            if let Some(cmd) = cmd {
+                run_previewed(&inner, cmd);
             }
         });
         let w = Rc::downgrade(&self.inner);
@@ -597,6 +779,7 @@ impl Inner {
         self.checking = self.host.checking_updates();
         self.shrink = self.host.shrink();
         self.shrink_available = self.host.shrink_available();
+        self.hdr_available = self.host.hdr_available();
         let reading = self.host.startup();
         if let Some(r) = reading {
             self.startup = Some(r);
@@ -724,11 +907,20 @@ impl Inner {
         vm.set_shrink_on(self.shrink.is_some_and(|s| s.0));
         vm.set_shrink_available(self.shrink_available);
         vm.set_shrink_note(ss(shrink_note(self.shrink, self.shrink_available)));
+        let c = &self.config;
+        let hdr_enabled = self.hdr_available && c.record_hdr;
+        let hdr_note = if self.hdr_available {
+            HDR_OFF
+        } else {
+            NO_HDR_GPU
+        };
         let games: Vec<GameSetting> = self
             .games
             .iter()
             .map(|g| {
                 let icon = g.icon.as_deref().and_then(|p| self.host.icon(p));
+                let can_profile = !game_excluded(c, &g.key);
+                let sel = profile_selection(c, &g.key, &self.fps, hdr_enabled);
                 GameSetting {
                     key: ss(&g.key),
                     name: ss(&g.name),
@@ -736,6 +928,19 @@ impl Inner {
                     renamed: g.renamed_from.is_some(),
                     has_icon: icon.is_some(),
                     icon: icon.unwrap_or_default(),
+                    can_profile,
+                    note: ss(if can_profile { "" } else { NOT_A_GAME }),
+                    open: can_profile && self.profile_open.as_deref() == Some(g.key.as_str()),
+                    summary: ss(&sel.summary),
+                    fps_options: strings(
+                        std::iter::once("Global".to_owned())
+                            .chain(self.fps.iter().map(|f| f.to_string())),
+                    ),
+                    fps_selected: sel.fps,
+                    quality_selected: sel.quality,
+                    hdr_selected: sel.hdr,
+                    hdr_enabled,
+                    hdr_note: ss(hdr_note),
                 }
             })
             .collect();
@@ -747,6 +952,7 @@ impl Inner {
 mod tests {
     use super::*;
     use crate::window::testkit::{advance, init, key, px, render, save_png};
+    use slint::Model;
     use slint::platform::Key;
     use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
@@ -830,6 +1036,9 @@ mod tests {
         }
         fn shrink_available(&self) -> bool {
             !self.no_hw_av1
+        }
+        fn hdr_available(&self) -> bool {
+            true
         }
     }
 
@@ -1170,7 +1379,13 @@ mod tests {
         );
         assert_eq!(
             games,
-            ["name eldenring", "reset eldenring", "name valorant"],
+            [
+                "name eldenring",
+                "reset eldenring",
+                "profile eldenring",
+                "name valorant",
+                "profile valorant"
+            ],
             "then the games"
         );
 
@@ -1648,5 +1863,209 @@ mod tests {
             &mut c
         ));
         assert!(c.extra_audio_devices.is_empty());
+    }
+
+    fn discord_games() -> Vec<GameRow> {
+        let mut g = games();
+        g.push(GameRow {
+            key: "discord".into(),
+            name: "Discord".into(),
+            count: 1,
+            icon: None,
+            renamed_from: None,
+        });
+        g
+    }
+
+    #[test]
+    fn profile_hdr_on_off_persists() {
+        let r = rig();
+        let vm = r.ui.global::<SettingsVm>();
+        vm.invoke_pick_profile("eldenring".into(), 2, 1);
+        assert_eq!(
+            r.host.ran.borrow().last(),
+            Some(&Command::SetProfile {
+                id: "eldenring".into(),
+                fps: None,
+                quality: None,
+                hdr: HdrPref::On
+            })
+        );
+        // The page previewed it: the row shows HDR on and the summary says so.
+        let row = vm.get_games().row_data(0).unwrap();
+        assert_eq!(row.hdr_selected, 1);
+        assert_eq!(row.summary, "HDR");
+        // Off with nothing else set clears the profile instead of storing an empty one.
+        vm.invoke_pick_profile("eldenring".into(), 2, 0);
+        assert_eq!(
+            r.host.ran.borrow().last(),
+            Some(&Command::ClearProfile("eldenring".into()))
+        );
+        assert_eq!(vm.get_games().row_data(0).unwrap().hdr_selected, 0);
+        // There is no Auto choice: an index past On is refused.
+        let before = r.host.ran.borrow().len();
+        vm.invoke_pick_profile("eldenring".into(), 2, 2);
+        assert_eq!(r.host.ran.borrow().len(), before);
+    }
+
+    #[test]
+    fn profile_picks_keep_the_other_fields() {
+        let r = rig();
+        let vm = r.ui.global::<SettingsVm>();
+        vm.invoke_pick_profile("eldenring".into(), 0, 1);
+        vm.invoke_pick_profile("eldenring".into(), 1, 1);
+        vm.invoke_pick_profile("eldenring".into(), 2, 1);
+        assert_eq!(
+            r.host.ran.borrow().last(),
+            Some(&Command::SetProfile {
+                id: "eldenring".into(),
+                fps: Some(30),
+                quality: Some(QUALITIES[0]),
+                hdr: HdrPref::On
+            })
+        );
+        let row = vm.get_games().row_data(0).unwrap();
+        assert_eq!((row.fps_selected, row.quality_selected), (1, 1));
+        assert_eq!(
+            row.summary,
+            format!("30 fps, {}, HDR", quality_label(QUALITIES[0]))
+        );
+        // Global in every field writes None again.
+        vm.invoke_pick_profile("eldenring".into(), 0, 0);
+        vm.invoke_pick_profile("eldenring".into(), 1, 0);
+        vm.invoke_pick_profile("eldenring".into(), 2, 0);
+        assert_eq!(
+            r.host.ran.borrow().last(),
+            Some(&Command::ClearProfile("eldenring".into()))
+        );
+    }
+
+    #[test]
+    fn excluded_game_row_has_no_profile() {
+        let r = rig();
+        r.view.set_games(&discord_games());
+        let vm = r.ui.global::<SettingsVm>();
+        let rows = vm.get_games();
+        let d = rows.row_data(2).unwrap();
+        assert!(!d.can_profile);
+        assert_eq!(d.note, NOT_A_GAME);
+        assert!(!d.open);
+        assert!(rows.row_data(0).unwrap().can_profile);
+        // Opening it or picking on it does nothing.
+        vm.invoke_toggle_profile("discord".into());
+        assert!(!vm.get_games().row_data(2).unwrap().open);
+        vm.invoke_pick_profile("discord".into(), 2, 1);
+        assert!(r.host.ran.borrow().is_empty());
+        let c = Fake::cfg();
+        assert!(game_excluded(&c, "Discord|c:\\x\\discord.exe"));
+        assert!(!game_excluded(&c, "eldenring"));
+    }
+
+    #[test]
+    fn hdr_control_is_disabled_without_the_hardware_or_the_switch() {
+        let mut c = Fake::cfg();
+        c.record_hdr = false;
+        let r = rig_with(Fake {
+            config: RefCell::new(Some(c)),
+            ..Fake::default()
+        });
+        let row = r.ui.global::<SettingsVm>().get_games().row_data(0).unwrap();
+        assert!(!row.hdr_enabled);
+        assert_eq!(row.hdr_note, HDR_OFF);
+    }
+
+    #[test]
+    fn profile_panel_opens_one_row_at_a_time() {
+        let r = rig();
+        let vm = r.ui.global::<SettingsVm>();
+        vm.invoke_toggle_profile("eldenring".into());
+        assert!(vm.get_games().row_data(0).unwrap().open);
+        vm.invoke_toggle_profile("valorant".into());
+        let rows = vm.get_games();
+        assert!(!rows.row_data(0).unwrap().open);
+        assert!(rows.row_data(1).unwrap().open);
+        vm.invoke_toggle_profile("valorant".into());
+        assert!(!vm.get_games().row_data(1).unwrap().open);
+    }
+
+    #[test]
+    fn no_setting_has_two_controls() {
+        // Walk the whole page with Tab: every focus id and every game control is
+        // reached once, so no setting is offered by two controls.
+        let r = rig();
+        let _ = shot(&r);
+        let w = r.ui.window();
+        r.view.opened();
+        let vm = r.ui.global::<SettingsVm>();
+        vm.invoke_toggle_profile("eldenring".into());
+        let _ = shot(&r);
+        advance(400);
+        let _ = shot(&r);
+        let mut ids = Vec::new();
+        let mut names = Vec::new();
+        for _ in 0..40 {
+            key(w, Key::Tab);
+            let id = r.ui.get_settings_focus_id();
+            if id != 0 {
+                if ids.last() != Some(&id) {
+                    ids.push(id);
+                }
+            } else {
+                let n = r.ui.get_settings_game_focus().to_string();
+                if names.last() != Some(&n) {
+                    names.push(n);
+                }
+            }
+            if id == 20 {
+                break;
+            }
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), ids.len(), "a control id repeats: {ids:?}");
+        let mut uniq = names.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), names.len(), "a game control repeats: {names:?}");
+        // The open panel offers each profile field once, in order.
+        let panel: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| {
+                n.ends_with(" eldenring") && !n.starts_with("name") && !n.starts_with("reset")
+            })
+            .collect();
+        assert_eq!(
+            panel,
+            [
+                "profile eldenring",
+                "fps eldenring",
+                "quality eldenring",
+                "hdr eldenring"
+            ]
+        );
+        // The shrink switch is not also a tray toggle.
+        assert!(
+            Toggle::ALL
+                .iter()
+                .all(|t| !format!("{t:?}").to_lowercase().contains("shrink"))
+        );
+    }
+
+    #[test]
+    fn settings_recording_and_games_render() {
+        let r = rig();
+        let vm = r.ui.global::<SettingsVm>();
+        vm.set_viewport_y(-120.0);
+        save_png("settings-recording", &shot(&r));
+        vm.invoke_toggle_profile("eldenring".into());
+        let _ = shot(&r);
+        let content = r.ui.get_settings_content_height();
+        let visible = r.ui.get_settings_visible_height();
+        vm.set_viewport_y(-(content - visible - 330.0));
+        let img = shot(&r);
+        save_png("settings-games", &img);
+        assert_eq!(px(&img, 1000, 70), BG);
     }
 }
