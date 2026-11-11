@@ -945,8 +945,9 @@ fn write_trim(
                 } else if let Some(k) = slot {
                     audio[k].ended = true;
                 } else {
-                    // An end of stream for no stream of ours: nothing more will come.
-                    break;
+                    // An end of stream for no stream of ours says nothing about ours:
+                    // the loop ends once video and every audio track are done.
+                    continue;
                 }
             }
             let Some(sample) = r.sample else { continue };

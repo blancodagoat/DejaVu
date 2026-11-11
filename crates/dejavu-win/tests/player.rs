@@ -858,6 +858,45 @@ fn media_selects_a_not_enabled_track() {
     });
     p.pause();
     assert!(moved.is_some(), "playback did not advance half a second");
+
+    // Asked before the metadata arrived, the choice applies when it does.
+    p.open(&three);
+    p.select_audio_track(2);
+    loaded(&rx);
+    let sel = selection_until(&p, |s| s.selected == [false, false, true]).unwrap();
+    assert_eq!(sel.selected, [false, false, true], "the early choice holds");
+    p.close();
+    drop(p);
+    drop(stage);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// When the engine cannot say which streams are audio, a clip that may hold another
+/// track than the Mix stays muted whatever `set_muted` says (the engine's default would
+/// play the last trak); a one-track clip follows `set_muted`. Volume 0 throughout.
+#[test]
+#[ignore = "desktop"]
+fn media_mutes_when_the_mix_cannot_be_chosen() {
+    let d = dir("kinds-unknown");
+    let three = tracks_clip(&d, "three.mp4", three_tracks());
+    let one = tracks_clip(&d, "one.mp4", FixtureExtras::default());
+    let stage = Stage::new();
+    let (p, rx) = spawn(&stage, (W, H));
+    p.fail_audio_kinds();
+    open_ready(&p, &rx, &three);
+    assert_eq!(p.engine_muted(), Some(true));
+    p.set_muted(false);
+    assert_eq!(p.engine_muted(), Some(true), "set_muted(false) unmuted it");
+    assert_eq!(p.audio_selection(), None, "no audio streams are known");
+
+    open_ready(&p, &rx, &one);
+    assert_eq!(
+        p.engine_muted(),
+        Some(false),
+        "a one-track clip follows set_muted"
+    );
+    p.set_muted(true);
+    assert_eq!(p.engine_muted(), Some(true));
     p.close();
     drop(p);
     drop(stage);

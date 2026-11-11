@@ -459,6 +459,8 @@ enum Cmd {
     ReadBack(SyncSender<Option<Rgba>>),
     SelectAudio(usize),
     AudioSelection(SyncSender<Option<AudioSelection>>),
+    EngineMuted(SyncSender<Option<bool>>),
+    FailAudioKinds,
     Quit,
 }
 
@@ -569,9 +571,24 @@ impl Player {
     }
 
     /// Plays only the `k`-th audio `trak` (0 is track 1, the `Mix`). A clip opens on
-    /// track 1; an index past the clip's last audio track changes nothing.
+    /// track 1; an index past the clip's last audio track changes nothing. Asked before
+    /// the metadata arrived, it applies when it does.
     pub fn select_audio_track(&self, k: usize) {
         self.send(Cmd::SelectAudio(k));
+    }
+
+    /// Whether the engine is muted now, by `set_muted` or by the player itself.
+    #[doc(hidden)]
+    pub fn engine_muted(&self) -> Option<bool> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::EngineMuted(tx));
+        rx.recv_timeout(ENGINE_OP).ok().flatten()
+    }
+
+    /// Test hook: the clips opened from now on act as if no stream's kind could be read.
+    #[doc(hidden)]
+    pub fn fail_audio_kinds(&self) {
+        self.send(Cmd::FailAudioKinds);
     }
 
     /// The engine's audio selection, `None` before the metadata arrived or when the
@@ -688,6 +705,14 @@ struct Clip {
     audio: Vec<u32>,
     /// The engine's own audio selection at load, in `trak` order.
     default_audio: Option<Vec<bool>>,
+    /// The audio `trak` to play once the metadata arrived (0 is the Mix).
+    want_audio: usize,
+    /// The player muted the engine: the clip may hold another audio track than the Mix
+    /// and the player could not select the Mix, so the engine's default (the last
+    /// `trak`) would play.
+    audio_muted: bool,
+    /// The selection changed while playing; the next pause reprimes the frame.
+    prime: bool,
 }
 
 impl Clip {
@@ -755,6 +780,8 @@ struct Video {
     occluded_retry: Instant,
     dirty: bool,
     lost: bool,
+    /// Test hook, `Player::fail_audio_kinds`.
+    fail_audio_kinds: bool,
 }
 
 /// What an engine stream carries.
@@ -820,6 +847,23 @@ fn variant_guid(v: &PROPVARIANT) -> Option<GUID> {
         let p = inner.Anonymous.puuid;
         (!p.is_null()).then(|| *p)
     }
+}
+
+/// Whether a clip with `streams` engine streams can hold two audio streams: one video
+/// stream leaves room for a single audio stream only. Unknown counts as yes.
+pub(crate) fn may_hold_two_audio(streams: Option<u32>, has_video: bool) -> bool {
+    match streams {
+        Some(n) => n > 1 + u32::from(has_video),
+        None => true,
+    }
+}
+
+fn engine_may_hold_two_audio(engine: &IMFMediaEngine) -> bool {
+    let n = engine
+        .cast::<IMFMediaEngineEx>()
+        .ok()
+        .and_then(|ex| unsafe { ex.GetNumberOfStreams() }.ok());
+    may_hold_two_audio(n, unsafe { engine.HasVideo() }.as_bool())
 }
 
 /// The selection of each audio stream in `trak` order; `None` when the engine cannot
@@ -1005,6 +1049,7 @@ impl Video {
             occluded_retry: Instant::now(),
             dirty: true,
             lost: false,
+            fail_audio_kinds: false,
         };
         v.present();
         Ok(v)
@@ -1085,8 +1130,15 @@ impl Video {
                 }
             }
             Cmd::Pause => {
-                if let Some(c) = &self.clip {
+                let mut prime = None;
+                if let Some(c) = self.clip.as_mut() {
                     let _ = unsafe { c.engine.Pause() };
+                    if std::mem::take(&mut c.prime) {
+                        prime = Some(c.position());
+                    }
+                }
+                if let Some(at) = prime {
+                    self.reprime(at, Instant::now());
                 }
             }
             Cmd::Seek(t) => self.request(Request::Seek(t)),
@@ -1101,7 +1153,7 @@ impl Video {
             Cmd::Muted(m) => {
                 self.opts.muted = m;
                 if let Some(c) = &self.clip {
-                    let _ = unsafe { c.engine.SetMuted(m) };
+                    let _ = unsafe { c.engine.SetMuted(m || c.audio_muted) };
                 }
             }
             Cmd::Resize(w, h) => self.resize(w, h),
@@ -1120,15 +1172,21 @@ impl Video {
                 let _ = tx.send(self.read_back());
             }
             Cmd::SelectAudio(k) => {
-                let Some(c) = self.clip.as_ref().filter(|c| c.loaded) else {
+                let Some(c) = self.clip.as_mut() else {
+                    log::write(&format!("player: audio track {} asked with no clip", k + 1));
                     return true;
                 };
+                if !c.loaded {
+                    c.want_audio = k;
+                    return true;
+                }
                 match select_audio(&c.engine, &c.audio, k) {
-                    Ok(true) if !c.playing() => {
+                    Ok(true) if c.playing() => c.prime = true,
+                    Ok(true) => {
                         let at = c.position();
                         self.reprime(at, Instant::now());
                     }
-                    Ok(_) => {}
+                    Ok(false) => {}
                     Err(e) => {
                         log::write(&format!("player: audio track {} not selected: {e}", k + 1))
                     }
@@ -1143,6 +1201,14 @@ impl Video {
                 });
                 let _ = tx.send(sel);
             }
+            Cmd::EngineMuted(tx) => {
+                let m = self
+                    .clip
+                    .as_ref()
+                    .map(|c| unsafe { c.engine.GetMuted() }.as_bool());
+                let _ = tx.send(m);
+            }
+            Cmd::FailAudioKinds => self.fail_audio_kinds = true,
             Cmd::Quit => return false,
         }
         true
@@ -1209,6 +1275,9 @@ impl Video {
                     early: None,
                     audio: Vec::new(),
                     default_audio: None,
+                    want_audio: 0,
+                    audio_muted: false,
+                    prime: false,
                 }),
                 Err(e) => {
                     let _ = engine.Shutdown();
@@ -1490,22 +1559,47 @@ impl Video {
             clip.loaded = true;
             // Track 1 (the Mix) is selected explicitly: the engine's default selection
             // plays the last audio `trak` of an MF-written file whatever its `tkhd`
-            // flags (stage 4 spike A), which would be a device or Discord track.
+            // flags (stage 4 spike A), which would be a device or Discord track. When
+            // that cannot be done on a clip that may hold another track, the engine is
+            // muted instead, so that track is never heard in its place.
             let mut reselected = false;
-            match audio_streams(&clip.engine) {
+            let streams = if self.fail_audio_kinds {
+                Err(windows::core::Error::from(E_POINTER))
+            } else {
+                audio_streams(&clip.engine)
+            };
+            let selected = match streams {
                 Ok(audio) => {
                     clip.default_audio = audio_selected(&clip.engine, &audio);
-                    if audio.len() > 1 {
-                        match select_audio(&clip.engine, &audio, 0) {
-                            Ok(changed) => reselected = changed,
-                            Err(e) => {
-                                log::write(&format!("player: audio track 1 not selected: {e}"))
-                            }
-                        }
+                    let mut want = clip.want_audio;
+                    if want > 0 && want >= audio.len() {
+                        log::write(&format!(
+                            "player: audio track {} asked; the clip has {}, track 1 plays",
+                            want + 1,
+                            audio.len()
+                        ));
+                        want = 0;
                     }
+                    let res = if audio.len() > 1 || want > 0 {
+                        select_audio(&clip.engine, &audio, want).map(|changed| {
+                            reselected = changed;
+                        })
+                    } else {
+                        Ok(())
+                    };
                     clip.audio = audio;
+                    res.map_err(|e| format!("audio track {} not selected: {e}", want + 1))
                 }
-                Err(e) => log::write(&format!("player: audio streams unknown: {}", hr_text(e))),
+                Err(e) => Err(format!("audio streams unknown: {}", hr_text(e))),
+            };
+            if let Err(e) = selected {
+                let mute = engine_may_hold_two_audio(&clip.engine);
+                let tail = if mute { "; muted" } else { "" };
+                log::write(&format!("player: {e}{tail}"));
+                if mute {
+                    clip.audio_muted = true;
+                    let _ = unsafe { clip.engine.SetMuted(true) };
+                }
             }
             clip.native = (w, h);
             clip.duration_100ns = duration;
@@ -1928,6 +2022,18 @@ mod tests {
             only_audio(&audio_in_trak_order(&[Audio, Other]), 0),
             vec![(0, true)]
         );
+    }
+
+    #[test]
+    fn unknown_stream_kinds_mute_only_a_clip_that_can_hold_two_audio_tracks() {
+        // Video and one audio stream: the only audio stream is the Mix.
+        assert!(!may_hold_two_audio(Some(2), true));
+        assert!(!may_hold_two_audio(Some(1), false));
+        assert!(!may_hold_two_audio(Some(0), false));
+        // A third stream, or two with no video, may be a device or Discord track.
+        assert!(may_hold_two_audio(Some(3), true));
+        assert!(may_hold_two_audio(Some(2), false));
+        assert!(may_hold_two_audio(None, true));
     }
 
     #[test]
