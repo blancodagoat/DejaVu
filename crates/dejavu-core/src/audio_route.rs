@@ -214,6 +214,29 @@ pub fn kept_out_keys(map: &AppMap, c: &Config, game_key: Option<&str>) -> Vec<St
     out
 }
 
+/// The keys that may play while unlisted apps are Off (`UNLISTED_OFF`): every key with
+/// an entry and the game, whose route state is not Off. Never a Discord client (always
+/// kept out), DejaVu or Windows sounds (their own key decides). `LiveApps` carries this
+/// for a device recorded whole: with `UNLISTED_OFF` in K, a session there whose owner
+/// has another key belongs to an app that is Off.
+pub fn listed_on_keys(map: &AppMap, c: &Config, game_key: Option<&str>) -> Vec<String> {
+    let game = game_key.and_then(key);
+    let mut out: Vec<String> = map
+        .apps
+        .keys()
+        .cloned()
+        .chain(game.clone())
+        .filter(|k| k != apps::SELF_KEY && k != apps::SYSTEM_SOUNDS_KEY && !is_discord_key(k))
+        .filter(|k| {
+            apps::route_state(map, c, k, game.as_deref() == Some(k), SUM_ROUTE_VERIFIED)
+                != AppState::Off
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// K: the running tree of every Discord client (first) and of every key whose route
 /// state is Off, each key's trees in row order, then Windows sounds when Off.
 pub fn keep_out(map: &AppMap, c: &Config, snap: &Snapshot, game_key: Option<&str>) -> Vec<Tree> {

@@ -1267,3 +1267,37 @@ fn app_only_window_holding_k_child_records_its_tree_through_the_sum() {
     );
     assert_eq!(p.track_one, TrackOne::MicOnly);
 }
+
+#[test]
+fn listed_on_keys_are_the_entries_and_the_game_that_are_not_off() {
+    let c = cfg(&["Foo.exe"]);
+    let mut m = map();
+    m.default = AppState::Off;
+    assert!(apps::set_state(&mut m, "Spotify.exe", AppState::Mix, true));
+    assert!(apps::set_state(&mut m, "chrome", AppState::Own, true));
+    off(&mut m, "vlc");
+    assert!(apps::set_state(&mut m, "Vesktop", AppState::Own, true));
+    apps::set_discord(&mut m, DiscordState::Own);
+    // The game has no entry: it is Own, so it may play. An `audioExclude` name is Off.
+    assert_eq!(
+        listed_on_keys(&m, &c, Some("Game.exe")),
+        ["chrome", "game", "spotify"]
+    );
+    assert_eq!(listed_on_keys(&m, &c, Some("foo")), ["chrome", "spotify"]);
+    off(&mut m, "game");
+    assert_eq!(listed_on_keys(&m, &c, Some("game")), ["chrome", "spotify"]);
+    // Never a Discord client, DejaVu or Windows sounds, whatever their entries say.
+    let keys = listed_on_keys(&m, &c, Some(apps::SELF_KEY));
+    for never in [
+        "discord",
+        "vesktop",
+        apps::SELF_KEY,
+        apps::SYSTEM_SOUNDS_KEY,
+    ] {
+        assert!(!keys.iter().any(|k| k == never), "{never}: {keys:?}");
+    }
+    // A listed key is never a kept-out key.
+    let k = kept_out_keys(&m, &c, Some("game"));
+    assert!(k.iter().any(|x| x == UNLISTED_OFF));
+    assert!(keys.iter().all(|x| !k.contains(x)), "{keys:?} / {k:?}");
+}

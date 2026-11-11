@@ -460,6 +460,9 @@ fn cap_refusal() -> Option<Error> {
 pub struct LiveApps {
     /// `audio_route::kept_out_keys`, read by the guard on every check.
     pub k_keys: std::sync::RwLock<Vec<String>>,
+    /// `audio_route::listed_on_keys`, published with `k_keys`: the keys that may play
+    /// on a device recorded whole while `k_keys` holds `UNLISTED_OFF`.
+    pub listed: std::sync::RwLock<Vec<String>>,
     /// The sum route's member roots, updated before a joined capture reaches the pump.
     pub members: std::sync::RwLock<Vec<u32>>,
     /// Keys whose own track writes silence.
@@ -532,7 +535,9 @@ fn forget_side(title: &str) {
 /// excluded app (`keep_out`, Discord at least) playing there would land in the Game
 /// track whatever `discordTrack` says. That endpoint is checked as the extras are: an
 /// excluded app there, or sessions that cannot be read, keeps the track silent (fail
-/// closed), and the returned guard re-checks it every second.
+/// closed), and the returned guard re-checks it every second. Also returns the id of
+/// that endpoint (`None` for a process-loopback capture), so a device track never
+/// records it again.
 fn open_side(
     track: &Track,
     pid: u32,
@@ -541,7 +546,7 @@ fn open_side(
     mix_vad: bool,
     keep_out: &[String],
     sessions: SnapshotReader,
-) -> (Source, String) {
+) -> (Source, String, Option<String>) {
     let title = track.title.as_str();
     let keep_out = if keep_out.is_empty() {
         dejavu_core::config::discord_names()
@@ -555,7 +560,7 @@ fn open_side(
             capture,
             vad,
             guard,
-            device: _,
+            device,
         }) => {
             forget_side(title);
             (
@@ -570,9 +575,10 @@ fn open_side(
                     guard,
                 })),
                 format!("{title} (pid {pid})"),
+                device,
             )
         }
-        Err(why) => (Source::Silence, why.label(title)),
+        Err(why) => (Source::Silence, why.label(title), None),
     }
 }
 
@@ -706,6 +712,17 @@ fn watched_table_within(
     device: &str,
     max_age: Duration,
 ) -> Option<Vec<(u32, bool)>> {
+    watched_rows_within(snap, device, max_age)
+        .map(|rows| rows.iter().map(|s| (s.pid, s.active)).collect())
+}
+
+/// The session rows on `device` in a snapshot at most `max_age` old; `None` (fail
+/// closed) as `watched_table`.
+fn watched_rows_within<'a>(
+    snap: Option<&'a AppsSnapshot>,
+    device: &str,
+    max_age: Duration,
+) -> Option<Vec<&'a SessionRow>> {
     let snap = snap?;
     if snap.taken.elapsed() > max_age || !snap.watched.iter().any(|w| ad::same_id(w, device)) {
         return None;
@@ -714,7 +731,6 @@ fn watched_table_within(
         snap.sessions
             .iter()
             .filter(|s| ad::same_id(&s.device, device))
-            .map(|s| (s.pid, s.active))
             .collect(),
     )
 }
@@ -955,11 +971,87 @@ fn open_capture(
 
 /// The names an output device on its own track is checked for: every Discord client,
 /// every key kept out of track 1 (`routed_keep_out`) and the virtual mixers, which
-/// re-render other devices (Sonar's Chat, Discord on it) into a real one.
+/// re-render other devices (Sonar's Chat, Discord on it) into a real one. The two keys
+/// that name no process are `DeviceMarkers`.
 fn device_keep_out(k_keys: &[String]) -> Vec<String> {
     let mut out = routed_keep_out(k_keys);
     out.extend(audio_route::VIRTUAL_MIXERS.iter().map(|m| m.to_string()));
     out
+}
+
+/// One session on a device recorded whole for its own track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OnDevice {
+    pid: u32,
+    /// The Windows sounds session (it has no process).
+    system_sounds: bool,
+}
+
+/// The two keys of K that name no process, as a device recorded whole reads them. The
+/// device carries everything that plays on it, so both keep sound out of its track as
+/// they keep it out of track 1.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DeviceMarkers {
+    /// Windows sounds are Off (`apps::SYSTEM_SOUNDS_KEY`): their session on the device
+    /// keeps the track silent.
+    sounds_off: bool,
+    /// Unlisted apps are Off (`audio_route::UNLISTED_OFF`): only a process with one of
+    /// these keys (`LiveApps::listed`) may have a session there. `None`: they are not.
+    listed: Option<Vec<String>>,
+}
+
+fn device_markers(k_keys: &[String], listed: &[String]) -> DeviceMarkers {
+    let has = |marker: &str| k_keys.iter().any(|k| k == marker);
+    DeviceMarkers {
+        sounds_off: has(dejavu_core::apps::SYSTEM_SOUNDS_KEY),
+        listed: has(audio_route::UNLISTED_OFF).then(|| listed.to_vec()),
+    }
+}
+
+/// With unlisted apps Off: the session owners in `on` whose own key is not one of
+/// `listed`, or that `rows` cannot name (fail closed). A child with another name than
+/// its listed parent counts as unlisted, as it does for an include capture
+/// (`audio_math::side_track_hit`). Pid 0 names no process and is `whole_device_check`'s.
+fn unlisted_owners(rows: &[(u32, u32, String)], listed: &[String], on: &[u32]) -> Vec<u32> {
+    on.iter()
+        .copied()
+        .filter(|p| *p != 0)
+        .filter(|p| {
+            let key = rows
+                .iter()
+                .find(|r| r.0 == *p)
+                .and_then(|r| dejavu_core::apps::app_key(&r.2));
+            !key.is_some_and(|k| listed.contains(&k))
+        })
+        .collect()
+}
+
+/// One keep-out check of a device recorded whole for its own track. `kept` holds every
+/// process kept out of it (`device_keep_out`'s trees and, with unlisted apps Off,
+/// `unlisted_owners`). A session of one of them keeps the track silent, as does the
+/// Windows sounds session while Windows sounds are Off, and, with unlisted apps Off, a
+/// session no process owns. Sessions or a process list that cannot be read give no
+/// answer (fail closed).
+fn whole_device_check(
+    sessions: Option<&[OnDevice]>,
+    kept: Option<&[u32]>,
+    markers: &DeviceMarkers,
+) -> ad::ExtraCheck {
+    let (Some(sessions), Some(kept)) = (sessions, kept) else {
+        return ad::ExtraCheck::Unchecked;
+    };
+    let kept_out = |s: &OnDevice| {
+        if s.system_sounds {
+            markers.sounds_off
+        } else {
+            kept.contains(&s.pid) || (s.pid == 0 && markers.listed.is_some())
+        }
+    };
+    if sessions.iter().any(kept_out) {
+        ad::ExtraCheck::ExcludedAppThere
+    } else {
+        ad::ExtraCheck::Keep
+    }
 }
 
 /// What one keep-out check does to a device track.
@@ -979,6 +1071,54 @@ fn device_step(found: ad::ExtraCheck) -> DeviceStep {
         ad::ExtraCheck::Keep => DeviceStep::Record,
         ad::ExtraCheck::Unchecked => DeviceStep::Muted,
         ad::ExtraCheck::ExcludedAppThere => DeviceStep::LeftOut,
+    }
+}
+
+/// What a keep-out check logs for its track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnNote {
+    /// A device track's sessions can be read again: it records.
+    Again,
+    /// A device track's sessions cannot be read: silent until they can.
+    Silent,
+    /// The member is left out until the next segment.
+    LeftOut,
+}
+
+/// Applies one keep-out check (`step`) of a member recorded as a device whole to its
+/// track: `device` is a device track (Task 16'), `blind` its flag, `mute` its live mute
+/// and `written` the mix position of the newest frame captured. Returns whether the
+/// member is left out for the rest of the segment, and what to log.
+///
+/// - `Record`: nothing closes; a device track that was blind records again.
+/// - `Muted` on a device track: everything captured so far is closed and the track is
+///   blind until a clear check (`Pump::refresh_own_mutes` holds the mute meanwhile).
+/// - `Muted` on any other track, and `LeftOut`: everything captured so far is closed
+///   and the member is left out.
+///
+/// The frames since the last clear check are still in the assembler (`GUARD_HOLD`), so
+/// closing up to `written` closes every one of them, also at the segment's end.
+fn apply_own_step(
+    device: bool,
+    blind: &mut bool,
+    mute: &mut SideMute,
+    written: i64,
+    step: DeviceStep,
+) -> (bool, Option<OwnNote>) {
+    match step {
+        DeviceStep::Record => {
+            let again = device && std::mem::take(blind);
+            (false, again.then_some(OwnNote::Again))
+        }
+        DeviceStep::Muted if device => {
+            mute.close(written);
+            let first = !std::mem::replace(blind, true);
+            (false, first.then_some(OwnNote::Silent))
+        }
+        DeviceStep::Muted | DeviceStep::LeftOut => {
+            mute.close(written);
+            (true, Some(OwnNote::LeftOut))
+        }
     }
 }
 
@@ -1007,17 +1147,16 @@ fn skipped_device_label(title: &str, why: &ad::DeviceTrackSkip) -> String {
     label
 }
 
+/// What `open_device_track` brings back: the capture and whether it opens muted.
+type DeviceOpened = std::result::Result<(OpenedCapture, bool), OpenFail>;
+
 /// Task 16': output device `id` recorded whole for its own track, checked first for
 /// every app kept out of track 1, every Discord client and the virtual mixers
 /// (`SideGuard::whole_device`). An app kept out playing there keeps the track silent
 /// for the segment; a check that cannot answer opens it muted (`true`), until a clear
-/// one. A device the session watcher does not hold whole is never opened.
-fn open_device_track(
-    id: &str,
-    system: bool,
-    began: Instant,
-    feed: &Feed,
-) -> std::result::Result<(OpenedCapture, bool), OpenFail> {
+/// one. A device the session watcher does not hold whole is never opened. Runs on an
+/// `open_all` worker, so an endpoint whose activation hangs costs only its own track.
+fn open_device_track(id: &str, system: bool, began: Instant, feed: &Feed) -> DeviceOpened {
     if !system {
         return Err(OpenFail::Silent);
     }
@@ -1081,6 +1220,9 @@ struct SideGuard {
     /// (the virtual mixers too, whose re-render of another device may carry an app
     /// kept out), not `routed_keep_out`.
     whole: bool,
+    /// A device on its own track: the two keys of K that name no process, as they were
+    /// at the last check.
+    markers: DeviceMarkers,
     /// A snapshot older than this is no answer (`watched_table_within`).
     max_age: Duration,
 }
@@ -1103,33 +1245,35 @@ impl SideGuard {
             },
             roots: roots.to_vec(),
             whole: false,
+            markers: DeviceMarkers::default(),
             max_age: WATCH_STALE,
         }
     }
 
     /// The guard of an output device recorded on its own track (Task 16'): the virtual
-    /// mixers are kept out too, and a snapshot is trusted only `WHOLE_STALE`, as for
-    /// track 1 recorded from a device whole.
+    /// mixers are kept out too, as are Windows sounds and unlisted apps while they are
+    /// Off (`DeviceMarkers`), and a snapshot is trusted only `WHOLE_STALE`, as for
+    /// track 1 recorded from a device whole. The first `check` reads the keys.
     fn whole_device(mut self) -> Self {
         self.whole = true;
-        let k_keys = match &self.live {
-            Some(live) => read(&live.k_keys).clone(),
-            None => Vec::new(),
-        };
-        self.tree.keep_out = device_keep_out(&k_keys);
+        self.tree.keep_out = device_keep_out(&[]);
         self.tree.pids = vec![u32::MAX];
         self.max_age = WHOLE_STALE;
         self
     }
 
     /// The device's sessions right now; `None` when they cannot be read.
-    fn table(&self) -> Option<Vec<(u32, bool)>> {
+    fn sessions(&self) -> Option<Vec<OnDevice>> {
         let device = self.device.as_deref()?;
-        watched_table_within(
-            self.reader.as_ref()?.snapshot().as_deref(),
-            device,
-            self.max_age,
-        )
+        let snap = self.reader.as_ref()?.snapshot();
+        watched_rows_within(snap.as_deref(), device, self.max_age).map(|rows| {
+            rows.iter()
+                .map(|s| OnDevice {
+                    pid: s.pid,
+                    system_sounds: s.system_sounds,
+                })
+                .collect()
+        })
     }
 
     /// Whether the device is in the watcher's list of devices it holds whole, in any
@@ -1153,20 +1297,22 @@ impl SideGuard {
     fn check(&mut self) -> ad::ExtraCheck {
         self.tree.checked = Instant::now();
         if let Some(live) = &self.live {
-            // Leaf lock, cloned out and dropped at once.
+            // Leaf locks, each cloned out and dropped at once.
             let k_keys = read(&live.k_keys).clone();
-            let names = if self.whole {
-                device_keep_out(&k_keys)
+            let (names, markers) = if self.whole {
+                let listed = read(&live.listed).clone();
+                (device_keep_out(&k_keys), device_markers(&k_keys, &listed))
             } else {
-                routed_keep_out(&k_keys)
+                (routed_keep_out(&k_keys), DeviceMarkers::default())
             };
-            if names != self.tree.keep_out {
+            if names != self.tree.keep_out || markers != self.markers {
                 self.tree.keep_out = names;
+                self.markers = markers;
                 self.tree.pids = vec![u32::MAX];
             }
         }
-        let table = self.table();
-        let mut pids: Vec<u32> = table.iter().flatten().map(|s| s.0).collect();
+        let sessions = self.sessions();
+        let mut pids: Vec<u32> = sessions.iter().flatten().map(|s| s.pid).collect();
         pids.sort_unstable();
         pids.dedup();
         // A process list that could not be read is read again at the next check, so
@@ -1181,9 +1327,21 @@ impl SideGuard {
                     .collect();
                 let mut t = dejavu_core::procs::excluded_tree(&self.tree.keep_out, &r);
                 t.retain(|p| !own.contains(p));
+                if let Some(listed) = &self.markers.listed {
+                    t.extend(unlisted_owners(&r, listed, &self.tree.pids));
+                }
                 t
             });
         }
+        if self.whole {
+            return whole_device_check(
+                sessions.as_deref(),
+                self.tree.excluded.as_deref(),
+                &self.markers,
+            );
+        }
+        let table: Option<Vec<(u32, bool)>> =
+            sessions.map(|s| s.iter().map(|s| (s.pid, false)).collect());
         ad::check_extra(table.as_deref(), self.tree.excluded.as_deref())
     }
 }
@@ -1677,7 +1835,8 @@ fn open_member(pid: u32, wait: Duration) -> Result<MemberCap> {
 
 /// What one parallel activation of a segment's start brought back.
 enum Opened {
-    Side((Source, String)),
+    /// A legacy side: its source, its label and the device it records whole.
+    Side((Source, String, Option<String>)),
     Member(Result<MemberCap>),
     /// One root of an Own track.
     Own(std::result::Result<OpenedCapture, OpenFail>),
@@ -1689,10 +1848,42 @@ enum SideJob {
     Legacy(usize),
     /// Its roots, its keys, and the job of each root.
     Own(Vec<u32>, Vec<String>, Vec<usize>),
-    /// An output device recorded whole (opened after the other tracks' captures, so
-    /// a device one of them records whole is never recorded twice).
+    /// An output device recorded whole (opened in a second pass, after the other
+    /// tracks' captures, so a device one of them records whole is never recorded twice).
     Device(String),
 }
+
+/// The devices the opened captures of the other tracks record whole, as `(id, title)`:
+/// a routed Own, Game or Discord member, and a legacy side on its routed device.
+fn recorded_devices(
+    titles: &[&str],
+    side_jobs: &[SideJob],
+    opened: &[Option<Opened>],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (title, job) in titles.iter().zip(side_jobs) {
+        let at: &[usize] = match job {
+            SideJob::Legacy(j) => std::slice::from_ref(j),
+            SideJob::Own(_, _, at) => at,
+            SideJob::None | SideJob::Device(_) => &[],
+        };
+        for j in at {
+            let device = match opened.get(*j) {
+                Some(Some(Opened::Side((_, _, d)))) => d.as_ref(),
+                Some(Some(Opened::Own(Ok(c)))) => c.device.as_ref(),
+                _ => None,
+            };
+            if let Some(d) = device {
+                out.push((d.clone(), title.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// What the start does with one planned device track: nothing (and why), or the job
+/// that opens it (an index into the second `open_all`).
+type DeviceOpen = std::result::Result<usize, ad::DeviceTrackSkip>;
 
 /// Runs every job at once, each on its own MTA worker under `panic::contained`, and
 /// waits for the answers until `until`. `None`: the job did not answer in time (its
@@ -1820,52 +2011,8 @@ impl OwnTrack {
     /// run now and places an unmeasured member by its fixed lag. A routed member whose
     /// device now carries an app kept out falls silent for the segment.
     fn tick(&mut self, title: &str, written: i64, timeline: f64) {
-        let check = self
-            .guards
-            .iter()
-            .flatten()
-            .any(|g| g.tree.checked.elapsed() >= DEFAULT_POLL);
+        self.check_devices(title, written, false);
         for (i, c) in self.caps.iter_mut().enumerate() {
-            let found = match self.guards[i].as_mut() {
-                Some(g) if check && !c.dead => Some(device_step(g.check())),
-                _ => None,
-            };
-            match found {
-                None => {}
-                Some(DeviceStep::Record) => {
-                    if self.device && std::mem::take(&mut self.blind) {
-                        log::write(&format!(
-                            "{title} track: its device's sessions are read again; recording"
-                        ));
-                    }
-                }
-                Some(DeviceStep::Muted) if self.device => {
-                    // Closed from the frames captured since the last clear check on,
-                    // for as long as no check can answer.
-                    self.mute.close(written);
-                    if !std::mem::replace(&mut self.blind, true) {
-                        log::write(&format!(
-                            "{title} track: silent while its device's sessions cannot be read"
-                        ));
-                    }
-                }
-                Some(_) => {
-                    c.dead = true;
-                    // Its frames since the last clear check are in the assembler, held
-                    // `GUARD_HOLD`: they are closed before they are written.
-                    self.mute.close(written);
-                    if self.device {
-                        log::write(&format!(
-                            "{title} track: left out until the next segment (an app kept out of track 1 now plays on that device)"
-                        ));
-                    } else {
-                        log::write(&format!(
-                            "{title} track: pid {} left out until the next segment (an excluded app now plays on its device)",
-                            c.pid
-                        ));
-                    }
-                }
-            }
             read_member(c, i, &mut self.asm, written, timeline);
         }
         while let Ok((i, lag)) = self.lags.try_recv() {
@@ -1882,6 +2029,47 @@ impl OwnTrack {
             }
         }
         self.place_unmeasured();
+    }
+
+    /// The keep-out check of every member recorded as a device whole (`apply_own_step`),
+    /// once every `DEFAULT_POLL`. `force`: now, whatever the last check's age. The
+    /// segment's end forces one before the held tail is written, so no frame captured
+    /// since the last check is written unchecked.
+    fn check_devices(&mut self, title: &str, written: i64, force: bool) {
+        let check = force
+            || self
+                .guards
+                .iter()
+                .flatten()
+                .any(|g| g.tree.checked.elapsed() >= DEFAULT_POLL);
+        if !check {
+            return;
+        }
+        for (c, g) in self.caps.iter_mut().zip(self.guards.iter_mut()) {
+            let Some(g) = g.as_mut().filter(|_| !c.dead) else {
+                continue;
+            };
+            let step = device_step(g.check());
+            let (dead, note) =
+                apply_own_step(self.device, &mut self.blind, &mut self.mute, written, step);
+            c.dead |= dead;
+            match note {
+                None => {}
+                Some(OwnNote::Again) => log::write(&format!(
+                    "{title} track: its device's sessions are read again; recording"
+                )),
+                Some(OwnNote::Silent) => log::write(&format!(
+                    "{title} track: silent while its device's sessions cannot be read"
+                )),
+                Some(OwnNote::LeftOut) if self.device => log::write(&format!(
+                    "{title} track: left out until the next segment (an app kept out of track 1 now plays on that device)"
+                )),
+                Some(OwnNote::LeftOut) => log::write(&format!(
+                    "{title} track: pid {} left out until the next segment (an excluded app now plays on its device)",
+                    c.pid
+                )),
+            }
+        }
     }
 
     /// Places every member with a fixed lag that has no lag yet by that lag.
@@ -2495,14 +2683,48 @@ impl AudioLoopback {
         // Track 1's system capture is the Own tracks' timing reference.
         let reference = capture.is_some();
         // Task 16': the devices the other tracks record whole, as `(id, title)`, so a
-        // device track never records one of them again. Device tracks come after every
-        // other kind in a track set, so the list is whole when they are reached.
-        let mut recorded: Vec<(String, String)> = Vec::new();
-        let mut device_ids: Vec<String> = Vec::new();
+        // device track never records one of them again. The device tracks open in a
+        // second pass, at once and each on its own worker like the first, inside what
+        // is left of the same budget: an endpoint whose activation hangs costs only
+        // its own track.
+        let titles: Vec<&str> = tracks.iter().skip(1).map(|t| t.title.as_str()).collect();
+        let recorded = recorded_devices(&titles, &side_jobs, &opened);
         let default_id = if plan.devices.is_empty() {
             None
         } else {
             default_render_id()
+        };
+        let mut device_ids: Vec<String> = Vec::new();
+        let mut device_plan: VecDeque<DeviceOpen> = VecDeque::new();
+        let mut device_jobs: Vec<Box<dyn FnOnce() -> DeviceOpened + Send>> = Vec::new();
+        for job in &side_jobs {
+            let SideJob::Device(id) = job else {
+                continue;
+            };
+            let skip = ad::device_track_skip(
+                id,
+                default_id.as_deref(),
+                main_device.as_deref(),
+                &recorded,
+                &device_ids,
+            );
+            device_ids.push(id.clone());
+            device_plan.push_back(match skip {
+                Some(why) => Err(why),
+                None => {
+                    let id = id.clone();
+                    let feed = Feed::Watched(Some(sessions.clone()), Arc::clone(&plan.live));
+                    device_jobs.push(Box::new(move || {
+                        open_device_track(&id, side_system, began, &feed)
+                    }));
+                    Ok(device_jobs.len() - 1)
+                }
+            });
+        }
+        let mut device_opened = if device_jobs.is_empty() {
+            Vec::new()
+        } else {
+            open_all(device_jobs, began + TRACKS_START_BUDGET + OPEN_GRACE)
         };
         let mut side_roots: Vec<Vec<u32>> = Vec::new();
         let mut sides = Vec::new();
@@ -2510,7 +2732,7 @@ impl AudioLoopback {
         for (t, job) in tracks.iter().skip(1).zip(side_jobs) {
             let (source, label) = match (t.kind, job) {
                 (_, SideJob::Legacy(j)) => match opened[j].take() {
-                    Some(Opened::Side(side)) => side,
+                    Some(Opened::Side((source, label, _))) => (source, label),
                     _ => {
                         report_side(&t.title, "skipped: audio start took too long");
                         (Source::Silence, format!("{} (skipped)", t.title))
@@ -2523,9 +2745,6 @@ impl AudioLoopback {
                     for (root, j) in roots.iter().copied().zip(at) {
                         match opened[j].take() {
                             Some(Opened::Own(Ok(c))) => {
-                                if let Some(d) = &c.device {
-                                    recorded.push((d.clone(), t.title.clone()));
-                                }
                                 fixed.push(
                                     (!calibrate || !c.vad)
                                         .then(|| fixed_member_lag(c.vad, mix_vad)),
@@ -2580,19 +2799,17 @@ impl AudioLoopback {
                         (Source::Own(Box::new(own)), label)
                     }
                 }
-                (_, SideJob::Device(id)) => {
-                    let skip = ad::device_track_skip(
-                        &id,
-                        default_id.as_deref(),
-                        main_device.as_deref(),
-                        &recorded,
-                        &device_ids,
-                    );
-                    device_ids.push(id.clone());
-                    let feed = Feed::Watched(Some(sessions.clone()), Arc::clone(&plan.live));
-                    match skip {
-                        Some(why) => (Source::Silence, skipped_device_label(&t.title, &why)),
-                        None => match open_device_track(&id, side_system, began, &feed) {
+                (_, SideJob::Device(_)) => {
+                    let open = device_plan
+                        .pop_front()
+                        .map(|open| open.map(|j| device_opened.get_mut(j).and_then(Option::take)));
+                    match open {
+                        // Every device job has its entry; fail closed without one.
+                        None => (Source::Silence, format!("{} (silent)", t.title)),
+                        Some(Err(why)) => (Source::Silence, skipped_device_label(&t.title, &why)),
+                        // The endpoint did not open in time; its worker ends on its own.
+                        Some(Ok(None)) => (Source::Silence, OpenFail::Skipped.label(&t.title)),
+                        Some(Ok(Some(got))) => match got {
                             Err(why) => (Source::Silence, why.label(&t.title)),
                             Ok((c, blind)) => {
                                 // On the exclude route track 1 hears this device too,
@@ -2995,8 +3212,13 @@ impl Drop for AudioLoopback {
                 if !self.guard_flags.hit() {
                     self.guard_flags.record(check);
                 }
-                p.refresh_own_mutes();
             }
+            // The same for every device a track records whole (a device track, a routed
+            // Own member): one last keep-out check of its sessions, whatever the age of
+            // the one before, closes the whole held tail when an app kept out is there
+            // now or the check cannot answer.
+            p.last_device_checks();
+            p.refresh_own_mutes();
             // Every track ends where the mix does.
             p.level_sides()?;
             p.flush_hold(0)?;
@@ -4010,6 +4232,17 @@ impl Pump {
             }
         }
         Ok(())
+    }
+
+    /// The segment's end: one keep-out check, now, of every device an Own track records
+    /// whole (`OwnTrack::check_devices`). `refresh_own_mutes` follows it.
+    fn last_device_checks(&mut self) {
+        let written = self.written;
+        for side in &mut self.sides {
+            if let Source::Own(o) = &mut side.source {
+                o.check_devices(&side.title, written, true);
+            }
+        }
     }
 
     /// Each Own track's live mute from `live.muted` and the guard's side hits as they
@@ -6075,6 +6308,8 @@ mod tests {
         ] {
             assert!(names.iter().any(|x| x == n), "{n}: {names:?}");
         }
+        // The two keys that name no process are not names: `device_markers` reads them
+        // (the next test).
         assert!(!names.iter().any(|x| x == audio_route::UNLISTED_OFF));
         assert!(
             !names
@@ -6123,6 +6358,220 @@ mod tests {
         m.apply(0, &mut out);
         let open = (out.iter().position(|s| *s != 0).unwrap() / 2) as i64;
         assert_eq!(open, 3000 + SIDE_MUTE_TAIL_FRAMES);
+    }
+
+    #[test]
+    fn a_device_track_keeps_out_unlisted_apps_and_windows_sounds_while_they_are_off() {
+        let s = |x: &str| x.to_string();
+        let k_keys = [
+            s("spotify"),
+            s(audio_route::UNLISTED_OFF),
+            s(dejavu_core::apps::SYSTEM_SOUNDS_KEY),
+        ];
+        let listed = [s("chrome"), s("game")];
+        let both = device_markers(&k_keys, &listed);
+        assert!(both.sounds_off);
+        assert_eq!(both.listed.as_deref(), Some(&listed[..]));
+        // Without the two keys nothing more is kept out, whatever the list holds.
+        let none = device_markers(&[s("spotify")], &listed);
+        assert_eq!(none, DeviceMarkers::default());
+        let sounds_only = device_markers(
+            &k_keys[..1]
+                .iter()
+                .chain(&k_keys[2..])
+                .cloned()
+                .collect::<Vec<_>>(),
+            &listed,
+        );
+        assert!(sounds_only.sounds_off && sounds_only.listed.is_none());
+
+        let rows = vec![
+            (100, 0, s("SteelSeriesSonar")),
+            (300, 0, s("Spotify")),
+            (400, 0, s("Game")),
+            (500, 0, s("chrome.exe")),
+            (501, 500, s("crashpad_handler")),
+            (600, 0, s("firefox")),
+        ];
+        // Unlisted: another key than a listed one (a listed app's child of another
+        // name too), and an owner the process list cannot name. Pid 0 is no process.
+        assert_eq!(
+            unlisted_owners(&rows, &listed, &[0, 400, 500, 501, 600, 999]),
+            [501, 600, 999]
+        );
+        let app = |pid| OnDevice {
+            pid,
+            system_sounds: false,
+        };
+        let sounds = OnDevice {
+            pid: 0,
+            system_sounds: true,
+        };
+        let names = device_keep_out(&k_keys);
+        let kept = |m: &DeviceMarkers, on: &[OnDevice]| {
+            let mut t = dejavu_core::procs::excluded_tree(&names, &rows);
+            if let Some(listed) = &m.listed {
+                let pids: Vec<u32> = on.iter().map(|s| s.pid).collect();
+                t.extend(unlisted_owners(&rows, listed, &pids));
+            }
+            t
+        };
+        let check = |m: &DeviceMarkers, on: &[OnDevice]| {
+            whole_device_check(Some(on), Some(&kept(m, on)), m)
+        };
+        use ad::ExtraCheck::{ExcludedAppThere, Keep, Unchecked};
+        // The listed apps alone: recorded on every setting.
+        for m in [&both, &none, &sounds_only] {
+            assert_eq!(check(m, &[app(400), app(500)]), Keep, "{m:?}");
+            assert_eq!(check(m, &[]), Keep, "{m:?}");
+        }
+        // An unlisted browser on the device: kept out while unlisted apps are Off, and
+        // recorded when they are not.
+        assert_eq!(check(&both, &[app(400), app(600)]), ExcludedAppThere);
+        assert_eq!(check(&both, &[app(501)]), ExcludedAppThere);
+        assert_eq!(check(&both, &[app(999)]), ExcludedAppThere);
+        assert_eq!(check(&none, &[app(400), app(600)]), Keep);
+        assert_eq!(check(&sounds_only, &[app(600)]), Keep);
+        // The Windows sounds session: kept out while Windows sounds are Off, playing
+        // or not. It is not an unlisted app.
+        assert_eq!(check(&both, &[app(400), sounds]), ExcludedAppThere);
+        assert_eq!(check(&sounds_only, &[sounds]), ExcludedAppThere);
+        assert_eq!(check(&none, &[app(400), sounds]), Keep);
+        let unlisted_only = DeviceMarkers {
+            sounds_off: false,
+            listed: Some(listed.to_vec()),
+        };
+        assert_eq!(check(&unlisted_only, &[app(400), sounds]), Keep);
+        // A session no process owns is nobody's listed app.
+        assert_eq!(check(&unlisted_only, &[app(0)]), ExcludedAppThere);
+        assert_eq!(check(&none, &[app(0)]), Keep);
+        // An app kept out by name stays kept out on every setting.
+        for m in [&both, &none, &sounds_only, &unlisted_only] {
+            assert_eq!(check(m, &[app(400), app(300)]), ExcludedAppThere, "{m:?}");
+            assert_eq!(check(m, &[app(100)]), ExcludedAppThere, "{m:?}");
+        }
+        // No session list, or no process list: no answer (fail closed).
+        assert_eq!(whole_device_check(None, Some(&[]), &none), Unchecked);
+        assert_eq!(whole_device_check(Some(&[]), None, &none), Unchecked);
+    }
+
+    #[test]
+    fn an_own_track_follows_each_check_of_its_device() {
+        use DeviceStep::{LeftOut, Muted, Record};
+        const W: i64 = 480_000;
+        // (device track, blind before, step) -> (left out, note, blind after, closed).
+        let table = [
+            (true, false, Record, false, None, false, false),
+            (
+                true,
+                true,
+                Record,
+                false,
+                Some(OwnNote::Again),
+                false,
+                false,
+            ),
+            (true, false, Muted, false, Some(OwnNote::Silent), true, true),
+            (true, true, Muted, false, None, true, true),
+            (
+                true,
+                false,
+                LeftOut,
+                true,
+                Some(OwnNote::LeftOut),
+                false,
+                true,
+            ),
+            (
+                true,
+                true,
+                LeftOut,
+                true,
+                Some(OwnNote::LeftOut),
+                true,
+                true,
+            ),
+            // A routed Own member has no blind state: no answer leaves it out.
+            (false, false, Record, false, None, false, false),
+            (
+                false,
+                false,
+                Muted,
+                true,
+                Some(OwnNote::LeftOut),
+                false,
+                true,
+            ),
+            (
+                false,
+                false,
+                LeftOut,
+                true,
+                Some(OwnNote::LeftOut),
+                false,
+                true,
+            ),
+        ];
+        for (device, before, step, dead, note, after, closed) in table {
+            let mut blind = before;
+            let mut mute = SideMute::default();
+            let got = apply_own_step(device, &mut blind, &mut mute, W, step);
+            let case = format!("device {device}, blind {before}, {step:?}");
+            assert_eq!(got, (dead, note), "{case}");
+            assert_eq!(blind, after, "{case}");
+            // The segment's end writes the whole hold, `GUARD_HOLD` back from the
+            // newest frame: a step that closes leaves none of it open.
+            let mut out = vec![1i16; 2 * GUARD_HOLD_FRAMES as usize];
+            mute.apply(W - GUARD_HOLD_FRAMES, &mut out);
+            assert_eq!(out.iter().all(|s| *s == 0), closed, "{case}");
+            assert_eq!(out.contains(&0), closed, "{case}");
+        }
+        // A blind device track stays silent through the writer's mute for as long as
+        // it is blind (`refresh_own_mutes`), and what it captured meanwhile stays
+        // closed after the clear check that ends it.
+        let (mut blind, mut mute) = (false, SideMute::default());
+        apply_own_step(true, &mut blind, &mut mute, W, Muted);
+        mute.tick(blind, W + 4800);
+        apply_own_step(true, &mut blind, &mut mute, W + 9600, Record);
+        mute.tick(blind, W + 9600);
+        let mut out = vec![1i16; 2 * (9600 + 2 * SIDE_MUTE_TAIL_FRAMES as usize)];
+        mute.apply(W, &mut out);
+        let open = (out.iter().position(|s| *s != 0).unwrap() / 2) as i64;
+        assert_eq!(open, 4800 + SIDE_MUTE_TAIL_FRAMES);
+    }
+
+    #[test]
+    fn a_device_another_track_records_whole_is_listed_for_legacy_sides_too() {
+        let titles = ["Game", "Spotify", "Chat", "Media"];
+        let jobs = [
+            SideJob::Legacy(0),
+            SideJob::Own(vec![7], Vec::new(), vec![1, 2]),
+            SideJob::Device("{chat}".into()),
+            SideJob::None,
+        ];
+        let opened = vec![
+            Some(Opened::Side((
+                Source::Silence,
+                "Game (pid 5)".to_string(),
+                Some("{CHAT}".to_string()),
+            ))),
+            Some(Opened::Own(Err(OpenFail::Silent))),
+            // An activation that did not answer in time.
+            None,
+        ];
+        let recorded = recorded_devices(&titles, &jobs, &opened);
+        assert_eq!(recorded, [("{CHAT}".to_string(), "Game".to_string())]);
+        assert_eq!(
+            ad::device_track_skip("{chat}", None, None, &recorded, &[]),
+            Some(ad::DeviceTrackSkip::RecordedBy("Game".into()))
+        );
+        // A process-loopback side records no device.
+        let opened = vec![Some(Opened::Side((
+            Source::Silence,
+            "Game (pid 5)".to_string(),
+            None,
+        )))];
+        assert!(recorded_devices(&titles, &jobs, &opened).is_empty());
     }
 
     #[test]

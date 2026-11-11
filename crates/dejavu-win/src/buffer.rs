@@ -1251,11 +1251,11 @@ impl ReplayBuffer {
         out
     }
 
-    /// Publishes `live.k_keys` and `live.muted` (`live_keys`) from the app map as it is
-    /// now, read here and never handed in: the plan and every toggle call this, one at
-    /// a time, so whichever comes last publishes the newest map and an older map's
-    /// keys can never land over a newer one's. Leaf locks under `publish`, each taken
-    /// alone.
+    /// Publishes `live.k_keys` and `live.muted` (`live_keys`) and `live.listed`
+    /// (`audio_route::listed_on_keys`) from the app map as it is now, read here and
+    /// never handed in: the plan and every toggle call this, one at a time, so
+    /// whichever comes last publishes the newest map and an older map's keys can never
+    /// land over a newer one's. Leaf locks under `publish`, each taken alone.
     fn publish_keys(&self) {
         let c = self.config().clone();
         let discord = self.discord_like_keys();
@@ -1264,6 +1264,11 @@ impl ReplayBuffer {
         let route_map = self.route_map(&map);
         let game = read(&self.inner.game_key);
         let (k_keys, muted) = live_keys(&map, &route_map, &c, game.as_deref(), &discord);
+        // Written before `k_keys`, which a device track's check reads first: a check
+        // between the two writes pairs the old keys with the new list, and that lets
+        // nothing through that the old map kept out.
+        let listed = audio_route::listed_on_keys(&route_map, &c, game.as_deref());
+        write(&self.inner.live.listed, listed);
         write(&self.inner.live.k_keys, k_keys);
         write(&self.inner.live.muted, muted);
     }
