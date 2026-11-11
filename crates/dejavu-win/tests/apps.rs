@@ -265,6 +265,7 @@ fn apps_s0_default_player_track() {
     ];
     let mut failures = Vec::new();
     let mut measured = 0;
+    let mut attempted = 0;
     for (label, exe, process) in players {
         let installed = exe == "explorer.exe" || Path::new(exe).exists();
         if !installed || !pids_named(process).is_empty() {
@@ -272,6 +273,7 @@ fn apps_s0_default_player_track() {
             continue;
         }
         for (layout, file) in [("plain", &plain), ("copy", &copy)] {
+            attempted += 1;
             match play_and_listen(exe, process, file) {
                 Some((track, levels)) => {
                     measured += 1;
@@ -287,7 +289,7 @@ fn apps_s0_default_player_track() {
                         ));
                     }
                 }
-                None => println!("S0 {label} {layout}: never audible (not measured)"),
+                None => println!("S0 {label} {layout}: NOT MEASURED (never audible)"),
             }
         }
     }
@@ -306,4 +308,9 @@ fn apps_s0_default_player_track() {
     let _ = std::fs::remove_file(&copy);
     println!("S0 players measured (layout runs): {measured}");
     assert!(failures.is_empty(), "{failures:?}");
+    // A run that launched players but heard none measured nothing; it must not pass.
+    assert!(
+        attempted == 0 || measured > 0,
+        "S0: {attempted} runs, none audible: NOT MEASURED"
+    );
 }
