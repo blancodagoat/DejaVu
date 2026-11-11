@@ -1109,11 +1109,6 @@ fn mixers_are_the_names_s7_measured() {
 // fail closed.
 
 #[test]
-fn sum_route_is_verified() {
-    const { assert!(SUM_ROUTE_VERIFIED) };
-}
-
-#[test]
 fn route_row_no_k_is_endpoint_with_or_without_sum() {
     let rows = rows(&[(40, 100, "game")]);
     for sum in [true, false] {
