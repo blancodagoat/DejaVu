@@ -314,3 +314,41 @@ fn apps_s0_default_player_track() {
         "S0: {attempted} runs, none audible: NOT MEASURED"
     );
 }
+
+// ---- Spike S1: the sum route against the endpoint mix (P1c) ----
+
+/// Runs `dejavu-probe apps sum <n> runs 10` for 2, 4 and 8 members and holds each to the
+/// S1 bars (design 5): every onset of the sum within 10 ms of the exclude route's, the
+/// sum's 1 kHz level within 1 dB of the endpoint's, and no hole over 2 ms that the endpoint
+/// capture lacks. Effects and master volume are left as the PC has them (owner rows); the
+/// probe prints the endpoint's effects state.
+#[test]
+#[ignore = "desktop"]
+fn apps_s1_sum_matches_endpoint() {
+    if !session_is_active() {
+        println!("SKIP apps_s1_sum_matches_endpoint: no active desktop session");
+        return;
+    }
+    let exe = env!("CARGO_BIN_EXE_dejavu-probe");
+    let out = scratch("s1_wav");
+    let mut failures = Vec::new();
+    for n in [2, 4, 8] {
+        let run = std::process::Command::new(exe)
+            .args(["apps", "sum", &n.to_string(), "runs", "10", "out"])
+            .arg(&out)
+            .output()
+            .expect("probe runs");
+        let text = String::from_utf8_lossy(&run.stdout).to_string();
+        print!("{text}");
+        let verdict = text
+            .lines()
+            .find(|l| l.starts_with(&format!("S1 verdict n={n} ")));
+        match verdict {
+            Some(v) if v.ends_with("pass true") => {}
+            Some(v) => failures.push(v.to_string()),
+            None => failures.push(format!("n={n}: no verdict (exit {:?})", run.status)),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&out);
+    assert!(failures.is_empty(), "S1 bars failed: {failures:#?}");
+}

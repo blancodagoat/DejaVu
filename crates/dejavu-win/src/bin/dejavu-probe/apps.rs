@@ -7,6 +7,8 @@
 //! a grandchild whose own parent has already exited.
 //! `apps level <pid> <include|exclude> [s]` measures one capture; `apps fixture <mp4>` writes a clip.
 //! `apps spawn-child --orphan` and `apps tone-child <ms>` are its helpers.
+//! `apps sum <n> [runs <r>] [out <dir>]`: spike S1, n include captures placed against
+//! one QPC origin and summed, beside the exclude route and the endpoint capture.
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -33,6 +35,7 @@ pub fn run(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("trees") => trees(),
         Some("orphan") => orphan(),
+        Some("sum") => sum(&args[1..]),
         Some("fixture") => match args.get(1) {
             Some(path) => match write_fixture(&PathBuf::from(path)) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -379,9 +382,722 @@ fn orphan() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// ---- spike S1: the sum route against the endpoint mix ----
+
+const RATE: usize = dejavu_core::audio_math::RATE as usize;
+/// The level member's stream: silence for this long, then 1 kHz until `STREAM_MS`.
+const LEVEL_LEAD_MS: u32 = 1400;
+/// The first onset member's lead; the next ones follow `ONSET_STEP_MS` apart.
+const ONSET_LEAD_MS: u32 = 1500;
+const ONSET_STEP_MS: u32 = 200;
+/// Each onset member plays a 660 Hz burst this long, then its stream ends.
+const BURST_MS: u32 = 100;
+/// The probe's `tone` caps a stream at 3000 ms.
+const STREAM_MS: u32 = 3000;
+/// How long the captures run after the last member is up.
+const LISTEN_MS: u64 = 3400;
+/// Onset detection: a 4 ms Goertzel window stepped 1 ms.
+const ONSET_WIN: usize = RATE / 250;
+const ONSET_HOP: usize = RATE / 1000;
+/// Windows below the threshold before a rise counts as a new onset (20 ms).
+const ONSET_QUIET: usize = 20;
+/// A hole: this many frames or more in a row at |sample| <= 1 on both channels (2 ms).
+const HOLE_FRAMES: usize = RATE / 500;
+/// Pass bars (design 5).
+const ONSET_BAR_MS: f64 = 10.0;
+const LEVEL_BAR_DB: f64 = 1.0;
+/// An onset in the routes is paired with a member's own onset within this much.
+const PAIR_MS: f64 = 60.0;
+
+/// Places packets on one timeline of interleaved stereo frames, `len` frames long, frame 0
+/// at QPC `origin` (seconds). A packet without a stamp follows the one before it. Returns
+/// the timeline and how many packets had no stamp.
+fn place(packets: &[dejavu_win::audio::RawPacket], origin: f64, len: usize) -> (Vec<i16>, u32) {
+    let mut out = vec![0i16; len * 2];
+    let mut next: i64 = 0;
+    let mut unstamped = 0;
+    for p in packets {
+        let start = if p.at.is_nan() {
+            unstamped += 1;
+            next
+        } else {
+            ((p.at - origin) * RATE as f64).round() as i64
+        };
+        let frames = p.frames as i64;
+        for f in 0..frames {
+            let at = start + f;
+            if at < 0 || at >= len as i64 {
+                continue;
+            }
+            let (l, r) = match &p.data {
+                Some(d) => (d[2 * f as usize], d[2 * f as usize + 1]),
+                None => (0, 0),
+            };
+            out[2 * at as usize] = l;
+            out[2 * at as usize + 1] = r;
+        }
+        next = start + frames;
+    }
+    (out, unstamped)
+}
+
+/// Adds `add` into `acc` with a saturating add, the hard clamp the sum route uses.
+fn sum_into(acc: &mut [i16], add: &[i16]) {
+    for (a, b) in acc.iter_mut().zip(add) {
+        *a = a.saturating_add(*b);
+    }
+}
+
+/// The left channel of an interleaved stereo timeline.
+fn left(stereo: &[i16]) -> Vec<i16> {
+    stereo.iter().step_by(2).copied().collect()
+}
+
+/// The amplitude of `hz` in `x` (sample units), by Goertzel over the whole slice.
+fn goertzel(x: &[i16], hz: f64) -> f64 {
+    if x.is_empty() {
+        return 0.0;
+    }
+    let w = std::f64::consts::TAU * hz / RATE as f64;
+    let c = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for v in x {
+        let s = *v as f64 + c * s1 - s2;
+        s2 = s1;
+        s1 = s;
+    }
+    let power = s1 * s1 + s2 * s2 - c * s1 * s2;
+    2.0 * power.max(0.0).sqrt() / x.len() as f64
+}
+
+/// The level of `hz` in `x`: the median Goertzel amplitude of 100 ms windows. A window
+/// that short is about 10 Hz wide, so a tone a fraction of a hertz off (a resampled
+/// endpoint) reads the same as the exact one.
+fn tone_level(x: &[i16], hz: f64) -> f64 {
+    let w = RATE / 10;
+    let mut amps: Vec<f64> = x.chunks_exact(w).map(|c| goertzel(c, hz)).collect();
+    if amps.is_empty() {
+        return 0.0;
+    }
+    amps.sort_by(f64::total_cmp);
+    amps[amps.len() / 2]
+}
+
+/// Onsets of `hz` in `mono`: the frame (window centre) where the windowed amplitude first
+/// reaches half the loudest window after `ONSET_QUIET` quiet windows.
+fn onsets(mono: &[i16], hz: f64) -> Vec<usize> {
+    let amps: Vec<f64> = (0..mono.len().saturating_sub(ONSET_WIN))
+        .step_by(ONSET_HOP)
+        .map(|i| goertzel(&mono[i..i + ONSET_WIN], hz))
+        .collect();
+    let peak = amps.iter().copied().fold(0.0, f64::max);
+    if peak <= 0.0 {
+        return Vec::new();
+    }
+    let thr = peak / 2.0;
+    let mut quiet = ONSET_QUIET;
+    let mut out = Vec::new();
+    for (k, a) in amps.iter().enumerate() {
+        if *a >= thr {
+            if quiet >= ONSET_QUIET {
+                out.push(k * ONSET_HOP + ONSET_WIN / 2);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    out
+}
+
+/// The first frame of `mono` louder than a quarter of its peak. A member's stream reads a
+/// few units of noise before its tone (measured +-2), so the first nonzero frame is the
+/// stream's start, not the sound's. `None` when the peak is noise only (|v| <= 4).
+fn first_sound(mono: &[i16]) -> Option<usize> {
+    let peak = mono.iter().map(|v| v.unsigned_abs()).max()?;
+    if peak <= 4 {
+        return None;
+    }
+    mono.iter().position(|v| v.unsigned_abs() > peak / 4)
+}
+
+/// Runs of at least `HOLE_FRAMES` frames in `[from, to)` where both channels sit at
+/// |sample| <= 1: (start frame, length).
+fn holes(stereo: &[i16], from: usize, to: usize) -> Vec<(usize, usize)> {
+    let to = to.min(stereo.len() / 2);
+    let mut out = Vec::new();
+    let mut run_start = None;
+    for f in from..to {
+        let quiet = stereo[2 * f].abs() <= 1 && stereo[2 * f + 1].abs() <= 1;
+        match (quiet, run_start) {
+            (true, None) => run_start = Some(f),
+            (false, Some(s)) => {
+                if f - s >= HOLE_FRAMES {
+                    out.push((s, f - s));
+                }
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = run_start
+        && to - s >= HOLE_FRAMES
+    {
+        out.push((s, to - s));
+    }
+    out
+}
+
+/// The holes of `a` that overlap no hole of `b`.
+fn unmatched(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    a.iter()
+        .filter(|(s, l)| !b.iter().any(|(t, m)| *s < t + m && *t < s + l))
+        .copied()
+        .collect()
+}
+
+/// The entry of `list` nearest to `at`, when within `tol` frames.
+fn nearest(list: &[usize], at: usize, tol: usize) -> Option<usize> {
+    list.iter()
+        .copied()
+        .min_by_key(|v| v.abs_diff(at))
+        .filter(|v| v.abs_diff(at) <= tol)
+}
+
+fn ms(frames: f64) -> f64 {
+    frames * 1000.0 / RATE as f64
+}
+
+/// One run's numbers.
+#[derive(Debug, Default, Clone)]
+struct RunResult {
+    /// Per onset member: sum onset minus exclude onset, and endpoint minus exclude, in ms.
+    /// `None`: that onset was not found in one of the routes.
+    sum_vs_exclude: Vec<Option<f64>>,
+    endpoint_vs_exclude: Vec<Option<f64>>,
+    level_db: f64,
+    exclude_level_db: f64,
+    sum_holes: usize,
+    endpoint_holes: usize,
+    unmatched_holes: Vec<(usize, usize)>,
+    unstamped: u32,
+}
+
+/// Analyses one run: `members[0]` is the level member, the rest onset members.
+fn analyse(members: &[Vec<i16>], exclude: &[i16], endpoint: &[i16], sum: &[i16]) -> RunResult {
+    let mut r = RunResult::default();
+    let tol = PAIR_MS as usize * RATE / 1000;
+    let x_on = onsets(&left(exclude), 660.0);
+    let s_on = onsets(&left(sum), 660.0);
+    let e_on = onsets(&left(endpoint), 660.0);
+    for m in members.iter().skip(1) {
+        let Some(own) = first_sound(&left(m)) else {
+            r.sum_vs_exclude.push(None);
+            r.endpoint_vs_exclude.push(None);
+            continue;
+        };
+        let x = nearest(&x_on, own, tol);
+        let s = nearest(&s_on, own, tol);
+        let e = nearest(&e_on, own, tol);
+        let diff = |a: Option<usize>| match (a, x) {
+            (Some(a), Some(x)) => Some(ms(a as f64 - x as f64)),
+            _ => None,
+        };
+        r.sum_vs_exclude.push(diff(s));
+        r.endpoint_vs_exclude.push(diff(e));
+    }
+    if let Some(l0) = members.first().and_then(|m| first_sound(&left(m))) {
+        let from = l0 + RATE / 10;
+        let to = (l0 + RATE * 3 / 2).min(sum.len() / 2);
+        let amp = |t: &[i16]| tone_level(&left(t)[from.min(to)..to], 1000.0);
+        let (s, e, x) = (amp(sum), amp(endpoint), amp(exclude));
+        let db = |a: f64, b: f64| {
+            if a > 0.0 && b > 0.0 {
+                20.0 * (a / b).log10()
+            } else {
+                f64::INFINITY
+            }
+        };
+        r.level_db = db(s, e);
+        r.exclude_level_db = db(x, e);
+        let hole_from = l0 + RATE / 20;
+        let sh = holes(sum, hole_from, to);
+        let eh = holes(endpoint, hole_from, to);
+        r.sum_holes = sh.len();
+        r.endpoint_holes = eh.len();
+        r.unmatched_holes = unmatched(&sh, &eh);
+    } else {
+        r.level_db = f64::INFINITY;
+        r.exclude_level_db = f64::INFINITY;
+    }
+    r
+}
+
+/// A 48 kHz stereo 16-bit WAV.
+fn write_wav(path: &std::path::Path, stereo: &[i16]) -> std::io::Result<()> {
+    let data_len = (stereo.len() * 2) as u32;
+    let mut w = Vec::with_capacity(44 + data_len as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&(RATE as u32).to_le_bytes());
+    w.extend_from_slice(&(RATE as u32 * 4).to_le_bytes());
+    w.extend_from_slice(&4u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for s in stereo {
+        w.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, w)
+}
+
+/// `<n> [runs <r>] [out <dir>]`; n is 2..=8, runs 1..=20 (default 10).
+fn parse_sum(args: &[String]) -> Option<(usize, usize, Option<PathBuf>)> {
+    let n: usize = args.first()?.parse().ok()?;
+    if !(2..=8).contains(&n) {
+        return None;
+    }
+    let mut runs = 10;
+    let mut out = None;
+    let mut i = 1;
+    while i < args.len() {
+        match (args[i].as_str(), args.get(i + 1)) {
+            ("runs", Some(r)) => runs = r.parse::<usize>().ok().filter(|r| (1..=20).contains(r))?,
+            ("out", Some(d)) => out = Some(PathBuf::from(d)),
+            _ => return None,
+        }
+        i += 2;
+    }
+    Some((n, runs, out))
+}
+
+/// The probe `tone` arguments for member `k` of a run.
+fn member_args(k: usize) -> Vec<String> {
+    let s = |v: &str| v.to_string();
+    if k == 0 {
+        vec![
+            s("tone"),
+            s("1000"),
+            STREAM_MS.to_string(),
+            s("dual"),
+            s("lead"),
+            LEVEL_LEAD_MS.to_string(),
+        ]
+    } else {
+        let lead = ONSET_LEAD_MS + ONSET_STEP_MS * (k as u32 - 1);
+        vec![
+            s("tone"),
+            s("660"),
+            (lead + BURST_MS).to_string(),
+            s("dual"),
+            s("lead"),
+            lead.to_string(),
+        ]
+    }
+}
+
+/// Spawns `exe args` with its stdout piped; the first line is read later.
+fn spawn_piped(exe: &std::path::Path, args: &[String]) -> Option<std::process::Child> {
+    Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()
+}
+
+fn first_line(child: &mut std::process::Child) -> bool {
+    use std::io::BufRead;
+    let Some(out) = child.stdout.take() else {
+        return false;
+    };
+    let mut line = String::new();
+    std::io::BufReader::new(out)
+        .read_line(&mut line)
+        .is_ok_and(|n| n > 0)
+}
+
+/// One measured run, or why it could not run.
+fn sum_run(
+    exe: &std::path::Path,
+    n: usize,
+    exclude_pid: u32,
+    wav: Option<(PathBuf, PathBuf)>,
+) -> std::result::Result<(RunResult, f64), String> {
+    use dejavu_win::audio::{RawCapture, RawPacket, qpc_seconds};
+    let origin = qpc_seconds();
+    let mut endpoint = RawCapture::endpoint().map_err(|e| format!("endpoint: {e}"))?;
+    let mut exclude =
+        RawCapture::process(exclude_pid, false).map_err(|e| format!("exclude: {e}"))?;
+    let mut children: Vec<std::process::Child> = Vec::new();
+    for k in 0..n {
+        match spawn_piped(exe, &member_args(k)) {
+            Some(c) => children.push(c),
+            None => break,
+        }
+    }
+    let kill_all = |children: &mut Vec<std::process::Child>| {
+        for c in children.iter_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    };
+    if children.len() != n || !children.iter_mut().all(first_line) {
+        kill_all(&mut children);
+        return Err("a member did not start".into());
+    }
+    let act_start = std::time::Instant::now();
+    let mut members = Vec::new();
+    let pids: Vec<u32> = children.iter().map(|c| c.id()).collect();
+    for pid in pids {
+        match RawCapture::process(pid, true) {
+            Ok(m) => members.push(m),
+            Err(e) => {
+                kill_all(&mut children);
+                return Err(format!("member {pid}: {e}"));
+            }
+        }
+    }
+    let act_ms = act_start.elapsed().as_secs_f64() * 1000.0;
+    let mut e_packets: Vec<RawPacket> = Vec::new();
+    let mut x_packets: Vec<RawPacket> = Vec::new();
+    let mut m_packets: Vec<Vec<RawPacket>> = vec![Vec::new(); n];
+    let until = std::time::Instant::now() + Duration::from_millis(LISTEN_MS);
+    let mut failed = None;
+    while std::time::Instant::now() < until && failed.is_none() {
+        let mut step = || -> Result<()> {
+            endpoint.read(&mut e_packets)?;
+            exclude.read(&mut x_packets)?;
+            for (m, p) in members.iter_mut().zip(m_packets.iter_mut()) {
+                m.read(p)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = step() {
+            failed = Some(format!("read: {e}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(members);
+    drop(exclude);
+    drop(endpoint);
+    kill_all(&mut children);
+    if let Some(f) = failed {
+        return Err(f);
+    }
+    let len = ((qpc_seconds() - origin) * RATE as f64) as usize + RATE / 10;
+    let (e, mut unstamped) = place(&e_packets, origin, len);
+    let (x, u) = place(&x_packets, origin, len);
+    unstamped += u;
+    let mut sum = vec![0i16; len * 2];
+    let mut placed = Vec::new();
+    for p in &m_packets {
+        let (t, u) = place(p, origin, len);
+        unstamped += u;
+        sum_into(&mut sum, &t);
+        placed.push(t);
+    }
+    if let Some((s_path, e_path)) = wav {
+        let _ = write_wav(&s_path, &sum);
+        let _ = write_wav(&e_path, &e);
+    }
+    let mut r = analyse(&placed, &x, &e, &sum);
+    r.unstamped = unstamped;
+    Ok((r, act_ms))
+}
+
+fn fmt_opt(v: &[Option<f64>]) -> String {
+    v.iter()
+        .map(|d| d.map_or("missing".to_string(), |d| format!("{d:+.2}")))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `apps sum <n> [runs <r>] [out <dir>]`: spike S1. Each run starts n member children
+/// (one 1 kHz level tone, n-1 staggered 660 Hz onsets, all at `TONE_PEAK_DUAL`), captures
+/// each member by include process loopback, the exclude route (everything but an idle
+/// helper) and the default endpoint, all against one QPC origin, sums the members with a
+/// saturating add and compares. Prints one `S1 run` line per run and an `S1 verdict` line.
+fn sum(args: &[String]) -> ExitCode {
+    let Some((n, runs, out)) = parse_sum(args) else {
+        eprintln!("usage: apps sum <2..8> [runs <1..20>] [out <dir>]");
+        return ExitCode::from(2);
+    };
+    let _com = ComGuard::mta();
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::from(1);
+    };
+    let (name, sysfx_disabled) = dejavu_win::audio::default_render_effects();
+    println!(
+        "S1 endpoint {} effects {}",
+        name.as_deref().unwrap_or("?"),
+        match sysfx_disabled {
+            Some(true) => "disabled (Disable_SysFx 1)",
+            Some(false) => "enabled (Disable_SysFx 0)",
+            None => "unknown (the endpoint has no Disable_SysFx value)",
+        }
+    );
+    // The exclude route leaves out an idle helper, so every member stays in it.
+    let Some(mut helper) = spawn_piped(&exe, &["idle".into(), "60000".into()]) else {
+        return ExitCode::from(1);
+    };
+    if !first_line(&mut helper) {
+        let _ = helper.kill();
+        let _ = helper.wait();
+        return ExitCode::from(1);
+    }
+    if let Some(d) = &out {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let mut worst_onset: f64 = 0.0;
+    let mut missing = 0usize;
+    let (mut lo_db, mut hi_db) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut holes_total = 0usize;
+    let mut measured = 0usize;
+    for i in 0..runs {
+        let wav = out.as_ref().map(|d| {
+            (
+                d.join(format!("s1_sum_n{n}_r{i}.wav")),
+                d.join(format!("s1_endpoint_n{n}_r{i}.wav")),
+            )
+        });
+        match sum_run(&exe, n, helper.id(), wav) {
+            Ok((r, act_ms)) => {
+                measured += 1;
+                for d in r.sum_vs_exclude.iter() {
+                    match d {
+                        Some(d) => worst_onset = worst_onset.max(d.abs()),
+                        None => missing += 1,
+                    }
+                }
+                lo_db = lo_db.min(r.level_db);
+                hi_db = hi_db.max(r.level_db);
+                holes_total += r.unmatched_holes.len();
+                println!(
+                    "S1 run n={n} i={i} act_ms {act_ms:.0} sum_minus_exclude_ms [{}] endpoint_minus_exclude_ms [{}] level_sum_vs_endpoint_db {:+.2} level_exclude_vs_endpoint_db {:+.2} holes sum {} endpoint {} sum_only {:?} unstamped {}",
+                    fmt_opt(&r.sum_vs_exclude),
+                    fmt_opt(&r.endpoint_vs_exclude),
+                    r.level_db,
+                    r.exclude_level_db,
+                    r.sum_holes,
+                    r.endpoint_holes,
+                    r.unmatched_holes
+                        .iter()
+                        .map(|(s, l)| format!("{:.1}ms@{:.1}ms", ms(*l as f64), ms(*s as f64)))
+                        .collect::<Vec<_>>(),
+                    r.unstamped
+                );
+            }
+            Err(e) => println!("S1 run n={n} i={i} NOT MEASURED: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let _ = helper.kill();
+    let _ = helper.wait();
+    let pass = measured == runs
+        && missing == 0
+        && worst_onset <= ONSET_BAR_MS
+        && lo_db >= -LEVEL_BAR_DB
+        && hi_db <= LEVEL_BAR_DB
+        && holes_total == 0;
+    println!(
+        "S1 verdict n={n} runs {measured}/{runs} worst_onset_ms {worst_onset:.2} missing_onsets {missing} level_db [{lo_db:+.2},{hi_db:+.2}] sum_only_holes {holes_total} pass {pass}"
+    );
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dejavu_win::audio::RawPacket;
+
+    fn sine(hz: f64, amp: f64, frames: usize) -> Vec<i16> {
+        (0..frames)
+            .flat_map(|i| {
+                let v = (std::f64::consts::TAU * hz * i as f64 / RATE as f64).sin() * amp;
+                [v as i16, v as i16]
+            })
+            .collect()
+    }
+
+    fn packet(at: f64, data: Option<Vec<i16>>, frames: u32) -> RawPacket {
+        RawPacket {
+            at,
+            frames,
+            flags: 0,
+            data,
+        }
+    }
+
+    #[test]
+    fn place_puts_packets_at_their_stamps_and_follows_unstamped_ones() {
+        let a = packet(10.0 + 0.001, Some(vec![5; 20]), 10);
+        let b = packet(f64::NAN, Some(vec![7; 8]), 4);
+        let c = packet(10.0 + 0.002, None, 10);
+        let (t, unstamped) = place(&[a, b, c], 10.0, 200);
+        assert_eq!(unstamped, 1);
+        let l = left(&t);
+        // 1 ms = 48 frames: a covers 48..58, b follows at 58..62, c (silent) at 96.
+        assert_eq!(l[47], 0);
+        assert_eq!(l[48], 5);
+        assert_eq!(l[57], 5);
+        assert_eq!(l[58], 7);
+        assert_eq!(l[61], 7);
+        assert_eq!(l[62], 0);
+        assert!(l[96..106].iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn place_clips_packets_outside_the_timeline() {
+        let early = packet(9.999, Some(vec![3; 200]), 100);
+        let (t, _) = place(&[early], 10.0, 100);
+        let l = left(&t);
+        // Stamp -48 frames: frames 48..99 of the packet land at 0..51.
+        assert_eq!(l[0], 3);
+        assert_eq!(l[51], 3);
+        assert_eq!(l[52], 0);
+    }
+
+    #[test]
+    fn sum_saturates_instead_of_wrapping() {
+        let mut acc = vec![30_000i16, -30_000, 5];
+        sum_into(&mut acc, &[10_000, -10_000, 6]);
+        assert_eq!(acc, vec![i16::MAX, i16::MIN, 11]);
+    }
+
+    #[test]
+    fn goertzel_reads_a_tone_amplitude_and_ignores_another() {
+        let x = left(&sine(1000.0, 163.0, RATE));
+        assert!((goertzel(&x, 1000.0) - 163.0).abs() < 1.0);
+        assert!(goertzel(&x, 660.0) < 2.0);
+    }
+
+    #[test]
+    fn onsets_find_each_burst_within_two_ms_beside_a_steady_tone() {
+        let frames = RATE * 2;
+        let mut x = sine(1000.0, 163.0, frames);
+        for start in [RATE / 2, RATE] {
+            let burst = sine(660.0, 163.0, RATE / 10);
+            for (i, v) in burst.iter().enumerate() {
+                x[2 * start + i] = x[2 * start + i].saturating_add(*v);
+            }
+        }
+        let found = onsets(&left(&x), 660.0);
+        assert_eq!(found.len(), 2, "{found:?}");
+        for (f, want) in found.iter().zip([RATE / 2, RATE]) {
+            assert!(f.abs_diff(want) <= 2 * RATE / 1000, "{f} vs {want}");
+        }
+    }
+
+    #[test]
+    fn holes_count_quiet_runs_of_two_ms_and_more() {
+        let mut x = sine(1000.0, 163.0, RATE / 10);
+        // A 3 ms gap at frame 1000 and a 1 ms gap at 3000.
+        for f in 1000..1000 + 3 * RATE / 1000 {
+            x[2 * f] = 0;
+            x[2 * f + 1] = 0;
+        }
+        for f in 3000..3000 + RATE / 1000 {
+            x[2 * f] = 0;
+            x[2 * f + 1] = 0;
+        }
+        let h = holes(&x, 0, RATE / 10);
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert!(h[0].0 <= 1000 && h[0].1 >= 3 * RATE / 1000);
+    }
+
+    #[test]
+    fn level_reads_a_slightly_detuned_tone_like_the_exact_one() {
+        // A device clock a little off moves 1 kHz by a fraction of a hertz.
+        let exact = left(&sine(1000.0, 36.0, RATE));
+        let off = left(&sine(1000.8, 36.0, RATE));
+        let (a, b) = (tone_level(&exact, 1000.0), tone_level(&off, 1000.0));
+        assert!((a - 36.0).abs() < 1.0, "{a}");
+        assert!((20.0 * (b / a).log10()).abs() < 0.2, "{a} {b}");
+    }
+
+    #[test]
+    fn first_sound_skips_low_noise_before_the_tone() {
+        // Measured: a member's stream reads +-2 before its tone starts.
+        let mut x: Vec<i16> = (0..2000).map(|i| if i % 3 == 0 { 2 } else { -1 }).collect();
+        x.extend(
+            left(&sine(1000.0, 36.0, 1000))
+                .iter()
+                .map(|v| v.saturating_add(1)),
+        );
+        let at = first_sound(&x).unwrap();
+        assert!((2000..2010).contains(&at), "{at}");
+        assert_eq!(first_sound(&[0, 1, -1, 0]), None);
+    }
+
+    #[test]
+    fn unmatched_keeps_only_holes_the_other_lacks() {
+        let a = [(100, 100), (500, 100)];
+        let b = [(150, 10)];
+        assert_eq!(unmatched(&a, &b), vec![(500, 100)]);
+    }
+
+    #[test]
+    fn analyse_passes_a_sum_equal_to_the_endpoint_and_flags_a_shift() {
+        // Member 0: 1 kHz from 0.2 s; member 1: a 660 Hz burst at 0.5 s.
+        let len = RATE;
+        let mut m0 = vec![0i16; len * 2];
+        let tone = sine(1000.0, 163.0, len - RATE / 5);
+        m0[2 * (RATE / 5)..].copy_from_slice(&tone);
+        let mut m1 = vec![0i16; len * 2];
+        let burst = sine(660.0, 163.0, RATE / 10);
+        m1[RATE..RATE + burst.len()].copy_from_slice(&burst);
+        let mut sum = vec![0i16; len * 2];
+        sum_into(&mut sum, &m0);
+        sum_into(&mut sum, &m1);
+        let r = analyse(&[m0.clone(), m1.clone()], &sum, &sum, &sum);
+        assert_eq!(r.sum_vs_exclude.len(), 1);
+        assert!(r.sum_vs_exclude[0].unwrap().abs() < 0.5);
+        assert!(r.level_db.abs() < 0.1);
+        assert!(r.unmatched_holes.is_empty());
+        // The exclude route hears the burst 15 ms later: the sum reads -15 ms.
+        let shift = 15 * RATE / 1000;
+        let mut late = vec![0i16; len * 2];
+        sum_into(&mut late, &m0);
+        late[2 * (RATE / 2 + shift)..2 * (RATE / 2 + shift) + burst.len()]
+            .iter_mut()
+            .zip(&burst)
+            .for_each(|(a, b)| *a = a.saturating_add(*b));
+        let r = analyse(&[m0, m1], &late, &sum, &sum);
+        let d = r.sum_vs_exclude[0].unwrap();
+        assert!((d + 15.0).abs() < 2.0, "{d}");
+    }
+
+    #[test]
+    fn sum_args_parse_and_reject_bad_input() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_sum(&a(&["4"])), Some((4, 10, None)));
+        assert_eq!(
+            parse_sum(&a(&["8", "runs", "3", "out", "d"])),
+            Some((8, 3, Some(PathBuf::from("d"))))
+        );
+        assert_eq!(parse_sum(&a(&["1"])), None);
+        assert_eq!(parse_sum(&a(&["9"])), None);
+        assert_eq!(parse_sum(&a(&["2", "runs", "0"])), None);
+        assert_eq!(parse_sum(&a(&["2", "bogus"])), None);
+    }
+
+    #[test]
+    fn member_args_stay_inside_the_tone_cap() {
+        for k in 0..8 {
+            let a = member_args(k);
+            let ms: u32 = a[2].parse().unwrap();
+            let lead: u32 = a[5].parse().unwrap();
+            assert!(ms <= STREAM_MS && lead < ms, "{a:?}");
+        }
+        assert_eq!(member_args(0)[1], "1000");
+        assert_eq!(member_args(3)[1], "660");
+    }
 
     fn rows() -> Vec<(u32, u32, String)> {
         let r = |p: u32, q: u32, n: &str| (p, q, n.to_string());
