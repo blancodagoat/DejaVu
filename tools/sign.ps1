@@ -1,7 +1,7 @@
 # Signs exes with the local self-signed code-signing cert, creating the cert on first
-# use. Self-signed means machines that haven't trusted the cert still warn — this exists
-# for local/dev builds and AV heuristics, not SmartScreen reputation. For distribution,
-# get a real certificate (SignPath Foundation signs qualifying open-source for free).
+# use. Self-signed means machines that haven't trusted the cert still warn, so this is for
+# local and dev builds only, not for SmartScreen reputation. Releases ship unsigned; real
+# signing goes through tools\installeruild.ps1 -Sign (see installer\README.md).
 #
 #   powershell -File tools\sign.ps1 path\to\App.exe [more.exe ...]
 

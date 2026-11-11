@@ -45,10 +45,20 @@ The suites, named after the files in `crates/*/tests/`:
 
 | Crate | Suites |
 |---|---|
-| `dejavu-win` | `audio`, `buffer`, `duplication`, `encode`, `engine`, `foundation`, `frames`, `gameinfo`, `idle`, `imaging`, `media`, `mp4`, `native`, `player`, `recovery`, `remux`, `shellops`, `swap`, `thumbs`, `transcode`, `trim`, `verify`, `vmaf`, `worker` |
+| `dejavu-win` | `audio`, `buffer`, `duplication`, `encode`, `engine`, `foundation`, `frames`, `gameinfo`, `hdr`, `idle`, `imaging`, `media`, `mp4`, `native`, `player`, `policy`, `recovery`, `remux`, `shellops`, `swap`, `thumbs`, `tracks`, `transcode`, `trim`, `verify`, `vmaf`, `worker` |
 | `dejavu` | `exe` (plus the window tests inside the binary: `--bin DejaVu`) |
 | `svt-av1-sys` | `cache`, `svt` |
 | `dejavu-core` | `release_docs` (pure) |
+
+To run every gated suite in one pass with per-resource limits, use the nextest profile in
+`.config/nextest.toml` (cargo-nextest is optional; CI does not use it):
+
+```
+cargo nextest run --workspace --locked --profile gated --run-ignored only
+```
+
+Some gated suites (`audio`, `buffer`, `engine`, `tracks` and the exe tests) play test tones
+through the default output, so run them only when sound is fine.
 
 A test that prints `SKIP:` did not exercise its path (no hardware AV1, no second GPU, no
 microphone). A SKIP did not exercise its path, so do not count it as covered.
@@ -137,8 +147,20 @@ instead, for the update check of shipped 1.5.x builds, which reads that repo's r
   pwsh tools/release/third-party-notices.ps1
   ```
 
-  It reads `cargo metadata --locked --offline`, so run `cargo fetch --locked` first on a clean
-  machine. A second run must leave `git status` unchanged.
+  It reads `cargo metadata --locked --offline --filter-platform x86_64-pc-windows-msvc`, so only
+  the crates the Windows exe is built from are listed, and the last section names the crates left
+  out. Run `cargo fetch --locked` first on a clean machine. A second run must leave `git status` unchanged.
+
+### The shipped exe and signing
+
+The exe that goes into a release is built so it names no folder of the build PC. Dot-source
+`tools/release/release-flags.ps1` in the shell, build with `cargo build --release --locked -p dejavu`,
+then run `tools/release/check-binary.ps1 -Path target/release/DejaVu.exe`. It must print `clean`.
+`installer/README.md` has the details.
+
+The setup ships unsigned, and signing is off by default. To add a certificate later, pass `-Sign`
+and a `-SignCommand` template (or set `DEJAVU_SIGN_COMMAND`) to `tools/installer/build.ps1`. The
+same README describes it. `tools/sign.ps1` is only for local self-signed builds.
 
 scoop and winget are paused until GitHub is back; see `packaging/scoop/README.md`.
 
@@ -150,7 +172,7 @@ scoop and winget are paused until GitHub is back; see `packaging/scoop/README.md
   the binary with a notice (MIT, Apache-2.0, BSD, ISC, Zlib and similar).
 - `src/` (the C# 1.x code) is the behavioral reference. If 2.0 and 1.x disagree, read the C# and
   say so in the pull request. Do not change `src/`.
-- Tests make no sound and show no window. Anything that needs a desktop or GPU is `#[ignore]`d
+- The pure tests make no sound and show no window. Anything that needs a desktop or GPU is `#[ignore]`d
   and prints `SKIP:` when its hardware is missing.
 - Every Mutex and RwLock is taken with poison recovery (`com::lock`), no lock is held while
   calling a callback, and worker threads that touch COM run under `panic::contained`. A panic

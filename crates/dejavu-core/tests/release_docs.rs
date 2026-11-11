@@ -113,27 +113,109 @@ fn locked_registry_packages() -> BTreeSet<(String, String)> {
     out
 }
 
+/// Package ids (`name version`) in the resolve for the Windows target, from `cargo metadata`.
+fn windows_resolve() -> BTreeSet<String> {
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--offline",
+            "--filter-platform",
+            "x86_64-pc-windows-msvc",
+        ])
+        .current_dir(root())
+        .output()
+        .expect("cargo metadata runs");
+    assert!(out.status.success(), "cargo metadata failed");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: BTreeSet<&str> = v["resolve"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    v["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| ids.contains(p["id"].as_str().unwrap()))
+        .map(|p| format!("{} {}", p["name"].as_str().unwrap(), p["version"].as_str().unwrap()))
+        .collect()
+}
+
 #[test]
 fn notices_cover_every_locked_crate() {
     let notices = read("THIRD-PARTY-NOTICES.txt");
     let headings: BTreeSet<&str> = notices.lines().collect();
-    // Packages the generator leaves out because they are not built for the Windows target.
-    // Keep this empty unless the script filters by platform; then list them here by name.
-    let platform_filtered: BTreeSet<&str> = BTreeSet::new();
+    // The script lists crates it left out (not in the Windows resolve) in a comment at the end.
+    let omitted: BTreeSet<&str> = notices
+        .lines()
+        .skip_while(|l| *l != "Crates left out: not built for x86_64-pc-windows-msvc")
+        .skip(1)
+        .filter_map(|l| l.strip_prefix("- "))
+        .collect();
+    let resolve = windows_resolve();
     let mut missing = Vec::new();
     for (name, version) in locked_registry_packages() {
-        if platform_filtered.contains(name.as_str()) {
+        let heading = format!("{name} {version}");
+        if headings.contains(heading.as_str()) {
             continue;
         }
-        let heading = format!("{name} {version}");
-        if !headings.contains(heading.as_str()) {
-            missing.push(heading);
+        // A package may be absent only if the Windows resolve does not hold it.
+        if omitted.contains(heading.as_str()) && !resolve.contains(&heading) {
+            continue;
         }
+        missing.push(heading);
     }
     assert!(
         missing.is_empty(),
         "not in THIRD-PARTY-NOTICES.txt: {missing:?}"
     );
+    for h in &omitted {
+        assert!(!resolve.contains(*h), "{h} is built for Windows but left out");
+    }
+}
+
+#[test]
+fn contributing_lists_every_gated_suite() {
+    let text = read("CONTRIBUTING.md");
+    let dir = root().join("crates").join("dejavu-win").join("tests");
+    let mut stems: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            (p.extension().is_some_and(|x| x == "rs"))
+                .then(|| p.file_stem().unwrap().to_string_lossy().into_owned())
+        })
+        .collect();
+    stems.push("exe".to_string());
+    let missing: Vec<&String> = stems
+        .iter()
+        .filter(|s| !text.contains(&format!("`{s}`")))
+        .collect();
+    assert!(missing.is_empty(), "CONTRIBUTING.md lacks suites: {missing:?}");
+    for needle in ["--profile gated", "test tones", "-Sign", "release-flags.ps1"] {
+        assert!(text.contains(needle), "CONTRIBUTING.md lacks {needle}");
+    }
+}
+
+#[test]
+fn notices_have_the_slint_licence() {
+    let txt = read("THIRD-PARTY-NOTICES.txt");
+    assert!(
+        txt.contains("# Slint Royalty-free Desktop, Mobile, and Web Applications License"),
+        "the notices lack the Slint licence title line"
+    );
+    assert!(txt.contains("Version 2.0"));
+    let md = read("THIRD-PARTY-NOTICES.md");
+    assert!(md.contains("AboutSlint"), "the Slint section names the in-app credit");
+}
+
+#[test]
+fn legacy_github_workflow_is_gone() {
+    assert!(!exists(".github/workflows/build.yml"));
 }
 
 /// Files outside our ownership that currently hold a hit. Each entry is a path prefix and why.

@@ -1,5 +1,5 @@
 //! Pass-through remuxing (port of `Mp4Concat.cs`): compressed H.264/AAC samples are
-//! copied between containers with retimed timestamps — fast, lossless, no transforms.
+//! copied between containers with retimed timestamps: fast, lossless, no transforms.
 //! `concat` appends files end to end; `mux_parallel` joins a video file and an audio
 //! file onto one timeline.
 
@@ -35,7 +35,7 @@ fn open(path: &Path) -> Result<IMFSourceReader> {
 
 /// A sink writer for file-to-file remuxing. Throttling MUST be disabled: it paces
 /// WriteSample for live pipelines, and on 60-second inputs it blocks the call for
-/// minutes — killed mid-crawl, the output is a full-size file with no index that
+/// minutes. Killed mid-crawl, the output is a full-size file with no index that
 /// nothing can play. Caught live in a memory dump.
 fn file_writer(output: &Path) -> Result<IMFSinkWriter> {
     let attrs = sink_writer_attrs(false, None, false);
@@ -130,7 +130,7 @@ fn write_clip(
     output: &Path,
 ) -> std::result::Result<(), String> {
     // Write aside, move once: the save root can be a OneDrive-synced folder, and the
-    // sync engine grabs a growing MP4 that has no moov box yet — uploading garbage
+    // sync engine grabs a growing MP4 that has no moov box yet, uploading garbage
     // and sometimes holding the handle mid-write.
     let temp = part_path(output);
     let result = write_all(readers, scans, keys, &temp).and_then(|(layout, hdr)| {
@@ -360,7 +360,7 @@ fn write_all(
     // the save fails), and a resolution change mid-buffer (auto mode crossing
     // mixed-resolution monitors → the clip decodes as garbage past the seam). Video is
     // declared from the NEWEST segment's type; older segments with a different video
-    // format are dropped — recent footage wins. A run from `concat_runs` holds one
+    // format are dropped, so recent footage wins. A run from `concat_runs` holds one
     // format, so nothing drops there. Audio is one stream per track of the union of the
     // inputs' tracks, each declared from the first input that holds it.
     let meta: Vec<StreamInfo> = scans.iter().map(|s| s.info.clone()).collect();

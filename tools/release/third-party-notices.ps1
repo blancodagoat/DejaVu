@@ -3,9 +3,10 @@
   Regenerates THIRD-PARTY-NOTICES.txt from Cargo.lock.
 
 .DESCRIPTION
-  Runs `cargo metadata --format-version 1 --locked --offline` (no network, no platform filter,
-  so every locked package is covered, including crates only built for other targets). The
-  output starts with the hand-written THIRD-PARTY-NOTICES.md verbatim (it stays the source
+  Runs `cargo metadata --format-version 1 --locked --offline --filter-platform
+  x86_64-pc-windows-msvc` (no network). Only packages in the resolve for that target are
+  listed: DejaVu.exe is a Windows build, so the macOS, Linux and other-target crates it never
+  contains are left out, and the last section of the file names them. The output starts with the hand-written THIRD-PARTY-NOTICES.md verbatim (it stays the source
   for SVT-AV1). Then, for each package outside the workspace, in order of name and version:
   a "name version" heading, its license, its repository and the full text of every LICENSE*,
   LICENCE*, COPYING* and NOTICE* file in the crate's own directory. A crate that ships no
@@ -42,7 +43,7 @@ function Read-Lf([string]$path) {
 
 Push-Location $root
 try {
-  $json = & cargo metadata --format-version 1 --locked --offline
+  $json = & cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc
   if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed (exit $LASTEXITCODE)" }
 }
 finally { Pop-Location }
@@ -51,10 +52,27 @@ $meta = ($json -join "`n") | ConvertFrom-Json
 $workspace = @{}
 foreach ($id in $meta.workspace_members) { $workspace[$id] = $true }
 
-$pkgs = New-Object 'System.Collections.Generic.List[object]'
-foreach ($p in $meta.packages) {
-  if (-not $workspace.ContainsKey($p.id)) { $pkgs.Add($p) }
+# `packages` and `resolve.nodes` of the filtered run hold only what the target builds. A second,
+# unfiltered run names every locked package, so the ones left out can be listed.
+Push-Location $root
+try {
+  $allJson = & cargo metadata --format-version 1 --locked --offline
+  if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed (exit $LASTEXITCODE)" }
 }
+finally { Pop-Location }
+$allMeta = ($allJson -join "`n") | ConvertFrom-Json
+$resolved = @{}
+foreach ($n in $meta.resolve.nodes) { $resolved[$n.id] = $true }
+
+$pkgs = New-Object 'System.Collections.Generic.List[object]'
+$leftOut = New-Object 'System.Collections.Generic.List[string]'
+foreach ($p in $allMeta.packages) {
+  if ($workspace.ContainsKey($p.id)) { continue }
+  if ($resolved.ContainsKey($p.id)) { $pkgs.Add($p) }
+  else { $leftOut.Add(('{0} {1}' -f $p.name, $p.version)) }
+}
+$leftOutArr = $leftOut.ToArray()
+[System.Array]::Sort($leftOutArr, [System.StringComparer]::Ordinal)
 
 $keys = New-Object 'string[]' $pkgs.Count
 $items = $pkgs.ToArray()
@@ -67,8 +85,8 @@ $null = $sb.Append((Read-Lf (Join-Path $root 'THIRD-PARTY-NOTICES.md'))).Append(
 $null = $sb.Append($rule).Append("`n")
 $null = $sb.Append("Rust crates`n")
 $null = $sb.Append($rule).Append("`n`n")
-$null = $sb.Append("The crates below are compiled into DejaVu (or into the tools that build it), as listed`n")
-$null = $sb.Append("in Cargo.lock. Each section gives the license named in the crate's manifest and the`n")
+$null = $sb.Append("The crates below are compiled into DejaVu (or into the tools that build it) for`n")
+$null = $sb.Append("x86_64-pc-windows-msvc, as listed in Cargo.lock. Each section gives the license named in the crate's manifest and the`n")
 $null = $sb.Append("license files shipped inside the crate, verbatim.`n`n")
 
 $noText = New-Object 'System.Collections.Generic.List[string]'
@@ -109,5 +127,13 @@ else {
   foreach ($h in $noText) { $null = $sb.Append("- $h`n") }
 }
 
+$null = $sb.Append("`n").Append($rule).Append("`n")
+$null = $sb.Append("Crates left out: not built for x86_64-pc-windows-msvc`n")
+$null = $sb.Append($rule).Append("`n`n")
+if ($leftOutArr.Length -eq 0) { $null = $sb.Append("None.`n") }
+else {
+  foreach ($h in $leftOutArr) { $null = $sb.Append("- $h`n") }
+}
+
 [System.IO.File]::WriteAllText($Out, $sb.ToString(), $utf8)
-Write-Host ("Wrote {0}: {1} crates, {2} without license text" -f $Out, $items.Length, $noText.Count)
+Write-Host ("Wrote {0}: {1} crates, {2} without license text, {3} left out" -f $Out, $items.Length, $noText.Count, $leftOutArr.Length)
