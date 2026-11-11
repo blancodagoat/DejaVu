@@ -60,7 +60,7 @@ use crate::com;
 /// How long `stop` waits for the worker (the audio pump's `PUMP_JOIN`).
 const STOP_JOIN: Duration = Duration::from_secs(2);
 /// Peaks, session states and root handles are read this often between rebuilds.
-const REFRESH_EVERY: Duration = Duration::from_millis(500);
+pub(crate) const REFRESH_EVERY: Duration = Duration::from_millis(500);
 /// Roots remembered as exited after their handle was closed.
 const EXITED_KEEP: usize = 512;
 /// Thread ids kept by the test recorders.

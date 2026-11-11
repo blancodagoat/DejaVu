@@ -668,10 +668,24 @@ fn watched_table(snap: Option<&AppsSnapshot>, device: &str) -> Option<Vec<(u32, 
 }
 
 /// A whole-device track 1 (Task 15') trusts a snapshot at most this old. A session is
-/// created before its first frame plays and the watcher rebuilds at once on that event,
-/// so a check every `DEFAULT_POLL` finds it inside `GUARD_HOLD`; an older snapshot means
-/// a wedged watcher, and the check is `Blind`.
+/// created before its first frame plays and the watcher rebuilds on that event within
+/// `audio_route::REBUILD_EVERY`, so a check every `DEFAULT_POLL` finds it inside
+/// `GUARD_HOLD`; an older snapshot means a wedged or late watcher, and the check is
+/// `Blind`. Two of the watcher's `REFRESH_EVERY`, so one late publish is not a mute; it
+/// is not raised further because a late watcher may also be late with a new session.
+/// `WHOLE_STALE_BLIND` counts the checks it mutes.
 const WHOLE_STALE: Duration = Duration::from_secs(1);
+
+/// Whole-device guard checks that found no snapshot at most `WHOLE_STALE` old (each one
+/// mutes track 1's system part until a clear check), for the gated runs to report.
+static WHOLE_STALE_BLIND: AtomicU32 = AtomicU32::new(0);
+
+/// How many whole-device guard checks were `Blind` for want of a fresh snapshot, process
+/// wide (`WHOLE_STALE`).
+#[doc(hidden)]
+pub fn whole_stale_blind_checks() -> u32 {
+    WHOLE_STALE_BLIND.load(Ordering::SeqCst)
+}
 
 /// `watched_table` for a snapshot at most `max_age` old.
 fn watched_table_within(
@@ -710,7 +724,41 @@ struct WholeEndpoint {
 }
 
 /// The last "not in track 1" line, so a steady setup logs it once, not every segment.
+/// Cleared by a segment on another route, so the line is logged again when the whole
+/// route comes back.
 static UNHEARD_NOTE: Mutex<String> = Mutex::new(String::new());
+
+/// Stores `note` as the last line and returns it when it differs from the one before
+/// and is not empty (it is to be logged).
+fn changed_note(last: &Mutex<String>, note: String) -> Option<String> {
+    let mut last = com::lock(last);
+    if *last == note {
+        return None;
+    }
+    last.clone_from(&note);
+    (!note.is_empty()).then_some(note)
+}
+
+/// The pure part of `whole_endpoint_for`: the devices where an app kept out of track 1
+/// (`root`'s tree and every Discord client) has a session, when every one of them is
+/// another device than the default, `default_id`. `None` (the exclude route stays): no
+/// snapshot at most `WHOLE_STALE` old, keys that name no process, no default device,
+/// or a route that is not `MixRoute::DefaultEndpointWhole`. Also returns the kept-out
+/// and mixer processes.
+fn whole_route_devices(
+    rows: &[(u32, u32, String)],
+    k_keys: &[String],
+    root: u32,
+    snap: Option<&AppsSnapshot>,
+    default_id: Option<&str>,
+) -> Option<(Vec<String>, Vec<u32>, Vec<u32>)> {
+    let kept = am::kept_out_pids(rows, k_keys, root)?;
+    let snap = snap.filter(|s| s.taken.elapsed() <= WHOLE_STALE)?;
+    let mixers = am::mixer_pids(rows);
+    let devices = am::kept_out_devices(&snap.sessions, &snap.watched, &kept, &mixers, default_id)?;
+    (am::mix_route_for_kept_out(Some(&devices), default_id) == am::MixRoute::DefaultEndpointWhole)
+        .then_some((devices, kept, mixers))
+}
 
 /// The default device whole for a segment that excludes `root`'s tree, when every
 /// device where an app kept out of track 1 has a session is another device
@@ -728,18 +776,12 @@ fn whole_endpoint_for(
 ) -> Option<WholeEndpoint> {
     let rows = crate::native::process_rows()?;
     let k_keys = read(&live.k_keys).clone();
-    let kept = am::kept_out_pids(&rows, &k_keys, root)?;
-    let snap = sessions
-        .snapshot()
-        .filter(|s| s.taken.elapsed() <= WHOLE_STALE)?;
+    let snap = sessions.snapshot()?;
     let enumerator = enumerator().ok()?;
     let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
     let id = device_id(&device)?;
-    let mixers = am::mixer_pids(&rows);
-    let devices = am::kept_out_devices(&snap.sessions, &snap.watched, &kept, &mixers, Some(&id))?;
-    if am::mix_route_for_kept_out(Some(&devices), Some(&id)) != am::MixRoute::DefaultEndpointWhole {
-        return None;
-    }
+    let (devices, kept, mixers) =
+        whole_route_devices(&rows, &k_keys, root, Some(&snap), Some(&id))?;
     let name_of = |d: &str| {
         let wide = HSTRING::from(d);
         unsafe { enumerator.GetDevice(&wide) }
@@ -768,13 +810,8 @@ fn whole_endpoint_for(
             if unheard.len() == 1 { "is" } else { "are" },
         )
     };
-    let mut last = com::lock(&UNHEARD_NOTE);
-    if *last != note {
-        *last = note.clone();
-        drop(last);
-        if !note.is_empty() {
-            log::write(&note);
-        }
+    if let Some(note) = changed_note(&UNHEARD_NOTE, note) {
+        log::write(&note);
     }
     Some(WholeEndpoint {
         device,
@@ -1029,6 +1066,9 @@ impl MixGuard {
             .whole
             .as_ref()
             .map(|d| device_owners(&session_reader(&self.live), d));
+        if matches!(owners, Some(None)) {
+            WHOLE_STALE_BLIND.fetch_add(1, Ordering::SeqCst);
+        }
         self.check_with(rows.as_deref(), owners.as_ref().map(Option::as_deref))
     }
 
@@ -1965,6 +2005,11 @@ impl AudioLoopback {
             }
             _ => None,
         };
+        if whole.is_none() && system && !include_only {
+            // Another route for track 1: the note is said again when the whole route
+            // comes back.
+            let _ = changed_note(&UNHEARD_NOTE, String::new());
+        }
         let whole_id = whole.as_ref().map(|w| w.id.clone());
         let pid = if whole.is_some() { 0 } else { pid };
         // The extras of a whole-device segment: a device a mixer plays on carries its
@@ -5067,10 +5112,110 @@ mod tests {
     }
 
     #[test]
-    fn whole_stale_is_inside_the_hold() {
-        // A session seen at a check's snapshot age plus one poll is still in the hold.
+    fn a_new_session_is_found_inside_the_hold() {
+        // A session created on the captured device is in a snapshot within one
+        // rebuild wait, and the next check (one poll later) mutes it while its first
+        // frames are still in the hold, with 200 ms left for the rebuild itself and the
+        // process list.
+        const MARGIN: u128 = 200;
+        const {
+            assert!(
+                audio_route::REBUILD_EVERY.as_millis() + DEFAULT_POLL.as_millis() + MARGIN
+                    <= GUARD_HOLD.as_millis()
+            )
+        };
+        // One late publish of the watcher is not a mute; a wedged watcher still is.
+        const { assert!(WHOLE_STALE.as_millis() >= 2 * crate::sessions::REFRESH_EVERY.as_millis()) };
         const { assert!(WHOLE_STALE.as_millis() <= WATCH_STALE.as_millis()) };
-        const { assert!(DEFAULT_POLL.as_millis() < GUARD_HOLD.as_millis()) };
+    }
+
+    #[test]
+    fn an_unheard_note_is_logged_again_after_another_route() {
+        let last = Mutex::new(String::new());
+        let note = || "audio: Media is not in track 1".to_string();
+        assert_eq!(changed_note(&last, note()), Some(note()));
+        // A steady setup logs it once.
+        assert_eq!(changed_note(&last, note()), None);
+        // A segment on the exclude route clears it, logging nothing.
+        assert_eq!(changed_note(&last, String::new()), None);
+        // The whole route is back with the same device left out: logged again.
+        assert_eq!(changed_note(&last, note()), Some(note()));
+    }
+
+    #[test]
+    fn the_whole_route_is_chosen_only_when_every_kept_out_app_plays_elsewhere() {
+        let key = |n: &str| dejavu_core::apps::app_key(n).unwrap();
+        let rows: Vec<(u32, u32, String)> = [
+            (40, 1, "Spotify"),
+            (41, 40, "renderer"),
+            (50, 1, "Discord"),
+            (51, 50, "helper"),
+            (30, 1, "game"),
+            (90, 1, "SteelSeriesSonar"),
+        ]
+        .iter()
+        .map(|(p, q, n)| (*p, *q, n.to_string()))
+        .collect();
+        let k = vec![key("Spotify")];
+        let g = "{gaming}";
+        let row = |pid: u32, device: &str| SessionRow {
+            pid,
+            key: String::new(),
+            active: true,
+            system_sounds: false,
+            multi_process: false,
+            device: device.to_string(),
+            on_default: ad::same_id(device, g),
+        };
+        let with = |sessions: Vec<SessionRow>, watched: &[&str]| AppsSnapshot {
+            sessions,
+            watched: watched.iter().map(|w| w.to_string()).collect(),
+            ..AppsSnapshot::default()
+        };
+        let base = vec![
+            row(51, "{chat}"),
+            row(41, "{media}"),
+            row(30, g),
+            row(90, "{headset}"),
+        ];
+        let all = [g, "{chat}", "{media}"];
+        let snap = with(base.clone(), &all);
+        let (devices, mut kept, mixers) =
+            whole_route_devices(&rows, &k, 40, Some(&snap), Some(g)).unwrap();
+        assert_eq!(devices, ["{chat}", "{media}"]);
+        kept.sort_unstable();
+        assert_eq!(kept, [40, 41, 50, 51]);
+        assert_eq!(mixers, [90]);
+        // The default device compares as the config compares ids.
+        assert!(whole_route_devices(&rows, &k, 40, Some(&snap), Some("{GAMING}")).is_some());
+        // A kept-out app with a session on the default device, idle too: exclude route.
+        let mut s = base.clone();
+        s.push(SessionRow {
+            active: false,
+            ..row(50, g)
+        });
+        assert!(whole_route_devices(&rows, &k, 40, Some(&with(s, &all)), Some(g)).is_none());
+        // A mixer that plays on the default device may replay Chat there.
+        let mut s = base.clone();
+        s.push(row(90, g));
+        assert!(whole_route_devices(&rows, &k, 40, Some(&with(s, &all)), Some(g)).is_none());
+        // No snapshot, a default device the watcher does not hold whole, or no default.
+        assert!(whole_route_devices(&rows, &k, 40, None, Some(g)).is_none());
+        let unwatched = with(base.clone(), &["{chat}", "{media}"]);
+        assert!(whole_route_devices(&rows, &k, 40, Some(&unwatched), Some(g)).is_none());
+        assert!(whole_route_devices(&rows, &k, 40, Some(&snap), None).is_none());
+        // No kept-out session anywhere: nothing says where it plays.
+        let none = with(vec![row(30, g)], &all);
+        assert!(whole_route_devices(&rows, &k, 40, Some(&none), Some(g)).is_none());
+        // Keys that name no process: the device could hold one of them.
+        let unlisted = vec![key("Spotify"), audio_route::UNLISTED_OFF.to_string()];
+        assert!(whole_route_devices(&rows, &unlisted, 40, Some(&snap), Some(g)).is_none());
+        // A snapshot older than `WHOLE_STALE`: exclude route.
+        let Some(old) = Instant::now().checked_sub(WHOLE_STALE + Duration::from_millis(100)) else {
+            return;
+        };
+        let stale = AppsSnapshot { taken: old, ..snap };
+        assert!(whole_route_devices(&rows, &k, 40, Some(&stale), Some(g)).is_none());
     }
 
     #[test]

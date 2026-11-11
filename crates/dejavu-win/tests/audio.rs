@@ -2575,6 +2575,10 @@ fn audio_sonar_chat_off_app_not_in_mix() {
     }
     println!("sonar chat: {route}");
     println!(
+        "sonar chat: whole-device checks blind for a stale snapshot: {}",
+        dejavu_win::audio::whole_stale_blind_checks()
+    );
+    println!(
         "sonar chat: 660 Hz whole {g660:.5}, exclude {e660:.5}, own device {o660:.5}; 440 Hz whole {g440:.5}, exclude {e440:.5}"
     );
     assert!(route.contains("default device whole"), "{route}");
@@ -2652,6 +2656,10 @@ fn audio_whole_endpoint_mixes_ticked_extra_once() {
     let level = measure_tone_level(&guarded_path, TONE_HZ).unwrap_or(0.0);
     let _ = std::fs::remove_file(&guarded_path);
     println!("whole extra: {route}; reference {reference_route}");
+    println!(
+        "whole extra: whole-device checks blind for a stale snapshot: {}",
+        dejavu_win::audio::whole_stale_blind_checks()
+    );
     println!(
         "whole extra: {} level {level:.5}, alone {once:.5}",
         third.name
