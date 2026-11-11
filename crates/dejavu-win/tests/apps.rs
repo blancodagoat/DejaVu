@@ -1,5 +1,5 @@
 //! Stage 4b per-app audio suite. Plain tests run by default; the gated ones are named
-//! `audio_*` or `desk_*` for their nextest group and run with
+//! `audio_*`, `desk_*` or `dev_*` (the default endpoints) for their nextest group and run with
 //! `cargo test -p dejavu-win --test apps --locked -- --ignored --test-threads=1`.
 
 #[test]
@@ -317,39 +317,63 @@ fn apps_s0_default_player_track() {
 
 // ---- Spike S1: the sum route against the endpoint mix (P1c) ----
 
-/// Runs `dejavu-probe apps sum <n> runs 10` for 2, 4 and 8 members and holds each to the
-/// S1 bars (design 5): every onset of the sum within 10 ms of the exclude route's, the
-/// sum's 1 kHz level within 1 dB of the endpoint's, and no hole over 2 ms that the endpoint
-/// capture lacks. Effects and master volume are left as the PC has them (owner rows); the
-/// probe prints the endpoint's effects state and judges the level bar only with effects off.
-/// It plays on the default endpoint, so nextest must run it in the `audio` group.
+/// Runs `dejavu-probe apps <args>` and returns what it printed.
+fn probe_apps(args: &[&str]) -> (String, std::process::ExitStatus) {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_dejavu-probe"))
+        .arg("apps")
+        .args(args)
+        .output()
+        .expect("probe runs");
+    let text = String::from_utf8_lossy(&run.stdout).to_string();
+    print!("{text}");
+    (text, run.status)
+}
+
+/// The S1 measuring tools on a real capture with a known offset: `dejavu-probe apps
+/// prove` plays one member, captures it by endpoint loopback and by include process
+/// loopback, shifts the member's copy in software by 0.27, 5, 20 and -5 ms, and both tools
+/// (the envelope onset and the lag measurement) must read every shift within 0.5 ms.
+/// Named `dev_*`: it plays on the default endpoint (nextest `audio` group).
 #[test]
 #[ignore = "desktop"]
-fn apps_s1_sum_matches_endpoint() {
+fn dev_s1_tools_read_known_shifts() {
     if !session_is_active() {
-        println!("SKIP apps_s1_sum_matches_endpoint: no active desktop session");
+        println!("SKIP dev_s1_tools_read_known_shifts: no active desktop session");
         return;
     }
-    let exe = env!("CARGO_BIN_EXE_dejavu-probe");
-    let out = scratch("s1_wav");
+    let (text, status) = probe_apps(&["prove"]);
+    let verdict = text.lines().find(|l| l.starts_with("S1 prove verdict "));
+    assert!(
+        verdict.is_some_and(|v| v.ends_with("pass true")),
+        "S1 tools: {verdict:?} (exit {status:?})"
+    );
+}
+
+/// Runs `dejavu-probe apps sum <n> runs 10` for 2, 4 and 8 members and holds each to the
+/// S1 bars (owner, 2026-11-11): every onset of the calibrated sum within 3 ms of the
+/// endpoint capture's, the sum's 1 kHz level within 1 dB of the endpoint's, and no hole
+/// over 2 ms that the endpoint capture lacks. Effects and master volume are left as the
+/// PC has them (owner rows); the probe prints the endpoint's effects state and judges the
+/// level bar only with effects off. Named `dev_*`: it plays on the default endpoint
+/// (nextest `audio` group).
+#[test]
+#[ignore = "desktop"]
+fn dev_s1_sum_matches_endpoint() {
+    if !session_is_active() {
+        println!("SKIP dev_s1_sum_matches_endpoint: no active desktop session");
+        return;
+    }
     let mut failures = Vec::new();
     for n in [2, 4, 8] {
-        let run = std::process::Command::new(exe)
-            .args(["apps", "sum", &n.to_string(), "runs", "10", "out"])
-            .arg(&out)
-            .output()
-            .expect("probe runs");
-        let text = String::from_utf8_lossy(&run.stdout).to_string();
-        print!("{text}");
+        let (text, status) = probe_apps(&["sum", &n.to_string(), "runs", "10"]);
         let verdict = text
             .lines()
             .find(|l| l.starts_with(&format!("S1 verdict n={n} ")));
         match verdict {
             Some(v) if v.ends_with("pass true") => {}
             Some(v) => failures.push(v.to_string()),
-            None => failures.push(format!("n={n}: no verdict (exit {:?})", run.status)),
+            None => failures.push(format!("n={n}: no verdict (exit {status:?})")),
         }
     }
-    let _ = std::fs::remove_dir_all(&out);
     assert!(failures.is_empty(), "S1 bars failed: {failures:#?}");
 }
