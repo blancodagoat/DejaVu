@@ -591,6 +591,84 @@ fn check_binary_catches_paths() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn check_binary_as(file: &Path, user: &str) -> Run {
+    let mut c = Command::new("powershell.exe");
+    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(repo_root().join("tools/release/check-binary.ps1"))
+        .arg("-Path")
+        .arg(file)
+        .env("USERNAME", user);
+    Run::of(c)
+}
+
+#[test]
+fn check_binary_user_name_needs_a_whole_word() {
+    let dir = std::env::temp_dir().join(format!("dejavu-chkuser-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("a.bin");
+    fs::write(&f, b"..\0 usermanager administrator zork1234x \0").unwrap();
+    // Short and generic names never flag; a longer name inside a word does not either.
+    for user in ["us", "user", "admin", "zork1234"] {
+        let r = check_binary_as(&f, user);
+        assert_eq!(r.code, 0, "{user}: {}", r.text);
+    }
+    fs::write(&f, b"..\0 D:\\zork1234\\x.rs \0").unwrap();
+    let r = check_binary_as(&f, "zork1234");
+    assert_eq!(r.code, 1, "{}", r.text);
+    assert!(r.text.contains("user name"), "{}", r.text);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_flags_content() {
+    let dir = std::env::temp_dir().join(format!("dejavu-flags-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let env_file = dir.join("github_env.txt");
+    fs::write(&env_file, "").unwrap();
+    let run = |envs: &[(&str, &str)]| {
+        let mut c = Command::new("pwsh.exe");
+        c.args(["-NoProfile", "-Command"])
+            .arg(format!(
+                ". '{}'",
+                repo_root()
+                    .join("tools/release/release-flags.ps1")
+                    .display()
+            ))
+            .env("GITHUB_ENV", &env_file)
+            .env_remove("RUSTFLAGS")
+            .env_remove("CFLAGS");
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        Run::of(c)
+    };
+    let r = run(&[]);
+    assert_eq!(r.code, 0, "{}", r.text);
+    let text = fs::read_to_string(&env_file).unwrap();
+    let line = |key: &str| {
+        text.lines()
+            .find(|l| l.starts_with(key))
+            .unwrap_or_else(|| panic!("no {key} line in {text}"))
+            .to_string()
+    };
+    let rf = line("RUSTFLAGS=");
+    assert!(rf.contains("--remap-path-prefix="), "{rf}");
+    assert!(rf.contains("=/dejavu"), "{rf}");
+    assert!(rf.contains("=/cargo"), "{rf}");
+    assert!(rf.contains("=/rustc"), "{rf}");
+    assert!(rf.contains("/PDBALTPATH:%_PDB%"), "{rf}");
+    assert!(rf.contains("crt-static"), "{rf}");
+    assert!(line("CFLAGS=").contains("/d1trimfile:"), "{text}");
+
+    // A CARGO_HOME with a space would split the flags: the script stops instead.
+    let r = run(&[("CARGO_HOME", r"C:\Program Files\cargo home")]);
+    assert_ne!(r.code, 0, "{}", r.text);
+    assert!(r.text.contains("whitespace"), "{}", r.text);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn workflow_file() {
     let path = repo_root().join(".forgejo/workflows/release.yml");

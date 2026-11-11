@@ -4,7 +4,7 @@
   are found, exit 1 with the matches and byte offsets otherwise.
 .DESCRIPTION
   Run on DejaVu.exe before it is packaged (the setup is LZMA-compressed, so scanning it proves
-  little). Looks for the user name, "Users\" and "Users/", "dejavu-dev", an absolute
+  little). Looks for the user name (4+ characters, not a generic word, whole word only), "Users\" and "Users/", "dejavu-dev", an absolute
   .cargo\registry path, the forbidden assistant and vendor names, and an absolute .pdb path.
   Text is searched as ASCII and as UTF-16LE.
 #>
@@ -22,11 +22,16 @@ function Unhex([string]$h) {
 
 # Each entry: label, literal text (matched as ASCII and UTF-16LE) or a raw ASCII regex.
 $literals = New-Object System.Collections.Generic.List[object]
-function AddLiteral([string]$label, [string]$text, [bool]$ignoreCase) {
+function AddLiteral([string]$label, [string]$text, [bool]$ignoreCase, [bool]$wholeWord = $false) {
     if ([string]::IsNullOrEmpty($text)) { return }
-    $literals.Add([pscustomobject]@{ Label = $label; Text = $text; IgnoreCase = $ignoreCase })
+    $literals.Add([pscustomobject]@{ Label = $label; Text = $text; IgnoreCase = $ignoreCase; Whole = $wholeWord })
 }
-AddLiteral 'user name' $env:USERNAME $true
+# A short or generic account name ('user', 'admin', 'runner') would flag clean files, so the
+# name is only checked when it is 4+ characters, not a common word, and stands as a whole word.
+$genericNames = @('user', 'users', 'admin', 'administrator', 'runner', 'default', 'public', 'builder', 'system', 'guest', 'build')
+if ($env:USERNAME -and $env:USERNAME.Length -ge 4 -and ($genericNames -notcontains $env:USERNAME.ToLowerInvariant())) {
+    AddLiteral 'user name' $env:USERNAME $true $true
+}
 AddLiteral 'Users\' 'Users\' $false
 AddLiteral 'Users/' 'Users/' $false
 AddLiteral 'dejavu-dev' 'dejavu-dev' $true
@@ -38,6 +43,10 @@ $regexes = @(
 )
 
 function Wide([string]$s) { ($s.ToCharArray() | ForEach-Object { [regex]::Escape([string]$_) + '\x00' }) -join '' }
+function Word([string]$pattern, [bool]$wide) {
+    if ($wide) { return '(?<![A-Za-z0-9]\x00)' + $pattern + '(?![A-Za-z0-9]\x00)' }
+    '(?<![A-Za-z0-9])' + $pattern + '(?![A-Za-z0-9])'
+}
 
 $failed = $false
 foreach ($file in $Path) {
@@ -59,8 +68,11 @@ foreach ($file in $Path) {
     }
     foreach ($l in $literals) {
         $opts = if ($l.IgnoreCase) { 'IgnoreCase' } else { 'None' }
-        & $add $l.Label ([regex]::Escape($l.Text)) $opts
-        & $add ($l.Label + ' (UTF-16)') (Wide $l.Text) $opts
+        $ascii = [regex]::Escape($l.Text)
+        $wide = Wide $l.Text
+        if ($l.Whole) { $ascii = Word $ascii $false; $wide = Word $wide $true }
+        & $add $l.Label $ascii $opts
+        & $add ($l.Label + ' (UTF-16)') $wide $opts
     }
     foreach ($r in $regexes) { & $add $r.Label $r.Pattern 'None' }
     if ($hits.Count -gt 0) {

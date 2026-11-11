@@ -17,6 +17,11 @@ if ($LASTEXITCODE -eq 0 -and $located) { $root = Split-Path -Parent ($located | 
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
 $sysroot = (& rustc --print sysroot).Trim()
 
+# RUSTFLAGS is split on spaces, so a path with one would break the remap flags: stop early.
+foreach ($pair in @(@('repo root', $root), @('CARGO_HOME', $cargoHome), @('rustc sysroot', $sysroot))) {
+    if ($pair[1] -match '\s') { throw "$($pair[0]) contains whitespace, which RUSTFLAGS cannot carry: $($pair[1])" }
+}
+
 $flags = @(
     "--remap-path-prefix=$root=/dejavu",
     "--remap-path-prefix=$cargoHome=/cargo",
@@ -32,7 +37,7 @@ $env:CFLAGS = ((@($env:CFLAGS) + "/d1trimfile:$root\") | Where-Object { $_ }) -j
 Write-Host "RUSTFLAGS=$env:RUSTFLAGS"
 
 # On a runner, later steps see the flags through the job's env file.
-if ($env:GITHUB_ENV) { 
+if ($env:GITHUB_ENV) {
     Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTFLAGS=$env:RUSTFLAGS"
     Add-Content -LiteralPath $env:GITHUB_ENV -Value "CFLAGS=$env:CFLAGS"
 }
