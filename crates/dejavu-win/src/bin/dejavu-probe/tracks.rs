@@ -41,15 +41,15 @@ pub fn run(args: &[String]) -> ExitCode {
         (Some("idle"), Some(ms)) => idle(ms),
         _ => {
             eprintln!(
-                "usage: tracksspike <dir> | tone <hz> <ms> [dual] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>] | idle <ms>"
+                "usage: tracksspike <dir> | tone <hz> <ms> [dual] [long] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>] | idle <ms>"
             );
             ExitCode::from(2)
         }
     }
 }
 
-/// `tone <hz> <ms> [dual] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>]`: plays a sine at `TONE_PEAK`
-/// (`TONE_PEAK_DUAL` with `dual`) for `ms` (at most 3000), printing `playing` first.
+/// `tone <hz> <ms> [dual] [long] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>]`: plays a sine at `TONE_PEAK`
+/// (`TONE_PEAK_DUAL` with `dual`) for `ms` (at most 3000, or 60 000 with `long`), printing `playing` first.
 /// Plain, it plays through `PlaySoundW`. With `device` (an endpoint ID, or `default`)
 /// it renders through WASAPI shared mode on that output; with `move` it moves to the
 /// second output after that many ms, in one process, so a capture of this pid sees one
@@ -65,7 +65,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
         eprintln!("tone needs <hz> <ms>");
         return ExitCode::from(2);
     };
-    let ms = ms.min(3000);
+    let mut long = false;
     let mut dual = false;
     let mut device: Option<Option<String>> = None;
     let mut moved: Option<(String, u32)> = None;
@@ -75,6 +75,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
     while i < rest.len() {
         match rest[i].as_str() {
             "dual" => dual = true,
+            "long" => long = true,
             "device" if i + 1 < rest.len() => {
                 i += 1;
                 device = Some((rest[i] != "default").then(|| rest[i].clone()));
@@ -110,6 +111,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
         }
         i += 1;
     }
+    let ms = ms.min(if long { 60_000 } else { 3000 });
     let peak = if dual {
         testutil::TONE_PEAK_DUAL
     } else {

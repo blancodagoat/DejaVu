@@ -1907,7 +1907,8 @@ pub fn sum_reference_tee_for_test(on: bool) {
 
 /// Tests only: the pid a join takes for DejaVu's own (`u32::MAX`: this process). The
 /// gated tests' members are children of the test process, which stands in for DejaVu,
-/// and DejaVu's own tree never joins.
+/// and DejaVu's own tree never joins. Read only in test-hooks builds (debug, or
+/// `--features test-hooks`).
 static JOIN_SELF: AtomicU32 = AtomicU32::new(u32::MAX);
 
 #[doc(hidden)]
@@ -2280,9 +2281,11 @@ fn spawn_join(pid: u32, live: Arc<LiveApps>, joined: mpsc::Sender<MtaSend<Member
             return;
         };
         let k_keys = read(&live.k_keys).clone();
+        // The test hook is read in test-hooks builds only; a shipped build always keeps
+        // its own tree out.
         let me = match JOIN_SELF.load(Ordering::SeqCst) {
-            u32::MAX => std::process::id(),
-            pid => pid,
+            pid if pid != u32::MAX && cfg!(any(debug_assertions, feature = "test-hooks")) => pid,
+            _ => std::process::id(),
         };
         let Some(pids) = audio_route::admit_member(&[], &k_keys, &rows, me, pid) else {
             return;

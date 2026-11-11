@@ -355,6 +355,18 @@ pub(crate) struct Inner {
     // `pause_before_publish_for_test`: each plan sleeps this long before it publishes
     // the live keys.
     publish_pause_ms: AtomicU64,
+    // Bumped by every change of `apps` (`change_map`, `set_data_dir_for_test`): the
+    // cycle thread holds a toggle's ask until it stops moving (`MapSettle`).
+    map_gen: AtomicU64,
+    // The map the running segment's audio was planned with. A toggle's ask is dropped
+    // when the map is back to it (`ask_step`). Leaf lock.
+    planned_map: RwLock<Option<AppMap>>,
+    // True while no `apps.json` was ever written: the map follows `discordTrack`
+    // (`follow_discord_track`) until the first change writes the file.
+    apps_derived: AtomicBool,
+    // `plan_as_stranger_for_test`: the pid route planning treats as DejaVu's
+    // (`u32::MAX`: this process). Read only in test-hooks builds.
+    self_pid_for_test: AtomicU32,
 }
 
 thread_local! {
@@ -545,6 +557,67 @@ fn toggle_ask(to: AppState, on_sum: bool) -> ToggleAsk {
         (AppState::Mix, false) | (AppState::Own, false) => ToggleAsk::Rotate,
         (AppState::Own, true) => ToggleAsk::JoinAndRotate,
     }
+}
+
+/// A toggle's ask waits until the app map has not changed for this long, so a run of
+/// toggles is planned once, from the map it ends with.
+const TOGGLE_SETTLE: Duration = Duration::from_millis(500);
+
+/// What the cycle thread does with a toggle's ask (`LiveApps::rotate_wanted`) at one
+/// poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskStep {
+    /// No ask.
+    Idle,
+    /// Asked, but inside the early-rotation gap or while toggles still come.
+    Wait,
+    /// The map is the one the running segment was planned with: nothing to do.
+    Drop,
+    /// Start a new segment early.
+    Rotate,
+}
+
+fn ask_step(asked: bool, planned_matches: bool, gap_ok: bool, settled: bool) -> AskStep {
+    match (asked, planned_matches, gap_ok && settled) {
+        (false, _, _) => AskStep::Idle,
+        (true, true, _) => AskStep::Drop,
+        (true, false, true) => AskStep::Rotate,
+        (true, false, false) => AskStep::Wait,
+    }
+}
+
+/// When the app map last changed, as the cycle thread sees it: the map's generation
+/// (`Inner::map_gen`) at each poll.
+#[derive(Debug, Clone, Copy)]
+struct MapSettle {
+    generation: u64,
+    since: Instant,
+}
+
+impl MapSettle {
+    fn new(generation: u64, now: Instant) -> MapSettle {
+        MapSettle {
+            generation,
+            since: now,
+        }
+    }
+
+    /// True when the map was at `generation` for `TOGGLE_SETTLE` or longer at `now`.
+    fn settled(&mut self, generation: u64, now: Instant) -> bool {
+        if generation != self.generation {
+            self.generation = generation;
+            self.since = now;
+        }
+        now.saturating_duration_since(self.since) >= TOGGLE_SETTLE
+    }
+}
+
+/// While no `apps.json` was ever written (`Loaded::Missing` and no change since), the
+/// map is derived from config and follows it: its Discord state is `discordTrack`'s
+/// (the same rule as `apps::initial`), so a `discordTrack` changed after start still
+/// counts, and the first `apps.json` written holds it.
+fn follow_discord_track(m: &mut AppMap, c: &Config) {
+    m.discord = apps::initial(c).discord;
 }
 
 /// Whether the Discord client `key` records its own track: its state in the user's map,
@@ -752,6 +825,7 @@ impl ReplayBuffer {
             let c = config.read().unwrap_or_else(PoisonError::into_inner);
             apps::load(&apps_dir, &c)
         };
+        let derived = matches!(loaded, Loaded::Missing);
         let writer = Arc::new(AppsWriter::default());
         writer
             .broken
@@ -807,6 +881,10 @@ impl ReplayBuffer {
             plan_pause_ms: AtomicU64::new(0),
             publish: Mutex::new(()),
             publish_pause_ms: AtomicU64::new(0),
+            map_gen: AtomicU64::new(0),
+            planned_map: RwLock::new(None),
+            apps_derived: AtomicBool::new(derived),
+            self_pid_for_test: AtomicU32::new(u32::MAX),
         });
         // A new session on the sum route joins it at once (`spawn_join` admits it or
         // not). Runs on the watcher's worker with no lock held; Weak, so the watcher
@@ -1204,6 +1282,11 @@ impl ReplayBuffer {
     /// for, and is not missed either: the live keys hold it, so the guard hits at its
     /// first check (Off) or the toggle's own ask rotates (Mix, Own).
     fn audio_plan(&self, window: isize) -> AudioPlan {
+        self.audio_plan_map(window).0
+    }
+
+    /// `audio_plan`, with the app map the plan was made from.
+    fn audio_plan_map(&self, window: isize) -> (AudioPlan, AppMap) {
         lock(&self.inner.joins_posted).clear();
         // An ask from before this plan is answered by it (a toggle while paused, or
         // one a save's restart overtook); one that lands from here on stays set.
@@ -1212,9 +1295,37 @@ impl ReplayBuffer {
         let plan = self.plan_audio(&map, window);
         let now = self.app_map();
         if now == map {
-            return plan;
+            return (plan, map);
         }
-        self.plan_audio(&now, window)
+        (self.plan_audio(&now, window), now)
+    }
+
+    /// The pid route planning treats as DejaVu's: this process, or the test's stand-in
+    /// (`plan_as_stranger_for_test`, test-hooks builds only).
+    fn self_pid(&self) -> u32 {
+        let pid = self.inner.self_pid_for_test.load(Ordering::SeqCst);
+        if cfg!(any(debug_assertions, feature = "test-hooks")) && pid != u32::MAX {
+            pid
+        } else {
+            std::process::id()
+        }
+    }
+
+    /// Tests only (debug or `--features test-hooks` builds; a shipped build ignores
+    /// it): this buffer's route planning treats no process as DejaVu, so the children
+    /// a gated test starts (its stand-ins, members and tones) are planned as any app
+    /// would be, instead of as DejaVu's own tree. Mid-segment joins take
+    /// `audio::join_self_pid_for_test` (process-wide) for the same. The test process
+    /// itself is still never a member while one of its children is kept out (its tree
+    /// holds a kept-out pid), so a test plays every tone it wants recorded from a
+    /// child. False when the build has no test hooks.
+    #[doc(hidden)]
+    pub fn plan_as_stranger_for_test(&self) -> bool {
+        if !cfg!(any(debug_assertions, feature = "test-hooks")) {
+            return false;
+        }
+        self.inner.self_pid_for_test.store(0, Ordering::SeqCst);
+        true
     }
 
     /// The map route planning reads: the user's, with a test's Discord stand-ins Off,
@@ -1283,7 +1394,7 @@ impl ReplayBuffer {
         // and track 1 fails closed.
         let rows = native::process_rows().unwrap_or_default();
         let snap_arc = self.apps_snapshot();
-        let self_pid = std::process::id();
+        let self_pid = self.self_pid();
         let snap = Snapshot {
             rows: &rows,
             sessions: &snap_arc.sessions,
@@ -1531,7 +1642,7 @@ impl ReplayBuffer {
         };
         let snap = self.apps_snapshot();
         let members = read(&self.inner.live.members);
-        let me = std::process::id();
+        let me = self.self_pid();
         let mut posted = lock(&self.inner.joins_posted);
         for s in snap.sessions.iter().filter(|s| !s.system_sounds) {
             if s.pid == 0 || s.pid == me || members.contains(&s.pid) || posted.contains(&s.pid) {
@@ -1542,9 +1653,21 @@ impl ReplayBuffer {
         }
     }
 
-    /// The app map (a clone; leaf lock).
+    /// The app map (a clone; leaf lock). While no `apps.json` was ever written, its
+    /// Discord state is config's `discordTrack` as it is now (`follow_discord_track`).
     pub fn app_map(&self) -> AppMap {
-        read(&self.inner.apps)
+        let config = self
+            .inner
+            .apps_derived
+            .load(Ordering::SeqCst)
+            .then(|| self.config().clone());
+        let mut m = read(&self.inner.apps);
+        if let Some(c) = config
+            && self.inner.apps_derived.load(Ordering::SeqCst)
+        {
+            follow_discord_track(&mut m, &c);
+        }
+        m
     }
 
     /// How `apps.json` was read at start (P12's broken-file row).
@@ -1601,15 +1724,32 @@ impl ReplayBuffer {
     /// The map is pushed while its lock is still held (the writer's queue is a leaf
     /// below it, taken nowhere else with a lock held), so the writer's generations
     /// follow the order of the changes and the last change is the one written.
+    ///
+    /// The first change after a start without `apps.json` takes the Discord state from
+    /// `discordTrack` as it is then, so the file it writes holds a 1.x user's choice.
     fn change_map(&self, change: impl FnOnce(&mut AppMap) -> bool) -> bool {
+        // Config is read before the map's lock is taken, never under it.
+        let config = self
+            .inner
+            .apps_derived
+            .load(Ordering::SeqCst)
+            .then(|| self.config().clone());
         let mut m = self
             .inner
             .apps
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if !change(&mut m) {
+        let derived = self.inner.apps_derived.load(Ordering::SeqCst);
+        let mut next = m.clone();
+        if let Some(c) = config.as_ref().filter(|_| derived) {
+            follow_discord_track(&mut next, c);
+        }
+        if !change(&mut next) {
             return false;
         }
+        *m = next;
+        self.inner.apps_derived.store(false, Ordering::SeqCst);
+        self.inner.map_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.writer.push(m.clone());
         true
     }
@@ -1670,9 +1810,13 @@ impl ReplayBuffer {
             .writer
             .broken
             .store(matches!(loaded, Loaded::Broken { .. }), Ordering::SeqCst);
+        self.inner
+            .apps_derived
+            .store(matches!(loaded, Loaded::Missing), Ordering::SeqCst);
         write(&self.inner.apps_dir, dir);
         write(&self.inner.apps_loaded, loaded);
         write(&self.inner.apps, map);
+        self.inner.map_gen.fetch_add(1, Ordering::SeqCst);
         self.publish_keys();
     }
 
@@ -1726,7 +1870,7 @@ impl ReplayBuffer {
                 (p.audio.clone(), st.engine_window)
             };
 
-            let plan = self.audio_plan(window);
+            let (plan, planned_map) = self.audio_plan_map(window);
             let pause = self.inner.plan_pause_ms.load(Ordering::SeqCst);
             if pause > 0 {
                 thread::sleep(Duration::from_millis(pause));
@@ -1762,6 +1906,8 @@ impl ReplayBuffer {
                 drop(stale);
                 warn
             };
+            // The running segment's map, for the cycle thread's toggle asks.
+            write(&self.inner.planned_map, Some(planned_map));
 
             // Every segment start, on purpose: audio bug reports are unreadable without
             // knowing which route each session actually used.
@@ -2709,6 +2855,7 @@ const EARLY_ROTATION_GAP: Duration = Duration::from_secs(5);
 fn timer_loop(rx: mpsc::Receiver<TimerCmd>, inner: Weak<Inner>, period: Duration) {
     let mut due: Option<Instant> = None;
     let mut last_early: Option<Instant> = None;
+    let mut settle = MapSettle::new(0, Instant::now());
     loop {
         let cmd = match due {
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -2730,15 +2877,36 @@ fn timer_loop(rx: mpsc::Receiver<TimerCmd>, inner: Weak<Inner>, period: Duration
                 // timed one, now, so the next segment's route excludes it.
                 let gap_ok = last_early.is_none_or(|t| t.elapsed() >= EARLY_ROTATION_GAP);
                 let guard_hit = !timed && gap_ok && b.audio_wants_new_segment();
-                // A toggle's ask, under the same gap; one that falls inside the gap
-                // waits for it, so ten toggles in a row give one rotation. A timed
-                // rotation carries it, and every audio plan drops the asks from before
-                // it (`audio_plan`), so a toggle while paused rotates nothing later.
-                let toggled = !timed
+                // A toggle's ask, under the same gap, once the map has not moved for
+                // `TOGGLE_SETTLE`, so a run of toggles is planned once from the map it
+                // ends with. One whose map is back to the running segment's is dropped
+                // (`ask_step`), so ten toggles in a row give one rotation at most. A
+                // timed rotation carries it, and every audio plan drops the asks from
+                // before it (`audio_plan`), so a toggle while paused rotates nothing
+                // later.
+                let generation = b.inner.map_gen.load(Ordering::SeqCst);
+                let settled = settle.settled(generation, Instant::now());
+                let asked = !timed
                     && !guard_hit
-                    && gap_ok
                     && b.running()
-                    && b.inner.live.rotate_wanted.swap(false, Ordering::SeqCst);
+                    && b.inner.live.rotate_wanted.load(Ordering::SeqCst);
+                let planned_matches = asked && {
+                    let planned = read(&b.inner.planned_map);
+                    planned.is_some_and(|p| p == b.app_map())
+                };
+                let toggled = match ask_step(asked, planned_matches, gap_ok, settled) {
+                    AskStep::Idle | AskStep::Wait => false,
+                    AskStep::Drop => {
+                        b.inner.live.rotate_wanted.store(false, Ordering::SeqCst);
+                        // A toggle bumps the generation before it asks: one that came
+                        // since this check keeps its ask.
+                        if b.inner.map_gen.load(Ordering::SeqCst) != generation {
+                            b.inner.live.rotate_wanted.store(true, Ordering::SeqCst);
+                        }
+                        false
+                    }
+                    AskStep::Rotate => b.inner.live.rotate_wanted.swap(false, Ordering::SeqCst),
+                };
                 if timed {
                     b.inner.live.rotate_wanted.store(false, Ordering::SeqCst);
                 }
@@ -3106,6 +3274,150 @@ fn try_delete(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A toy cycle thread: polls every `GUARD_POLL`, toggles at the given times (ms)
+    /// to the given state, and a rotation's plan reads the map at once. Returns the
+    /// early rotations (ms) and the map the last segment was planned with.
+    fn simulate_asks(
+        planned: AppState,
+        toggles: &[(u64, AppState)],
+        until_ms: u64,
+    ) -> (Vec<u64>, AppState) {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let (mut now_state, mut planned_state) = (planned, planned);
+        let (mut generation, mut asked) = (0u64, false);
+        let mut settle = MapSettle::new(generation, t0);
+        // The last early rotation was long ago.
+        let mut last_early: Option<u64> = None;
+        let mut rotations = Vec::new();
+        let mut next = toggles.iter().peekable();
+        let mut ms = 0;
+        while ms <= until_ms {
+            while let Some(&&(t, to)) = next.peek() {
+                if t > ms {
+                    break;
+                }
+                next.next();
+                now_state = to;
+                generation += 1;
+                asked = true;
+            }
+            if ms % GUARD_POLL.as_millis() as u64 == 0 {
+                let gap_ok =
+                    last_early.is_none_or(|t| ms - t >= EARLY_ROTATION_GAP.as_millis() as u64);
+                let settled = settle.settled(generation, at(ms));
+                match ask_step(asked, now_state == planned_state, gap_ok, settled) {
+                    AskStep::Idle | AskStep::Wait => {}
+                    AskStep::Drop => asked = false,
+                    AskStep::Rotate => {
+                        asked = false;
+                        last_early = Some(ms);
+                        rotations.push(ms);
+                        planned_state = now_state;
+                    }
+                }
+            }
+            ms += 50;
+        }
+        (rotations, planned_state)
+    }
+
+    #[test]
+    fn ten_toggles_in_two_seconds_give_one_rotation() {
+        // Own was planned; ten toggles 200 ms apart that end on Mix.
+        let toggles: Vec<(u64, AppState)> = (0..10u64)
+            .map(|i| {
+                let to = if i % 2 == 0 {
+                    AppState::Own
+                } else {
+                    AppState::Mix
+                };
+                (i * 200, to)
+            })
+            .collect();
+        let (rot, planned) = simulate_asks(AppState::Own, &toggles, 15_000);
+        assert_eq!(rot.len(), 1, "{rot:?}");
+        assert_eq!(planned, AppState::Mix, "planned from the map they end with");
+        assert!(
+            rot[0] >= 1800 + 500 && rot[0] <= 1800 + 500 + 250,
+            "{rot:?}"
+        );
+    }
+
+    #[test]
+    fn toggles_that_end_where_the_segment_was_planned_give_none() {
+        let toggles: Vec<(u64, AppState)> = (0..10u64)
+            .map(|i| {
+                let to = if i % 2 == 0 {
+                    AppState::Mix
+                } else {
+                    AppState::Own
+                };
+                (i * 200, to)
+            })
+            .collect();
+        let (rot, _) = simulate_asks(AppState::Own, &toggles, 15_000);
+        assert!(rot.is_empty(), "{rot:?}");
+    }
+
+    #[test]
+    fn one_toggle_rotates_once_soon() {
+        let (rot, planned) = simulate_asks(AppState::Mix, &[(100, AppState::Own)], 15_000);
+        assert_eq!(rot.len(), 1, "{rot:?}");
+        assert!(rot[0] <= 100 + 500 + 250, "{rot:?}");
+        assert_eq!(planned, AppState::Own);
+    }
+
+    #[test]
+    fn a_toggle_inside_the_gap_waits_for_it_and_rotates_once() {
+        // A second change 1 s after the first rotation: one more rotation, at the end
+        // of the 5 s gap, and nothing after.
+        let (rot, _) = simulate_asks(
+            AppState::Mix,
+            &[(0, AppState::Own), (1500, AppState::Mix)],
+            20_000,
+        );
+        assert_eq!(rot.len(), 2, "{rot:?}");
+        assert!(
+            rot[1] - rot[0] >= EARLY_ROTATION_GAP.as_millis() as u64,
+            "{rot:?}"
+        );
+        assert!(
+            rot[1] - rot[0] <= EARLY_ROTATION_GAP.as_millis() as u64 + 250,
+            "{rot:?}"
+        );
+    }
+
+    #[test]
+    fn an_ask_whose_map_is_already_planned_is_dropped() {
+        assert_eq!(ask_step(false, false, true, true), AskStep::Idle);
+        assert_eq!(ask_step(true, true, false, false), AskStep::Drop);
+        assert_eq!(ask_step(true, true, true, true), AskStep::Drop);
+        assert_eq!(ask_step(true, false, false, true), AskStep::Wait);
+        assert_eq!(ask_step(true, false, true, false), AskStep::Wait);
+        assert_eq!(ask_step(true, false, true, true), AskStep::Rotate);
+    }
+
+    #[test]
+    fn a_derived_map_follows_discord_track() {
+        let mut c = Config::defaults(PathBuf::from("clips"));
+        c.discord_track = false;
+        let mut m = apps::initial(&c);
+        assert_eq!(m.discord, DiscordState::Off);
+        // A 1.x user (or the 2.0 control before P12) turns discordTrack on after start.
+        c.discord_track = true;
+        follow_discord_track(&mut m, &c);
+        assert_eq!(m.discord, DiscordState::Own);
+        assert_eq!(
+            m,
+            apps::initial(&c),
+            "the same map a start with that config derives"
+        );
+        c.discord_track = false;
+        follow_discord_track(&mut m, &c);
+        assert_eq!(m.discord, DiscordState::Off);
+    }
 
     #[test]
     fn a_toggle_asks_for_a_join_or_a_rotation() {

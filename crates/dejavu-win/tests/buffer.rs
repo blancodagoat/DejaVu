@@ -21,7 +21,7 @@ use dejavu_win::buffer::{BufferStatus, ENGINE_OP_TIMEOUT, ReplayBuffer, SHUTDOWN
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::native;
-use dejavu_win::testutil::{FixtureSpec, TONE_HZ, Tone, write_fixture};
+use dejavu_win::testutil::{FixtureSpec, TONE_HZ, write_fixture};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SWP_NOACTIVATE,
@@ -638,9 +638,13 @@ fn smoke_save_has_audio() {
     // System audio is on by default; 4 s segments so the save spans a rotation and
     // both the cycle and the stop handoffs mux audio.
     let (b, failures, _) = buffer(&d, 4);
+    // A Discord running on this PC puts track 1 on the sum route, which never takes in
+    // DejaVu (here the test process) or its children: the tone plays from a child that
+    // the plan treats as any app.
+    plan_as_stranger(&b);
+    let tone = ours(false);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
-    let tone = Tone::play();
     thread::sleep(secs(6));
     let out = b
         .save("audiotest")
@@ -656,7 +660,9 @@ fn smoke_save_has_audio() {
     // band, where other sound barely counts; a clip without it reads near 0.
     assert!(level > 0.0005, "clip tone level {level:.5}\n{tail}");
     assert!(
-        tail.contains("audio: full system mix") || tail.contains("audio: system mix excluding pid"),
+        tail.contains("audio: full system mix")
+            || tail.contains("audio: system mix excluding pid")
+            || tail.contains("audio: system mix as a sum of"),
         "route line missing:\n{tail}"
     );
     assert!(
@@ -1351,7 +1357,36 @@ fn audio_buffer(
         Arc::new(move |m: String| sink.lock().unwrap().push(m)),
     );
     b.set_discord_names_for_test(discord.iter().map(|s| s.to_string()).collect());
+    plan_as_stranger(&b);
     (b, failures, buffer_dir, config)
+}
+
+/// In these tests DejaVu is the test process itself, and DejaVu's own tree is never
+/// recorded: the tones, stand-ins and members the tests start as its children would
+/// all be left out. This makes `b`'s route planning, and every join, treat no process
+/// as DejaVu. The test process is still never a member while a child of it is kept
+/// out, so the tones that must be heard come from children too (`ours`).
+fn plan_as_stranger(b: &ReplayBuffer) {
+    assert!(
+        b.plan_as_stranger_for_test(),
+        "the buffer audio tests need a test-hooks build (debug, or --features test-hooks)"
+    );
+    dejavu_win::audio::join_self_pid_for_test(0);
+}
+
+/// The process name of `ours`: no Discord stand-in, no mixer, no other test's app.
+const OURS: &str = "dejavu-ours";
+
+/// Our 440 Hz tone (`TONE_PEAK_DUAL` with `dual`, else `TONE_PEAK`), played for up to
+/// 60 s through WASAPI on the default output by a child under a name of its own, so a
+/// sum route takes it in as any app (see `plan_as_stranger`). Stops when dropped.
+fn ours(dual: bool) -> dejavu_win::testutil::ChildProc {
+    let hz = TONE_HZ.to_string();
+    let mut args = vec!["tone", hz.as_str(), "60000", "long", "device", "default"];
+    if dual {
+        args.push("dual");
+    }
+    dejavu_win::testutil::child_named(OURS, &args).expect("our tone")
 }
 
 fn audio_ready() -> bool {
@@ -1401,7 +1436,7 @@ fn audio_discord_off_never_activates() {
     let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
     let before = dejavu_win::audio::activations(TrackKind::Discord);
     let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
-    let _ours = Tone::play_dual();
+    let _ours = ours(true);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(2200));
@@ -1431,7 +1466,7 @@ fn audio_discord_on_records_its_track() {
     let d = dir("discord-on");
     let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
     let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = true);
-    let _ours = Tone::play_dual();
+    let _ours = ours(true);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(2200));
@@ -1476,7 +1511,7 @@ fn audio_discord_out_with_empty_exclude() {
         c.audio_exclude = Vec::new();
         c.discord_track = false;
     });
-    let _ours = Tone::play_dual();
+    let _ours = ours(true);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(2200));
@@ -1508,17 +1543,18 @@ fn audio_custom_exclude_does_not_let_discord_in() {
         c.audio_exclude = vec!["Custom".into()];
         c.discord_track = true;
     });
-    let _ours = Tone::play_dual();
+    let _ours = ours(true);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(2200));
     let clip = save_one(&b, "customexclude");
+    // A custom exclude is always kept out (stage 4b), beside every Discord client: both
+    // are in K's keys whatever else runs.
+    let k = b.audio_plan_for_test().live.k_keys.read().unwrap().clone();
     drop(child);
     b.shutdown();
-    assert!(
-        log_text()
-            .contains("audio: Custom are kept out of track 1 only while no Discord client runs")
-    );
+    assert!(k.iter().any(|x| x == "custom"), "{k:?}");
+    assert!(k.iter().any(|x| x == STAND_IN), "{k:?}");
     let discord = stream_of(&clip, "Discord").expect("a Discord stream");
     let (m440, m660) = (tone(&clip, 0, TONE_HZ), tone(&clip, 0, CHILD_HZ));
     let d660 = tone(&clip, discord, CHILD_HZ);
@@ -1560,7 +1596,7 @@ fn audio_extras_keep_discord_out_with_empty_exclude() {
         c.discord_track = false;
         c.extra_audio_devices = vec![second.id.clone()];
     });
-    let _ours = Tone::play_dual();
+    let _ours = ours(true);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(1500));
@@ -1604,7 +1640,7 @@ fn audio_game_track_follows_game_pid() {
     });
     let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
     b.set_game_pid_for_test(child.pid);
-    let _ours = Tone::play_dual();
+    let _ours = ours(true);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     let began = Instant::now();
@@ -1653,7 +1689,7 @@ fn audio_discord_started_mid_segment_stays_out() {
         let (b, failures, buffer_dir, _) = audio_buffer(&d, 20, &[STAND_IN], |c| {
             c.discord_track = discord_track;
         });
-        let ours = Tone::play_dual();
+        let ours = ours(true);
         b.start();
         assert!(b.running(), "start: {:?}", failures.lock().unwrap());
         thread::sleep(secs(2));
@@ -2043,16 +2079,22 @@ fn audio_toggle_rotation_count() {
     thread::sleep(secs(6));
     assert_eq!(early_rotations(from), 1, "one toggle, one rotation");
     let from = log_text().len();
+    // Nine toggles of the app, Own, Mix, ..., Own, end where the running segment was
+    // planned (they alone need no rotation: `ask_step` drops it), and the tenth sets a
+    // second app to Own, which asks for one on either route (Mix on the sum route only
+    // joins). So exactly one rotation is due, once the toggles stop.
     for i in 0u32..10 {
-        let to = if i.is_multiple_of(2) {
-            AppState::Mix
-        } else {
-            AppState::Own
+        let (key, to) = match i {
+            9 => ("dejavu-rotapp2", AppState::Own),
+            i if i.is_multiple_of(2) => ("dejavu-rotapp", AppState::Own),
+            _ => ("dejavu-rotapp", AppState::Mix),
         };
-        assert!(b.set_app_state("dejavu-rotapp", to));
+        assert!(b.set_app_state(key, to));
         thread::sleep(ms(200));
     }
-    thread::sleep(secs(6));
+    // Past the settle time and a whole early-rotation gap after it: a second rotation
+    // (the old bug, at the gap's end) would be in the log by then.
+    thread::sleep(secs(8));
     b.shutdown();
     drop(app);
     assert_eq!(early_rotations(from), 1, "ten toggles in 2 s, one rotation");
@@ -2477,7 +2519,7 @@ fn audio_discord_profile_game_pid_is_refused() {
     let before = dejavu_win::audio::activations(TrackKind::Game);
     let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
     b.set_game_pid_for_test(child.pid);
-    let _ours = Tone::play_dual();
+    let _ours = ours(true);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(2200));
@@ -2507,15 +2549,19 @@ fn audio_toggle_mid_buffer_saves_one_clip() {
     }
     let _activity = Activity::start();
     let d = dir("toggle");
-    let (b, failures, _, config) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
+    // A silent Discord stand-in runs throughout: the Discord track is recorded while
+    // an Own client runs.
+    let client = dejavu_win::testutil::child_idle(30_000).expect("client");
+    let (b, failures, _, _) = apps_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(2500));
-    config.write().unwrap().discord_track = true;
-    b.restart();
+    // The Discord control (stage 4b): the app map, no restart.
+    b.set_discord(DiscordState::Own);
     thread::sleep(ms(2500));
     let clip = save_one(&b, "toggle");
     b.shutdown();
+    drop(client);
     assert_eq!(clip_titles(&clip), ["Mix", "Game", "Discord", "Mix (copy)"]);
     let video = dejavu_win::mf::probe_video(&clip, 100_000)
         .expect("probe")

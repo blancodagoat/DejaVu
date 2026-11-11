@@ -2322,10 +2322,18 @@ fn audio_slot_cap_logs_no_slot() {
         );
     }
     let m660 = tone_top(&r, 0, 660.0);
+    // The Mix copy (`MIX_COPY_LAST`) is fed track 1's frames: it holds the app as
+    // track 1 does, and is not one of the other streams.
+    let copy = tracks.iter().position(|t| t.kind == TrackKind::MixCopy);
     let others: Vec<f64> = (1..MAX_AUDIO_TRACKS)
+        .filter(|k| Some(*k) != copy)
         .map(|k| tone_top(&r, k, 660.0))
         .collect();
-    println!("slot cap: 660 Hz {m660:.5} in track 1, {others:.6?} elsewhere");
+    let copied = copy.map(|k| tone_top(&r, k, 660.0));
+    println!(
+        "slot cap: 660 Hz {m660:.5} in track 1, {copied:.5?} in the copy (stream {copy:?}), {others:.6?} elsewhere"
+    );
+    assert_eq!(copy.is_some(), MIX_COPY_LAST, "{tracks:?}");
     if m660 < DUAL_MEASURABLE / 4.0 {
         println!("SKIP slot cap: the tone is not measurable in track 1");
         return;
@@ -2334,6 +2342,12 @@ fn audio_slot_cap_logs_no_slot() {
         others.iter().all(|o| *o < m660 / 10.0),
         "the app without a slot is in another stream"
     );
+    if let Some(c) = copied {
+        assert!(
+            (c - m660).abs() <= m660 / 5.0,
+            "the Mix copy matches track 1: {c:.5} against {m660:.5}"
+        );
+    }
 }
 
 /// The same apps give the same titles and the same sidecar in two segments in a row.
