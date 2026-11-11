@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -126,6 +126,9 @@ const VAD_STAMP_LAG_FRAMES: i64 = RATE as i64 * 38 / 1000;
 /// reach the file.
 pub const GUARD_HOLD: Duration = Duration::from_millis(1500);
 const GUARD_HOLD_FRAMES: i64 = RATE as i64 * GUARD_HOLD.as_millis() as i64 / 1000;
+/// Seconds past a clear check that follows a held one during which frames stay
+/// closed: an app that just exited may still have had its last packet in the engine.
+const HELD_TAIL: f64 = 0.1;
 /// How long `Drop` waits for the guard thread to see its stop.
 const GUARD_JOIN: Duration = Duration::from_millis(200);
 
@@ -572,12 +575,23 @@ struct GuardFlags {
     /// blind span, a later clear check does not vouch for the frames captured under
     /// it: they hold that app's sound, so they stay closed (`MixHold::closed_to`).
     held: AtomicBool,
+    /// QPC seconds (`f64` bits; 0: never) before which every captured frame stays
+    /// closed: the time of the last clear check that ended a hold, plus `HELD_TAIL`.
+    /// The pump may read frames captured under a hold only after that check, so
+    /// `MixHold::mark` compares each packet's capture time with it.
+    held_until: AtomicU64,
 }
 
 impl GuardFlags {
-    /// Takes one check's result; true on a hit, which ends the checking. A hit is
-    /// logged once, a blind check once per segment.
+    /// Takes one check's result, timed when it was recorded (after the check ran); true
+    /// on a hit, which ends the checking.
     fn record(&self, check: am::GuardCheck) -> bool {
+        self.record_at(check, qpc_now())
+    }
+
+    /// `record` for a check recorded at QPC time `now` (seconds). A hit is logged once,
+    /// a blind check once per segment.
+    fn record_at(&self, check: am::GuardCheck, now: f64) -> bool {
         match check {
             am::GuardCheck::Hit => {
                 if !self.hit.swap(true, Ordering::SeqCst) {
@@ -612,7 +626,12 @@ impl GuardFlags {
             }
             am::GuardCheck::Clear => {
                 self.blind.store(false, Ordering::SeqCst);
-                self.held.store(false, Ordering::SeqCst);
+                // The held tree ran until some time before `now`: every frame captured
+                // before it (and the tail) stays closed, read by the pump when it may.
+                if self.held.swap(false, Ordering::SeqCst) && now.is_finite() {
+                    let until = now + HELD_TAIL;
+                    self.held_until.fetch_max(until.to_bits(), Ordering::SeqCst);
+                }
                 false
             }
         }
@@ -632,6 +651,26 @@ impl GuardFlags {
     /// The frames captured right now hold a kept-out app's sound, or may.
     fn held(&self) -> bool {
         self.held.load(Ordering::SeqCst)
+    }
+
+    /// A fail-closed segment: held from its first frame, since the first check has not
+    /// run yet and a clear one later says nothing about the frames before it.
+    fn start_held(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    /// QPC seconds before which captured frames stay closed; 0 when no hold ended.
+    fn held_until(&self) -> f64 {
+        f64::from_bits(self.held_until.load(Ordering::SeqCst))
+    }
+
+    /// Track 1 is written as the mic alone at QPC time `now`: blind, held, or still
+    /// writing the frames closed by the last hold (they leave the hold `GUARD_HOLD`
+    /// after their capture).
+    fn track_one_held(&self, now: f64) -> bool {
+        self.blind.load(Ordering::SeqCst)
+            || self.held()
+            || now < self.held_until() + GUARD_HOLD.as_secs_f64()
     }
 }
 
@@ -686,11 +725,31 @@ struct MixHold {
 }
 
 impl MixHold {
-    /// The frames going into the hold end at mix position `end`; they stay closed when
-    /// a kept-out tree runs right now.
-    fn mark(&mut self, end: i64) {
+    /// The `frames` going into the hold from mix position `from`, the first captured at
+    /// QPC time `time` (seconds, NaN when unknown). They stay closed when a kept-out
+    /// tree runs right now, and so does every frame captured before the clear check
+    /// that ended a hold (`GuardFlags::held_until`), however late the pump reads it.
+    fn mark(&mut self, from: i64, frames: i64, time: f64) {
+        let end = from + frames.max(0);
         if self.flags.held() {
             self.closed_to = self.closed_to.max(end);
+            return;
+        }
+        let until = self.flags.held_until();
+        if until <= 0.0 {
+            return;
+        }
+        let shut = if time.is_finite() {
+            (((until - time) * RATE as f64).ceil().max(0.0) as i64).min(frames.max(0))
+        } else if qpc_now() < until + GUARD_HOLD.as_secs_f64() {
+            // No capture time: closed whole while it may still be the held app's.
+            frames.max(0)
+        } else {
+            0
+        };
+        // Nothing of this packet closed: the frames before it keep what they had.
+        if shut > 0 {
+            self.closed_to = self.closed_to.max(from + shut);
         }
     }
 
@@ -1175,12 +1234,13 @@ impl AudioLoopback {
         self.guard_flags.hit()
     }
 
-    /// Track 1's system part is held right now: the last guard check was `Held` (fail
-    /// closed) or `Blind`, or it is closed for the whole segment (the activation cap, or
-    /// a fail-closed route with no tree to exclude). A hit is not counted; it ends the
-    /// segment instead.
+    /// Track 1's system part is held right now: the last guard check was `Held` or
+    /// `Blind`, a fail-closed segment has not had its first check yet, the frames a
+    /// hold closed are still being written, or it is closed for the whole segment (the
+    /// activation cap, or a fail-closed route with no tree to exclude). A hit is not
+    /// counted; it ends the segment instead.
     pub fn track_one_held(&self) -> bool {
-        self.failed_closed || self.guard_flags.blind.load(Ordering::SeqCst)
+        self.failed_closed || self.guard_flags.track_one_held(qpc_now())
     }
 
     /// The lag each sum member's newest stretch is placed by, in frames (`None`: not
@@ -1563,7 +1623,7 @@ impl AudioLoopback {
         // A fail-closed segment is held from its first frame: the first check has not
         // run yet, and a clear one later says nothing about the frames before it.
         if matches!(&plan.route, Some(TrackOne::FailClosed { .. })) {
-            guard_flags.held.store(true, Ordering::SeqCst);
+            guard_flags.start_held();
         }
         let hold = mix_guard.as_ref().map(|_| MixHold {
             from: 0,
@@ -2621,7 +2681,7 @@ impl Pump {
         if let Some(h) = self.hold.as_mut() {
             h.sys.extend(self.mix.iter().copied());
             h.mic.extend(mic.iter().copied());
-            h.mark(self.written + frames);
+            h.mark(self.written, frames, self.timeline);
         }
         self.written += frames;
         self.timeline += frames as f64 / RATE as f64;
@@ -3695,24 +3755,27 @@ mod tests {
             closed_to: 0,
             out: Vec::new(),
         };
+        // Capture time of mix position `p`.
+        let t = |p: i64| 100.0 + p as f64 / RATE as f64;
         let flags = Arc::new(GuardFlags::default());
         let mut h = hold(&flags);
         // Captured under a clear guard: open.
-        h.mark(100);
+        h.mark(0, 100, t(0));
         assert_eq!(h.closed_to, 0);
         assert_eq!(h.closed(0, 100), 0);
         // The held app runs: muted now, and what is captured meanwhile is closed.
-        flags.record(Held);
-        h.mark(300);
+        flags.record_at(Held, t(100));
+        h.mark(100, 200, t(100));
         assert_eq!(h.closed(0, 100), 100);
         // A check that cannot run in between changes nothing about that.
-        flags.record(Blind);
-        h.mark(400);
-        // The app exited and a check came back clear: the guard no longer mutes, but
-        // the frames captured up to that check still hold the app's last sound.
-        flags.record(Clear);
+        flags.record_at(Blind, t(300));
+        h.mark(300, 100, t(300));
+        // The app exited and a check came back clear (its tail ends at position 400):
+        // the guard no longer mutes, but the frames captured up to that check still
+        // hold the app's last sound.
+        flags.record_at(Clear, t(400) - HELD_TAIL);
         assert!(!flags.muted() && !flags.held());
-        h.mark(500);
+        h.mark(400, 100, t(400));
         assert_eq!(h.closed_to, 400);
         assert_eq!(
             h.closed(100, 200),
@@ -3729,14 +3792,98 @@ mod tests {
         // A blind span alone is vouched for by the next clear check, as before.
         let flags = Arc::new(GuardFlags::default());
         let mut h = hold(&flags);
-        flags.record(Blind);
-        h.mark(100);
+        flags.record_at(Blind, t(0));
+        h.mark(0, 100, t(0));
         assert_eq!(h.closed(0, 100), 100);
-        flags.record(Clear);
+        flags.record_at(Clear, t(100));
         assert_eq!(h.closed(0, 100), 0);
         // A hit mutes everything written from then on.
-        flags.record(Hit);
+        flags.record_at(Hit, t(100));
         assert_eq!(h.closed(0, 100), 100);
+    }
+
+    #[test]
+    fn a_held_apps_frames_read_after_the_clear_check_stay_closed() {
+        use am::GuardCheck::{Clear, Held};
+        let hold = |flags: &Arc<GuardFlags>| MixHold {
+            from: 0,
+            sys: VecDeque::new(),
+            mic: VecDeque::new(),
+            flags: Arc::clone(flags),
+            closed_to: 0,
+            out: Vec::new(),
+        };
+        let r = RATE as i64;
+        // Capture time of mix position `p`: position 0 is captured at 10 s.
+        let t = |p: i64| 10.0 + p as f64 / RATE as f64;
+        let flags = Arc::new(GuardFlags::default());
+        let mut h = hold(&flags);
+        // Held at 10 s; the app exits; the check at 11 s comes back clear before the
+        // pump has read the frames of 10.5 s to 11 s (a late pump).
+        flags.record_at(Held, t(0));
+        h.mark(0, r / 2, t(0));
+        assert_eq!(h.closed_to, r / 2);
+        flags.record_at(Clear, t(r));
+        assert!(!flags.held() && !flags.muted());
+        // Read after the clear check, captured before it: closed.
+        h.mark(r / 2, r / 2, t(r / 2));
+        assert_eq!(h.closed_to, r);
+        // Captured across the check: closed up to the check plus the tail.
+        let tail = (HELD_TAIL * RATE as f64).ceil() as i64;
+        h.mark(r, r / 2, t(r));
+        assert_eq!(h.closed_to, r + tail);
+        // Captured past the tail: open.
+        h.mark(r + r / 2, r / 2, t(r + r / 2));
+        assert_eq!(h.closed_to, r + tail);
+        assert_eq!(h.closed(r + r / 2, r / 2), 0);
+        // A whole held span the pump never read until after the clear: closed too.
+        let flags = Arc::new(GuardFlags::default());
+        let mut h = hold(&flags);
+        flags.record_at(Held, t(0));
+        flags.record_at(Clear, t(r));
+        h.mark(0, r, t(0));
+        assert_eq!(h.closed_to, r);
+        // A packet without a capture time read right after the clear: closed whole.
+        let flags = Arc::new(GuardFlags::default());
+        let mut h = hold(&flags);
+        flags.record_at(Held, qpc_now());
+        flags.record_at(Clear, qpc_now());
+        h.mark(0, 480, f64::NAN);
+        assert_eq!(h.closed_to, 480);
+        // A clear check after a blind span, never held, closes nothing.
+        let flags = Arc::new(GuardFlags::default());
+        let mut h = hold(&flags);
+        flags.record_at(am::GuardCheck::Blind, t(0));
+        flags.record_at(Clear, t(r));
+        h.mark(0, r, t(0));
+        assert_eq!(h.closed_to, 0);
+    }
+
+    #[test]
+    fn track_one_reads_held_from_a_fail_closed_start_until_the_closed_frames_are_written() {
+        use am::GuardCheck::{Blind, Clear};
+        let hold_s = GUARD_HOLD.as_secs_f64();
+        // Never held: not reported held, before or after a clear check.
+        let f = GuardFlags::default();
+        assert!(!f.track_one_held(50.0));
+        f.record_at(Clear, 50.0);
+        assert!(!f.track_one_held(50.0));
+        // A blind check is reported until one runs.
+        f.record_at(Blind, 51.0);
+        assert!(f.track_one_held(51.0));
+        f.record_at(Clear, 52.0);
+        assert!(!f.track_one_held(52.0));
+        // A fail-closed segment is held from its start, before its first check.
+        let f = GuardFlags::default();
+        f.start_held();
+        assert!(f.held() && !f.muted());
+        assert!(f.track_one_held(10.0));
+        // After the clear check, the frames captured before it are still waiting in
+        // the hold: reported held until they are written.
+        f.record_at(Clear, 11.0);
+        assert!(f.track_one_held(11.0));
+        assert!(f.track_one_held(11.0 + HELD_TAIL + hold_s - 0.01));
+        assert!(!f.track_one_held(11.0 + HELD_TAIL + hold_s + 0.01));
     }
 
     #[test]
