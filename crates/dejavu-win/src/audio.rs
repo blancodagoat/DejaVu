@@ -64,6 +64,7 @@ use windows::core::{
 
 use crate::com::{self, MtaSend, spawn_mta};
 use crate::mf::{self, hr_text};
+use crate::sessions::{AppsSnapshot, SnapshotReader};
 
 /// Activation wait for the process-loopback virtual device.
 const ACTIVATION_WAIT: Duration = Duration::from_secs(5);
@@ -269,8 +270,15 @@ impl SideMute {
     fn tick(&mut self, muted: bool, captured_to: i64) {
         self.now = muted;
         if muted {
-            self.closed_to = self.closed_to.max(captured_to + SIDE_MUTE_TAIL_FRAMES);
+            self.close(captured_to);
         }
+    }
+
+    /// Closes everything captured up to mix position `captured_to` without holding the
+    /// mute: a member found taking in a kept-out app is left out from now on, and what
+    /// it captured since the last clear check is still in the hold.
+    fn close(&mut self, captured_to: i64) {
+        self.closed_to = self.closed_to.max(captured_to + SIDE_MUTE_TAIL_FRAMES);
     }
 
     /// Silences the frames of `out` (interleaved stereo from track position `from`) that
@@ -458,6 +466,10 @@ pub struct LiveApps {
     pub rotate_wanted: AtomicBool,
     /// The running pump's join channel.
     pub join_tx: Mutex<Option<mpsc::Sender<u32>>>,
+    /// The session watcher's snapshots (P9 sets it from `SessionWatcher::reader`). A
+    /// planned route's capture of a routed device whole is checked against them; while
+    /// it is `None` such a capture stays silent.
+    pub sessions: std::sync::RwLock<Option<SnapshotReader>>,
 }
 
 /// Writes `aud_<ts>.tracks` through `aud_<ts>.tracks.part` and a rename, so a
@@ -528,7 +540,12 @@ fn open_side(
     keep_out: &[String],
 ) -> (Source, String) {
     let title = track.title.as_str();
-    match open_capture(track, pid, system, began, keep_out) {
+    let keep_out = if keep_out.is_empty() {
+        dejavu_core::config::discord_names()
+    } else {
+        keep_out.to_vec()
+    };
+    match open_capture(track, pid, system, began, &keep_out, &[pid], &Feed::Direct) {
         Ok(OpenedCapture {
             client,
             capture,
@@ -571,6 +588,8 @@ enum OpenFail {
     Silent,
     Skipped,
     KeptOut,
+    /// A routed device recorded whole with no session watcher to check it against.
+    Unwatched,
     Failed(Error),
 }
 
@@ -587,6 +606,13 @@ impl OpenFail {
                 report_side(title, "kept out: an excluded app plays on its device");
                 format!("{title} (kept out)")
             }
+            OpenFail::Unwatched => {
+                report_side(
+                    title,
+                    "silent: it plays on its own device, and no session list watches that device",
+                );
+                format!("{title} (unwatched)")
+            }
             OpenFail::Failed(e) => {
                 report_side(title, &format!("unavailable: {}", error_text(e)));
                 format!("{title} (unavailable)")
@@ -595,16 +621,68 @@ impl OpenFail {
     }
 }
 
+/// Where a `SideGuard` reads the sessions of the device it watches.
+#[derive(Clone)]
+enum Feed {
+    /// Its own session manager, enumerated each check: the legacy Game track only.
+    Direct,
+    /// The P6 session watcher's snapshot (`LiveApps::sessions`), so a check never calls
+    /// `GetSessionEnumerator` (each call keeps about 4 KB that is never freed). The
+    /// keep-out follows `LiveApps::k_keys` at each check. No reader: the routed device
+    /// cannot be watched and the capture does not open (fail closed).
+    Watched(Option<SnapshotReader>, Arc<LiveApps>),
+}
+
+/// A watched snapshot older than this says nothing about the device now: the watcher
+/// publishes every `REFRESH_EVERY` (500 ms), so this is a stopped or wedged watcher.
+const WATCH_STALE: Duration = Duration::from_secs(3);
+
+/// The sessions on `device` in the watcher's snapshot, as `(pid, playing)`. `None`
+/// (fail closed): no snapshot, or one older than `WATCH_STALE`.
+fn watched_table(snap: Option<&AppsSnapshot>, device: &str) -> Option<Vec<(u32, bool)>> {
+    let snap = snap?;
+    if snap.taken.elapsed() > WATCH_STALE {
+        return None;
+    }
+    Some(
+        snap.sessions
+            .iter()
+            .filter(|s| s.device == device)
+            .map(|s| (s.pid, s.active))
+            .collect(),
+    )
+}
+
+/// The names a routed device recorded whole is checked for: every Discord client and
+/// every key kept out of track 1, without the markers that name no process.
+fn routed_keep_out(k_keys: &[String]) -> Vec<String> {
+    let mut out = dejavu_core::config::discord_names();
+    out.extend(
+        k_keys
+            .iter()
+            .filter(|k| {
+                k.as_str() != audio_route::UNLISTED_OFF
+                    && k.as_str() != dejavu_core::apps::SYSTEM_SOUNDS_KEY
+            })
+            .cloned(),
+    );
+    out
+}
+
 /// `open_side`'s capture of `pid` for `track`, with the routed-device rule. A routed
-/// device is recorded whole, so for the Game track and an Own app it is checked first
-/// (`SideGuard`): an app kept out (`keep_out`, Discord at least) playing there keeps
-/// the track silent. Never logs; the caller does (`OpenFail::label`).
+/// device is recorded whole, so it is checked first (`SideGuard`): an app kept out
+/// (`keep_out`, Discord at least) playing there keeps the track silent. On the legacy
+/// route (`Feed::Direct`) that is the Game track; on a planned one it is every Own,
+/// Game and Discord track, whose own roots (`roots`) never count. Never logs; the
+/// caller does (`OpenFail::label`).
 fn open_capture(
     track: &Track,
     pid: u32,
     system: bool,
     began: Instant,
     keep_out: &[String],
+    roots: &[u32],
+    feed: &Feed,
 ) -> std::result::Result<OpenedCapture, OpenFail> {
     if !system || pid == 0 {
         return Err(OpenFail::Silent);
@@ -613,8 +691,14 @@ fn open_capture(
         return Err(OpenFail::Skipped);
     };
     count_activation(track.kind);
-    let guarded = matches!(track.kind, TrackKind::Game | TrackKind::App);
-    let mut kept_out = false;
+    let guarded = match feed {
+        Feed::Direct => matches!(track.kind, TrackKind::Game | TrackKind::App),
+        Feed::Watched(..) => matches!(
+            track.kind,
+            TrackKind::Game | TrackKind::App | TrackKind::Discord
+        ),
+    };
+    let mut fail = None;
     let opened = (|| -> Result<OpenedCapture> {
         let session = find_session_device(pid).unwrap_or(None);
         let chosen = am::choose_route(pid, true, true, session.as_ref().map(|s| s.1));
@@ -623,9 +707,13 @@ fn open_capture(
             Some(am::Path::RoutedDevice) => match &session {
                 Some((device, _)) => {
                     if guarded {
-                        let mut g = SideGuard::new(device, pid, keep_out);
+                        if matches!(feed, Feed::Watched(None, _)) {
+                            fail = Some(OpenFail::Unwatched);
+                            return Err(E_POINTER.into());
+                        }
+                        let mut g = SideGuard::new(device, roots, keep_out, feed);
                         if !g.keep() {
-                            kept_out = true;
+                            fail = Some(OpenFail::KeptOut);
                             return Err(E_POINTER.into());
                         }
                         guard = Some(g);
@@ -648,64 +736,88 @@ fn open_capture(
             guard,
         })
     })();
-    opened.map_err(|e| {
-        if kept_out {
-            OpenFail::KeptOut
-        } else {
-            OpenFail::Failed(e)
-        }
-    })
+    opened.map_err(|e| fail.unwrap_or(OpenFail::Failed(e)))
 }
 
-/// Re-checks the endpoint a routed Game track records whole: an excluded app (Discord)
-/// with a session there, or a table or process tree that cannot be read, mutes the
-/// track for the rest of the segment (`audio_devices::check_extra`, fails closed). The
-/// game's own tree never counts, so a game that shares a name with a kept-out app is
-/// decided upstream (Task 14 refuses it), not here. Pump thread only after construction.
+/// Re-checks the endpoint a routed track records whole: a kept-out app with a session
+/// there, or sessions or a process tree that cannot be read, mutes the capture for the
+/// rest of the segment (`audio_devices::check_extra`, fails closed). The trees of the
+/// track's own roots never count, so a game that shares a name with a kept-out app is
+/// decided upstream (Task 14 refuses it), not here, and the Discord track's own clients
+/// are not kept out of it. A kept-out process inside a root's tree is the guard
+/// thread's side hit instead. Pump thread only after construction.
 struct SideGuard {
+    /// `Feed::Direct`: the device's own session manager.
     sessions: Option<IAudioSessionManager2>,
+    /// `Feed::Watched`: the watcher's snapshot, the device's id in it and the live
+    /// keep-out.
+    watched: Option<(SnapshotReader, Option<String>, Arc<LiveApps>)>,
     tree: ExtraGuard,
-    game: u32,
-    game_tree: Vec<u32>,
+    roots: Vec<u32>,
 }
 
 impl SideGuard {
-    fn new(device: &IMMDevice, game: u32, keep_out: &[String]) -> Self {
-        let names = if keep_out.is_empty() {
-            dejavu_core::config::discord_names()
-        } else {
-            keep_out.to_vec()
-        };
-        let game_tree = match crate::native::process_rows() {
-            Some(r) => dejavu_core::procs::pid_tree(game, &r),
-            None => vec![game],
+    fn new(device: &IMMDevice, roots: &[u32], keep_out: &[String], feed: &Feed) -> Self {
+        let (sessions, watched) = match feed {
+            Feed::Direct => (session_manager(device).ok(), None),
+            Feed::Watched(reader, live) => (
+                None,
+                reader
+                    .clone()
+                    .map(|r| (r, device_id(device), Arc::clone(live))),
+            ),
         };
         SideGuard {
-            sessions: session_manager(device).ok(),
+            sessions,
+            watched,
             tree: ExtraGuard {
-                keep_out: names,
+                keep_out: keep_out.to_vec(),
                 excluded: None,
                 pids: vec![u32::MAX],
                 checked: Instant::now(),
             },
-            game,
-            game_tree,
+            roots: roots.to_vec(),
+        }
+    }
+
+    /// The device's sessions right now; `None` when they cannot be read.
+    fn table(&self) -> Option<Vec<(u32, bool)>> {
+        match &self.watched {
+            Some((reader, device, _)) => {
+                let device = device.as_deref()?;
+                watched_table(reader.snapshot().as_deref(), device)
+            }
+            None => self.sessions.as_ref().and_then(|m| sessions_of(m).ok()),
         }
     }
 
     /// Whether the endpoint holds nothing kept out right now.
     fn keep(&mut self) -> bool {
         self.tree.checked = Instant::now();
-        let table = self.sessions.as_ref().and_then(|m| sessions_of(m).ok());
+        if let Some((_, _, live)) = &self.watched {
+            // Leaf lock, cloned out and dropped at once.
+            let names = routed_keep_out(&read(&live.k_keys));
+            if names != self.tree.keep_out {
+                self.tree.keep_out = names;
+                self.tree.pids = vec![u32::MAX];
+            }
+        }
+        let table = self.table();
         let mut pids: Vec<u32> = table.iter().flatten().map(|s| s.0).collect();
         pids.sort_unstable();
         pids.dedup();
         if pids != self.tree.pids {
             self.tree.pids = pids;
-            self.tree.refresh_tree();
-            if let Some(t) = self.tree.excluded.as_mut() {
-                t.retain(|p| *p != self.game && !self.game_tree.contains(p));
-            }
+            self.tree.excluded = crate::native::process_rows().map(|r| {
+                let own: Vec<u32> = self
+                    .roots
+                    .iter()
+                    .flat_map(|root| dejavu_core::procs::pid_tree(*root, &r))
+                    .collect();
+                let mut t = dejavu_core::procs::excluded_tree(&self.tree.keep_out, &r);
+                t.retain(|p| !own.contains(p));
+                t
+            });
         }
         ad::check_extra(table.as_deref(), self.tree.excluded.as_deref()) == ad::ExtraCheck::Keep
     }
@@ -1307,6 +1419,9 @@ impl OwnTrack {
         for (i, c) in self.caps.iter_mut().enumerate() {
             if check && !c.dead && self.guards[i].as_mut().is_some_and(|g| !g.keep()) {
                 c.dead = true;
+                // Its frames since the last clear check are in the assembler, held
+                // `GUARD_HOLD`: they are closed before they are written.
+                self.mute.close(written);
                 log::write(&format!(
                     "{title} track: pid {} left out until the next segment (an excluded app now plays on its device)",
                     c.pid
@@ -1792,16 +1907,8 @@ impl AudioLoopback {
         let game_tee = reference_tee || (system && include_only && pid != 0 && game_is_window);
         // An Own capture of a routed device whole is checked for every app kept out of
         // track 1 (and Discord, always), not only the `audioExclude` names.
-        let mut own_keep_out = dejavu_core::config::discord_names();
-        own_keep_out.extend(
-            read(&plan.live.k_keys)
-                .iter()
-                .filter(|k| {
-                    k.as_str() != audio_route::UNLISTED_OFF
-                        && k.as_str() != dejavu_core::apps::SYSTEM_SOUNDS_KEY
-                })
-                .cloned(),
-        );
+        let own_keep_out = routed_keep_out(&read(&plan.live.k_keys));
+        let feed = Feed::Watched(read(&plan.live.sessions).clone(), Arc::clone(&plan.live));
         // Every capture that is its own activation (the side tracks', the Own tracks'
         // roots and the sum's members) opens at once, each on its own worker with the
         // whole budget: one that hangs costs only itself.
@@ -1831,8 +1938,17 @@ impl AudioLoopback {
                     let mut at = Vec::with_capacity(roots.len());
                     for root in roots.iter().copied() {
                         let (t, keep_out) = (t.clone(), own_keep_out.clone());
+                        let (all, feed) = (roots.clone(), feed.clone());
                         jobs.push(Box::new(move || {
-                            Opened::Own(open_capture(&t, root, side_system, began, &keep_out))
+                            Opened::Own(open_capture(
+                                &t,
+                                root,
+                                side_system,
+                                began,
+                                &keep_out,
+                                &all,
+                                &feed,
+                            ))
                         }));
                         at.push(jobs.len() - 1);
                     }
@@ -1917,7 +2033,6 @@ impl AudioLoopback {
                             _ => failed = Some(OpenFail::Skipped.label(&t.title)),
                         }
                     }
-                    side_roots.push(roots);
                     if caps.is_empty() {
                         let label = failed.unwrap_or_else(|| format!("{} (silent)", t.title));
                         (Source::Silence, label)
@@ -1934,6 +2049,9 @@ impl AudioLoopback {
                         if calibrate {
                             spawn_lag_worker(jobs_rx, lags_tx);
                         }
+                        // Only a track with a capture is watched: the guard and the
+                        // hold run for side tracks that can hear something.
+                        side_roots.push(roots);
                         let own = OwnTrack {
                             asm: am::SumAssembler::new(caps.len()),
                             caps,
@@ -2293,17 +2411,23 @@ impl Drop for AudioLoopback {
             p.finish_sum();
             p.finish_own(waited);
             p.drain_sides()?;
+            // The held parts of track 1 and of the Own tracks are written now, after one
+            // last check, so the second since the guard's last one cannot carry a new
+            // Discord in either. A last check that cannot run leaves the held part of
+            // track 1 without its system audio and every side track silent (blind sets
+            // every side hit). After a track 1 hit the check still runs for the side
+            // tracks.
+            if let Some(g) = &self.mix_guard
+                && (!self.guard_flags.hit() || !g.side_roots.is_empty())
+            {
+                let check = g.check();
+                if !self.guard_flags.hit() {
+                    self.guard_flags.record(check);
+                }
+                p.refresh_own_mutes();
+            }
             // Every track ends where the mix does.
             p.level_sides()?;
-            // The held part of track 1 is written now, after one last check, so the
-            // second since the guard's last one cannot carry a new Discord in either.
-            // A last check that cannot run leaves the held part without its system
-            // audio.
-            if let Some(g) = &self.mix_guard
-                && !self.guard_flags.hit()
-            {
-                self.guard_flags.record(g.check());
-            }
             p.flush_hold(0)?;
             for side in &p.sides {
                 if let Source::Capture(c) = &side.source
@@ -3299,6 +3423,29 @@ impl Pump {
     fn tick_own(&mut self) -> Result<()> {
         let (written, timeline) = (self.written, self.timeline);
         let mut any = false;
+        for side in &mut self.sides {
+            let Source::Own(o) = &mut side.source else {
+                continue;
+            };
+            any = true;
+            o.tick(&side.title, written, timeline);
+        }
+        if !any {
+            return Ok(());
+        }
+        self.refresh_own_mutes();
+        for i in 0..self.sides.len() {
+            if matches!(self.sides[i].source, Source::Own(_)) {
+                self.emit_own(i, self.written - GUARD_HOLD_FRAMES)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Each Own track's live mute from `live.muted` and the guard's side hits as they
+    /// are now, closing what was captured up to `written` while one holds.
+    fn refresh_own_mutes(&mut self) {
+        let written = self.written;
         let muted: Vec<bool> = {
             // Leaf lock, read and dropped before anything else runs.
             let m = read(&self.live.muted);
@@ -3314,23 +3461,12 @@ impl Pump {
             let Source::Own(o) = &mut side.source else {
                 continue;
             };
-            any = true;
-            o.tick(&side.title, written, timeline);
             let hit = self
                 .side_hits
                 .get(o.hit)
                 .is_some_and(|h| h.load(Ordering::SeqCst));
             o.mute.tick(key_muted || hit, written);
         }
-        if !any {
-            return Ok(());
-        }
-        for i in 0..self.sides.len() {
-            if matches!(self.sides[i].source, Source::Own(_)) {
-                self.emit_own(i, self.written - GUARD_HOLD_FRAMES)?;
-            }
-        }
-        Ok(())
     }
 
     /// Writes Own track `i` up to mix position `upto`: its members' sum, each at its
@@ -4947,6 +5083,81 @@ mod tests {
         let mut out = vec![7i16; 20];
         m.apply(until + 10_000, &mut out);
         assert!(out.iter().all(|v| *v == 7));
+    }
+
+    #[test]
+    fn a_member_left_out_closes_what_it_already_captured() {
+        // A routed member fails its re-check while frames up to 5000 are captured: the
+        // ones still held (behind 5000) and the member tail after them are written
+        // silent, with no mute holding, so the next tick's clear state keeps them shut.
+        let mut m = SideMute::default();
+        m.close(5000);
+        m.tick(false, 5100);
+        let until = 5000 + SIDE_MUTE_TAIL_FRAMES;
+        let mut out = vec![7i16; 2 * 1000];
+        m.apply(until - 600, &mut out);
+        assert!(out[..1200].iter().all(|v| *v == 0), "held frames closed");
+        assert!(out[1200..].iter().all(|v| *v == 7), "later frames written");
+        // A close never opens what a mute already closed further.
+        m.tick(true, 9000);
+        m.tick(false, 9100);
+        m.close(1000);
+        let mut out = vec![7i16; 2];
+        m.apply(9000, &mut out);
+        assert!(out.iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn a_watched_routed_device_reads_only_its_own_fresh_rows() {
+        let row = |pid: u32, device: &str, active: bool| SessionRow {
+            pid,
+            key: String::new(),
+            active,
+            system_sounds: false,
+            multi_process: false,
+            device: device.to_string(),
+            on_default: false,
+        };
+        let snap = AppsSnapshot {
+            sessions: vec![
+                row(10, "chat", true),
+                row(20, "game", true),
+                row(30, "chat", false),
+            ],
+            ..AppsSnapshot::default()
+        };
+        assert_eq!(
+            watched_table(Some(&snap), "chat"),
+            Some(vec![(10, true), (30, false)])
+        );
+        assert_eq!(watched_table(Some(&snap), "other"), Some(Vec::new()));
+        // No watcher, or one that stopped publishing: fail closed.
+        assert_eq!(watched_table(None, "chat"), None);
+        let Some(old) = Instant::now().checked_sub(WATCH_STALE + Duration::from_secs(1)) else {
+            return;
+        };
+        let stale = AppsSnapshot { taken: old, ..snap };
+        assert_eq!(watched_table(Some(&stale), "chat"), None);
+    }
+
+    #[test]
+    fn a_routed_device_is_checked_for_discord_and_every_key_kept_out() {
+        let keys = vec![
+            "firefox".to_string(),
+            audio_route::UNLISTED_OFF.to_string(),
+            dejavu_core::apps::SYSTEM_SOUNDS_KEY.to_string(),
+        ];
+        let names = routed_keep_out(&keys);
+        for d in dejavu_core::config::discord_names() {
+            assert!(names.contains(&d), "{d}");
+        }
+        assert!(names.contains(&"firefox".to_string()));
+        assert!(!names.iter().any(|n| n == audio_route::UNLISTED_OFF));
+        assert!(
+            !names
+                .iter()
+                .any(|n| n == dejavu_core::apps::SYSTEM_SOUNDS_KEY)
+        );
     }
 
     #[test]

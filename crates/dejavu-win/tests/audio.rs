@@ -2444,6 +2444,29 @@ fn audio_mix_copy_is_last() {
     assert_eq!(dejavu_win::mf::audio_stream_count(&r.path).unwrap(), 3);
     let sidecar = std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(&r.path)).unwrap();
     assert!(sidecar.starts_with("Mix,probe,Mix (copy)"), "{sidecar}");
+    // A clip's tracks are named and grouped by the Task 7 patch: the Mix copy must come
+    // out last with tkhd flags 2 (enabled, in the movie, not the group's default), the
+    // Mix with 3, and be read back as the copy.
+    let part = tmp("own_mix_copy_named.mp4");
+    std::fs::copy(&r.path, &part).expect("a copy to name");
+    let names: Vec<String> = r.tracks.iter().map(|t| t.title.clone()).collect();
+    dejavu_win::remux::name_part(&part, &names, false).expect("the tracks are named");
+    let soun: Vec<_> = dejavu_core::mp4::read_tracks_path(&part)
+        .expect("the named copy reads")
+        .into_iter()
+        .filter(|t| &t.handler == b"soun")
+        .collect();
+    let flags: Vec<u32> = soun.iter().map(|t| t.tkhd_flags).collect();
+    assert_eq!(flags, [3, 2, 2], "tkhd flags of Mix, probe and the copy");
+    let read_back = dejavu_core::mp4_tracks::audio_tracks_flagged(
+        &soun
+            .iter()
+            .map(|t| Some(t.name.clone()))
+            .collect::<Vec<_>>(),
+        Some(&flags),
+    );
+    assert_eq!(read_back.last().map(|t| t.kind), Some(TrackKind::MixCopy));
+    let _ = std::fs::remove_file(&part);
     let (mix, copy) = (peaks(&r, 0, 1), peaks(&r, 2, 1));
     let c = correlation(&mix, &copy);
     println!(

@@ -542,6 +542,13 @@ impl SessionWatcher {
         Arc::clone(&g)
     }
 
+    /// A handle that reads this watcher's snapshots from anywhere without keeping the
+    /// watcher alive (P8: the Own tracks' routed-device guard reads it each check
+    /// instead of enumerating sessions itself).
+    pub fn reader(&self) -> SnapshotReader {
+        SnapshotReader(Arc::downgrade(&self.shared))
+    }
+
     /// `f` runs on the worker after each snapshot whose sessions or titles changed, with
     /// no lock held, under `panic::contained`.
     pub fn on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
@@ -611,6 +618,26 @@ impl SessionWatcher {
 impl Drop for SessionWatcher {
     fn drop(&mut self) {
         self.halt();
+    }
+}
+
+/// `SessionWatcher::reader`: the watcher's last snapshot, or `None` once the watcher is
+/// gone. A clone of an `Arc` per read, never a wait on the worker and never a
+/// `GetSessionEnumerator` call.
+#[derive(Clone)]
+pub struct SnapshotReader(std::sync::Weak<Shared>);
+
+impl SnapshotReader {
+    pub fn snapshot(&self) -> Option<Arc<AppsSnapshot>> {
+        let shared = self.0.upgrade()?;
+        let g = shared.snap.read().unwrap_or_else(PoisonError::into_inner);
+        Some(Arc::clone(&g))
+    }
+}
+
+impl std::fmt::Debug for SnapshotReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SnapshotReader")
     }
 }
 
