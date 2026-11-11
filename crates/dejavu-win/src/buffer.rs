@@ -589,20 +589,36 @@ fn live_keys(
     (k_keys, muted)
 }
 
-/// The friendly names of the output devices set to their own track
-/// (`extra_audio_tracks`), in the config's order: connected outputs only, never the
-/// default device (it is the mix), each name once.
-fn device_track_names(ids: &[String], outputs: &[OutputDevice]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// The output devices set to their own track (`extra_audio_tracks`), as `(id, friendly
+/// name)` in the config's order: connected outputs only, never the default device (it
+/// is the mix), each name once.
+fn device_tracks_of(ids: &[String], outputs: &[OutputDevice]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
     for id in ids {
         let Some(d) = outputs.iter().find(|o| same_id(&o.id, id)) else {
             continue;
         };
-        if !d.is_default && !out.contains(&d.name) {
-            out.push(d.name.clone());
+        if !d.is_default && !out.iter().any(|(_, n)| *n == d.name) {
+            out.push((d.id.clone(), d.name.clone()));
         }
     }
     out
+}
+
+/// The endpoint id behind each planned `Device` track (`AudioPlan::devices`).
+/// `plan_slots` titles the devices in the order given and keeps the first ones, and a
+/// track set keeps one kind in insertion order, so the Device tracks pair with the
+/// devices in order.
+fn device_track_ids(
+    tracks: &TrackSet,
+    devices: &[(String, String)],
+) -> Vec<(tracks::Track, String)> {
+    tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Device)
+        .zip(devices)
+        .map(|(t, (id, _))| (t.clone(), id.clone()))
+        .collect()
 }
 
 /// A clone of the running pump's join sender, the lock dropped at once.
@@ -1392,11 +1408,12 @@ impl ReplayBuffer {
         let app_only = matches!(rp.track_one, TrackOne::AppOnly { .. });
         // The devices set to their own track, by friendly name (listing the outputs
         // needs COM, which the audio-start thread has; without it there are none).
-        let device_tracks = if system && !c.extra_audio_tracks.is_empty() {
-            device_track_names(&c.extra_audio_tracks, &crate::audio::output_devices())
+        let devices = if system && !c.extra_audio_tracks.is_empty() {
+            device_tracks_of(&c.extra_audio_tracks, &crate::audio::output_devices())
         } else {
             Vec::new()
         };
+        let device_tracks: Vec<String> = devices.iter().map(|(_, n)| n.clone()).collect();
         let tracks = plan_tracks(&TrackInputs {
             system,
             mic: c.microphone,
@@ -1431,12 +1448,6 @@ impl ReplayBuffer {
         }
         for t in tracks.iter() {
             match t.kind {
-                // Planned and titled here; the capture that fills it is not built
-                // yet, so the stream holds silence.
-                TrackKind::Device => self.note_once(format!(
-                    "audio: {} has its own track, which stays silent: recording a device on its own track is not built yet",
-                    t.title
-                )),
                 TrackKind::Discord => {
                     plan.apps
                         .push((t.clone(), discord_roots.clone(), discord_keys_own.clone()))
@@ -1465,6 +1476,9 @@ impl ReplayBuffer {
             };
         }
         plan.game_key = game_key;
+        // Each device on its own track is recorded whole, checked for every app kept
+        // out of track 1 (Task 16').
+        plan.devices = device_track_ids(&tracks, &devices);
         plan.tracks = tracks;
         write(&self.inner.last_route, Some(rp.track_one.clone()));
         plan.route = Some(rp.track_one);
@@ -3161,17 +3175,71 @@ mod tests {
             out("{twin}", "Sonar Chat", false),
         ];
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // The config's order and spelling; a device that is not connected has no track.
+        let pair = |id: &str, name: &str| (id.to_string(), name.to_string());
+        // The config's order; the id as Windows lists it; a device that is not
+        // connected has no track.
         assert_eq!(
-            device_track_names(&ids(&["{MEDIA}", "{gone}", "{chat}"]), &outputs),
-            ["Sonar Media", "Sonar Chat"]
+            device_tracks_of(&ids(&["{MEDIA}", "{gone}", "{chat}"]), &outputs),
+            [pair("{media}", "Sonar Media"), pair("{chat}", "Sonar Chat")]
         );
         // The default device is the mix, never a track of its own; a name comes once.
         assert_eq!(
-            device_track_names(&ids(&["{spk}", "{chat}", "{twin}"]), &outputs),
-            ["Sonar Chat"]
+            device_tracks_of(&ids(&["{spk}", "{chat}", "{twin}"]), &outputs),
+            [pair("{chat}", "Sonar Chat")]
         );
-        assert!(device_track_names(&[], &outputs).is_empty());
+        assert!(device_tracks_of(&[], &outputs).is_empty());
+    }
+
+    #[test]
+    fn each_planned_device_track_records_its_own_device() {
+        let devices = vec![
+            ("{media}".to_string(), "Media".to_string()),
+            ("{chat}".to_string(), "Microphone".to_string()),
+            ("{wave}".to_string(), "Wave".to_string()),
+        ];
+        let names: Vec<String> = devices.iter().map(|(_, n)| n.clone()).collect();
+        // Mix, Game, Microphone, an Own app and the copy leave one slot: Media gets it;
+        // the device named like a role is renamed, not paired with the wrong id.
+        let wants = [AppTrackWant {
+            key: "spotify".into(),
+            title: "Spotify".into(),
+            is_discord: false,
+            pinned: false,
+            last_active_ms: 1,
+        }];
+        let set = plan_tracks(&TrackInputs {
+            system: true,
+            mic: true,
+            app_only_window: false,
+            discord_track: false,
+            device_tracks: &names,
+            apps: &wants,
+            mix_copy: true,
+        });
+        let got = device_track_ids(&set, &devices);
+        assert_eq!(got.len(), 1, "{set:?}");
+        assert_eq!(
+            (got[0].0.title.as_str(), got[0].1.as_str()),
+            ("Media", "{media}")
+        );
+        // With room for every device, each one pairs in order, the renamed one too.
+        let set = plan_tracks(&TrackInputs {
+            system: true,
+            mic: true,
+            app_only_window: false,
+            discord_track: false,
+            device_tracks: &names[..2],
+            apps: &[],
+            mix_copy: true,
+        });
+        let got: Vec<(String, String)> = device_track_ids(&set, &devices)
+            .into_iter()
+            .map(|(t, id)| (t.title, id))
+            .collect();
+        assert_eq!(got.len(), 2, "{set:?}");
+        assert_eq!(got[0], ("Media".to_string(), "{media}".to_string()));
+        assert_eq!(got[1].1, "{chat}");
+        assert_ne!(got[1].0, "Microphone");
     }
 
     #[test]

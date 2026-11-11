@@ -188,38 +188,156 @@ pub struct DeviceRow {
     /// Always recorded: shown on and not changeable.
     pub is_default: bool,
     pub ticked: bool,
+    /// The one choice for this device (Task 16); the default device is always `Mix`.
+    pub choice: DeviceChoice,
     /// A ticked device that is not plugged in, kept so it can be unticked.
     pub disconnected: bool,
 }
 
 /// What the settings page shows: every active output (the default first, then in
 /// Windows' order), then ticked devices that are not connected now, as 1.5's tray
-/// submenu lists them.
+/// submenu lists them. A ticked row is `Mix`: the settings page offers no device track
+/// yet (`device_rows_with_choice`).
 pub fn device_rows(active: &[OutputDevice], ticked: &[String]) -> Vec<DeviceRow> {
+    rows_of(active, ticked, &[])
+}
+
+/// `device_rows` with each device's one choice: `tracks` (`extraAudioTracks`) wins
+/// over `mixed` (`extraAudioDevices`), as `config::mixed_devices` reads them.
+pub fn device_rows_with_choice(
+    active: &[OutputDevice],
+    mixed: &[String],
+    tracks: &[String],
+) -> Vec<DeviceRow> {
+    rows_of(active, mixed, tracks)
+}
+
+fn rows_of(active: &[OutputDevice], mixed: &[String], tracks: &[String]) -> Vec<DeviceRow> {
+    let choice = |id: &str| device_choice(mixed, tracks, id);
     let mut rows: Vec<DeviceRow> = active
         .iter()
         .filter(|d| d.is_default)
         .chain(active.iter().filter(|d| !d.is_default))
-        .map(|d| DeviceRow {
-            id: d.id.clone(),
-            name: d.name.clone(),
-            is_default: d.is_default,
-            ticked: d.is_default || contains(ticked, &d.id),
-            disconnected: false,
+        .map(|d| {
+            let c = if d.is_default {
+                DeviceChoice::Mix
+            } else {
+                choice(&d.id)
+            };
+            DeviceRow {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                is_default: d.is_default,
+                ticked: c != DeviceChoice::Off,
+                choice: c,
+                disconnected: false,
+            }
         })
         .collect();
-    for id in ticked {
+    for id in mixed.iter().chain(tracks) {
         if !rows.iter().any(|r| same_id(&r.id, id)) {
             rows.push(DeviceRow {
                 id: id.clone(),
                 name: "Disconnected device".into(),
                 is_default: false,
                 ticked: true,
+                choice: choice(id),
                 disconnected: true,
             });
         }
     }
     rows
+}
+
+/// What one non-default output device records (Task 16): nothing, in track 1, or a
+/// track of its own. One control per device, never two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceChoice {
+    Off,
+    Mix,
+    Track,
+}
+
+/// The choice `mixed` (`extraAudioDevices`) and `tracks` (`extraAudioTracks`) give
+/// `id`. A device in both lists is on its own track, as `config::mixed_devices` has it.
+pub fn device_choice(mixed: &[String], tracks: &[String], id: &str) -> DeviceChoice {
+    if contains(tracks, id) {
+        DeviceChoice::Track
+    } else if contains(mixed, id) {
+        DeviceChoice::Mix
+    } else {
+        DeviceChoice::Off
+    }
+}
+
+/// Sets `id` to `to`: every spelling of it is removed from both lists first, then it is
+/// added to the one list `to` names. `Track` while `MAX_DEVICE_TRACKS` other devices
+/// have their own track is refused: the lists come back unchanged.
+pub fn set_device_choice(
+    mixed: &[String],
+    tracks: &[String],
+    id: &str,
+    to: DeviceChoice,
+) -> (Vec<String>, Vec<String>) {
+    let mut m: Vec<String> = mixed.iter().filter(|x| !same_id(x, id)).cloned().collect();
+    let mut t: Vec<String> = tracks.iter().filter(|x| !same_id(x, id)).cloned().collect();
+    match to {
+        DeviceChoice::Off => {}
+        DeviceChoice::Mix => m.push(id.to_string()),
+        DeviceChoice::Track if t.len() >= crate::config::MAX_DEVICE_TRACKS => {
+            return (mixed.to_vec(), tracks.to_vec());
+        }
+        DeviceChoice::Track => t.push(id.to_string()),
+    }
+    (m, t)
+}
+
+/// Why a device set to its own track records none this segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceTrackSkip {
+    /// The default device: it is track 1.
+    DefaultDevice,
+    /// The device track 1 records whole (the captured app's routed device, or the
+    /// default device whole behind a virtual mixer).
+    MainDevice,
+    /// Another track already records this device whole (the Game, an Own app or the
+    /// Discord track on its routed device), by that track's title.
+    RecordedBy(String),
+    /// Listed before under another spelling, or empty.
+    Repeated,
+}
+
+/// The never-twice rules of a device track: the default device, track 1's own device,
+/// a device another track records whole (`recorded`, `(id, title)`) and a device
+/// listed before (`earlier`) are never device tracks. `None`: it is recorded.
+pub fn device_track_skip(
+    id: &str,
+    default_id: Option<&str>,
+    main_device_id: Option<&str>,
+    recorded: &[(String, String)],
+    earlier: &[String],
+) -> Option<DeviceTrackSkip> {
+    if id.trim().is_empty() || contains(earlier, id) {
+        return Some(DeviceTrackSkip::Repeated);
+    }
+    if default_id.is_some_and(|d| same_id(d, id)) {
+        return Some(DeviceTrackSkip::DefaultDevice);
+    }
+    if main_device_id.is_some_and(|d| same_id(d, id)) {
+        return Some(DeviceTrackSkip::MainDevice);
+    }
+    recorded
+        .iter()
+        .find(|(d, _)| same_id(d, id))
+        .map(|(_, title)| DeviceTrackSkip::RecordedBy(title.clone()))
+}
+
+/// Whether track 1 also hears what plays on a device track: only on the exclude route,
+/// whose process loopback hears every device minus the trees kept out. There the
+/// device's apps are in both tracks (logged once per device), and the device track's
+/// lag can be measured against track 1's capture.
+pub fn device_track_in_track_one(main: MainHears) -> bool {
+    main == MainHears::EveryDeviceMinusExcluded
 }
 
 /// Ticks or unticks `id`. Unticking removes every spelling of it.
@@ -443,5 +561,109 @@ mod tests {
     fn toggling_adds_and_removes_every_spelling() {
         assert_eq!(toggle_device(&v(&["{a}"]), "{b}"), v(&["{a}", "{b}"]));
         assert_eq!(toggle_device(&v(&["{a}", "{B}"]), "{b}"), v(&["{a}"]));
+    }
+
+    #[test]
+    fn device_choice_round_trips_and_removes_every_spelling() {
+        use DeviceChoice::*;
+        let (m, t) = (v(&["{a}", "{B}"]), v(&["{c}"]));
+        assert_eq!(device_choice(&m, &t, "{A}"), Mix);
+        assert_eq!(device_choice(&m, &t, "{C}"), Track);
+        assert_eq!(device_choice(&m, &t, "{d}"), Off);
+        // A device in both lists is on its own track (config::mixed_devices).
+        assert_eq!(device_choice(&v(&["{c}"]), &t, "{c}"), Track);
+        let (m2, t2) = set_device_choice(&m, &t, "{b}", Track);
+        assert_eq!((m2.clone(), t2.clone()), (v(&["{a}"]), v(&["{c}", "{b}"])));
+        assert_eq!(device_choice(&m2, &t2, "{B}"), Track);
+        let (m3, t3) = set_device_choice(&m2, &t2, "{C}", Mix);
+        assert_eq!((m3.clone(), t3.clone()), (v(&["{a}", "{C}"]), v(&["{b}"])));
+        let (m4, t4) = set_device_choice(&v(&["{x}", "{X}"]), &v(&["{x}"]), "{x}", Off);
+        assert!(m4.is_empty() && t4.is_empty(), "every spelling removed");
+        for to in [Off, Mix, Track] {
+            let (m, t) = set_device_choice(&m3, &t3, "{a}", to);
+            assert_eq!(device_choice(&m, &t, "{a}"), to, "{to:?}");
+        }
+    }
+
+    #[test]
+    fn device_choice_track_is_refused_at_the_cap() {
+        let full = v(&["{a}", "{b}"]);
+        assert_eq!(full.len(), crate::config::MAX_DEVICE_TRACKS);
+        let (m, t) = set_device_choice(&v(&["{c}"]), &full, "{c}", DeviceChoice::Track);
+        assert_eq!((m, t), (v(&["{c}"]), full.clone()), "unchanged");
+        // A device already on its own track stays there (another spelling).
+        let (m, t) = set_device_choice(&[], &full, "{A}", DeviceChoice::Track);
+        assert!(m.is_empty());
+        assert_eq!(t, v(&["{b}", "{A}"]));
+    }
+
+    #[test]
+    fn rows_with_choice_show_one_choice_per_device() {
+        let active = vec![
+            OutputDevice {
+                id: "{chat}".into(),
+                name: "Chat".into(),
+                is_default: false,
+            },
+            OutputDevice {
+                id: "{game}".into(),
+                name: "Gaming".into(),
+                is_default: true,
+            },
+            OutputDevice {
+                id: "{media}".into(),
+                name: "Media".into(),
+                is_default: false,
+            },
+        ];
+        let rows = device_rows_with_choice(
+            &active,
+            &v(&["{MEDIA}", "{chat}"]),
+            &v(&["{CHAT}", "{gone}"]),
+        );
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.choice, r.ticked, r.disconnected))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Gaming", DeviceChoice::Mix, true, false),
+                ("Chat", DeviceChoice::Track, true, false),
+                ("Media", DeviceChoice::Mix, true, false),
+                ("Disconnected device", DeviceChoice::Track, true, true),
+            ]
+        );
+        // The old list keeps working for its callers: a ticked row is Mix.
+        let old = device_rows(&active, &v(&["{chat}"]));
+        assert_eq!(old[1].choice, DeviceChoice::Mix);
+        assert_eq!(old[2].choice, DeviceChoice::Off);
+    }
+
+    #[test]
+    fn a_device_track_is_never_the_default_the_main_device_or_another_tracks_device() {
+        use DeviceTrackSkip::*;
+        let recorded = vec![("{chat}".to_string(), "Discord".to_string())];
+        let skip = |id: &str, earlier: &[String]| {
+            device_track_skip(id, Some("{game}"), Some("{main}"), &recorded, earlier)
+        };
+        assert_eq!(skip("{GAME}", &[]), Some(DefaultDevice));
+        assert_eq!(skip("{Main}", &[]), Some(MainDevice));
+        assert_eq!(skip("{CHAT}", &[]), Some(RecordedBy("Discord".into())));
+        assert_eq!(skip("{wave}", &v(&["{WAVE}"])), Some(Repeated));
+        assert_eq!(skip("{wave}", &[]), None);
+        assert_eq!(skip(" ", &[]), Some(Repeated));
+        // No default or main device known: only the others decide.
+        assert_eq!(device_track_skip("{game}", None, None, &[], &[]), None);
+    }
+
+    #[test]
+    fn only_the_exclude_route_hears_a_device_track_in_track_one() {
+        assert!(device_track_in_track_one(
+            MainHears::EveryDeviceMinusExcluded
+        ));
+        assert!(!device_track_in_track_one(MainHears::Endpoint));
+        // The include route hears only the captured app there.
+        assert!(!device_track_in_track_one(MainHears::AppOnEveryDevice));
     }
 }

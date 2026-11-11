@@ -2391,16 +2391,26 @@ fn audio_concurrent_toggles_write_the_last_map() {
 #[test]
 #[ignore = "desktop"]
 fn audio_device_track_recorded() {
-    // Plans only: no capture starts, nothing is played or recorded.
     let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
     let devices = dejavu_win::audio::output_devices();
+    // Sonar's Chat endpoint is where a real Discord client plays on this PC: another
+    // output is taken first, so the keep-out rule does not silence the track.
+    let others: Vec<_> = devices.iter().filter(|x| !x.is_default).collect();
     let (Some(extra), Some(default)) = (
-        devices.iter().find(|x| !x.is_default),
+        others
+            .iter()
+            .find(|x| !x.name.to_lowercase().contains("chat"))
+            .or(others.first())
+            .copied(),
         devices.iter().find(|x| x.is_default),
     ) else {
         println!("SKIP: one output device");
         return;
     };
+    let _activity = Activity::start();
     let d = dir("apps-device-track");
     // Another spelling of the id, a device that is not connected, and the default
     // device, which is the mix and never a track of its own.
@@ -2409,8 +2419,9 @@ fn audio_device_track_recorded() {
         "{dejavu-no-such-device}".to_string(),
         default.id.clone(),
     ];
-    let (b, _, _, _) = apps_buffer(&d, 20, &[], move |c| c.extra_audio_tracks = ids);
+    let (b, failures, _, _) = apps_buffer(&d, 20, &[], move |c| c.extra_audio_tracks = ids);
     let plan = b.audio_plan_for_test();
+    let title = dejavu_core::tracks::Track::device(&extra.name).title;
     let titles: Vec<String> = plan
         .tracks
         .iter()
@@ -2419,13 +2430,38 @@ fn audio_device_track_recorded() {
         .collect();
     assert_eq!(
         titles,
-        [dejavu_core::tracks::Track::device(&extra.name).title],
+        std::slice::from_ref(&title),
         "one Device track, titled by the device's friendly name"
     );
-    println!(
-        "NOTE: the track is planned and titled; it holds silence until the device capture is built (Task 16')"
-    );
+    assert_eq!(plan.devices.len(), 1, "the track records one endpoint");
+    assert!(dejavu_core::audio_devices::same_id(
+        &plan.devices[0].1,
+        &extra.id
+    ));
+    let Some(playing) = dejavu_win::testutil::DeviceTone::play(&extra.id) else {
+        b.shutdown();
+        println!("SKIP: cannot render on {}", extra.name);
+        return;
+    };
+    let from = log_text().len();
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(ms(3000));
+    let clip = save_one(&b, "devicetrack");
+    drop(playing);
     b.shutdown();
+    let logged = log_text().get(from..).unwrap_or("").to_string();
+    let k = stream_of(&clip, &title).expect("a Device stream in the clip");
+    let (mix, dev) = (tone(&clip, 0, TONE_HZ), tone(&clip, k, TONE_HZ));
+    println!("device track {}: mix {mix:.5}, device {dev:.5}", extra.name);
+    if logged.contains(&format!("{title} track kept out")) {
+        println!("SKIP: an app kept out of track 1 plays on {}", extra.name);
+        return;
+    }
+    assert!(
+        dev > 0.0005,
+        "the device's tone is not on its track: {dev:.5}"
+    );
 }
 
 #[test]

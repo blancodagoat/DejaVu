@@ -709,6 +709,37 @@ mod tests {
     }
 
     #[test]
+    fn device_tracks_share_the_six_slots() {
+        // Mix, Game, Microphone and the copy leave two slots: both devices get one.
+        let p = plan_with(true, true, false, &["Chat", "Media"], &[], true);
+        assert_eq!(
+            names(&p),
+            ["Mix", "Game", "Microphone", "Chat", "Media", "Mix (copy)"]
+        );
+        assert_eq!(p.len(), MAX_AUDIO_TRACKS);
+        // An Own app takes a slot first: one device is left out, never the copy.
+        let apps = [want("spotify", "Spotify", false, 1)];
+        let p = plan_with(true, true, false, &["Chat", "Media"], &apps, true);
+        assert_eq!(
+            names(&p),
+            ["Mix", "Game", "Spotify", "Microphone", "Chat", "Mix (copy)"]
+        );
+        // The Discord track and two Own apps fill the slots: no device track at all.
+        let apps = [
+            want("spotify", "Spotify", false, 1),
+            want("chrome", "Chrome", false, 0),
+            discord_want("discord"),
+        ];
+        let p = plan_with(true, true, false, &["Chat"], &apps, true);
+        assert_eq!(p.len(), MAX_AUDIO_TRACKS);
+        assert!(!p.contains_kind(TrackKind::Device), "{:?}", names(&p));
+        assert!(p.contains_kind(TrackKind::MixCopy));
+        // The sub-cap still holds with room to spare.
+        let p = plan_with(true, false, false, &["A", "B", "C"], &[], false);
+        assert_eq!(names(&p), ["Mix", "Game", "A", "B"]);
+    }
+
+    #[test]
     fn app_kind_sits_between_game_and_mic() {
         assert!(TrackKind::Game < TrackKind::App && TrackKind::App < TrackKind::Mic);
         assert!(TrackKind::Discord < TrackKind::Device && TrackKind::Device < TrackKind::MixCopy);

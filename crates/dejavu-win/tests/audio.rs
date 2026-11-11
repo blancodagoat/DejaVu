@@ -371,6 +371,7 @@ fn plan(tracks: &[Track], mix_pid: u32, mix_include: bool, game: u32, discord: u
         game_roots: Vec::new(),
         game_key: None,
         no_slot: Vec::new(),
+        devices: Vec::new(),
     }
 }
 
@@ -2675,4 +2676,322 @@ fn audio_whole_endpoint_mixes_ticked_extra_once() {
     }
     let db = 20.0 * (level / once).log10();
     assert!(db.abs() <= 1.5, "mixed in {db:+.2} dB from once");
+}
+
+// ---- Task 16': output devices on their own track ----
+
+/// A plan on `route` with `tracks` and one Device track for `device` after them, and
+/// the apps in `k_keys` kept out of track 1.
+fn device_plan(
+    route: TrackOne,
+    tracks: &[Track],
+    device: &OutputDevice,
+    k_keys: Vec<String>,
+) -> (AudioPlan, Track) {
+    let t = Track::device(&device.name);
+    let mut all = tracks.to_vec();
+    all.push(t.clone());
+    let mut p = plan(&all, 0, false, 0, 0);
+    p.route = Some(route);
+    let live = Arc::new(LiveApps::default());
+    *live.k_keys.write().unwrap() = k_keys;
+    p.live = live;
+    p.devices = vec![(t.clone(), device.id.clone())];
+    (p, t)
+}
+
+/// The stream of `title` in a recording.
+fn stream_titled(r: &Recorded, title: &str) -> usize {
+    r.tracks
+        .iter()
+        .position(|t| t.title == title)
+        .unwrap_or_else(|| panic!("no {title} stream: {}", r.route))
+}
+
+/// A tone on the second output is in that device's own track and not in track 1 on the
+/// endpoint route.
+#[test]
+#[ignore = "desktop"]
+fn audio_device_track_is_separate() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP device track: no default render device");
+        return;
+    }
+    let Some(other) = second_output() else {
+        println!("SKIP device track: one output device");
+        return;
+    };
+    let (p, t) = device_plan(TrackOne::Endpoint, &[Track::mix()], &other, Vec::new());
+    let Some(tone) = DeviceTone::play(&other.id) else {
+        println!("SKIP device track: cannot render on {}", other.name);
+        return;
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let before = activations(TrackKind::Device);
+    let r = record("device_track.mp4", &p, 2500);
+    drop(tone);
+    let k = stream_titled(&r, &t.title);
+    let (mix, dev) = (level(&r, 0, TONE_HZ), level(&r, k, TONE_HZ));
+    println!(
+        "device track on {}: mix {mix:.5}, device {dev:.5}; {}",
+        other.name, r.route
+    );
+    if r.route.contains("(kept out)") {
+        println!(
+            "SKIP device track: an app kept out (a Discord client?) plays on {}",
+            other.name
+        );
+        return;
+    }
+    assert!(
+        r.route.contains(&format!("{} (device)", t.title)),
+        "{}",
+        r.route
+    );
+    assert_eq!(activations(TrackKind::Device), before + 1, "one capture");
+    assert!(
+        dev > 0.0005,
+        "the tone is not in the device track: {dev:.5}"
+    );
+    assert!(
+        mix < dev / 10.0,
+        "the device's tone reached track 1: {mix:.5}"
+    );
+    // The device track is as long as track 1.
+    assert!((stream_ms(&r, 0) - stream_ms(&r, k)).abs() <= 50);
+}
+
+/// An app kept out of track 1 playing on the device keeps its track silent, whether it
+/// plays there before the segment starts or starts there mid-segment.
+#[test]
+#[ignore = "desktop"]
+fn audio_device_track_keeps_discord_out() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP device keep-out: no default render device");
+        return;
+    }
+    let Some(other) = second_output() else {
+        println!("SKIP device keep-out: one output device");
+        return;
+    };
+    let key = format!("dejavu-standin-dev-{}", std::process::id());
+    let args = ["tone", "660", "3000", "dual", "device", other.id.as_str()];
+    // Before the segment: the track is never opened.
+    let child = child_named(&key, &args).expect("the stand-in plays on the device");
+    std::thread::sleep(Duration::from_millis(600));
+    let (p, t) = device_plan(
+        TrackOne::Endpoint,
+        &[Track::mix()],
+        &other,
+        vec![key.clone()],
+    );
+    let early = record("device_keep_out.mp4", &p, 2000);
+    drop(child);
+    let k = stream_titled(&early, &t.title);
+    let early_peak = peaks(&early, k, 10).into_iter().fold(0.0, f64::max);
+    println!(
+        "device keep-out, before: peak {early_peak:.5}; {}",
+        early.route
+    );
+    assert!(
+        early.route.contains(&format!("{} (kept out)", t.title)),
+        "{}",
+        early.route
+    );
+    assert!(early_peak < 0.001, "the stand-in reached the device track");
+    // Mid-segment: left out from the first check on, and nothing it played is written.
+    std::thread::sleep(Duration::from_millis(500));
+    let (p, t) = device_plan(
+        TrackOne::Endpoint,
+        &[Track::mix()],
+        &other,
+        vec![key.clone()],
+    );
+    let mut late = None;
+    let mid = record_with("device_keep_out_mid.mp4", &p, 4000, 1000, || {
+        late = Some(child_named(&key, &args).expect("the stand-in plays on the device"));
+    });
+    drop(late);
+    let k = stream_titled(&mid, &t.title);
+    let c660 = level(&mid, k, CHILD_HZ);
+    println!(
+        "device keep-out, mid-segment: 660 Hz {c660:.5}; {}",
+        mid.route
+    );
+    if !mid.route.contains(&format!("{} (device)", t.title)) {
+        println!(
+            "SKIP device keep-out mid-segment: the track did not open: {}",
+            mid.route
+        );
+        return;
+    }
+    assert!(
+        c660 < DUAL_MEASURABLE / 3.0,
+        "the stand-in started mid-segment reached the device track: {c660:.5}"
+    );
+}
+
+/// The Discord track records its client's routed device whole: that device's own track
+/// is not opened, so one device is never two tracks.
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_routed_device_is_not_two_tracks() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP routed Discord device: no default render device");
+        return;
+    }
+    let Some(other) = second_output() else {
+        println!("SKIP routed Discord device: one output device");
+        return;
+    };
+    let watcher = dejavu_win::sessions::SessionWatcher::start();
+    let key = format!("dejavu-standin-rdev-{}", std::process::id());
+    let child = child_named(&key, &["tone", "660", "3000", "dual", "device", &other.id])
+        .expect("the stand-in plays on the device");
+    std::thread::sleep(Duration::from_millis(600));
+    let (mut p, t) = device_plan(
+        TrackOne::Endpoint,
+        &[Track::mix(), Track::discord()],
+        &other,
+        vec![key.clone()],
+    );
+    *p.live.sessions.write().unwrap() = Some(watcher.reader());
+    p.apps = vec![(Track::discord(), vec![child.pid], vec![key.clone()])];
+    let before = activations(TrackKind::Device);
+    let r = record("device_discord_routed.mp4", &p, 2000);
+    drop(child);
+    drop(watcher);
+    println!("routed Discord device: {}", r.route);
+    assert_eq!(
+        activations(TrackKind::Device),
+        before,
+        "the device track never opened"
+    );
+    assert!(
+        r.route
+            .contains(&format!("{} is the Discord track", t.title)),
+        "{}",
+        r.route
+    );
+    let (disc, dev) = (stream_titled(&r, "Discord"), stream_titled(&r, &t.title));
+    let (d660, v660) = (level(&r, disc, CHILD_HZ), level(&r, dev, CHILD_HZ));
+    println!("routed Discord device: Discord {d660:.5}, device {v660:.5}");
+    assert!(
+        v660 < DUAL_MEASURABLE / 3.0,
+        "the device track holds the Discord stand-in"
+    );
+    if d660 < DUAL_MEASURABLE {
+        println!(
+            "NOTE routed Discord device: the stand-in is not measurable on the Discord track (its level there is not what this test checks)"
+        );
+    }
+}
+
+/// On the exclude route track 1 hears the device too, so the device track's lag is
+/// measured against it: a tone that starts there mid-segment rises in both within the
+/// owner's 3 ms bar.
+#[test]
+#[ignore = "desktop"]
+fn audio_device_track_lag_within_3_ms() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP device lag: no default render device");
+        return;
+    }
+    let Some(other) = second_output() else {
+        println!("SKIP device lag: one output device");
+        return;
+    };
+    // An idle stand-in is the tree left out: nothing of it is heard anywhere.
+    let key = format!("dejavu-standin-lag-{}", std::process::id());
+    let idle = child_idle_named(&key, 8000).expect("idle stand-in");
+    let (p, t) = device_plan(
+        TrackOne::Exclude { root: idle.pid },
+        &[Track::mix()],
+        &other,
+        vec![key.clone()],
+    );
+    let id = other.id.clone();
+    let mut tone = None;
+    let r = record_with("device_lag.mp4", &p, 5000, 1500, || {
+        tone = Some(child_tone_on(TONE_HZ, 2500, false, Some(&id), None).expect("tone child"));
+    });
+    drop(tone);
+    drop(idle);
+    println!("device lag: {}", r.route);
+    let k = stream_titled(&r, &t.title);
+    let (mix, dev) = (peaks(&r, 0, 1), peaks(&r, k, 1));
+    let (mtop, dtop) = (
+        mix.iter().copied().fold(0.0, f64::max),
+        dev.iter().copied().fold(0.0, f64::max),
+    );
+    println!("device lag: top {mtop:.5} in track 1, {dtop:.5} on the device track");
+    if !r.route.contains(&format!("{} (device)", t.title)) || dtop < DUAL_MEASURABLE {
+        println!(
+            "SKIP device lag: the device track holds no tone: {}",
+            r.route
+        );
+        return;
+    }
+    if mtop < DUAL_MEASURABLE {
+        println!(
+            "SKIP device lag: track 1 does not hear {} on this route",
+            other.name
+        );
+        return;
+    }
+    let d = onset(&dev, 0, dtop / 2.0).expect("onset on the device track");
+    let m = onset(&mix, d.saturating_sub(100), mtop / 2.0).expect("onset in track 1");
+    println!("device lag: onset {d} ms on the device track, {m} ms in track 1");
+    assert!(
+        (m as i64 - d as i64).abs() <= SUM_BAR_MS,
+        "the device track is {} ms off track 1",
+        d as i64 - m as i64
+    );
+}
+
+/// A device ticked to be mixed in is never opened whole on the sum route: it would
+/// carry the apps kept out of track 1 into it.
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_route_does_not_open_a_mixed_extra_whole() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum extra: no default render device");
+        return;
+    }
+    let Some(other) = second_output() else {
+        println!("SKIP sum extra: one output device");
+        return;
+    };
+    let member = child_member(0).expect("member child");
+    let mut p = sum_plan(&[Track::mix()], vec![member.pid]);
+    p.extras = Extras {
+        devices: vec![other.id.clone()],
+        keep_out: Vec::new(),
+    };
+    let Some(tone) = DeviceTone::play(&other.id) else {
+        println!("SKIP sum extra: cannot render on {}", other.name);
+        return;
+    };
+    let path = tmp("sum_extra.mp4");
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, &p).expect("capture starts");
+    let (route, opened) = (capture.route().to_string(), capture.extra_names());
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(capture);
+    drop(tone);
+    drop(member);
+    let heard = measure_tone_level(&path, TONE_HZ).unwrap_or(0.0);
+    let _ = std::fs::remove_file(&path);
+    println!("sum extra: {route}; {} in track 1 {heard:.5}", other.name);
+    assert!(opened.is_empty(), "opened {opened:?}: {route}");
+    assert!(!route.contains(&format!(" + {}", other.name)), "{route}");
+    assert!(
+        heard < 0.0005,
+        "the ticked device reached the sum: {heard:.5}"
+    );
 }
