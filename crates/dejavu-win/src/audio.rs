@@ -199,6 +199,18 @@ pub struct AudioPlan {
     pub lost_roots: Vec<String>,
     /// The buffer's live channel; a plan built without one gets its own.
     pub live: Arc<LiveApps>,
+    /// Stage 4b, read only with a planned `route`: each Own app track and the Discord
+    /// track, with the include roots `audio_route::own_capture_roots` left for it (one
+    /// capture per root, summed) and the keys whose entry in `live.muted` silences it.
+    /// Two Discord clients set to Own share the one `Discord` entry.
+    pub apps: Vec<(Track, Vec<u32>, Vec<String>)>,
+    /// The Game track's include roots on a planned route (`game_pid` without one).
+    pub game_roots: Vec<u32>,
+    /// The captured game's key: the Game track is silent while it is in `live.muted`.
+    pub game_key: Option<String>,
+    /// Titles of apps that wanted a track and got no slot (`SlotPlan::no_slot`): they
+    /// are in track 1 this segment, logged once each a session.
+    pub no_slot: Vec<String>,
 }
 
 impl AudioPlan {
@@ -221,7 +233,162 @@ impl AudioPlan {
             route_label: String::new(),
             lost_roots: Vec::new(),
             live: Arc::default(),
+            apps: Vec::new(),
+            game_roots: Vec::new(),
+            game_key: None,
+            no_slot: Vec::new(),
         }
+    }
+}
+
+/// D-P1 (spike S0): the default MF player plays the last audio track, so a file with
+/// more than one track carries a copy of the Mix last (`Track::mix_copy`, `tkhd` flags
+/// 2 from the remux patch). The planner passes it to `tracks::plan_tracks`; the writer
+/// feeds a planned copy the frames of stream 0.
+pub const MIX_COPY_LAST: bool = true;
+
+/// Frames after the newest captured mix frame that a side mute also closes: a member's
+/// frames for this moment reach the pump later than the mix's do.
+const SIDE_MUTE_TAIL_FRAMES: i64 = (RATE as f64 * HELD_TAIL) as i64;
+
+/// The live mute of an Own, Game or Discord track (`LiveApps::muted`, or the guard's
+/// `side_track_hit`). Those tracks are written `GUARD_HOLD` behind the mix, so a mute
+/// silences everything written while it holds, and every frame captured while it held
+/// stays silent when it is written after the mute ended. Pump thread only.
+#[derive(Debug, Default)]
+struct SideMute {
+    /// Track positions before this are silent whatever the mute says later.
+    closed_to: i64,
+    /// The mute holds at the last tick.
+    now: bool,
+}
+
+impl SideMute {
+    /// One tick: `muted` is whether the mute holds now, `captured_to` the mix position
+    /// of the newest frame captured.
+    fn tick(&mut self, muted: bool, captured_to: i64) {
+        self.now = muted;
+        if muted {
+            self.closed_to = self.closed_to.max(captured_to + SIDE_MUTE_TAIL_FRAMES);
+        }
+    }
+
+    /// Silences the frames of `out` (interleaved stereo from track position `from`) that
+    /// the mute closes: all of them while it holds, else those before `closed_to`.
+    fn apply(&self, from: i64, out: &mut [i16]) {
+        let n = (out.len() / CHANNELS as usize) as i64;
+        let shut = if self.now {
+            n
+        } else {
+            (self.closed_to - from).clamp(0, n)
+        };
+        out[..shut as usize * CHANNELS as usize].fill(0);
+    }
+}
+
+/// Whether each capture of `roots` takes in a kept-out process right now
+/// (`audio_math::side_track_hit`). A process list that cannot be read is a hit for
+/// every track (fail closed). A track with no roots captures nothing.
+fn side_hits(
+    rows: Option<&[(u32, u32, String)]>,
+    k_keys: &[String],
+    roots: &[Vec<u32>],
+) -> Vec<bool> {
+    roots
+        .iter()
+        .map(|r| {
+            !r.is_empty()
+                && match rows {
+                    None => true,
+                    Some(rows) => am::side_track_hit(rows, k_keys, r),
+                }
+        })
+        .collect()
+}
+
+/// Whether an Own track's captures are placed by a lag measured against track 1's
+/// system capture (`reference`: it captures anything), as sum members are (D-P2, the
+/// owner's 3 ms bar). Only a track whose app is in that capture can be measured: an
+/// Own app or the game on every planned route but the app-only window, and the Discord
+/// track only on the sum, whose reference is the default device whole. The others keep
+/// the stamp-kind rule (`fixed_member_lag`).
+fn own_calibrates(kind: TrackKind, route: Option<&TrackOne>, reference: bool) -> bool {
+    let Some(route) = route else {
+        return false;
+    };
+    reference
+        && match kind {
+            TrackKind::App | TrackKind::Game => !matches!(route, TrackOne::AppOnly { .. }),
+            TrackKind::Discord => matches!(route, TrackOne::Sum { .. }),
+            _ => false,
+        }
+}
+
+/// The lag (frames) a capture that is not measured is placed by: a process-loopback
+/// capture's stamps run `VAD_STAMP_LAG_FRAMES` late, so only a difference in kind from
+/// the mix moves it (the Task 13 rule of `open_side`).
+fn fixed_member_lag(vad: bool, mix_vad: bool) -> f64 {
+    (VAD_STAMP_LAG_FRAMES * (vad as i64 - mix_vad as i64)) as f64
+}
+
+/// Titles already logged as having no slot this session.
+static NO_SLOT_REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Logs once a session that an app got no track of its own; true when logged now.
+fn report_no_slot(title: &str) -> bool {
+    let mut r = com::lock(&NO_SLOT_REPORTED);
+    if r.iter().any(|t| t == title) {
+        return false;
+    }
+    r.push(title.to_string());
+    drop(r);
+    log::write(&format!(
+        "audio: {title} has no free track this segment; it is in track 1"
+    ));
+    true
+}
+
+/// Where one track after the Mix comes from, as the plan says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SideWant {
+    /// A tee of the mix's frames (the game as the captured window, the microphone).
+    Tee,
+    /// The Mix copy: stream 0's frames as written.
+    MixCopy,
+    /// The pre-4b single capture of this pid (no planned route).
+    Legacy(u32),
+    /// One include capture per root, summed; silent while a key is muted.
+    Own(Vec<u32>, Vec<String>),
+    /// Nothing to record.
+    Silent,
+}
+
+/// The source the plan gives track `t`. `game_tee`: the game is the captured window,
+/// whose frames are track 1's own. With a planned route the Game track takes
+/// `game_roots` and every other app track its `apps` entry; without one the legacy
+/// pids decide and app tracks are silent.
+fn side_want(plan: &AudioPlan, t: &Track, game_tee: bool) -> SideWant {
+    let planned = plan.route.is_some();
+    let entry = || {
+        plan.apps
+            .iter()
+            .find(|(a, _, _)| a.kind == t.kind && a.title == t.title)
+    };
+    match t.kind {
+        TrackKind::MixCopy => SideWant::MixCopy,
+        TrackKind::Mic => SideWant::Tee,
+        TrackKind::Game if game_tee => SideWant::Tee,
+        TrackKind::Game if planned => SideWant::Own(
+            plan.game_roots.clone(),
+            plan.game_key.iter().cloned().collect(),
+        ),
+        TrackKind::Game => SideWant::Legacy(plan.game_pid),
+        TrackKind::Discord if !planned => SideWant::Legacy(plan.discord_pid),
+        TrackKind::Discord | TrackKind::App if planned => match entry() {
+            Some((_, roots, keys)) => SideWant::Own(roots.clone(), keys.clone()),
+            None => SideWant::Silent,
+        },
+        _ => SideWant::Silent,
     }
 }
 
@@ -361,24 +528,101 @@ fn open_side(
     keep_out: &[String],
 ) -> (Source, String) {
     let title = track.title.as_str();
+    match open_capture(track, pid, system, began, keep_out) {
+        Ok(OpenedCapture {
+            client,
+            capture,
+            vad,
+            guard,
+        }) => {
+            forget_side(title);
+            (
+                Source::Capture(Box::new(SideCapture {
+                    client,
+                    capture,
+                    pending: VecDeque::new(),
+                    start: 0,
+                    anchored: false,
+                    lag: VAD_STAMP_LAG_FRAMES * (vad as i64 - mix_vad as i64),
+                    dropped: 0,
+                    guard,
+                })),
+                format!("{title} (pid {pid})"),
+            )
+        }
+        Err(why) => (Source::Silence, why.label(title)),
+    }
+}
+
+/// One include capture of a side track's process, opened and not yet started.
+struct OpenedCapture {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    /// A process-loopback capture (its stamps run `VAD_STAMP_LAG_FRAMES` late); false
+    /// for a routed device recorded whole.
+    vad: bool,
+    /// The keep-out re-check of a routed device recorded whole.
+    guard: Option<SideGuard>,
+}
+
+/// Why `open_capture` opened nothing; each is logged once a session by `label`.
+enum OpenFail {
+    /// No system audio, or no process to capture.
+    Silent,
+    Skipped,
+    KeptOut,
+    Failed(Error),
+}
+
+impl OpenFail {
+    /// Logs the reason (once a session) and gives the track's label for the route line.
+    fn label(self, title: &str) -> String {
+        match self {
+            OpenFail::Silent => title.to_string(),
+            OpenFail::Skipped => {
+                report_side(title, "skipped: audio start took too long");
+                format!("{title} (skipped)")
+            }
+            OpenFail::KeptOut => {
+                report_side(title, "kept out: an excluded app plays on its device");
+                format!("{title} (kept out)")
+            }
+            OpenFail::Failed(e) => {
+                report_side(title, &format!("unavailable: {}", error_text(e)));
+                format!("{title} (unavailable)")
+            }
+        }
+    }
+}
+
+/// `open_side`'s capture of `pid` for `track`, with the routed-device rule. A routed
+/// device is recorded whole, so for the Game track and an Own app it is checked first
+/// (`SideGuard`): an app kept out (`keep_out`, Discord at least) playing there keeps
+/// the track silent. Never logs; the caller does (`OpenFail::label`).
+fn open_capture(
+    track: &Track,
+    pid: u32,
+    system: bool,
+    began: Instant,
+    keep_out: &[String],
+) -> std::result::Result<OpenedCapture, OpenFail> {
     if !system || pid == 0 {
-        return (Source::Silence, title.to_string());
+        return Err(OpenFail::Silent);
     }
     let Some(remaining) = TRACKS_START_BUDGET.checked_sub(began.elapsed()) else {
-        report_side(title, "skipped: audio start took too long");
-        return (Source::Silence, format!("{title} (skipped)"));
+        return Err(OpenFail::Skipped);
     };
     count_activation(track.kind);
-    let game = track.kind == TrackKind::Game;
+    let guarded = matches!(track.kind, TrackKind::Game | TrackKind::App);
     let mut kept_out = false;
-    let opened = (|| -> Result<(IAudioClient, IAudioCaptureClient, bool, Option<SideGuard>)> {
+    let opened = (|| -> Result<OpenedCapture> {
         let session = find_session_device(pid).unwrap_or(None);
         let chosen = am::choose_route(pid, true, true, session.as_ref().map(|s| s.1));
         let mut guard = None;
         let (client, vad) = match chosen.path {
             Some(am::Path::RoutedDevice) => match &session {
                 Some((device, _)) => {
-                    if game {
+                    if guarded {
                         let mut g = SideGuard::new(device, pid, keep_out);
                         if !g.keep() {
                             kept_out = true;
@@ -397,34 +641,20 @@ fn open_side(
         };
         drop(session);
         let capture = initialize_capture(&client, chosen.flags)?;
-        Ok((client, capture, vad, guard))
+        Ok(OpenedCapture {
+            client,
+            capture,
+            vad,
+            guard,
+        })
     })();
-    match opened {
-        Ok((client, capture, vad, guard)) => {
-            forget_side(title);
-            (
-                Source::Capture(Box::new(SideCapture {
-                    client,
-                    capture,
-                    pending: VecDeque::new(),
-                    start: 0,
-                    anchored: false,
-                    lag: VAD_STAMP_LAG_FRAMES * (vad as i64 - mix_vad as i64),
-                    dropped: 0,
-                    guard,
-                })),
-                format!("{title} (pid {pid})"),
-            )
+    opened.map_err(|e| {
+        if kept_out {
+            OpenFail::KeptOut
+        } else {
+            OpenFail::Failed(e)
         }
-        Err(_) if kept_out => {
-            report_side(title, "kept out: an excluded app plays on its device");
-            (Source::Silence, format!("{title} (kept out)"))
-        }
-        Err(e) => {
-            report_side(title, &format!("unavailable: {}", error_text(e)));
-            (Source::Silence, format!("{title} (unavailable)"))
-        }
-    }
+    })
 }
 
 /// Re-checks the endpoint a routed Game track records whole: an excluded app (Discord)
@@ -501,6 +731,11 @@ struct MixGuard {
     /// exemption. `None`: the legacy check on the three fields above.
     route: Option<TrackOne>,
     live: Arc<LiveApps>,
+    /// The include roots of each Own track (P8): `side_hits[i]` is set while track
+    /// `i`'s capture takes in a kept-out process (`side_hits`), from the same process
+    /// rows as the track 1 check, so no extra snapshot runs.
+    side_roots: Vec<Vec<u32>>,
+    side_hits: Arc<Vec<AtomicBool>>,
 }
 
 /// Guard checks that report a failed process snapshot, for the tests.
@@ -532,6 +767,13 @@ impl MixGuard {
         // Leaf locks: each cloned out and dropped before the check.
         let k_keys = read(&self.live.k_keys).clone();
         let members = read(&self.live.members).clone();
+        for (flag, hit) in
+            self.side_hits
+                .iter()
+                .zip(side_hits(rows.as_deref(), &k_keys, &self.side_roots))
+        {
+            flag.store(hit, Ordering::SeqCst);
+        }
         let route = match route {
             TrackOne::MicOnly => return am::GuardCheck::Clear,
             TrackOne::Endpoint => am::GuardRoute::Endpoint,
@@ -675,6 +917,8 @@ impl GuardFlags {
 }
 
 /// Checks now and then every `poll` until a hit or until `stop`'s sender is dropped.
+/// With `keep_on` (Own tracks are watched, P8) a hit does not end the checking: the
+/// side tracks' mutes still follow every check until the segment ends.
 ///
 /// A blind check mutes from the moment it is recorded, so the frames it could not
 /// vouch for (captured since the last clear check, at most `poll` plus a snapshot
@@ -685,9 +929,10 @@ fn run_mix_guard(
     flags: &GuardFlags,
     stop: &mpsc::Receiver<()>,
     poll: Duration,
+    keep_on: bool,
 ) {
     loop {
-        if flags.record(check()) {
+        if flags.record(check()) && !keep_on {
             return;
         }
         match stop.recv_timeout(poll) {
@@ -700,8 +945,9 @@ fn run_mix_guard(
 /// Runs `guard` on its own thread (`run_mix_guard`, every `DEFAULT_POLL`).
 fn spawn_mix_guard(guard: MixGuard, flags: Arc<GuardFlags>) -> (mpsc::Sender<()>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<()>();
+    let keep_on = !guard.side_roots.is_empty();
     let handle = spawn_mta("DejaVu audio guard", move || {
-        run_mix_guard(|| guard.check(), &flags, &rx, DEFAULT_POLL);
+        run_mix_guard(|| guard.check(), &flags, &rx, DEFAULT_POLL, keep_on);
     });
     (tx, handle)
 }
@@ -922,6 +1168,16 @@ fn open_member(pid: u32, wait: Duration) -> Result<MemberCap> {
 enum Opened {
     Side((Source, String)),
     Member(Result<MemberCap>),
+    /// One root of an Own track.
+    Own(std::result::Result<OpenedCapture, OpenFail>),
+}
+
+/// The activations one track after the Mix waits for (indices into `open_all`'s jobs).
+enum SideJob {
+    None,
+    Legacy(usize),
+    /// Its roots, its keys, and the job of each root.
+    Own(Vec<u32>, Vec<String>, Vec<usize>),
 }
 
 /// Runs every job at once, each on its own MTA worker under `panic::contained`, and
@@ -1007,6 +1263,97 @@ struct SumState {
     joined_tx: mpsc::Sender<MtaSend<MemberCap>>,
     joined_rx: mpsc::Receiver<MtaSend<MemberCap>>,
     live: Arc<LiveApps>,
+}
+
+/// An Own app track, or a planned Game or Discord track: one include capture per root,
+/// placed on track 1's timeline like sum members and summed (`am::SumAssembler`), with
+/// track 1's system capture as the reference. Written `GUARD_HOLD` behind the mix, so a
+/// lag measured on a sound places that same sound, and a live mute (`SideMute`) closes
+/// what was captured under it. Pump thread only.
+struct OwnTrack {
+    asm: am::SumAssembler,
+    /// `caps[i]` is the assembler's member `i`.
+    caps: Vec<SumCap>,
+    /// The keep-out re-check of each member recorded as a routed device whole.
+    guards: Vec<Option<SideGuard>>,
+    /// The lag each member is placed by when it is not measured (`fixed_member_lag`);
+    /// `None`: measured only, and not written before it is.
+    fixed: Vec<Option<f64>>,
+    /// The members are measured against the reference (`own_calibrates`).
+    calibrate: bool,
+    /// Keys whose entry in `LiveApps::muted` silences the track.
+    keys: Vec<String>,
+    /// Index of this track's flag in the guard's side hits.
+    hit: usize,
+    mute: SideMute,
+    /// The reference wrote synthesized silence, or the pump resynced, since its last
+    /// packet: the next one starts a new stretch of it.
+    ref_gap: bool,
+    jobs: mpsc::Sender<am::LagJob>,
+    lags: mpsc::Receiver<(usize, Option<am::Lag>)>,
+    out: Vec<i16>,
+}
+
+impl OwnTrack {
+    /// Reads every member, takes the lag results, hands out the measurements that can
+    /// run now and places an unmeasured member by its fixed lag. A routed member whose
+    /// device now carries an app kept out falls silent for the segment.
+    fn tick(&mut self, title: &str, written: i64, timeline: f64) {
+        let check = self
+            .guards
+            .iter()
+            .flatten()
+            .any(|g| g.tree.checked.elapsed() >= DEFAULT_POLL);
+        for (i, c) in self.caps.iter_mut().enumerate() {
+            if check && !c.dead && self.guards[i].as_mut().is_some_and(|g| !g.keep()) {
+                c.dead = true;
+                log::write(&format!(
+                    "{title} track: pid {} left out until the next segment (an excluded app now plays on its device)",
+                    c.pid
+                ));
+            }
+            read_member(c, i, &mut self.asm, written, timeline);
+        }
+        while let Ok((i, lag)) = self.lags.try_recv() {
+            match lag {
+                Some(l) => self.asm.set_lag(i, l),
+                None => self.asm.lag_failed(i),
+            }
+        }
+        if self.calibrate {
+            for job in self.asm.calibration_jobs() {
+                if let Err(e) = self.jobs.send(job) {
+                    self.asm.lag_failed(e.0.member);
+                }
+            }
+        }
+        self.place_unmeasured();
+    }
+
+    /// Places every member with a fixed lag that has no lag yet by that lag.
+    fn place_unmeasured(&mut self) {
+        let lags = self.asm.lags();
+        for (i, fixed) in self.fixed.iter().enumerate() {
+            if let Some(frames) = *fixed
+                && lags.get(i).is_some_and(Option::is_none)
+                && !self.asm.job_out(i)
+            {
+                self.asm.set_lag(i, am::Lag { frames, score: 1.0 });
+            }
+        }
+    }
+
+    /// One reference packet at mix position `at`, as the sum's reference is pushed.
+    fn push_reference(&mut self, at: i64, frames: i64, data: Option<&[i16]>, disc: bool) {
+        let mut flags = 0;
+        if data.is_none() {
+            self.ref_gap = true;
+        } else if std::mem::take(&mut self.ref_gap) | disc {
+            flags = am::DATA_DISCONTINUITY;
+        }
+        self.asm
+            .push_reference(at as f64, frames as u32, flags, data);
+    }
 }
 
 /// The lag worker: runs each measurement (tens of ms) off the pump and hands the result
@@ -1437,33 +1784,63 @@ impl AudioLoopback {
             }
         }
         let reference_tee = sum_members.is_some() && SUM_REFERENCE_TEE.load(Ordering::SeqCst);
-        let game_tee =
-            reference_tee || (system && include_only && pid != 0 && plan.game_pid == pid);
-        // Every capture that is its own activation (the side tracks' and the sum's
-        // members) opens at once, each on its own worker with the whole budget: one that
-        // hangs costs only itself.
+        let game_is_window = if plan.route.is_some() {
+            plan.game_roots == [pid]
+        } else {
+            plan.game_pid == pid
+        };
+        let game_tee = reference_tee || (system && include_only && pid != 0 && game_is_window);
+        // An Own capture of a routed device whole is checked for every app kept out of
+        // track 1 (and Discord, always), not only the `audioExclude` names.
+        let mut own_keep_out = dejavu_core::config::discord_names();
+        own_keep_out.extend(
+            read(&plan.live.k_keys)
+                .iter()
+                .filter(|k| {
+                    k.as_str() != audio_route::UNLISTED_OFF
+                        && k.as_str() != dejavu_core::apps::SYSTEM_SOUNDS_KEY
+                })
+                .cloned(),
+        );
+        // Every capture that is its own activation (the side tracks', the Own tracks'
+        // roots and the sum's members) opens at once, each on its own worker with the
+        // whole budget: one that hangs costs only itself.
         let mut jobs: Vec<Box<dyn FnOnce() -> Opened + Send>> = Vec::new();
-        let mut side_jobs: Vec<Option<usize>> = Vec::new();
+        let mut side_jobs: Vec<SideJob> = Vec::new();
         for t in tracks.iter().skip(1) {
-            let own = match t.kind {
-                TrackKind::Game if !game_tee => Some((plan.game_pid, wanted.keep_out.clone())),
-                TrackKind::Discord => Some((plan.discord_pid, Vec::new())),
-                _ => None,
+            let job = match side_want(plan, t, game_tee) {
+                SideWant::Legacy(side_pid) => {
+                    let keep_out = match t.kind {
+                        TrackKind::Game => wanted.keep_out.clone(),
+                        _ => Vec::new(),
+                    };
+                    let t = t.clone();
+                    jobs.push(Box::new(move || {
+                        Opened::Side(open_side(
+                            &t,
+                            side_pid,
+                            side_system,
+                            began,
+                            mix_vad,
+                            &keep_out,
+                        ))
+                    }));
+                    SideJob::Legacy(jobs.len() - 1)
+                }
+                SideWant::Own(roots, keys) => {
+                    let mut at = Vec::with_capacity(roots.len());
+                    for root in roots.iter().copied() {
+                        let (t, keep_out) = (t.clone(), own_keep_out.clone());
+                        jobs.push(Box::new(move || {
+                            Opened::Own(open_capture(&t, root, side_system, began, &keep_out))
+                        }));
+                        at.push(jobs.len() - 1);
+                    }
+                    SideJob::Own(roots, keys, at)
+                }
+                SideWant::Tee | SideWant::MixCopy | SideWant::Silent => SideJob::None,
             };
-            side_jobs.push(own.map(|(side_pid, keep_out)| {
-                let t = t.clone();
-                jobs.push(Box::new(move || {
-                    Opened::Side(open_side(
-                        &t,
-                        side_pid,
-                        side_system,
-                        began,
-                        mix_vad,
-                        &keep_out,
-                    ))
-                }));
-                jobs.len() - 1
-            }));
+            side_jobs.push(job);
         }
         let first_member = jobs.len();
         for m in sum_members.iter().flatten().copied() {
@@ -1500,22 +1877,91 @@ impl AudioLoopback {
         for key in &plan.lost_roots {
             report_lost_root(key);
         }
+        for title in &plan.no_slot {
+            report_no_slot(title);
+        }
+        // Track 1's system capture is the Own tracks' timing reference.
+        let reference = capture.is_some();
+        let mut side_roots: Vec<Vec<u32>> = Vec::new();
         let mut sides = Vec::new();
         let mut labels = vec![String::from("Mix")];
         for (t, job) in tracks.iter().skip(1).zip(side_jobs) {
             let (source, label) = match (t.kind, job) {
-                (_, Some(j)) => match opened[j].take() {
+                (_, SideJob::Legacy(j)) => match opened[j].take() {
                     Some(Opened::Side(side)) => side,
                     _ => {
                         report_side(&t.title, "skipped: audio start took too long");
                         (Source::Silence, format!("{} (skipped)", t.title))
                     }
                 },
-                (TrackKind::Game, None) => {
-                    (Source::SystemTee, format!("Game (pid {})", plan.game_pid))
+                (_, SideJob::Own(roots, keys, at)) => {
+                    let calibrate = own_calibrates(t.kind, plan.route.as_ref(), reference);
+                    let (mut caps, mut guards, mut fixed) = (Vec::new(), Vec::new(), Vec::new());
+                    let mut failed = None;
+                    for (root, j) in roots.iter().copied().zip(at) {
+                        match opened[j].take() {
+                            Some(Opened::Own(Ok(c))) => {
+                                fixed.push(
+                                    (!calibrate || !c.vad)
+                                        .then(|| fixed_member_lag(c.vad, mix_vad)),
+                                );
+                                guards.push(c.guard);
+                                caps.push(SumCap {
+                                    pid: root,
+                                    client: c.client,
+                                    capture: c.capture,
+                                    dead: false,
+                                });
+                            }
+                            Some(Opened::Own(Err(why))) => failed = Some(why.label(&t.title)),
+                            _ => failed = Some(OpenFail::Skipped.label(&t.title)),
+                        }
+                    }
+                    side_roots.push(roots);
+                    if caps.is_empty() {
+                        let label = failed.unwrap_or_else(|| format!("{} (silent)", t.title));
+                        (Source::Silence, label)
+                    } else {
+                        let pids: Vec<String> = caps.iter().map(|c| c.pid.to_string()).collect();
+                        let label = format!(
+                            "{} (pid{} {})",
+                            t.title,
+                            if pids.len() == 1 { "" } else { "s" },
+                            pids.join("+")
+                        );
+                        let (jobs_tx, jobs_rx) = mpsc::channel();
+                        let (lags_tx, lags_rx) = mpsc::channel();
+                        if calibrate {
+                            spawn_lag_worker(jobs_rx, lags_tx);
+                        }
+                        let own = OwnTrack {
+                            asm: am::SumAssembler::new(caps.len()),
+                            caps,
+                            guards,
+                            fixed,
+                            calibrate,
+                            keys,
+                            hit: side_roots.len() - 1,
+                            mute: SideMute::default(),
+                            ref_gap: false,
+                            jobs: jobs_tx,
+                            lags: lags_rx,
+                            out: Vec::new(),
+                        };
+                        (Source::Own(Box::new(own)), label)
+                    }
                 }
-                (TrackKind::Mic, None) if ring.is_some() => (Source::MicTee, t.title.clone()),
-                (TrackKind::Mic, None) => (Source::Silence, format!("{} (unavailable)", t.title)),
+                (TrackKind::MixCopy, SideJob::None) => (Source::MixTee, t.title.clone()),
+                (TrackKind::Game, SideJob::None) => {
+                    let game = plan.game_roots.first().copied().unwrap_or(plan.game_pid);
+                    (Source::SystemTee, format!("Game (pid {game})"))
+                }
+                (TrackKind::Mic, SideJob::None) if ring.is_some() => {
+                    (Source::MicTee, t.title.clone())
+                }
+                (TrackKind::Mic, SideJob::None) => {
+                    (Source::Silence, format!("{} (unavailable)", t.title))
+                }
                 // Device tracks get their own capture in a later stage 4 task.
                 _ => (Source::Silence, format!("{} (silent)", t.title)),
             };
@@ -1527,6 +1973,8 @@ impl AudioLoopback {
                 source,
             });
         }
+        let side_hits: Arc<Vec<AtomicBool>> =
+            Arc::new(side_roots.iter().map(|_| AtomicBool::new(false)).collect());
         if tracks.len() > 1 {
             route.push_str("; tracks ");
             route.push_str(&labels.join(", "));
@@ -1565,6 +2013,16 @@ impl AudioLoopback {
             unsafe { c.Start()? };
         }
         for side in &mut sides {
+            if let Source::Own(o) = &mut side.source {
+                for c in &mut o.caps {
+                    if let Err(err) = unsafe { c.client.Start() } {
+                        // One root that will not start costs only its own sound.
+                        report_side(&side.title, &format!("unavailable: {}", error_text(err)));
+                        c.dead = true;
+                    }
+                }
+                continue;
+            }
             let Source::Capture(c) = &side.source else {
                 continue;
             };
@@ -1608,16 +2066,22 @@ impl AudioLoopback {
                     baseline: plan.discord_baseline.clone(),
                     route: None,
                     live: Arc::clone(&plan.live),
+                    side_roots: Vec::new(),
+                    side_hits: Arc::default(),
                 },
             ),
             // A planned route is always watched: an app can be turned off mid-segment,
-            // and the sum is written out of the guard's hold.
-            Some(r) => system.then(|| MixGuard {
+            // and the sum is written out of the guard's hold. The same check keeps the
+            // Own tracks' captures free of apps kept out, also when track 1 itself
+            // captures nothing (microphone only, or held all segment).
+            Some(r) => (system || !side_roots.is_empty()).then(|| MixGuard {
                 names: Vec::new(),
                 root: pid,
                 baseline: Vec::new(),
                 route: Some(r.clone()),
                 live: Arc::clone(&plan.live),
+                side_roots: side_roots.clone(),
+                side_hits: Arc::clone(&side_hits),
             }),
         };
         // A fail-closed segment is held from its first frame: the first check has not
@@ -1673,6 +2137,9 @@ impl AudioLoopback {
             }
         });
 
+        let copy_side = sides
+            .iter()
+            .position(|s| matches!(s.source, Source::MixTee));
         let state = Arc::new(Mutex::new(MtaSend(Pump {
             writer,
             stream,
@@ -1700,6 +2167,11 @@ impl AudioLoopback {
             hold,
             sum,
             main_discontinuity: false,
+            copy_side,
+            live: Arc::clone(&plan.live),
+            side_hits,
+            own_ref: Vec::new(),
+            own_disc: false,
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -1814,7 +2286,12 @@ impl Drop for AudioLoopback {
             }
             p.drain(true)?;
             p.drain(false)?;
+            let waited = p
+                .sum
+                .as_ref()
+                .is_some_and(|s| s.caps.iter().any(|c| !c.dead));
             p.finish_sum();
+            p.finish_own(waited);
             p.drain_sides()?;
             // Every track ends where the mix does.
             p.level_sides()?;
@@ -1894,6 +2371,16 @@ struct Pump {
     sum: Option<SumState>,
     /// The main capture flagged lost frames since the last write.
     main_discontinuity: bool,
+    /// The side that is the Mix copy (`Source::MixTee`), written with stream 0.
+    copy_side: Option<usize>,
+    /// The buffer's live channel: `muted` is read once a tick for the Own tracks.
+    live: Arc<LiveApps>,
+    /// The guard's findings per Own track (`OwnTrack::hit`).
+    side_hits: Arc<Vec<AtomicBool>>,
+    /// Track 1's system frames of the last write, as the Own tracks' reference.
+    own_ref: Vec<i16>,
+    /// The main capture flagged lost frames since the Own tracks' last reference.
+    own_disc: bool,
 }
 
 /// One track after the mix.
@@ -1914,6 +2401,10 @@ enum Source {
     Silence,
     /// Its own capture, paced against the mix.
     Capture(Box<SideCapture>),
+    /// The Mix copy: written with stream 0, frame for frame, wherever stream 0 is.
+    MixTee,
+    /// An Own track (`OwnTrack`), written `GUARD_HOLD` behind the mix.
+    Own(Box<OwnTrack>),
 }
 
 /// An optional track's own loopback capture. Pump thread only after construction.
@@ -1985,6 +2476,7 @@ impl Pump {
         }
         self.drain(false)?;
         self.tick_sum();
+        self.tick_own()?;
         self.drain_sides()?;
 
         // Loopback goes quiet when nothing renders; keep the timeline continuous. One
@@ -2020,9 +2512,13 @@ impl Pump {
                 // Whatever the side captures held is from before the gap; they are
                 // placed afresh on the new timeline.
                 for side in &mut self.sides {
-                    if let Source::Capture(c) = &mut side.source {
-                        c.pending.clear();
-                        c.anchored = false;
+                    match &mut side.source {
+                        Source::Capture(c) => {
+                            c.pending.clear();
+                            c.anchored = false;
+                        }
+                        Source::Own(o) => o.ref_gap = true,
+                        _ => {}
                     }
                 }
             }
@@ -2235,6 +2731,12 @@ impl Pump {
     /// mix's length, then silence to exactly that length.
     fn level_sides(&mut self) -> Result<()> {
         for i in 0..self.sides.len() {
+            match self.sides[i].source {
+                // Written with stream 0, held frames included (`flush_hold`).
+                Source::MixTee => continue,
+                Source::Own(_) => self.emit_own(i, self.written)?,
+                _ => {}
+            }
             self.side_pending(i, self.written)?;
             let behind = self.written - self.sides[i].clock.written;
             self.side_silence(i, behind)?;
@@ -2275,7 +2777,7 @@ impl Pump {
                 Source::SystemTee => system,
                 Source::MicTee => mic,
                 Source::Silence => None,
-                Source::Capture(_) => continue,
+                Source::Capture(_) | Source::MixTee | Source::Own(_) => continue,
             };
             self.emit_side(i, data, frames)?;
         }
@@ -2459,6 +2961,7 @@ impl Pump {
             if !mic {
                 if flags & am::DATA_DISCONTINUITY != 0 {
                     self.main_discontinuity = true;
+                    self.own_disc = true;
                 }
                 let t = stamp(qpc, flags);
                 if !t.is_nan() {
@@ -2536,10 +3039,13 @@ impl Pump {
             self.main_next_time += frames as f64 / RATE as f64;
         }
         let samples = frames as usize * CHANNELS as usize;
-        let lockstep = self
-            .sides
-            .iter()
-            .any(|s| !matches!(s.source, Source::Capture(_)));
+        self.push_own_reference(bytes, frames);
+        let lockstep = self.sides.iter().any(|s| {
+            matches!(
+                s.source,
+                Source::SystemTee | Source::MicTee | Source::Silence
+            )
+        });
         let system_tee = self
             .sides
             .iter()
@@ -2731,7 +3237,11 @@ impl Pump {
             (n * BLOCK_ALIGN as i64) as u32,
             am::ts_100ns(from),
             am::ts_100ns(n),
-        )
+        )?;
+        if let Some(i) = self.copy_side {
+            write_copy(&self.writer, &mut self.sides[i], Some(raw), n)?;
+        }
+        Ok(())
     }
 
     fn emit(&mut self, data: Option<&[u8]>, frames: i64) -> Result<()> {
@@ -2743,10 +3253,166 @@ impl Pump {
             am::ts_100ns(self.written),
             am::ts_100ns(frames),
         )?;
+        if let Some(i) = self.copy_side {
+            write_copy(&self.writer, &mut self.sides[i], data, frames)?;
+        }
         self.written += frames;
         self.timeline += frames as f64 / RATE as f64;
         Ok(())
     }
+
+    /// Hands track 1's system frames of this write (`None`: silence) to every Own track
+    /// as its timing reference, at the mix position they are written at.
+    fn push_own_reference(&mut self, bytes: Option<&[u8]>, frames: i64) {
+        if frames <= 0
+            || !self
+                .sides
+                .iter()
+                .any(|s| matches!(s.source, Source::Own(_)))
+        {
+            return;
+        }
+        let samples = frames as usize * CHANNELS as usize;
+        let mut pcm = std::mem::take(&mut self.own_ref);
+        pcm.clear();
+        if let Some(b) = bytes {
+            pcm.extend(
+                b[..samples * 2]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c)),
+            );
+        }
+        let disc = std::mem::take(&mut self.own_disc);
+        let at = self.written;
+        for side in &mut self.sides {
+            if let Source::Own(o) = &mut side.source {
+                o.push_reference(at, frames, bytes.is_some().then_some(&pcm[..]), disc);
+            }
+        }
+        self.own_ref = pcm;
+    }
+
+    /// The Own tracks' part of a tick: reads their members and writes every frame
+    /// older than `GUARD_HOLD`, silent where a live mute closes it.
+    fn tick_own(&mut self) -> Result<()> {
+        let (written, timeline) = (self.written, self.timeline);
+        let mut any = false;
+        let muted: Vec<bool> = {
+            // Leaf lock, read and dropped before anything else runs.
+            let m = read(&self.live.muted);
+            self.sides
+                .iter()
+                .map(|s| match &s.source {
+                    Source::Own(o) => o.keys.iter().any(|k| m.contains(k)),
+                    _ => false,
+                })
+                .collect()
+        };
+        for (side, key_muted) in self.sides.iter_mut().zip(muted) {
+            let Source::Own(o) = &mut side.source else {
+                continue;
+            };
+            any = true;
+            o.tick(&side.title, written, timeline);
+            let hit = self
+                .side_hits
+                .get(o.hit)
+                .is_some_and(|h| h.load(Ordering::SeqCst));
+            o.mute.tick(key_muted || hit, written);
+        }
+        if !any {
+            return Ok(());
+        }
+        for i in 0..self.sides.len() {
+            if matches!(self.sides[i].source, Source::Own(_)) {
+                self.emit_own(i, self.written - GUARD_HOLD_FRAMES)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes Own track `i` up to mix position `upto`: its members' sum, each at its
+    /// lag, with what the live mute closes silenced.
+    fn emit_own(&mut self, i: usize, upto: i64) -> Result<()> {
+        let from = self.sides[i].clock.written;
+        if upto <= from {
+            return Ok(());
+        }
+        let Source::Own(o) = &mut self.sides[i].source else {
+            return Ok(());
+        };
+        o.asm.take(upto, &mut o.out);
+        let frames = (o.out.len() / CHANNELS as usize) as i64;
+        // The assembler hands out at most 10 s a call; what it skipped is silence.
+        let gap = (upto - from - frames).max(0);
+        o.mute.apply(upto - frames, &mut o.out);
+        let out = std::mem::take(&mut o.out);
+        let r = self
+            .side_silence(i, gap)
+            .and_then(|()| self.emit_side(i, Some(&out), frames));
+        if let Source::Own(o) = &mut self.sides[i].source {
+            o.out = out;
+        }
+        r
+    }
+
+    /// The Own tracks' part of the segment's end, after the reference stopped and was
+    /// read out: as `finish_sum` (which may already have waited the tail), then every
+    /// member is stopped.
+    fn finish_own(&mut self, waited: bool) {
+        let (written, timeline) = (self.written, self.timeline);
+        let live = self
+            .sides
+            .iter()
+            .any(|s| matches!(&s.source, Source::Own(o) if o.caps.iter().any(|c| !c.dead)));
+        if live && !waited {
+            thread::sleep(SUM_TAIL_WAIT);
+        }
+        let until = Instant::now() + SUM_LAG_WAIT;
+        for side in &mut self.sides {
+            let Source::Own(o) = &mut side.source else {
+                continue;
+            };
+            for (i, c) in o.caps.iter_mut().enumerate() {
+                read_member(c, i, &mut o.asm, written, timeline);
+                let _ = unsafe { c.client.Stop() };
+            }
+            while (0..o.caps.len()).any(|i| o.asm.job_out(i)) {
+                let wait = until.saturating_duration_since(Instant::now());
+                match o.lags.recv_timeout(wait) {
+                    Ok((i, Some(l))) => o.asm.set_lag(i, l),
+                    Ok((i, None)) => o.asm.lag_failed(i),
+                    Err(_) => break,
+                }
+            }
+            o.place_unmeasured();
+        }
+    }
+}
+
+/// Writes `frames` of stream 0's bytes (`None`: silence) to the Mix copy `side`, at
+/// the copy's own position, which is stream 0's.
+fn write_copy(
+    writer: &IMFSinkWriter,
+    side: &mut Side,
+    data: Option<&[u8]>,
+    frames: i64,
+) -> Result<()> {
+    if frames <= 0 {
+        return Ok(());
+    }
+    mf::write_pcm(
+        writer,
+        side.stream,
+        data,
+        (frames * BLOCK_ALIGN as i64) as u32,
+        am::ts_100ns(side.clock.written),
+        am::ts_100ns(frames),
+    )?;
+    side.clock.written += frames;
+    Ok(())
 }
 
 /// Reads every pending packet of one side capture into its held frames, placing each
@@ -3929,6 +4595,7 @@ mod tests {
             &f,
             &rx,
             poll,
+            false,
         );
         assert_eq!(checks, 3);
         assert!(f.hit());
@@ -3947,6 +4614,7 @@ mod tests {
                     &f,
                     &rx,
                     poll,
+                    false,
                 )
             })
         };
@@ -3969,6 +4637,8 @@ mod tests {
             baseline: Vec::new(),
             route: None,
             live: Arc::default(),
+            side_roots: Vec::new(),
+            side_hits: Arc::default(),
         };
         blind_guard_checks_for_test(2);
         assert_eq!(g.check(), am::GuardCheck::Blind);
@@ -3999,6 +4669,73 @@ mod tests {
         assert_eq!(sum.check(), am::GuardCheck::Clear);
         *write(&live.members) = vec![std::process::id()];
         assert_eq!(sum.check(), am::GuardCheck::Hit);
+    }
+
+    #[test]
+    fn the_guard_sets_side_hits_from_the_rows_it_checks() {
+        // One Own track whose capture is this process's tree; the test process is the
+        // app, turned Off mid-segment.
+        let me = std::env::current_exe().unwrap();
+        let me = me.file_stem().unwrap().to_string_lossy().to_string();
+        let live = Arc::new(LiveApps::default());
+        let hits: Arc<Vec<AtomicBool>> = Arc::new(vec![AtomicBool::new(false)]);
+        let g = MixGuard {
+            names: Vec::new(),
+            root: 0,
+            baseline: Vec::new(),
+            route: Some(TrackOne::Sum {
+                members: Vec::new(),
+            }),
+            live: Arc::clone(&live),
+            side_roots: vec![vec![std::process::id()]],
+            side_hits: Arc::clone(&hits),
+        };
+        g.check();
+        assert!(!hits[0].load(Ordering::SeqCst), "nothing kept out yet");
+        *write(&live.k_keys) = vec![me];
+        g.check();
+        assert!(
+            hits[0].load(Ordering::SeqCst),
+            "the app turned Off is a hit"
+        );
+        *write(&live.k_keys) = Vec::new();
+        g.check();
+        assert!(!hits[0].load(Ordering::SeqCst), "and clear again");
+        // A check that cannot read the process list mutes the track (fail closed).
+        blind_guard_checks_for_test(1);
+        assert_eq!(g.check(), am::GuardCheck::Blind);
+        assert!(
+            hits[0].load(Ordering::SeqCst),
+            "blind is a hit for the side track"
+        );
+    }
+
+    #[test]
+    fn the_guard_keeps_checking_after_a_hit_while_side_tracks_are_watched() {
+        use am::GuardCheck::{Clear, Hit};
+        let f = GuardFlags::default();
+        let (tx, rx) = mpsc::channel::<()>();
+        let mut script = [Clear, Hit, Clear, Clear].into_iter();
+        let mut checks = 0;
+        run_mix_guard(
+            || {
+                checks += 1;
+                match script.next() {
+                    Some(c) => c,
+                    None => {
+                        // Ends the loop at its next wait.
+                        let _ = tx.send(());
+                        Clear
+                    }
+                }
+            },
+            &f,
+            &rx,
+            Duration::from_millis(1),
+            true,
+        );
+        assert_eq!(checks, 5, "every check ran, past the hit");
+        assert!(f.hit(), "the hit stays set for the segment");
     }
 
     #[test]
@@ -4168,5 +4905,160 @@ mod tests {
             restamp(&mut s, &mut p, w, d);
         }
         assert_eq!((s, p.len()), (2000, 200));
+    }
+
+    // ---- stage 4b P8: Own app tracks, live mutes, the Mix copy ----
+
+    #[test]
+    fn audio_off_toggle_silences_own_track_from_the_next_tick() {
+        // Positions up to 1000 written plain; the key is muted at the tick where the
+        // newest captured frame is 5000: every frame written from then on is silence,
+        // the older ones still in the delay included.
+        let mut m = SideMute::default();
+        m.tick(false, 1000);
+        let mut out = vec![7i16; 200];
+        m.apply(0, &mut out);
+        assert!(
+            out.iter().all(|v| *v == 7),
+            "nothing muted before the toggle"
+        );
+        m.tick(true, 5000);
+        let mut out = vec![7i16; 200];
+        m.apply(100, &mut out);
+        assert!(out.iter().all(|v| *v == 0), "muted from the next tick");
+    }
+
+    #[test]
+    fn frames_captured_under_a_side_mute_stay_silent_after_it_ends() {
+        // Muted while frames up to 5000 were captured, then clear: those frames (and
+        // the tail after them) are written later, and stay silent.
+        let mut m = SideMute::default();
+        m.tick(true, 5000);
+        m.tick(false, 6000);
+        let until = 5000 + SIDE_MUTE_TAIL_FRAMES;
+        let mut out = vec![7i16; 2 * 1000];
+        m.apply(until - 400, &mut out);
+        assert!(
+            out[..800].iter().all(|v| *v == 0),
+            "captured under the mute"
+        );
+        assert!(out[800..].iter().all(|v| *v == 7), "captured after it");
+        // Far past it: untouched.
+        let mut out = vec![7i16; 20];
+        m.apply(until + 10_000, &mut out);
+        assert!(out.iter().all(|v| *v == 7));
+    }
+
+    #[test]
+    fn side_hits_fail_closed_when_the_process_list_is_unreadable() {
+        let roots = vec![vec![10], vec![20], Vec::new()];
+        // A track with no roots captures nothing, so nothing can reach it.
+        assert_eq!(side_hits(None, &[], &roots), [true, true, false]);
+        // A Discord child under the first root, an ordinary child under the second.
+        let rows: Vec<(u32, u32, String)> = vec![
+            (10, 1, "launcher".into()),
+            (11, 10, "Discord".into()),
+            (20, 1, "spotify".into()),
+            (21, 20, "spotify".into()),
+        ];
+        assert_eq!(side_hits(Some(&rows), &[], &roots), [true, false, false]);
+        // Spotify turned Off: its own track is a hit too.
+        let off = vec!["spotify".to_string()];
+        assert_eq!(side_hits(Some(&rows), &off, &roots), [true, true, false]);
+    }
+
+    #[test]
+    fn own_tracks_calibrate_only_against_a_reference_that_holds_them() {
+        let sum = TrackOne::Sum { members: vec![1] };
+        let exclude = TrackOne::Exclude { root: 2 };
+        let app_only = TrackOne::AppOnly { pid: 3 };
+        for (kind, route, reference, want) in [
+            // An Own app and the game are in track 1 on the mix routes and the sum.
+            (TrackKind::App, Some(&TrackOne::Endpoint), true, true),
+            (TrackKind::App, Some(&exclude), true, true),
+            (TrackKind::App, Some(&sum), true, true),
+            (TrackKind::Game, Some(&exclude), true, true),
+            // The window alone is track 1: nothing else is in it.
+            (TrackKind::App, Some(&app_only), true, false),
+            // No reference captured.
+            (TrackKind::App, Some(&exclude), false, false),
+            // Discord is never in track 1; only the sum's endpoint reference hears it.
+            (TrackKind::Discord, Some(&exclude), true, false),
+            (TrackKind::Discord, Some(&sum), true, true),
+            // No planned route: the legacy plan, never an Own track.
+            (TrackKind::App, None, true, false),
+        ] {
+            assert_eq!(
+                own_calibrates(kind, route, reference),
+                want,
+                "{kind:?} {route:?} {reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fixed_member_lag_follows_the_kind_rule() {
+        let v = VAD_STAMP_LAG_FRAMES as f64;
+        assert_eq!(fixed_member_lag(true, false), v);
+        assert_eq!(fixed_member_lag(false, true), -v);
+        assert_eq!(fixed_member_lag(true, true), 0.0);
+        assert_eq!(fixed_member_lag(false, false), 0.0);
+    }
+
+    #[test]
+    fn audio_slot_cap_logs_no_slot_once_a_session() {
+        let title = format!("no-slot-test-{}", std::process::id());
+        assert!(report_no_slot(&title), "first time: logged");
+        assert!(!report_no_slot(&title), "second time: not again");
+    }
+
+    #[test]
+    fn side_sources_follow_the_plan() {
+        let mut p = AudioPlan::mix_only(0, false, true, false, &Extras::default());
+        p.route = Some(TrackOne::Exclude { root: 4 });
+        p.game_roots = vec![30];
+        p.game_key = Some("game".into());
+        let spotify = Track::app("spotify", "Spotify");
+        p.apps = vec![
+            (spotify.clone(), vec![40, 41], vec!["spotify".into()]),
+            (
+                Track::discord(),
+                vec![50, 51],
+                vec!["discord".into(), "discordptb".into()],
+            ),
+        ];
+        let want = |t: &Track| side_want(&p, t, false);
+        assert_eq!(
+            want(&Track::game()),
+            SideWant::Own(vec![30], vec!["game".into()])
+        );
+        assert_eq!(
+            want(&spotify),
+            SideWant::Own(vec![40, 41], vec!["spotify".into()])
+        );
+        assert_eq!(
+            want(&Track::discord()),
+            SideWant::Own(vec![50, 51], vec!["discord".into(), "discordptb".into()])
+        );
+        assert_eq!(want(&Track::mix_copy()), SideWant::MixCopy);
+        assert_eq!(want(&Track::mic()), SideWant::Tee);
+        // An app the plan has no roots for records silence, never anything else.
+        assert_eq!(want(&Track::app("other", "Other")), SideWant::Silent);
+        // The game as the captured window's tee.
+        assert_eq!(side_want(&p, &Track::game(), true), SideWant::Tee);
+        // Without a planned route the legacy pids decide, and app tracks are silent.
+        let mut legacy = AudioPlan::mix_only(0, false, true, false, &Extras::default());
+        legacy.game_pid = 9;
+        legacy.discord_pid = 8;
+        legacy.apps = p.apps.clone();
+        assert_eq!(
+            side_want(&legacy, &Track::game(), false),
+            SideWant::Legacy(9)
+        );
+        assert_eq!(
+            side_want(&legacy, &Track::discord(), false),
+            SideWant::Legacy(8)
+        );
+        assert_eq!(side_want(&legacy, &spotify, false), SideWant::Silent);
     }
 }

@@ -832,6 +832,11 @@ impl ReplayBuffer {
             route_label: String::new(),
             lost_roots: Vec::new(),
             live: Default::default(),
+            // P9 fills these from the app map; without a route they are not read.
+            apps: Vec::new(),
+            game_roots: Vec::new(),
+            game_key: None,
+            no_slot: Vec::new(),
         };
         // App-only mode needs a single process: the captured window's. Monitor and
         // auto targets (and a window whose process is gone) record the mix minus the

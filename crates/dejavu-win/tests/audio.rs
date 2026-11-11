@@ -368,6 +368,10 @@ fn plan(tracks: &[Track], mix_pid: u32, mix_include: bool, game: u32, discord: u
         route_label: String::new(),
         lost_roots: Vec::new(),
         live: Default::default(),
+        apps: Vec::new(),
+        game_roots: Vec::new(),
+        game_key: None,
+        no_slot: Vec::new(),
     }
 }
 
@@ -1921,4 +1925,539 @@ fn audio_fail_closed_second_client_onset_not_in_track1() {
     if measured < 10 {
         println!("SKIP onset: only {measured} of 10 runs were measurable");
     }
+}
+
+// ---- stage 4b P8: Own app tracks, live mutes, the slot cap, the Mix copy ----
+
+use dejavu_core::tracks::{AppTrackWant, MAX_AUDIO_TRACKS, plan_slots};
+use dejavu_win::audio::MIX_COPY_LAST;
+
+/// The process name of a stand-in app set to Own, unique to this run.
+fn own_name(what: &str) -> String {
+    format!("dejavu-own-{what}-{}", std::process::id())
+}
+
+/// The key of a stand-in's process name.
+fn key_of(name: &str) -> String {
+    apps::app_key(name).expect("a key")
+}
+
+/// Track 1's route over the real process list with nothing set Off (a Discord client
+/// running on this PC is kept out, as the buffer keeps it out). DejaVu is somebody
+/// else here: the stand-ins are children of the test process.
+fn own_route() -> (RoutePlan, Vec<String>) {
+    planned(&[], &[], 0, true)
+}
+
+/// An Own entry for `roots`, each split as the buffer splits it
+/// (`audio_route::own_capture_roots` against the route's K).
+fn own_entry(
+    t: Track,
+    roots: &[u32],
+    keys: &[String],
+    p: &RoutePlan,
+) -> (Track, Vec<u32>, Vec<String>) {
+    let rows = dejavu_win::native::process_rows().expect("the process list");
+    let mut out = Vec::new();
+    for r in roots {
+        out.extend(audio_route::own_capture_roots(*r, &p.k, &rows, 0).0);
+    }
+    (t, out, keys.to_vec())
+}
+
+/// Records `plan` for `ms`, calling `mid` once at `mid_ms`.
+fn record_with(name: &str, plan: &AudioPlan, ms: u64, mid_ms: u64, mid: impl FnOnce()) -> Recorded {
+    let path = tmp(name);
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, plan).expect("capture starts");
+    let route = capture.route().to_string();
+    let tracks = capture.tracks();
+    std::thread::sleep(Duration::from_millis(mid_ms.min(ms)));
+    mid();
+    std::thread::sleep(Duration::from_millis(ms.saturating_sub(mid_ms)));
+    drop(capture);
+    Recorded {
+        path,
+        route,
+        tracks,
+    }
+}
+
+/// An Own app's track holds its sound (placed by a measured lag), and track 1 holds it
+/// too.
+#[test]
+#[ignore = "desktop"]
+fn audio_own_app_gets_its_track() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP own track: no default render device");
+        return;
+    }
+    let name = own_name("app");
+    let app = child_named(&name, &["apps", "member", "0"]).expect("the app");
+    let (p, keys) = own_route();
+    let mut a = routed(
+        &[Track::mix(), Track::app(&key_of(&name), "probe")],
+        &p,
+        keys,
+    );
+    a.apps = vec![own_entry(
+        Track::app(&key_of(&name), "probe"),
+        &[app.pid],
+        &[key_of(&name)],
+        &p,
+    )];
+    let before = activations(TrackKind::App);
+    let r = record_with("own_app.mp4", &a, 6500, 0, || {});
+    drop(app);
+    println!("own track: {}", r.route);
+    assert_eq!(
+        activations(TrackKind::App),
+        before + 1,
+        "one include capture"
+    );
+    assert_eq!(titles(&r.tracks), ["Mix", "probe"]);
+    let sidecar = std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(&r.path)).unwrap();
+    assert!(sidecar.starts_with("Mix,probe"), "{sidecar}");
+    let (m1k, o1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!("own track: 1 kHz {m1k:.5} in track 1, {o1k:.5} in its own track");
+    if m1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP own track: the tone is not measurable in track 1");
+        return;
+    }
+    assert!(o1k > m1k / 2.0, "the app's track holds its sound");
+}
+
+/// A Discord client set to Own: its own track holds it, track 1 never does.
+#[test]
+#[ignore = "desktop"]
+fn audio_own_discord_is_its_track_only() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP Discord own: no default render device");
+        return;
+    }
+    let discord = child_named(DISCORD_STAND_IN, &["apps", "member", "0"]).expect("stand-in");
+    let (p, keys) = own_route();
+    let mut a = routed(&[Track::mix(), Track::discord()], &p, keys);
+    a.apps = vec![own_entry(
+        Track::discord(),
+        &[discord.pid],
+        &[key_of(DISCORD_STAND_IN)],
+        &p,
+    )];
+    let r = record_with("own_discord.mp4", &a, 6500, 0, || {});
+    drop(discord);
+    println!("Discord own: {}", r.route);
+    let (m1k, d1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!("Discord own: 1 kHz {m1k:.6} in track 1, {d1k:.5} in the Discord track");
+    if d1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP Discord own: the tone is not measurable in the Discord track");
+        return;
+    }
+    assert!(m1k < d1k / 10.0, "Discord reached track 1 (20 dB)");
+}
+
+/// Two Discord clients set to Own share one `Discord` track that holds both.
+#[test]
+#[ignore = "desktop"]
+fn audio_two_discord_clients_one_track() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP two clients: no default render device");
+        return;
+    }
+    let first = child_named(DISCORD_STAND_IN, &["apps", "member", "0"]).expect("first");
+    let second = child_named("DiscordCanary", &["apps", "member", "1"]).expect("second");
+    let (p, keys) = own_route();
+    let mut a = routed(&[Track::mix(), Track::discord()], &p, keys);
+    a.apps = vec![own_entry(
+        Track::discord(),
+        &[first.pid, second.pid],
+        &[key_of(DISCORD_STAND_IN), key_of("DiscordCanary")],
+        &p,
+    )];
+    let r = record_with("own_two_discord.mp4", &a, 6500, 0, || {});
+    drop(second);
+    drop(first);
+    println!("two clients: {}", r.route);
+    assert_eq!(dejavu_win::mf::audio_stream_count(&r.path).unwrap(), 2);
+    assert_eq!(titles(&r.tracks), ["Mix", "Discord"]);
+    let (m1k, d1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    let (m660, d660) = (tone_top(&r, 0, 660.0), tone_top(&r, 1, 660.0));
+    println!(
+        "two clients: 1 kHz {m1k:.6} / {d1k:.5}, 660 Hz {m660:.6} / {d660:.5} (track 1 / Discord)"
+    );
+    if d1k < DUAL_MEASURABLE / 4.0 || d660 < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP two clients: the tones are not measurable in the Discord track");
+        return;
+    }
+    assert!(
+        m1k < d1k / 10.0 && m660 < d660 / 10.0,
+        "a client reached track 1"
+    );
+}
+
+/// An Own app whose tree holds a Discord client its plan did not see (the roots are
+/// the app's own, unsplit): the guard's side check mutes the app's track while the
+/// client runs, so the client's 880 Hz never reaches it.
+#[test]
+#[ignore = "desktop"]
+fn audio_own_launcher_with_discord_child_stays_silent() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP launcher: no default render device");
+        return;
+    }
+    let (app, pids) = child_tree(&[
+        (
+            Some(DISCORD_STAND_IN),
+            &["tone", "880", "3000", "dual", "wait", "2000"],
+        ),
+        (None, &["apps", "member", "0"]),
+    ])
+    .expect("an app with a Discord child");
+    let (p, keys) = own_route();
+    let launcher = Track::app("dejavu-probe", "Launcher");
+    let mut a = routed(&[Track::mix(), launcher.clone()], &p, keys);
+    // As planned before the client started: the launcher whole.
+    a.apps = vec![(launcher, vec![app.pid], vec!["dejavu-probe".into()])];
+    let r = record_with("own_launcher.mp4", &a, 6500, 0, || {});
+    drop(app);
+    println!("launcher: children {pids:?}; {}", r.route);
+    let o880 = tone_top(&r, 1, 880.0);
+    println!("launcher: 880 Hz {o880:.6} in the launcher's track");
+    assert!(
+        o880 < DUAL_MEASURABLE / 10.0,
+        "the Discord child reached the launcher's track"
+    );
+}
+
+/// The Own app is turned Off 3 s in (`live.muted`): its track is silent from the next
+/// tick, so the tone it starts at 3.6 s is not in it; track 1 still holds it (only the
+/// mute is set here, not the keys kept out).
+#[test]
+#[ignore = "desktop"]
+fn audio_off_toggle_silences_own_track() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP off toggle: no default render device");
+        return;
+    }
+    let name = own_name("off");
+    let app = child_named(&name, &["apps", "member", "0"]).expect("the app");
+    let (p, keys) = own_route();
+    let t = Track::app(&key_of(&name), "probe");
+    let mut a = routed(&[Track::mix(), t.clone()], &p, keys);
+    a.apps = vec![own_entry(t, &[app.pid], &[key_of(&name)], &p)];
+    let live = Arc::clone(&a.live);
+    let key = key_of(&name);
+    let r = record_with("own_off.mp4", &a, 6500, 3000, || {
+        live.muted.write().unwrap().insert(key);
+    });
+    drop(app);
+    let (m1k, o1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!("off toggle: 1 kHz {m1k:.5} in track 1, {o1k:.6} in its own track");
+    if m1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP off toggle: the tone is not measurable in track 1");
+        return;
+    }
+    assert!(
+        o1k < m1k / 10.0,
+        "the muted track still holds the app (20 dB)"
+    );
+}
+
+/// The Discord track's client is set from Own to Off 3 s in: the track is silent from
+/// the next tick.
+#[test]
+#[ignore = "desktop"]
+fn audio_discord_own_to_off_silences_its_track() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP Discord off: no default render device");
+        return;
+    }
+    let discord = child_named(DISCORD_STAND_IN, &["apps", "member", "0"]).expect("stand-in");
+    let (p, keys) = own_route();
+    let mut a = routed(&[Track::mix(), Track::discord()], &p, keys);
+    a.apps = vec![own_entry(
+        Track::discord(),
+        &[discord.pid],
+        &[key_of(DISCORD_STAND_IN)],
+        &p,
+    )];
+    let live = Arc::clone(&a.live);
+    let r = record_with("own_discord_off.mp4", &a, 6500, 3000, || {
+        live.muted.write().unwrap().insert(key_of(DISCORD_STAND_IN));
+    });
+    drop(discord);
+    // The sweep (1.5 s) is before the mute, the tone (3.6 s) after it.
+    let windows = dejavu_win::mf::stream_tone_windows(&r.path, 1, 1000.0, 500).expect("windows");
+    println!("Discord off: 1 kHz per half second in the Discord track {windows:.6?}");
+    assert!(
+        windows.iter().skip(7).all(|w| *w < DUAL_MEASURABLE / 10.0),
+        "the Discord track holds sound after it was turned Off"
+    );
+}
+
+/// The captured game is set Off 3 s in: the Game track is silent from the next tick.
+#[test]
+#[ignore = "desktop"]
+fn audio_game_off_silences_game_track() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP game off: no default render device");
+        return;
+    }
+    let name = own_name("game");
+    let game = child_named(&name, &["apps", "member", "0"]).expect("the game");
+    let (p, keys) = own_route();
+    let mut a = routed(&[Track::mix(), Track::game()], &p, keys);
+    let rows = dejavu_win::native::process_rows().expect("the process list");
+    a.game_roots = audio_route::own_capture_roots(game.pid, &p.k, &rows, 0).0;
+    a.game_key = Some(key_of(&name));
+    let live = Arc::clone(&a.live);
+    let key = key_of(&name);
+    let r = record_with("own_game_off.mp4", &a, 6500, 3000, || {
+        live.muted.write().unwrap().insert(key);
+    });
+    drop(game);
+    let (m1k, g1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!("game off: 1 kHz {m1k:.5} in track 1, {g1k:.6} in the Game track");
+    if m1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP game off: the tone is not measurable in track 1");
+        return;
+    }
+    assert!(
+        g1k < m1k / 10.0,
+        "the Game track holds the game after it was set Off"
+    );
+}
+
+/// Seven apps want a track: the slots run out at six streams, every app without one is
+/// logged once and stays in track 1 (the one that plays is heard there, in no other
+/// stream).
+#[test]
+#[ignore = "desktop"]
+fn audio_slot_cap_logs_no_slot() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP slot cap: no default render device");
+        return;
+    }
+    let names: Vec<String> = (0..7).map(|i| own_name(&format!("slot{i}"))).collect();
+    let mut children = Vec::new();
+    for (i, n) in names.iter().enumerate() {
+        // The last one is the least recently active, so it gets no slot; it plays.
+        let args: &[&str] = if i == 6 {
+            &["tone", "660", "3000", "dual", "wait", "1500"]
+        } else {
+            &["idle", "15000"]
+        };
+        children.push(child_named(n, args).expect("an app"));
+    }
+    let wants: Vec<AppTrackWant> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| AppTrackWant {
+            key: key_of(n),
+            title: format!("slot app {i}"),
+            is_discord: false,
+            pinned: false,
+            last_active_ms: 100 - i as u64,
+        })
+        .collect();
+    let mut base = TrackSet::default();
+    base.insert(Track::mix());
+    let slots = plan_slots(&base, &wants, &[], MIX_COPY_LAST);
+    let (p, keys) = own_route();
+    let tracks: Vec<Track> = slots.tracks.iter().cloned().collect();
+    let mut a = routed(&tracks, &p, keys);
+    for t in tracks.iter().filter(|t| t.kind == TrackKind::App) {
+        let at = names
+            .iter()
+            .position(|n| Some(key_of(n)) == t.app)
+            .expect("a slotted app");
+        a.apps.push(own_entry(
+            t.clone(),
+            &[children[at].pid],
+            &[key_of(&names[at])],
+            &p,
+        ));
+    }
+    a.no_slot = slots
+        .no_slot
+        .iter()
+        .map(|k| {
+            wants
+                .iter()
+                .find(|w| &w.key == k)
+                .map(|w| w.title.clone())
+                .unwrap()
+        })
+        .collect();
+    let lines: Vec<usize> = a
+        .no_slot
+        .iter()
+        .map(|t| log_count(&format!("audio: {t} has no free track")))
+        .collect();
+    let r = record_with("own_slot_cap.mp4", &a, 5000, 0, || {});
+    drop(children);
+    println!("slot cap: {}; no slot {:?}", r.route, a.no_slot);
+    assert_eq!(
+        dejavu_win::mf::audio_stream_count(&r.path).unwrap(),
+        MAX_AUDIO_TRACKS
+    );
+    assert!(
+        a.no_slot.contains(&"slot app 6".to_string()),
+        "{:?}",
+        a.no_slot
+    );
+    for (t, before) in a.no_slot.iter().zip(lines) {
+        assert_eq!(
+            log_count(&format!("audio: {t} has no free track")),
+            before + 1,
+            "{t} is logged once"
+        );
+    }
+    let m660 = tone_top(&r, 0, 660.0);
+    let others: Vec<f64> = (1..MAX_AUDIO_TRACKS)
+        .map(|k| tone_top(&r, k, 660.0))
+        .collect();
+    println!("slot cap: 660 Hz {m660:.5} in track 1, {others:.6?} elsewhere");
+    if m660 < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP slot cap: the tone is not measurable in track 1");
+        return;
+    }
+    assert!(
+        others.iter().all(|o| *o < m660 / 10.0),
+        "the app without a slot is in another stream"
+    );
+}
+
+/// The same apps give the same titles and the same sidecar in two segments in a row.
+/// Silent.
+#[test]
+#[ignore = "desktop"]
+fn audio_titles_stable_across_segments() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP titles: no default render device");
+        return;
+    }
+    let names = [own_name("title-a"), own_name("title-b")];
+    let children: Vec<ChildProc> = names
+        .iter()
+        .map(|n| child_named(n, &["idle", "10000"]).expect("an app"))
+        .collect();
+    // One FileDescription for both: the clash rule gives the second its key.
+    let wants: Vec<AppTrackWant> = names
+        .iter()
+        .map(|n| AppTrackWant {
+            key: key_of(n),
+            title: "Same App".into(),
+            is_discord: false,
+            pinned: false,
+            last_active_ms: 1,
+        })
+        .collect();
+    let mut seen = Vec::new();
+    for segment in 0..2 {
+        let mut base = TrackSet::default();
+        base.insert(Track::mix());
+        let slots = plan_slots(&base, &wants, &[], MIX_COPY_LAST);
+        let (p, keys) = own_route();
+        let tracks: Vec<Track> = slots.tracks.iter().cloned().collect();
+        let mut a = routed(&tracks, &p, keys);
+        for (n, c) in names.iter().zip(&children) {
+            let t = tracks
+                .iter()
+                .find(|t| t.app.as_deref() == Some(key_of(n).as_str()))
+                .expect("a track")
+                .clone();
+            a.apps.push(own_entry(t, &[c.pid], &[key_of(n)], &p));
+        }
+        let r = record_with(&format!("own_titles_{segment}.mp4"), &a, 1500, 0, || {});
+        let sidecar =
+            std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(&r.path)).unwrap();
+        seen.push((titles(&r.tracks), sidecar));
+    }
+    drop(children);
+    println!("titles: {seen:?}");
+    assert_eq!(seen[0], seen[1], "the titles moved between segments");
+    assert_eq!(seen[0].0.len(), 4, "Mix, both apps and the copy");
+    assert_ne!(seen[0].0[1], seen[0].0[2], "two apps under one title");
+}
+
+/// Pearson correlation of two series, over their common length.
+fn correlation(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / n as f64;
+    let (ma, mb) = (mean(a), mean(b));
+    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+    for (x, y) in a.iter().zip(b) {
+        sab += (x - ma) * (y - mb);
+        saa += (x - ma) * (x - ma);
+        sbb += (y - mb) * (y - mb);
+    }
+    sab / (saa.sqrt() * sbb.sqrt()).max(f64::MIN_POSITIVE)
+}
+
+/// With D-P1 the Mix copy is the last stream, titled `Mix (copy)`, and decodes to the
+/// Mix: their 1 ms peaks correlate above 0.99 (the same frames go through the same
+/// encoder settings). Our 440 Hz on and off, so the series has a shape.
+#[test]
+#[ignore = "desktop"]
+fn audio_mix_copy_is_last() {
+    let _com = ComGuard::mta();
+    const { assert!(MIX_COPY_LAST, "D-P1 is recorded as true") };
+    if !has_default_render() {
+        println!("SKIP mix copy: no default render device");
+        return;
+    }
+    let name = own_name("copy");
+    let app = child_named(&name, &["idle", "10000"]).expect("the app");
+    let (p, keys) = own_route();
+    let t = Track::app(&key_of(&name), "probe");
+    let mut a = routed(&[Track::mix(), t.clone(), Track::mix_copy()], &p, keys);
+    a.apps = vec![own_entry(t, &[app.pid], &[key_of(&name)], &p)];
+    let path = tmp("own_mix_copy.mp4");
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, &a).expect("capture starts");
+    let tracks = capture.tracks();
+    for _ in 0..3 {
+        let ours = Tone::play_dual();
+        std::thread::sleep(Duration::from_millis(600));
+        drop(ours);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    drop(capture);
+    drop(app);
+    let r = Recorded {
+        path,
+        route: String::new(),
+        tracks,
+    };
+    assert_eq!(titles(&r.tracks), ["Mix", "probe", "Mix (copy)"]);
+    assert_eq!(dejavu_win::mf::audio_stream_count(&r.path).unwrap(), 3);
+    let sidecar = std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(&r.path)).unwrap();
+    assert!(sidecar.starts_with("Mix,probe,Mix (copy)"), "{sidecar}");
+    let (mix, copy) = (peaks(&r, 0, 1), peaks(&r, 2, 1));
+    let c = correlation(&mix, &copy);
+    println!(
+        "mix copy: {} and {} ms, correlation {c:.5}",
+        mix.len(),
+        copy.len()
+    );
+    assert!(
+        (mix.len() as i64 - copy.len() as i64).abs() <= 1,
+        "the copy's length"
+    );
+    if top(&mix) < DUAL_MEASURABLE {
+        println!("SKIP mix copy: our tone is not measurable in the Mix");
+        return;
+    }
+    assert!(c > 0.99, "the copy is not the Mix: {c}");
 }
