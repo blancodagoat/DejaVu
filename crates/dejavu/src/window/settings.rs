@@ -1975,6 +1975,12 @@ mod tests {
     }
 
     #[test]
+    fn hdr_row_explains_itself_while_enabled() {
+        let ui = include_str!("../../ui/settings.slint");
+        assert!(ui.contains("Records HDR for this game when your display is in HDR."));
+    }
+
+    #[test]
     fn profile_panel_opens_one_row_at_a_time() {
         let r = rig();
         let vm = r.ui.global::<SettingsVm>();

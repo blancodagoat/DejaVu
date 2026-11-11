@@ -953,6 +953,15 @@ export component SettingsPage {
                                             }
                                         }
                                     }
+                                    if game.hdr-enabled: Text {
+                                        text: "Records HDR for this game when your display is in HDR.";
+                                        font-family: Theme.font-text;
+                                        font-size: Theme.meta;
+                                        color: Theme.dim;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                        accessible-role: text;
+                                    }
                                     if !game.hdr-enabled: Text {
                                         text: "Off. " + game.hdr-note;
                                         font-family: Theme.font-text;
