@@ -4,6 +4,7 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -401,6 +402,165 @@ pub fn destroy_surface(surface: isize) {
 }
 
 // ---------------------------------------------------------------------------------
+// Whether a player may be heard (stage 4 Task 17')
+// ---------------------------------------------------------------------------------
+
+/// How long `audible` stays true after a player pauses, mutes, closes or ends: the
+/// engine's and the endpoint's latency, so the last sample it rendered is still
+/// covered when the flag falls.
+pub const PLAYER_AUDIO_TAIL: Duration = Duration::from_millis(500);
+const TAIL_MS: u64 = PLAYER_AUDIO_TAIL.as_millis() as u64;
+
+/// The players that may be heard, process-wide: how many are on now, and until when
+/// (ms on `now_ms`'s clock) the last one that went off is still covered. Lock-free, so
+/// a command never waits on the audio pump and the pump never waits on a player.
+pub(crate) struct AudibleSet {
+    on: AtomicU32,
+    until_ms: AtomicU64,
+}
+
+impl AudibleSet {
+    pub(crate) const fn new() -> AudibleSet {
+        AudibleSet {
+            on: AtomicU32::new(0),
+            until_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Turns one player's `slot` on or off. Off keeps the set audible for the tail. The
+    /// tail is stored before the count falls, so no reader sees neither; a race between
+    /// two callers on one slot can only leave the count high for a moment (audible).
+    pub(crate) fn turn(&self, slot: &AtomicBool, on: bool, now_ms: u64) {
+        if on {
+            if !slot.swap(true, Ordering::SeqCst) {
+                self.on.fetch_add(1, Ordering::SeqCst);
+            }
+        } else if slot.swap(false, Ordering::SeqCst) {
+            self.until_ms.fetch_max(now_ms + TAIL_MS, Ordering::SeqCst);
+            self.on.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn audible(&self, now_ms: u64) -> bool {
+        self.on.load(Ordering::SeqCst) != 0 || now_ms < self.until_ms.load(Ordering::SeqCst)
+    }
+}
+
+static PLAYERS: AudibleSet = AudibleSet::new();
+/// `force_audible_for_test`: 0 none, 1 false, 2 true.
+static FORCED: AtomicU8 = AtomicU8::new(0);
+
+/// Milliseconds since the first call, never 0.
+fn now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// True while any player in this process may be heard: from the moment a `play`, an
+/// unmute or a volume above 0 is asked (before the engine gets the command) while it
+/// plays unmuted at a volume above 0, and for `PLAYER_AUDIO_TAIL` after it pauses,
+/// mutes, closes or ends. The audio pump reads it once a tick (Task 17').
+pub fn audible() -> bool {
+    match FORCED.load(Ordering::SeqCst) {
+        1 => false,
+        2 => true,
+        _ => PLAYERS.audible(now_ms()),
+    }
+}
+
+/// Test hook: `Some(on)` makes `audible` say `on` whatever the players do; `None`
+/// gives it back to them.
+#[doc(hidden)]
+pub fn force_audible_for_test(on: Option<bool>) {
+    let v = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    FORCED.store(v, Ordering::SeqCst);
+}
+
+/// Whether the engine may be heard: play asked and not paused since, not at the end,
+/// not muted (by `set_muted` or by the player itself), volume above 0.
+pub(crate) fn engine_audible(intent: bool, ended: bool, muted: bool, volume: f64) -> bool {
+    intent && !ended && !muted && volume > 0.0
+}
+
+/// One player's part in `AudibleSet`, shared by its handle and its video thread. The
+/// handle turns it on before it posts a command that may make sound, from its own copy
+/// of the mute and the volume; only the video thread turns it off, from the engine's
+/// state after the command.
+#[derive(Debug, Default)]
+pub(crate) struct PlayerSound {
+    slot: AtomicBool,
+    muted: AtomicBool,
+    silent: AtomicBool,
+    /// Play was asked and no pause, step, open or close since (handle side).
+    wants: AtomicBool,
+}
+
+impl PlayerSound {
+    pub(crate) fn new(opts: PlayerOptions) -> PlayerSound {
+        let s = PlayerSound::default();
+        s.muted.store(opts.muted, Ordering::SeqCst);
+        s.silent
+            .store(clamp_volume(opts.volume) <= 0.0, Ordering::SeqCst);
+        s
+    }
+
+    fn arm(&self, set: &AudibleSet, now: u64) {
+        if self.wants.load(Ordering::SeqCst)
+            && !self.muted.load(Ordering::SeqCst)
+            && !self.silent.load(Ordering::SeqCst)
+        {
+            set.turn(&self.slot, true, now);
+        }
+    }
+
+    /// Handle side, before `Play` is posted.
+    pub(crate) fn play(&self, set: &AudibleSet, now: u64) {
+        self.wants.store(true, Ordering::SeqCst);
+        self.arm(set, now);
+    }
+
+    /// Handle side: pause, step, open or close. The video thread turns the slot off.
+    pub(crate) fn stop_wanting(&self) {
+        self.wants.store(false, Ordering::SeqCst);
+    }
+
+    /// Handle side, before `Muted` is posted.
+    pub(crate) fn set_muted(&self, m: bool, set: &AudibleSet, now: u64) {
+        self.muted.store(m, Ordering::SeqCst);
+        self.arm(set, now);
+    }
+
+    /// Handle side, before `Volume` is posted.
+    pub(crate) fn set_volume(&self, v: f64, set: &AudibleSet, now: u64) {
+        self.silent.store(clamp_volume(v) <= 0.0, Ordering::SeqCst);
+        self.arm(set, now);
+    }
+
+    /// Video thread: the engine's state (`engine_audible`).
+    pub(crate) fn engine(&self, on: bool, set: &AudibleSet, now: u64) {
+        set.turn(&self.slot, on, now);
+    }
+
+    /// Video thread: the clip ended, so an unmute later is no reason to turn it on.
+    pub(crate) fn ended(&self) {
+        self.wants.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Turns a player off when its video thread ends, also by a panic.
+struct SoundOff(Arc<PlayerSound>);
+
+impl Drop for SoundOff {
+    fn drop(&mut self) {
+        self.0.engine(false, &PLAYERS, now_ms());
+    }
+}
+
+// ---------------------------------------------------------------------------------
 // The player handle (any thread)
 // ---------------------------------------------------------------------------------
 
@@ -475,6 +635,8 @@ const JOIN: Duration = Duration::from_secs(2);
 pub struct Player {
     tx: Sender<Cmd>,
     thread: Option<JoinHandle<()>>,
+    /// Its part in `audible` (Task 17').
+    sound: Arc<PlayerSound>,
 }
 
 impl Player {
@@ -488,8 +650,11 @@ impl Player {
     ) -> Result<Player, String> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let sound = Arc::new(PlayerSound::new(opts));
+        let video_sound = Arc::clone(&sound);
         let thread = spawn_mta("DejaVu video", move || {
-            match Video::new(surface, size, opts, events) {
+            let _off = SoundOff(Arc::clone(&video_sound));
+            match Video::new(surface, size, opts, events, video_sound) {
                 Ok(mut v) => {
                     let _ = ready_tx.send(Ok(()));
                     v.run(&rx);
@@ -504,6 +669,7 @@ impl Player {
             Ok(Ok(())) => Ok(Player {
                 tx,
                 thread: Some(thread),
+                sound,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -526,14 +692,18 @@ impl Player {
     }
 
     pub fn open(&self, path: &Path) {
+        self.sound.stop_wanting();
         self.send(Cmd::Open(path.to_path_buf()));
     }
 
+    /// `audible` is true before the command is posted, unless it is muted or at 0.
     pub fn play(&self) {
+        self.sound.play(&PLAYERS, now_ms());
         self.send(Cmd::Play);
     }
 
     pub fn pause(&self) {
+        self.sound.stop_wanting();
         self.send(Cmd::Pause);
     }
 
@@ -544,14 +714,19 @@ impl Player {
 
     /// Pauses and moves `frames` frames (negative is back).
     pub fn step(&self, frames: i32) {
+        if frames != 0 {
+            self.sound.stop_wanting();
+        }
         self.send(Cmd::Step(frames));
     }
 
     pub fn set_volume(&self, v: f64) {
+        self.sound.set_volume(v, &PLAYERS, now_ms());
         self.send(Cmd::Volume(v));
     }
 
     pub fn set_muted(&self, m: bool) {
+        self.sound.set_muted(m, &PLAYERS, now_ms());
         self.send(Cmd::Muted(m));
     }
 
@@ -567,6 +742,7 @@ impl Player {
 
     /// Shuts the engine down and closes the file, then sends `Closed`.
     pub fn close(&self) {
+        self.sound.stop_wanting();
         self.send(Cmd::Close);
     }
 
@@ -782,6 +958,10 @@ struct Video {
     lost: bool,
     /// Test hook, `Player::fail_audio_kinds`.
     fail_audio_kinds: bool,
+    /// Its part in `audible`.
+    sound: Arc<PlayerSound>,
+    /// Play was asked and no pause, step, open, close or end since.
+    play_intent: bool,
 }
 
 /// What an engine stream carries.
@@ -982,6 +1162,7 @@ impl Video {
         size: (u32, u32),
         opts: PlayerOptions,
         events: Box<dyn Fn(PlayerEvent) + Send>,
+        sound: Arc<PlayerSound>,
     ) -> Result<Video, String> {
         let surface = hwnd(surface);
         let size = (size.0.max(1), size.1.max(1));
@@ -1050,9 +1231,43 @@ impl Video {
             dirty: true,
             lost: false,
             fail_audio_kinds: false,
+            sound,
+            play_intent: false,
         };
         v.present();
         Ok(v)
+    }
+
+    /// Sets this player's part in `audible` from the engine's state. Called before an
+    /// engine call that may make sound (so the flag is up before the engine renders),
+    /// after every command and once a pass. The end clears `play_intent` when its event
+    /// arrives (`clip_ended`), so a play right after it is never undone here.
+    fn sync_sound(&mut self) {
+        let on = self.clip.as_ref().is_some_and(|c| {
+            engine_audible(
+                self.play_intent,
+                false,
+                self.opts.muted || c.audio_muted,
+                self.opts.volume,
+            )
+        });
+        self.sound.engine(on, &PLAYERS, now_ms());
+    }
+
+    /// The engine said the clip ended. Off until the next play, unless a play already
+    /// started it again (a seek after the end leaves the engine paused, and an unmute
+    /// then must not turn it on).
+    fn clip_ended(&mut self) {
+        let ended = self
+            .clip
+            .as_ref()
+            .is_some_and(|c| unsafe { c.engine.IsEnded() }.as_bool());
+        if engine_audible(true, ended, false, 1.0) {
+            return;
+        }
+        self.play_intent = false;
+        self.sound.ended();
+        self.sync_sound();
     }
 
     fn emit(&self, e: PlayerEvent) {
@@ -1122,14 +1337,29 @@ impl Video {
 
     /// `false` on `Quit`.
     fn command(&mut self, c: Cmd) -> bool {
+        let go = self.command_inner(c);
+        if go {
+            self.sync_sound();
+        }
+        go
+    }
+
+    fn command_inner(&mut self, c: Cmd) -> bool {
         match c {
-            Cmd::Open(p) => self.open(&p),
+            Cmd::Open(p) => {
+                self.play_intent = false;
+                self.open(&p);
+            }
             Cmd::Play => {
+                self.play_intent = true;
+                // Up before the engine renders.
+                self.sync_sound();
                 if let Some(c) = &self.clip {
                     let _ = unsafe { c.engine.Play() };
                 }
             }
             Cmd::Pause => {
+                self.play_intent = false;
                 let mut prime = None;
                 if let Some(c) = self.clip.as_mut() {
                     let _ = unsafe { c.engine.Pause() };
@@ -1143,15 +1373,22 @@ impl Video {
             }
             Cmd::Seek(t) => self.request(Request::Seek(t)),
             Cmd::Step(0) => {}
-            Cmd::Step(n) => self.request(Request::Step(n)),
+            Cmd::Step(n) => {
+                // A step pauses.
+                self.play_intent = false;
+                self.request(Request::Step(n));
+            }
             Cmd::Volume(v) => {
                 self.opts.volume = clamp_volume(v);
+                // Up before the engine renders louder; off is covered by the tail.
+                self.sync_sound();
                 if let Some(c) = &self.clip {
                     let _ = unsafe { c.engine.SetVolume(self.opts.volume) };
                 }
             }
             Cmd::Muted(m) => {
                 self.opts.muted = m;
+                self.sync_sound();
                 if let Some(c) = &self.clip {
                     let _ = unsafe { c.engine.SetMuted(m || c.audio_muted) };
                 }
@@ -1165,6 +1402,7 @@ impl Video {
                 }
             }
             Cmd::Close => {
+                self.play_intent = false;
                 self.drop_clip();
                 self.emit(PlayerEvent::Closed);
             }
@@ -1296,6 +1534,8 @@ impl Video {
         self.seeker.reset();
         self.gate = TimeGate::default();
         self.dirty = true;
+        self.play_intent = false;
+        self.sync_sound();
     }
 
     fn fail(&mut self, msg: String) {
@@ -1452,6 +1692,7 @@ impl Video {
 
     /// One pass after the pacing wait.
     fn pass(&mut self) {
+        self.sync_sound();
         let now = Instant::now();
         let Some(clip) = self.clip.as_ref() else {
             if self.dirty && self.presenting {
@@ -1620,6 +1861,7 @@ impl Video {
         } else if e == MF_MEDIA_ENGINE_EVENT_FRAMESTEPCOMPLETED {
             self.seeker.engine_done(Op::Step, now);
         } else if e == MF_MEDIA_ENGINE_EVENT_ENDED {
+            self.clip_ended();
             self.emit(PlayerEvent::Ended);
         } else if e == MF_MEDIA_ENGINE_EVENT_ERROR {
             let codec = self
@@ -1723,6 +1965,8 @@ impl Video {
         if let Some(c) = self.clip.take() {
             c.shut();
         }
+        self.play_intent = false;
+        self.sync_sound();
         unsafe {
             self.ctx.ClearState();
             self.ctx.Flush();
@@ -1738,6 +1982,114 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    fn opts(muted: bool, volume: f64) -> PlayerOptions {
+        PlayerOptions { muted, volume }
+    }
+
+    #[test]
+    fn a_player_is_audible_while_on_and_for_the_tail_after() {
+        let set = AudibleSet::new();
+        let slot = AtomicBool::new(false);
+        assert!(!set.audible(10));
+        set.turn(&slot, true, 10);
+        assert!(set.audible(10_000), "on holds whatever the time");
+        set.turn(&slot, true, 20);
+        set.turn(&slot, false, 1_000);
+        assert!(set.audible(1_000));
+        assert!(set.audible(1_000 + TAIL_MS - 1), "the tail");
+        assert!(!set.audible(1_000 + TAIL_MS), "off after the tail");
+        // A second off changes nothing: the count never falls twice.
+        set.turn(&slot, false, 5_000);
+        assert!(!set.audible(5_000));
+        assert_eq!(set.on.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn two_players_keep_the_set_audible_until_both_are_off() {
+        let set = AudibleSet::new();
+        let (a, b) = (AtomicBool::new(false), AtomicBool::new(false));
+        set.turn(&a, true, 0);
+        set.turn(&b, true, 0);
+        set.turn(&a, false, 100);
+        assert!(set.audible(10_000), "b still plays");
+        set.turn(&b, false, 10_000);
+        assert!(set.audible(10_000 + TAIL_MS - 1));
+        assert!(!set.audible(10_000 + TAIL_MS));
+        // An earlier off never shortens a later tail.
+        set.turn(&a, true, 20_000);
+        set.turn(&a, false, 20_000);
+        set.turn(&b, true, 20_000);
+        set.turn(&b, false, 19_000);
+        assert!(set.audible(20_000 + TAIL_MS - 1));
+    }
+
+    #[test]
+    fn the_tail_covers_twice_a_typical_output_latency() {
+        // Shared-mode render latency is about 10 to 100 ms (a virtual mixer adds its
+        // own); the gated test measures the real one and asserts the 2x margin.
+        assert!(PLAYER_AUDIO_TAIL >= ms(2 * 200));
+    }
+
+    #[test]
+    fn media_audible_flag_follows_the_handle_and_the_engine() {
+        let set = AudibleSet::new();
+        // Muted play: not audible.
+        let s = PlayerSound::new(opts(true, 1.0));
+        s.play(&set, 0);
+        assert!(!set.audible(0), "a muted play");
+        // Unmute while play is wanted: audible at once, before any engine state.
+        s.set_muted(false, &set, 1);
+        assert!(set.audible(1), "unmute gives true at once");
+        // The engine paused: true for the tail, then false.
+        s.stop_wanting();
+        s.engine(false, &set, 100);
+        assert!(set.audible(100 + TAIL_MS - 1));
+        assert!(!set.audible(100 + TAIL_MS));
+        // Volume 0 then up while paused: nothing; play then volume 0 keeps it up until
+        // the engine says otherwise.
+        s.set_volume(0.0, &set, 2_000);
+        s.play(&set, 2_000);
+        assert!(!set.audible(2_000), "a play at volume 0");
+        s.set_volume(0.5, &set, 2_001);
+        assert!(set.audible(2_001), "volume up while playing");
+        s.set_volume(0.0, &set, 2_002);
+        assert!(set.audible(5_000), "only the engine turns it off");
+        s.engine(false, &set, 5_000);
+        assert!(!set.audible(5_000 + TAIL_MS));
+        // After the end an unmute does not turn it on.
+        s.stop_wanting();
+        s.set_volume(0.5, &set, 5_500);
+        assert!(!set.audible(5_500 + TAIL_MS), "volume up while paused");
+        s.play(&set, 6_000);
+        assert!(set.audible(6_000));
+        s.engine(false, &set, 6_000);
+        s.ended();
+        s.set_muted(true, &set, 7_000);
+        s.set_muted(false, &set, 7_000);
+        assert!(!set.audible(7_000 + TAIL_MS), "unmuted after the end");
+    }
+
+    #[test]
+    fn the_engine_is_audible_only_when_playing_unmuted_above_zero() {
+        assert!(engine_audible(true, false, false, 1.0));
+        assert!(engine_audible(true, false, false, 0.01));
+        assert!(!engine_audible(false, false, false, 1.0), "paused");
+        assert!(!engine_audible(true, true, false, 1.0), "ended");
+        assert!(!engine_audible(true, false, true, 1.0), "muted");
+        assert!(!engine_audible(true, false, false, 0.0), "volume 0");
+    }
+
+    #[test]
+    fn a_forced_flag_wins_and_is_given_back() {
+        force_audible_for_test(Some(true));
+        assert!(audible());
+        force_audible_for_test(Some(false));
+        assert!(!audible());
+        force_audible_for_test(None);
+        // No player runs in the unit tests.
+        assert!(!audible());
     }
 
     #[test]

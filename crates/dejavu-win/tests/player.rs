@@ -903,6 +903,74 @@ fn media_mutes_when_the_mix_cannot_be_chosen() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Holds `player::audible` false (the gate off) until dropped, also on a panic.
+struct Ungated;
+
+impl Ungated {
+    fn new() -> Ungated {
+        dejavu_win::player::force_audible_for_test(Some(false));
+        Ungated
+    }
+}
+
+impl Drop for Ungated {
+    fn drop(&mut self) {
+        dejavu_win::player::force_audible_for_test(None);
+    }
+}
+
+/// Task 17': muted play is not audible; unmute is at once (before the engine renders);
+/// pause keeps it for `PLAYER_AUDIO_TAIL`, then not. The fixture has no audio track, so
+/// nothing is heard.
+#[test]
+#[ignore = "desktop"]
+fn media_audible_flag_follows_commands() {
+    use dejavu_win::player::{PLAYER_AUDIO_TAIL, audible};
+
+    let stage = Stage::new();
+    let (tx, rx) = channel();
+    let p = Player::spawn(
+        stage.surface,
+        (W, H),
+        PlayerOptions {
+            muted: true,
+            volume: 1.0,
+        },
+        Box::new(move |e| {
+            let _ = tx.send(e);
+        }),
+    )
+    .unwrap();
+    open_ready(&p, &rx, fixture());
+    assert!(!audible(), "a clip that is open and paused");
+    p.play();
+    collect(&rx, Duration::from_millis(300));
+    assert!(!audible(), "a muted play");
+    p.set_muted(false);
+    assert!(audible(), "unmute gives true at once");
+    collect(&rx, Duration::from_millis(300));
+    assert!(audible(), "playing unmuted");
+    p.set_volume(0.0);
+    collect(&rx, PLAYER_AUDIO_TAIL + Duration::from_millis(300));
+    assert!(!audible(), "volume 0");
+    p.set_volume(1.0);
+    assert!(audible(), "volume up gives true at once");
+    collect(&rx, Duration::from_millis(200));
+    p.pause();
+    collect(&rx, Duration::from_millis(100));
+    assert!(audible(), "the tail after a pause");
+    collect(&rx, PLAYER_AUDIO_TAIL + Duration::from_millis(300));
+    assert!(!audible(), "off after the tail");
+    p.play();
+    collect(&rx, Duration::from_millis(200));
+    assert!(audible());
+    p.close();
+    collect(&rx, PLAYER_AUDIO_TAIL + Duration::from_millis(300));
+    assert!(!audible(), "off after close");
+    drop(p);
+    drop(stage);
+}
+
 /// Include-captures this process while the player plays `clip` unmuted at full volume
 /// (on audio track `track` when given) and returns the level of fixture tones 0..4.
 fn heard_while_playing(clip: &Path, track: Option<usize>) -> Option<[f64; 4]> {
@@ -931,6 +999,9 @@ fn heard_while_playing(clip: &Path, track: Option<usize>) -> Option<[f64; 4]> {
     }
     let cap = clip.with_extension("heard.mp4");
     let _ = std::fs::remove_file(&cap);
+    // This test records the player on purpose: the gate that keeps it out of every
+    // clip (Task 17') is held off, and given back when the capture ends.
+    let _ungated = Ungated::new();
     let capture = AudioLoopback::try_start(&cap, std::process::id(), true, true, false)?;
     std::thread::sleep(Duration::from_millis(300));
     p.play();

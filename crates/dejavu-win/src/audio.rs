@@ -19,6 +19,12 @@
 //! mix consumed, and the Discord track its own include-mode capture. Discord is never
 //! mixed into track 1. Every track is paced against the mix, and a side capture's
 //! packets are placed on the mix's timeline by their capture time, so they stay aligned.
+//!
+//! DejaVu's own player never reaches a clip (Task 17'): while `player::audible` holds,
+//! every capture that can hear it records silence for the packets it reads then (track
+//! 1's system part off the sum and off an include of another app, every extra device,
+//! every device track and every routed device an Own track records whole). Include
+//! captures and the sum's members never take DejaVu in, so they are left as they are.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -1981,6 +1987,9 @@ struct OwnTrack {
     caps: Vec<SumCap>,
     /// The keep-out re-check of each member recorded as a routed device whole.
     guards: Vec<Option<SideGuard>>,
+    /// A member is recorded as a routed device whole: an endpoint, which can carry
+    /// DejaVu's player (`own_hears_player`).
+    routed: bool,
     /// The lag each member is placed by when it is not measured (`fixed_member_lag`);
     /// `None`: measured only, and not written before it is.
     fixed: Vec<Option<f64>>,
@@ -2195,6 +2204,42 @@ fn read_member(c: &mut SumCap, i: usize, asm: &mut am::SumAssembler, written: i6
     }
 }
 
+/// Task 17': whether track 1's system part can carry DejaVu's own player, so it is
+/// silent while `player::audible` holds. Not on the sum (DejaVu is never a member and
+/// the reference is never written) and not for an include capture of a tree without
+/// DejaVu in it; every endpoint capture (the default device, a routed device, the
+/// whole-device route) and every exclude can hear it. `path` None: nothing captured.
+fn player_gates_track_one(path: Option<am::Path>, sum: bool, include_holds_self: bool) -> bool {
+    match path {
+        _ if sum => false,
+        None => false,
+        Some(am::Path::ProcessLoopback { include: true, .. }) => include_holds_self,
+        Some(_) => true,
+    }
+}
+
+/// Whether an include capture of `pid`'s tree takes in process `me`. A process list
+/// that cannot be read says yes (fail closed).
+fn include_holds(pid: u32, rows: Option<&[(u32, u32, String)]>, me: u32) -> bool {
+    pid == me
+        || match rows {
+            None => true,
+            Some(rows) => dejavu_core::procs::pid_tree(pid, rows).contains(&me),
+        }
+}
+
+/// Task 17': an Own track's mute while the player may be heard. A device track and an
+/// Own track with a member recorded as a routed device whole record an endpoint, which
+/// can carry the player; an include capture never takes DejaVu in.
+fn own_hears_player(device: bool, routed: bool, audible: bool) -> bool {
+    audible && (device || routed)
+}
+
+/// Logged once per change while a pump has a capture the player could reach.
+const PLAYER_ON_NOTE: &str =
+    "audio: the player is playing; the captures that could hear it record silence";
+const PLAYER_OFF_NOTE: &str = "audio: the player stopped; every capture records again";
+
 /// What track 1's system part is captured from (`main_source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MainSource {
@@ -2399,6 +2444,8 @@ impl AudioLoopback {
         let mut main_hears = MainHears::Endpoint;
         let mut mix_vad = false;
         let mut failed_closed = held_whole;
+        // Task 17': track 1's system part is silent while the player may be heard.
+        let mut player_gate = false;
         // The endpoint track 1 records whole, if any: never a device track too.
         let mut main_device: Option<String> = None;
         // Task 15': an exclude-route segment whose kept-out app plays only on other
@@ -2456,6 +2503,15 @@ impl AudioLoopback {
             };
             count_activation(TrackKind::Mix);
             mix_vad = matches!(chosen.path, Some(am::Path::ProcessLoopback { .. }));
+            let holds_self = match chosen.path {
+                Some(am::Path::ProcessLoopback { pid, include: true }) => include_holds(
+                    pid,
+                    crate::native::process_rows().as_deref(),
+                    std::process::id(),
+                ),
+                _ => false,
+            };
+            player_gate = player_gates_track_one(chosen.path, sum_members.is_some(), holds_self);
             let c = match chosen.path {
                 Some(am::Path::RoutedDevice) => match &session {
                     Some((device, _)) => {
@@ -2780,10 +2836,12 @@ impl AudioLoopback {
                         // Only a track with a capture is watched: the guard and the
                         // hold run for side tracks that can hear something.
                         side_roots.push(roots);
+                        let routed = guards.iter().any(Option::is_some);
                         let own = OwnTrack {
                             asm: am::SumAssembler::new(caps.len()),
                             caps,
                             guards,
+                            routed,
                             fixed,
                             calibrate,
                             keys,
@@ -2838,6 +2896,7 @@ impl AudioLoopback {
                                         dead: false,
                                     }],
                                     guards: vec![c.guard],
+                                    routed: false,
                                     fixed: vec![Some(fixed_member_lag(false, mix_vad))],
                                     calibrate,
                                     keys: Vec::new(),
@@ -3078,6 +3137,8 @@ impl AudioLoopback {
             side_hits,
             own_ref: Vec::new(),
             own_disc: false,
+            player_gate,
+            player_on: false,
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -3190,6 +3251,8 @@ impl Drop for AudioLoopback {
                     ));
                 }
             }
+            // The last packets are read under the player flag as it is now.
+            p.note_player();
             p.drain(true)?;
             p.drain(false)?;
             let waited = p
@@ -3300,6 +3363,14 @@ struct Pump {
     own_ref: Vec<i16>,
     /// The main capture flagged lost frames since the Own tracks' last reference.
     own_disc: bool,
+    /// Task 17': track 1's system capture can hear DejaVu's player
+    /// (`player_gates_track_one`).
+    player_gate: bool,
+    /// `player::audible` as read at the start of this tick (`note_player`), before any
+    /// packet is read: every packet that can hold the player's sound is read in a tick
+    /// that saw it. While it holds, track 1's system part (when `player_gate`), every
+    /// extra device and every track that records an endpoint get silence.
+    player_on: bool,
 }
 
 /// One track after the mix.
@@ -3383,6 +3454,7 @@ fn run_pump(state: &Mutex<MtaSend<Pump>>, stopping: &AtomicBool) {
 
 impl Pump {
     fn tick(&mut self) -> Result<()> {
+        self.note_player();
         self.check_default();
         self.check_extras();
         // Mic first, so the frames written next have its newest samples to mix; extras
@@ -3463,6 +3535,35 @@ impl Pump {
             self.side_silence(i - 1, fill)?;
         }
         Ok(())
+    }
+
+    /// Task 17': reads `player::audible` for this tick, before any packet is read, and
+    /// logs a change when something here could hear the player.
+    fn note_player(&mut self) {
+        let on = crate::player::audible();
+        if on == self.player_on {
+            return;
+        }
+        self.player_on = on;
+        let reaches = self.player_gate
+            || !self.extras.is_empty()
+            || self
+                .sides
+                .iter()
+                .any(|s| matches!(&s.source, Source::Own(o) if o.device || o.routed));
+        if reaches {
+            log::write(if on { PLAYER_ON_NOTE } else { PLAYER_OFF_NOTE });
+        }
+    }
+
+    /// The player flag for packets already read: this tick's, or on at once when it
+    /// came up since the tick began (it holds at least `PLAYER_AUDIO_TAIL` once up, so a
+    /// packet read after it went up sees it). Off only at the next tick's start.
+    fn player_now(&mut self) -> bool {
+        if !self.player_on && crate::player::audible() {
+            self.note_player();
+        }
+        self.player_on
     }
 
     /// The sum route's part of a tick: takes in the captures that joined, starts a
@@ -3785,6 +3886,9 @@ impl Pump {
     /// (unplugged, Sonar restarting) drops out for the rest of this segment; the main
     /// stream and the buffer carry on, and the next segment retries it.
     fn drain_extra(&mut self, i: usize) {
+        // An extra is an endpoint recorded whole: it can carry the player (Task 17').
+        // This tick's flag, or the flag as each packet is read.
+        let player = self.player_on;
         let e = &mut self.extras[i];
         if e.dead {
             return;
@@ -3824,7 +3928,8 @@ impl Pump {
                 return;
             }
             let time = stamp(qpc, flags);
-            if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null() {
+            let player = player || crate::player::audible();
+            if player || flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null() {
                 e.mixer.queue_silence(frames as usize, time);
             } else {
                 // SAFETY: WASAPI hands over `frames` frames of our 16-bit stereo format,
@@ -3955,7 +4060,15 @@ impl Pump {
             self.main_next_time += frames as f64 / RATE as f64;
         }
         let samples = frames as usize * CHANNELS as usize;
+        // The Own tracks' timing reference is never written, so it keeps the frames.
         self.push_own_reference(bytes, frames);
+        // Task 17': frames read while the player may be heard are silence from here on,
+        // in the hold too, so they stay silent whenever they are written.
+        let bytes = if self.player_gate && self.player_now() {
+            None
+        } else {
+            bytes
+        };
         let lockstep = self.sides.iter().any(|s| {
             matches!(
                 s.source,
@@ -4249,13 +4362,19 @@ impl Pump {
     /// are now, closing what was captured up to `written` while one holds.
     fn refresh_own_mutes(&mut self) {
         let written = self.written;
+        // After the members were read, so a flag that came up meanwhile closes them.
+        let player = self.player_now();
         let muted: Vec<bool> = {
             // Leaf lock, read and dropped before anything else runs.
             let m = read(&self.live.muted);
             self.sides
                 .iter()
                 .map(|s| match &s.source {
-                    Source::Own(o) => o.blind || o.keys.iter().any(|k| m.contains(k)),
+                    Source::Own(o) => {
+                        o.blind
+                            || o.keys.iter().any(|k| m.contains(k))
+                            || own_hears_player(o.device, o.routed, player)
+                    }
                     _ => false,
                 })
                 .collect()
@@ -6587,5 +6706,83 @@ mod tests {
         );
         assert_eq!(label(ad::DeviceTrackSkip::MainDevice), "Chat (in track 1)");
         assert_eq!(label(ad::DeviceTrackSkip::Repeated), "Chat (listed twice)");
+    }
+
+    #[test]
+    fn the_player_gate_covers_every_track_one_capture_that_can_hear_it() {
+        use am::Path;
+        let include = Some(Path::ProcessLoopback {
+            pid: 40,
+            include: true,
+        });
+        let exclude = Some(Path::ProcessLoopback {
+            pid: 40,
+            include: false,
+        });
+        // Endpoint, the whole-device route and a routed device: always.
+        assert!(player_gates_track_one(
+            Some(Path::DefaultEndpoint),
+            false,
+            false
+        ));
+        assert!(player_gates_track_one(
+            Some(Path::RoutedDevice),
+            false,
+            false
+        ));
+        // The exclude of a tree kept out (Discord, an Off app) still hears DejaVu.
+        assert!(player_gates_track_one(exclude, false, false));
+        // An include of another app's tree never takes DejaVu in; one holding it does.
+        assert!(!player_gates_track_one(include, false, false));
+        assert!(player_gates_track_one(include, false, true));
+        // The sum: DejaVu is never a member and the reference is never written.
+        assert!(!player_gates_track_one(
+            Some(Path::DefaultEndpoint),
+            true,
+            false
+        ));
+        // Nothing captured.
+        assert!(!player_gates_track_one(None, false, true));
+    }
+
+    #[test]
+    fn an_include_holds_dejavu_when_it_is_in_the_tree_or_the_list_is_unread() {
+        let rows = |r: &[(u32, u32, &str)]| -> Vec<(u32, u32, String)> {
+            r.iter()
+                .map(|(p, pp, n)| (*p, *pp, n.to_string()))
+                .collect()
+        };
+        let r = rows(&[(10, 1, "steam"), (20, 10, "DejaVu"), (30, 10, "game")]);
+        assert!(
+            include_holds(10, Some(&r), 20),
+            "DejaVu started from the app"
+        );
+        assert!(!include_holds(30, Some(&r), 20));
+        assert!(include_holds(20, Some(&r), 20), "the window is DejaVu");
+        assert!(include_holds(30, None, 20), "unread: fail closed");
+    }
+
+    #[test]
+    fn device_and_routed_tracks_mute_while_the_player_is_audible() {
+        assert!(own_hears_player(true, false, true));
+        assert!(own_hears_player(false, true, true));
+        assert!(!own_hears_player(false, false, true), "an include capture");
+        assert!(!own_hears_player(true, true, false));
+        // A device track's frames read while the player was audible stay silent when
+        // they are written after it stopped (written `GUARD_HOLD` behind the mix).
+        let mut m = SideMute::default();
+        m.tick(own_hears_player(true, false, true), 48_000);
+        m.tick(own_hears_player(true, false, false), 48_480);
+        let mut out = vec![7i16; 2 * 2000];
+        m.apply(47_000, &mut out);
+        assert!(
+            out[..2 * 1000].iter().all(|v| *v == 0),
+            "read while audible"
+        );
+        // The close reaches past the newest frame read, further than a device frame can
+        // be placed ahead of the mix.
+        const {
+            assert!(SIDE_MUTE_TAIL_FRAMES > VAD_STAMP_LAG_FRAMES + JITTER_FRAMES);
+        }
     }
 }

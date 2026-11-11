@@ -1180,6 +1180,94 @@ pub fn child_tree(
     Ok((parent, pids))
 }
 
+extern "system" fn stage_proc(
+    h: windows::Win32::Foundation::HWND,
+    m: u32,
+    w: windows::Win32::Foundation::WPARAM,
+    l: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, w, l) }
+}
+
+/// An off-screen tool window shown without activation, with a player surface on it, for
+/// the tests that play a clip beside a capture (Task 17'). No test takes the foreground;
+/// both windows are destroyed on drop, on the thread that made them.
+pub struct PlayerStage {
+    parent: windows::Win32::Foundation::HWND,
+    pub surface: isize,
+}
+
+impl PlayerStage {
+    pub fn new(w: u32, h: u32) -> std::result::Result<PlayerStage, String> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow, WNDCLASSEXW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        unsafe {
+            let inst = GetModuleHandleW(None).map_err(hr_text)?;
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(stage_proc),
+                hInstance: inst.into(),
+                lpszClassName: windows::core::w!("DejaVu.AudioTestStage"),
+                ..Default::default()
+            };
+            // A second registration fails with "class already exists"; that is fine.
+            RegisterClassExW(&wc);
+            let parent = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows::core::w!("DejaVu.AudioTestStage"),
+                windows::core::w!("DejaVu audio test"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                w as i32,
+                h as i32,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .map_err(hr_text)?;
+            let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+            match crate::player::create_surface(parent.0 as isize, (0, 0, w, h)) {
+                Ok(surface) => {
+                    crate::player::place_surface(surface, (0, 0, w, h), true);
+                    Ok(PlayerStage { parent, surface })
+                }
+                Err(e) => {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PlayerStage {
+    fn drop(&mut self) {
+        crate::player::destroy_surface(self.surface);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.parent);
+        }
+    }
+}
+
+/// Dispatches the calling thread's waiting window messages.
+pub fn pump_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

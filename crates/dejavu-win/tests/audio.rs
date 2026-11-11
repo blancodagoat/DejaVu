@@ -2995,3 +2995,243 @@ fn audio_sum_route_does_not_open_a_mixed_extra_whole() {
         "the ticked device reached the sum: {heard:.5}"
     );
 }
+
+// ---- Task 17': DejaVu's own player never reaches a track ----
+//
+// The player plays a fixture whose one audio track is 440 Hz at `TONE_PEAK` (the same
+// level as every other test tone); this process is DejaVu for these tests.
+
+use dejavu_win::player::{PLAYER_AUDIO_TAIL, Player, PlayerEvent, PlayerOptions};
+use dejavu_win::testutil::{
+    FixtureExtras, FixtureSpec, PlayerStage, TONE_PEAK, pump_messages, write_fixture_ex,
+};
+
+/// Gives `player::audible` back to the players when the test ends, also on a panic.
+struct Forced;
+
+impl Forced {
+    fn set(on: Option<bool>) -> Forced {
+        dejavu_win::player::force_audible_for_test(on);
+        Forced
+    }
+}
+
+impl Drop for Forced {
+    fn drop(&mut self) {
+        dejavu_win::player::force_audible_for_test(None);
+    }
+}
+
+const STAGE: (u32, u32) = (320, 180);
+
+/// A 4 s clip whose one audio track is `fixture_track_hz(0)` (440 Hz) at `TONE_PEAK`.
+fn player_clip(name: &str) -> PathBuf {
+    let p = tmp(name);
+    let spec = FixtureSpec {
+        width: STAGE.0,
+        height: STAGE.1,
+        frames: 240,
+        fps: 60,
+        luma: 120,
+        fragmented: false,
+        audio: true,
+    };
+    let extras = FixtureExtras {
+        tone_peak: Some(TONE_PEAK),
+        ..FixtureExtras::default()
+    };
+    write_fixture_ex(&p, &spec, &extras).expect("player fixture");
+    p
+}
+
+/// Sleeps `ms`, dispatching this thread's window messages meanwhile.
+fn wait_pumping(ms: u64) {
+    let end = std::time::Instant::now() + Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        pump_messages();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A player on `stage` with `clip` loaded, unmuted at full volume; `None` when the
+/// player or the clip does not open.
+fn open_player(
+    stage: &PlayerStage,
+    clip: &std::path::Path,
+) -> Option<(Player, std::sync::mpsc::Receiver<PlayerEvent>)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let opts = PlayerOptions {
+        muted: false,
+        volume: 1.0,
+    };
+    let p = Player::spawn(
+        stage.surface,
+        STAGE,
+        opts,
+        Box::new(move |e| {
+            let _ = tx.send(e);
+        }),
+    )
+    .ok()?;
+    p.open(clip);
+    let end = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < end {
+        pump_messages();
+        match rx.try_recv() {
+            Ok(PlayerEvent::Loaded { .. }) => return Some((p, rx)),
+            Ok(PlayerEvent::Error(m)) => panic!("the player clip did not open: {m}"),
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    None
+}
+
+/// Records `plan` for `ms` while the player plays `clip` from 300 ms in until 600 ms
+/// before the end (the clip's 4 s at most). `during` runs right after play. Gives the
+/// recording and the pause's time in ms from the capture's start.
+fn record_with_player(
+    name: &str,
+    plan: &AudioPlan,
+    clip: &std::path::Path,
+    ms: u64,
+    during: impl FnOnce(),
+) -> Option<(Recorded, i64)> {
+    let stage = PlayerStage::new(STAGE.0, STAGE.1).ok()?;
+    let (player, rx) = open_player(&stage, clip)?;
+    let path = tmp(name);
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, plan).expect("capture starts");
+    let started = std::time::Instant::now();
+    let (route, tracks) = (capture.route().to_string(), capture.tracks());
+    wait_pumping(300);
+    player.play();
+    during();
+    wait_pumping(ms.saturating_sub(900).min(3500));
+    player.pause();
+    let paused = started.elapsed().as_millis() as i64;
+    wait_pumping((ms as i64 - paused).max(600) as u64);
+    drop(capture);
+    player.close();
+    drop(player);
+    drop(rx);
+    drop(stage);
+    println!("{name}: {route}");
+    Some((
+        Recorded {
+            path,
+            route,
+            tracks,
+        },
+        paused,
+    ))
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_player_audio_never_in_the_mix() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP player audio: no default render device");
+        return;
+    }
+    let clip = player_clip("player_tone.mp4");
+    let child = child_tone(CHILD_HZ, 9000, true).expect("child tone");
+    let mut p = plan(&[Track::mix(), Track::game()], 0, false, 0, 0);
+    p.route = Some(TrackOne::Endpoint);
+    p.game_roots = vec![child.pid];
+    // The same capture with the gate held off: what the player puts in track 1.
+    let reference = {
+        let _off = Forced::set(Some(false));
+        record_with_player("player_ref.mp4", &p, &clip, 3000, || {})
+    };
+    let Some((reference, paused)) = reference else {
+        println!("SKIP player audio: the player did not open");
+        return;
+    };
+    let Some((gated, _)) = record_with_player("player_gated.mp4", &p, &clip, 3000, || {}) else {
+        println!("SKIP player audio: the player did not open");
+        return;
+    };
+    drop(child);
+    let _ = std::fs::remove_file(&clip);
+    let windows = |r: &Recorded, k: usize, hz: f64| {
+        dejavu_win::mf::stream_tone_windows(&r.path, k, hz, 10).expect("tone windows")
+    };
+    let (open, shut) = (windows(&reference, 0, TONE_HZ), windows(&gated, 0, TONE_HZ));
+    let top = open.iter().copied().fold(0.0, f64::max);
+    let worst = shut.iter().copied().fold(0.0, f64::max);
+    let at = shut.iter().position(|l| *l == worst).unwrap_or(0) * 10;
+    // The player's real latency: where its tone ends in the ungated capture, after the
+    // pause was asked.
+    let end = open
+        .iter()
+        .rposition(|l| *l > top / 2.0)
+        .map(|i| (i as i64 + 1) * 10);
+    let latency = end.map(|e| e - paused);
+    let game = tone_top(&gated, 1, CHILD_HZ);
+    println!(
+        "player audio: ungated top {top:.5}, gated worst {worst:.5} at {at} ms; game track 660 Hz {game:.5}; pause at {paused} ms, tone ends at {end:?} ms, latency {latency:?} ms"
+    );
+    if top < 0.0005 {
+        println!("SKIP player audio: the player's tone is not measurable in track 1");
+        return;
+    }
+    assert!(
+        worst < top / 10.0,
+        "the player is in track 1 at {at} ms ({worst:.5} against {top:.5}, 20 dB)"
+    );
+    assert!(game > DUAL_MEASURABLE, "the game is missing from its track");
+    let latency = latency.expect("the tone ends in the ungated capture");
+    assert!(
+        2 * latency < PLAYER_AUDIO_TAIL.as_millis() as i64,
+        "the tail ({} ms) is not twice the player's latency ({latency} ms)",
+        PLAYER_AUDIO_TAIL.as_millis()
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_route_never_includes_dejavu() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum player: no default render device");
+        return;
+    }
+    let _tee = ReferenceTee::on();
+    let clip = player_clip("player_sum.mp4");
+    let member = child_member(0).expect("member child");
+    let live = Arc::new(LiveApps::default());
+    let mut p = sum_plan(&[Track::mix(), Track::game()], vec![member.pid]);
+    p.live = Arc::clone(&live);
+    let before = member_activations();
+    let joins = Arc::clone(&live);
+    let recorded = record_with_player("sum_player.mp4", &p, &clip, 6200, move || {
+        // This process (DejaVu) asks to join while its player plays: refused.
+        let tx = joins.join_tx.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let _ = tx.send(std::process::id());
+        }
+    });
+    drop(member);
+    let _ = std::fs::remove_file(&clip);
+    let Some((r, _)) = recorded else {
+        println!("SKIP sum player: the player did not open");
+        return;
+    };
+    assert!(
+        !live.members.read().unwrap().contains(&std::process::id()),
+        "DejaVu is a sum member"
+    );
+    assert_eq!(member_activations(), before + 1, "DejaVu was activated");
+    let (s440, e440) = (tone_top(&r, 0, TONE_HZ), tone_top(&r, 1, TONE_HZ));
+    let (s1k, e1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!(
+        "sum player: 440 Hz {s440:.6} in track 1, {e440:.6} on the endpoint; 1 kHz {s1k:.5} and {e1k:.5}"
+    );
+    if e440 < 0.0005 || e1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP sum player: the tones are not measurable on the default device");
+        return;
+    }
+    assert!(s440 < e440 / 10.0, "the player is in track 1 (20 dB)");
+    assert!(s1k > e1k / 2.0, "the member is missing from track 1");
+}
