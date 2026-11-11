@@ -676,6 +676,112 @@ pub fn unexcluded_discord_legacy(
     out
 }
 
+// ---- per-member lag calibration for the sum route (spike S1, second pass) ----
+
+/// Where a clip of one capture sits against another capture of the same sound: the
+/// clip's stamps place it `frames` later than the reference has it (negative: earlier).
+/// `score` is the normalized correlation at that place, 1.0 for the same waveform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lag {
+    pub frames: f64,
+    pub score: f64,
+}
+
+/// The lowest `Lag::score` a calibration may use. A member alone in the reference scores
+/// near 1.0 (spike S1: 1.00 against the endpoint capture in 280 of 280 measurements, with
+/// both captures placed by frame count; 0.69 to 0.73 when the endpoint capture was placed
+/// packet by packet at its stamps, which jitter up to 0.7 ms). The score falls with every
+/// other sound in the reference, about the square root of the member's share of the
+/// energy, so a member under louder apps is measured later, when it stands out.
+pub const LAG_MIN_SCORE: f64 = 0.5;
+
+impl Lag {
+    /// Whether the match is good enough to place the member by.
+    pub fn usable(&self) -> bool {
+        self.score >= LAG_MIN_SCORE
+    }
+}
+
+/// Measures how far a sum member's stamps run from the reference capture's (the endpoint
+/// loopback), from a stretch both hear. `clip` is mono audio of the member that its
+/// stamps put at frame `at` of `reference` (mono, the same timeline). Every place within
+/// `max_lag` frames of `at` is tried; the best match is refined below one frame with a
+/// parabola through its neighbours. `None` when the clip or the reference is silent
+/// there, when the clip does not fit inside the reference, or when the best match sits
+/// on the edge of the search (the true place may lie outside it). The caller checks
+/// `Lag::usable` before placing by the result.
+///
+/// The sum route subtracts the result from every stamp of that member, so the member
+/// lands where the endpoint capture has it. A periodic clip (a steady tone) matches at
+/// every period; calibrate on a stretch with a start or a change in it.
+pub fn measure_lag(reference: &[i16], clip: &[i16], at: usize, max_lag: usize) -> Option<Lag> {
+    let n = clip.len();
+    if n == 0 || reference.len() < n {
+        return None;
+    }
+    let clip_energy: f64 = clip.iter().map(|v| *v as f64 * *v as f64).sum();
+    if clip_energy <= 0.0 {
+        return None;
+    }
+    let lo = at.saturating_sub(max_lag);
+    let hi = at.saturating_add(max_lag).min(reference.len() - n);
+    if lo > hi {
+        return None;
+    }
+    let score_at = |p: usize| -> f64 {
+        let window = &reference[p..p + n];
+        let (mut dot, mut energy) = (0.0f64, 0.0f64);
+        for (r, c) in window.iter().zip(clip) {
+            let r = *r as f64;
+            dot += r * *c as f64;
+            energy += r * r;
+        }
+        if energy <= 0.0 {
+            0.0
+        } else {
+            dot / (energy * clip_energy).sqrt()
+        }
+    };
+    let scores: Vec<f64> = (lo..=hi).map(score_at).collect();
+    let (best, score) = scores
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    if score <= 0.0 || best == 0 || best + 1 == scores.len() {
+        return None;
+    }
+    let (a, b, c) = (scores[best - 1], score, scores[best + 1]);
+    let curve = a - 2.0 * b + c;
+    let fine = if curve < 0.0 {
+        (0.5 * (a - c) / curve).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let place = (lo + best) as f64 + fine;
+    Some(Lag {
+        frames: at as f64 - place,
+        score,
+    })
+}
+
+/// How far a packet's stamp sits from where the packet before it ended, in frames
+/// (positive: the stamp is later than the count). Spike A7: a capture's stamps move
+/// against its frame count when an app opens or closes a stream.
+pub fn stamp_step(prev_at_secs: f64, prev_frames: u32, at_secs: f64) -> f64 {
+    (at_secs - prev_at_secs) * RATE as f64 - prev_frames as f64
+}
+
+/// A member's stamps moved this far against its frame count (1 ms): its measured lag
+/// may no longer hold and is measured again from the next stretch both captures hear.
+pub const LAG_RECHECK_STEP_FRAMES: f64 = RATE as f64 / 1000.0;
+
+/// Whether a stamp step asks for a new lag measurement. An unusable stamp (NaN) does not:
+/// the packet follows the one before it.
+pub fn lag_needs_recheck(step_frames: f64) -> bool {
+    step_frames.is_finite() && step_frames.abs() >= LAG_RECHECK_STEP_FRAMES
+}
+
 #[cfg(test)]
 #[allow(deprecated)] // the `_legacy` guard keeps its tests until P9
 mod tests {
@@ -1591,5 +1697,132 @@ mod tests {
             check(&r, &k, &GuardRoute::Sum { members: &members }),
             GuardCheck::Hit
         );
+    }
+
+    /// A 1500 to 3000 Hz sweep, the kind of stretch a calibration can place.
+    fn sweep(frames: usize, amp: f64) -> Vec<i16> {
+        (0..frames)
+            .map(|i| {
+                let t = i as f64 / RATE as f64;
+                let len = frames as f64 / RATE as f64;
+                let phase = std::f64::consts::TAU * (1500.0 * t + 750.0 * t * t / len);
+                (phase.sin() * amp) as i16
+            })
+            .collect()
+    }
+
+    /// Cheap repeatable noise in +-`amp`.
+    fn noise(frames: usize, amp: i16, mut seed: u32) -> Vec<i16> {
+        (0..frames)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 16) as i16) % (amp + 1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn measure_lag_reads_a_known_offset_within_a_frame() {
+        let clip = sweep(4800, 36.0);
+        for true_lag in [0i64, 240, 960, 1344, -300] {
+            // The reference holds the sound at 5000; the clip's stamps say 5000 + lag.
+            let mut reference = noise(12_000, 2, 7);
+            for (i, v) in clip.iter().enumerate() {
+                reference[5000 + i] += *v;
+            }
+            let at = (5000 + true_lag) as usize;
+            let lag = measure_lag(&reference, &clip, at, 2400).unwrap();
+            assert!(
+                (lag.frames - true_lag as f64).abs() < 1.0,
+                "{lag:?} vs {true_lag}"
+            );
+            assert!(lag.score > 0.9, "{lag:?}");
+        }
+    }
+
+    #[test]
+    fn measure_lag_refines_below_one_frame() {
+        // One sweep built at twice the rate: the clip takes the even samples, the
+        // reference the odd ones, which sit half a frame later.
+        let fine: Vec<i16> = (0..9600)
+            .map(|i| {
+                let t = i as f64 / (2.0 * RATE as f64);
+                let phase = std::f64::consts::TAU * (300.0 * t + 2000.0 * t * t);
+                (phase.sin() * 3000.0) as i16
+            })
+            .collect();
+        let clip: Vec<i16> = fine.iter().step_by(2).copied().collect();
+        let mut reference = vec![0i16; 8000];
+        for (i, v) in fine.iter().skip(1).step_by(2).enumerate() {
+            reference[1000 + i] = *v;
+        }
+        // The reference has the sound at 1000 - 0.5 frames; the clip's stamps say 1100.
+        let lag = measure_lag(&reference, &clip, 1100, 400).unwrap();
+        assert!((lag.frames - 100.5).abs() < 0.2, "{lag:?}");
+    }
+
+    #[test]
+    fn measure_lag_finds_a_member_under_other_sound() {
+        // The endpoint hears a second, louder app too.
+        let clip = sweep(4800, 36.0);
+        let mut reference: Vec<i16> = (0..12_000)
+            .map(|i| {
+                ((std::f64::consts::TAU * 1000.0 * i as f64 / RATE as f64).sin() * 60.0) as i16
+            })
+            .collect();
+        for (i, v) in clip.iter().enumerate() {
+            reference[4000 + i] += *v;
+        }
+        let lag = measure_lag(&reference, &clip, 4000 + 1300, 2400).unwrap();
+        assert!((lag.frames - 1300.0).abs() < 1.0, "{lag:?}");
+        // A lower score than alone, still the best place by far. Too low to use: the
+        // member is measured again when it stands out.
+        assert!(lag.score > 0.3 && lag.score < 0.9, "{lag:?}");
+    }
+
+    #[test]
+    fn measure_lag_refuses_silence_edges_and_misfits() {
+        let clip = sweep(2000, 36.0);
+        let mut reference = vec![0i16; 10_000];
+        assert_eq!(measure_lag(&reference, &clip, 4000, 1000), None);
+        assert_eq!(measure_lag(&reference, &[0; 2000], 4000, 1000), None);
+        assert_eq!(measure_lag(&reference, &[], 4000, 1000), None);
+        // A clip longer than the reference.
+        assert_eq!(measure_lag(&clip, &reference, 0, 10), None);
+        // The sound lies 3000 frames early, past a 2500 frame search. Only its tail is
+        // inside: whatever the search returns scores far too low to use.
+        for (i, v) in clip.iter().enumerate() {
+            reference[1000 + i] = *v;
+        }
+        let outside = measure_lag(&reference, &clip, 4000, 2500);
+        assert!(outside.is_none_or(|l| !l.usable()), "{outside:?}");
+        // A best place on the very edge of the search proves nothing.
+        assert_eq!(measure_lag(&reference, &clip, 1000 + 500, 500), None);
+        let lag = measure_lag(&reference, &clip, 4000, 3500).unwrap();
+        assert!((lag.frames - 3000.0).abs() < 1.0, "{lag:?}");
+        assert!(lag.usable(), "{lag:?}");
+        // A search that runs off either end of the reference is cut, not a panic.
+        let cut = measure_lag(&reference, &clip, 1200, usize::MAX).unwrap();
+        assert!((cut.frames - 200.0).abs() < 1.0, "{cut:?}");
+    }
+
+    #[test]
+    fn measure_lag_scores_an_absent_sound_low() {
+        let clip = sweep(4800, 36.0);
+        let reference = noise(12_000, 2, 3);
+        let lag = measure_lag(&reference, &clip, 5000, 2400);
+        assert!(lag.is_none_or(|l| !l.usable()), "{lag:?}");
+    }
+
+    #[test]
+    fn stamp_step_reads_a_move_and_asks_for_a_recheck() {
+        // 480 frames at 10.000 s end at 10.010 s.
+        assert!(stamp_step(10.0, 480, 10.010).abs() < 1e-6);
+        let late = stamp_step(10.0, 480, 10.025);
+        assert!((late - 720.0).abs() < 1e-6, "{late}");
+        assert!(lag_needs_recheck(late));
+        assert!(lag_needs_recheck(-late));
+        assert!(!lag_needs_recheck(stamp_step(10.0, 480, 10.0104)));
+        assert!(!lag_needs_recheck(stamp_step(10.0, 480, f64::NAN)));
     }
 }

@@ -2034,6 +2034,124 @@ fn restamp(start: &mut i64, pending: &mut VecDeque<i16>, w: i64, d: i64) -> u64 
     }
 }
 
+// ---- raw captures for the spikes ----
+
+/// One packet of a `RawCapture`: its QPC position in seconds (NaN when WASAPI flags the
+/// stamp unusable), its WASAPI buffer flags and its samples (48 kHz stereo 16-bit,
+/// `None` when the packet is silent).
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct RawPacket {
+    pub at: f64,
+    pub frames: u32,
+    pub flags: u32,
+    pub data: Option<Vec<i16>>,
+}
+
+/// A loopback capture that hands its packets over as they are, with their stamps, for
+/// the probe's sum spike (S1). Not used by the buffer. Started on creation, stopped on
+/// drop. Must be read on the MTA thread that made it.
+#[doc(hidden)]
+pub struct RawCapture {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+}
+
+impl RawCapture {
+    /// Process loopback of `pid`'s tree (`include`) or of everything but it.
+    pub fn process(pid: u32, include: bool) -> Result<RawCapture> {
+        let client = activate_process_loopback(pid, include, ACTIVATION_WAIT)?;
+        RawCapture::begin(client, am::AUDCLNT_STREAMFLAGS_LOOPBACK)
+    }
+
+    /// Loopback of the default render endpoint: the endpoint mix.
+    pub fn endpoint() -> Result<RawCapture> {
+        let client = activate_default(eRender)?;
+        RawCapture::begin(
+            client,
+            am::AUDCLNT_STREAMFLAGS_LOOPBACK
+                | am::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | am::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        )
+    }
+
+    fn begin(client: IAudioClient, flags: u32) -> Result<RawCapture> {
+        let capture = initialize_capture(&client, flags)?;
+        unsafe { client.Start()? };
+        Ok(RawCapture { client, capture })
+    }
+
+    /// Appends every packet waiting now to `out`.
+    pub fn read(&mut self, out: &mut Vec<RawPacket>) -> Result<()> {
+        loop {
+            let packet = unsafe { self.capture.GetNextPacketSize()? };
+            if packet == 0 {
+                return Ok(());
+            }
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let mut qpc = 0u64;
+            unsafe {
+                self.capture
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?
+            };
+            if frames == 0 {
+                let _ = unsafe { self.capture.ReleaseBuffer(0) };
+                return Ok(());
+            }
+            let samples = frames as usize * CHANNELS as usize;
+            let pcm = (flags & AUDCLNT_BUFFERFLAGS_SILENT == 0 && !data.is_null()).then(|| {
+                // SAFETY: WASAPI hands over `frames` frames of our 16-bit stereo format,
+                // valid until ReleaseBuffer; its buffers are at least 2-byte aligned.
+                unsafe { std::slice::from_raw_parts(data as *const i16, samples) }.to_vec()
+            });
+            let _ = unsafe { self.capture.ReleaseBuffer(frames) };
+            out.push(RawPacket {
+                at: stamp(qpc, flags),
+                frames,
+                flags,
+                data: pcm,
+            });
+        }
+    }
+}
+
+impl Drop for RawCapture {
+    fn drop(&mut self) {
+        let _ = unsafe { self.client.Stop() };
+    }
+}
+
+/// The QPC clock now, in seconds, the unit of `RawPacket::at`.
+#[doc(hidden)]
+pub fn qpc_seconds() -> f64 {
+    qpc_now()
+}
+
+/// The default render endpoint's name and its `PKEY_AudioEndpoint_Disable_SysFx` value
+/// (`Some(true)`: effects disabled, `None`: the endpoint does not say). Read only.
+#[doc(hidden)]
+pub fn default_render_effects() -> (Option<String>, Option<bool>) {
+    const DISABLE_SYSFX: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+        pid: 5,
+    };
+    let Some(device) = enumerator()
+        .ok()
+        .and_then(|e| unsafe { e.GetDefaultAudioEndpoint(eRender, eConsole) }.ok())
+    else {
+        return (None, None);
+    };
+    let name = friendly_name(&device);
+    let disabled = unsafe { device.OpenPropertyStore(STGM_READ) }
+        .ok()
+        .and_then(|s| unsafe { s.GetValue(&DISABLE_SYSFX) }.ok())
+        .and_then(|v| u32::try_from(&v).ok())
+        .map(|v| v != 0);
+    (name, disabled)
+}
+
 // ---- activation ----
 
 /// `IAudioClient::Initialize` for our fixed PCM format, then its capture service.
