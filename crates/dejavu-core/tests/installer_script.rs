@@ -256,6 +256,30 @@ fn build_script_signs_only_when_asked() {
     assert!(text.contains("DEJAVU_SIGN_COMMAND"));
 }
 
+#[test]
+fn build_script_finds_the_source_exe_argument_by_name() {
+    let text = build_script();
+    assert!(
+        !(0..10).any(|n| text.contains(&format!("$isccArgs[{n}]"))),
+        "build.ps1 indexes $isccArgs by position; look the argument up by its /DSourceExe= prefix"
+    );
+    assert!(text.contains("/DSourceExe=*"));
+}
+
+#[test]
+fn installer_readme_has_no_control_characters() {
+    let path = repo().join("installer").join("README.md");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    for (i, b) in bytes.iter().enumerate() {
+        let line_end = *b == 0x0a || *b == 0x09;
+        let crlf = *b == 0x0d && bytes.get(i + 1) == Some(&0x0a);
+        assert!(
+            *b >= 0x20 || line_end || crlf,
+            "control byte {b:#04x} at offset {i} in installer/README.md"
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn sign_without_template_fails() {

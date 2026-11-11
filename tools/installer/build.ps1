@@ -133,7 +133,8 @@ if ($Sign) {
         Remove-Item -LiteralPath $signTemp -Recurse -Force -ErrorAction SilentlyContinue
         Fail "signing the exe failed with exit code $LASTEXITCODE" 1
     }
-    $isccArgs[3] = "/DSourceExe=$signedExe"
+    $srcAt = [array]::FindIndex($isccArgs, [Predicate[object]]{ param($a) $a -like '/DSourceExe=*' })
+    $isccArgs[$srcAt] = "/DSourceExe=$signedExe"
     $isccArgs += '/DSign=1'
     $isccArgs += "/SDejaVuSign=$SignCommand"
 }

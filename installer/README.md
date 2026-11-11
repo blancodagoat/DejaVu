@@ -51,7 +51,7 @@ command template kept on the owner's machine; no certificate, thumbprint, passwo
 in the repo.
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\installeruild.ps1 -Exe targetelease\DejaVu.exe -Sign -SignCommand "signtool sign /fd sha256 /tr <timestamp url> /td sha256 <certificate options> $f"
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\installer\build.ps1 -Exe target\release\DejaVu.exe -Sign -SignCommand "signtool sign /fd sha256 /tr <timestamp url> /td sha256 <certificate options> $f"
 ```
 
 `$f` stands for the file. `-SignCommand` can instead come from `DEJAVU_SIGN_COMMAND`; with `-Sign` and
