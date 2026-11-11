@@ -1056,8 +1056,24 @@ mod coalescer {
 
 #[test]
 fn mixers_are_the_names_s7_measured() {
-    // S7 (spike doc C.2): Sonar's mixer process and the GG launcher chain above it.
-    for name in ["SteelSeriesSonar", "SteelSeriesGG", "SteelSeriesGGEZ"] {
+    // The whole list, so a name added or dropped fails here. First the names S7
+    // measured (spike doc C.2): Sonar's mixer process and the GG launcher chain above
+    // it. Then the Voicemeeter names, which S7 did not measure (the spike PC has no
+    // Voicemeeter). They are deliberate extras: a mixer missing from the list would
+    // become a sum member that replays a kept-out app, and a name with no such process
+    // costs nothing.
+    const MEASURED: [&str; 3] = ["SteelSeriesSonar", "SteelSeriesGG", "SteelSeriesGGEZ"];
+    const NOT_MEASURED: [&str; 6] = [
+        "voicemeeter",
+        "voicemeeter_x64",
+        "voicemeeterpro",
+        "voicemeeterpro_x64",
+        "voicemeeter8",
+        "voicemeeter8x64",
+    ];
+    let listed: Vec<&str> = MEASURED.iter().chain(&NOT_MEASURED).copied().collect();
+    assert_eq!(VIRTUAL_MIXERS, listed.as_slice());
+    for name in MEASURED {
         let k = apps::app_key(name).unwrap();
         assert!(
             VIRTUAL_MIXERS

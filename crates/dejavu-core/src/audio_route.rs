@@ -54,8 +54,10 @@ pub struct Tree {
 /// Processes that only re-render other apps' audio (a K app's among them), so they are
 /// never a sum member and a tree holding one is split. S7 measured SteelSeries Sonar's
 /// mixer `SteelSeriesSonar` under the GG launchers `SteelSeriesGG` and `SteelSeriesGGEZ`
-/// (spike doc C.2). The Voicemeeter names were not measured; they stay because a mixer
-/// left off this list would make a sum member of a process that replays a K app.
+/// (spike doc C.2). The Voicemeeter names were not measured (the spike PC has none);
+/// they are deliberate extras, because a mixer left off this list would make a sum
+/// member of a process that replays a K app. `mixers_are_the_names_s7_measured` pins
+/// the whole list.
 pub const VIRTUAL_MIXERS: &[&str] = &[
     "SteelSeriesSonar",
     "SteelSeriesGG",
