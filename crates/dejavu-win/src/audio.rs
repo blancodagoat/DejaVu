@@ -181,16 +181,10 @@ pub struct AudioPlan {
     /// track 1's system part is held `GUARD_HOLD` before it is written. Empty: no
     /// guard, track 1 is written as it is captured (the stage 1 and A3 behavior).
     pub discord_names: Vec<String>,
-    /// Every Discord process that ran just before the route was picked
-    /// (`audio_math::discord_at_route_legacy`). Process loopback excludes one tree, so a
-    /// second client that was already there cannot be kept out by this route or by the
-    /// next one: the guard does not count it (`audio_math::guard_check_legacy`). Empty: every
-    /// Discord process outside the excluded tree counts.
-    pub discord_baseline: Vec<u32>,
     /// Track 1's route as `audio_route::plan_track_one` picked it (stage 4b). `None`: the
     /// fields above decide, as before (the buffer's plan until P9 rewrites it). With a
     /// route the guard checks every app kept out (`live.k_keys`, read per check) and
-    /// `mix_pid`, `mix_include`, `discord_names` and `discord_baseline` are not read.
+    /// `mix_pid`, `mix_include` and `discord_names` are not read.
     pub route: Option<TrackOne>,
     /// The route's log line (`RoutePlan::label`); empty: one is made here.
     pub route_label: String,
@@ -229,7 +223,6 @@ impl AudioPlan {
             mic,
             extras: extras.clone(),
             discord_names: Vec::new(),
-            discord_baseline: Vec::new(),
             route: None,
             route_label: String::new(),
             lost_roots: Vec::new(),
@@ -827,20 +820,17 @@ impl SideGuard {
 /// a Discord client that starts (or restarts with a new pid) after the route was
 /// picked would be in the mix: on the exclude route a Discord-name process outside
 /// the excluded tree, on the default-device route any Discord-name process. A client
-/// that already ran when the route was picked is not counted (`baseline`): no route
-/// can keep a second tree out, so muting and rotating for it would cost the game audio
-/// every segment and change nothing. One Toolhelp snapshot per check, on the guard's
-/// own thread, never on the pump's.
+/// that already ran when the route was picked counts too (owner Q3, `dd4f0dd`
+/// reversed): a route that cannot keep it out mutes or fails closed. One Toolhelp
+/// snapshot per check, on the guard's own thread, never on the pump's.
 #[derive(Debug, Clone)]
 struct MixGuard {
     names: Vec<String>,
     /// The excluded tree's root; 0 when the mix excludes nothing.
     root: u32,
-    /// The Discord processes that ran when the route was picked.
-    baseline: Vec<u32>,
     /// A planned route (stage 4b): checked with `audio_math::guard_route_check` against
     /// `live`'s kept-out keys and members as they are at each check, with no baseline
-    /// exemption. `None`: the legacy check on the three fields above.
+    /// exemption. `None`: the same check of `names` on the single capture of `root`.
     route: Option<TrackOne>,
     live: Arc<LiveApps>,
     /// The include roots of each Own track (P8): `side_hits[i]` is set while track
@@ -861,9 +851,8 @@ pub fn blind_guard_checks_for_test(checks: u32) {
 }
 
 impl MixGuard {
-    /// One check (`audio_math::guard_check_legacy`) over a fresh process snapshot. A
+    /// One check (`audio_math::guard_route_check`) over a fresh process snapshot. A
     /// snapshot that cannot be taken is `Blind`, never `Clear`.
-    #[allow(deprecated)] // P7 moves the guard to `guard_route_check`
     fn check(&self) -> am::GuardCheck {
         let forced = GUARD_BLIND_CHECKS
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -874,7 +863,13 @@ impl MixGuard {
             crate::native::process_rows()
         };
         let Some(route) = &self.route else {
-            return am::guard_check_legacy(rows.as_deref(), &self.names, self.root, &self.baseline);
+            // An unplanned route watches `names` on its single capture, with no
+            // baseline exemption (owner Q3): a second client is a hit.
+            let route = match self.root {
+                0 => am::GuardRoute::Endpoint,
+                root => am::GuardRoute::Exclude { root },
+            };
+            return am::guard_route_check(rows.as_deref(), &self.names, &route);
         };
         // Leaf locks: each cloned out and dropped before the check.
         let k_keys = read(&self.live.k_keys).clone();
@@ -2181,7 +2176,6 @@ impl AudioLoopback {
                 || MixGuard {
                     names: plan.discord_names.clone(),
                     root: pid,
-                    baseline: plan.discord_baseline.clone(),
                     route: None,
                     live: Arc::clone(&plan.live),
                     side_roots: Vec::new(),
@@ -2195,7 +2189,6 @@ impl AudioLoopback {
             Some(r) => (system || !side_roots.is_empty()).then(|| MixGuard {
                 names: Vec::new(),
                 root: pid,
-                baseline: Vec::new(),
                 route: Some(r.clone()),
                 live: Arc::clone(&plan.live),
                 side_roots: side_roots.clone(),
@@ -4770,7 +4763,6 @@ mod tests {
         let g = MixGuard {
             names: vec!["dejavu-no-such-client".into()],
             root: 0,
-            baseline: Vec::new(),
             route: None,
             live: Arc::default(),
             side_roots: Vec::new(),
@@ -4779,7 +4771,9 @@ mod tests {
         blind_guard_checks_for_test(2);
         assert_eq!(g.check(), am::GuardCheck::Blind);
         assert_eq!(g.check(), am::GuardCheck::Blind);
-        assert_eq!(g.check(), am::GuardCheck::Clear);
+        // The real list is read: clear, or a hit when a real Discord client runs (it is
+        // always kept out, whatever `names` holds).
+        assert_ne!(g.check(), am::GuardCheck::Blind);
         // A planned route reads the keys kept out and the members at every check: an
         // app turned off mid-segment is a hit at the next one.
         let me = std::env::current_exe().unwrap();
@@ -4818,7 +4812,6 @@ mod tests {
         let g = MixGuard {
             names: Vec::new(),
             root: 0,
-            baseline: Vec::new(),
             route: Some(TrackOne::Sum {
                 members: Vec::new(),
             }),

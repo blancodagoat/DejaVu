@@ -609,75 +609,6 @@ pub fn side_track_hit(rows: &[(u32, u32, String)], k_keys: &[String], roots: &[u
     false
 }
 
-/// Every Discord process (`names`, with their descendants) in `rows`, read just before
-/// the mix route is picked: the guard's baseline.
-#[deprecated(note = "removed in P9")]
-pub fn discord_at_route_legacy(names: &[String], rows: &[(u32, u32, String)]) -> Vec<u32> {
-    crate::procs::excluded_tree(names, rows)
-}
-
-/// The stage 4 mix guard's check over one process list (`None`: it could not be read),
-/// with the baseline exemption that P9 removes; it never returns `Held`.
-///
-/// Process loopback excludes one tree (`root`; 0: none). A Discord client that already
-/// ran when the route was picked (`baseline`) and is not that tree cannot be kept out
-/// by this route or by the next one, so it is no hit, and neither are processes it
-/// starts later: muting track 1 and rotating early would cost the game audio and
-/// change nothing (1.4 recorded the game with that client audible). A hit is a Discord
-/// process outside the excluded tree and outside the baseline trees: a client started
-/// after the route was picked, or the excluded one back under a new pid.
-#[deprecated(note = "removed in P9")]
-pub fn guard_check_legacy(
-    rows: Option<&[(u32, u32, String)]>,
-    names: &[String],
-    root: u32,
-    baseline: &[u32],
-) -> GuardCheck {
-    let Some(rows) = rows else {
-        return GuardCheck::Blind;
-    };
-    let discord = crate::procs::excluded_tree(names, rows);
-    if discord.is_empty() {
-        return GuardCheck::Clear;
-    }
-    let mut known = if root != 0 {
-        crate::procs::pid_tree(root, rows)
-    } else {
-        Vec::new()
-    };
-    for pid in baseline {
-        if !known.contains(pid) {
-            known.extend(crate::procs::pid_tree(*pid, rows));
-        }
-    }
-    if discord.iter().all(|p| known.contains(p)) {
-        GuardCheck::Clear
-    } else {
-        GuardCheck::Hit
-    }
-}
-
-/// The Discord clients in `rows` that the excluded tree (`root`) does not cover, by
-/// process name, each once, sorted: what track 1 can still hear on the exclude route.
-#[deprecated(note = "removed in P9")]
-pub fn unexcluded_discord_legacy(
-    names: &[String],
-    root: u32,
-    rows: &[(u32, u32, String)],
-) -> Vec<String> {
-    let tree = crate::procs::pid_tree(root, rows);
-    let mut out: Vec<String> = rows
-        .iter()
-        .filter(|(pid, _, n)| {
-            !tree.contains(pid) && names.iter().any(|x| x.eq_ignore_ascii_case(n))
-        })
-        .map(|r| r.2.clone())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
 // ---- per-member lag calibration for the sum route (spike S1, second pass) ----
 
 /// Where a clip of one capture sits against another capture of the same sound: the
@@ -1296,7 +1227,6 @@ impl SumAssembler {
 }
 
 #[cfg(test)]
-#[allow(deprecated)] // the `_legacy` guard keeps its tests until P9
 mod tests {
     use super::*;
 
@@ -1693,117 +1623,6 @@ mod tests {
         list.iter()
             .map(|(p, q, n)| (*p, *q, n.to_string()))
             .collect()
-    }
-
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|n| n.to_string()).collect()
-    }
-
-    #[test]
-    fn guard_ignores_a_discord_client_that_ran_when_the_route_was_picked() {
-        let discord = names(&["Discord", "Vesktop"]);
-        // Discord (10, children 11 and 12) is the excluded tree; Vesktop (20, child 21)
-        // already ran when the route was picked.
-        let at_start = rows(&[
-            (10, 1, "Discord"),
-            (11, 10, "Discord"),
-            (12, 11, "voice"),
-            (20, 1, "vesktop"),
-            (21, 20, "vesktop"),
-            (30, 1, "game"),
-        ]);
-        let baseline = discord_at_route_legacy(&discord, &at_start);
-        assert_eq!(
-            guard_check_legacy(Some(&at_start), &discord, 10, &baseline),
-            GuardCheck::Clear
-        );
-        assert_eq!(
-            unexcluded_discord_legacy(&discord, 10, &at_start),
-            ["vesktop"]
-        );
-        // Without the baseline the same rows are a hit: the old behavior.
-        assert_eq!(
-            guard_check_legacy(Some(&at_start), &discord, 10, &[]),
-            GuardCheck::Hit
-        );
-        // A helper the second client spawns later is still that client.
-        let mut later = at_start.clone();
-        later.push((22, 21, "vesktop".into()));
-        later.push((13, 10, "Discord".into()));
-        assert_eq!(
-            guard_check_legacy(Some(&later), &discord, 10, &baseline),
-            GuardCheck::Clear
-        );
-    }
-
-    #[test]
-    fn guard_hits_on_a_discord_client_started_after_the_route() {
-        let discord = names(&["Discord", "Vesktop"]);
-        let at_start = rows(&[(10, 1, "Discord"), (20, 1, "vesktop"), (30, 1, "game")]);
-        let baseline = discord_at_route_legacy(&discord, &at_start);
-        // A new client, a restart of the excluded one with a new pid, and a first
-        // client on a route that excludes nothing.
-        let mut ptb = at_start.clone();
-        ptb.push((40, 1, "Vesktop".into()));
-        assert_eq!(
-            guard_check_legacy(Some(&ptb), &discord, 10, &baseline),
-            GuardCheck::Hit
-        );
-        let restarted = rows(&[(50, 1, "discord"), (20, 1, "vesktop"), (30, 1, "game")]);
-        assert_eq!(
-            guard_check_legacy(Some(&restarted), &discord, 10, &baseline),
-            GuardCheck::Hit
-        );
-        let none = rows(&[(30, 1, "game")]);
-        assert_eq!(
-            guard_check_legacy(Some(&none), &discord, 0, &[]),
-            GuardCheck::Clear
-        );
-        let first = rows(&[(30, 1, "game"), (60, 1, "Discord")]);
-        assert_eq!(
-            guard_check_legacy(Some(&first), &discord, 0, &[]),
-            GuardCheck::Hit
-        );
-        // Its child is no hit while the excluded tree covers it.
-        let child = rows(&[(10, 1, "Discord"), (14, 10, "Discord"), (30, 1, "game")]);
-        assert_eq!(
-            guard_check_legacy(Some(&child), &discord, 10, &[10]),
-            GuardCheck::Clear
-        );
-    }
-
-    #[test]
-    fn guard_is_blind_without_a_process_list() {
-        let discord = names(&["Discord"]);
-        assert_eq!(
-            guard_check_legacy(None, &discord, 10, &[10]),
-            GuardCheck::Blind
-        );
-        assert_eq!(
-            guard_check_legacy(None, &discord, 0, &[]),
-            GuardCheck::Blind
-        );
-    }
-
-    #[test]
-    fn unexcluded_discord_names_each_client_once() {
-        let discord = names(&["Discord", "DiscordCanary", "Vesktop"]);
-        let r = rows(&[
-            (10, 1, "Discord"),
-            (11, 10, "Discord"),
-            (20, 1, "Vesktop"),
-            (21, 20, "Vesktop"),
-            (25, 1, "DiscordCanary"),
-            (30, 1, "game"),
-        ]);
-        assert_eq!(
-            unexcluded_discord_legacy(&discord, 10, &r),
-            ["DiscordCanary", "Vesktop"]
-        );
-        assert!(unexcluded_discord_legacy(&discord, 10, &r[..2]).is_empty());
-        // A second tree of the same name is a second client too.
-        let twice = rows(&[(10, 1, "Discord"), (70, 1, "Discord")]);
-        assert_eq!(unexcluded_discord_legacy(&discord, 10, &twice), ["Discord"]);
     }
 
     // P5: the guard per route. `k_keys` is `audio_route::kept_out_keys`'s list.

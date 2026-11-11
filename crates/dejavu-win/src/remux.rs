@@ -28,6 +28,13 @@ const FIRST_VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 #[cfg(test)]
 const FIRST_AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
+/// Where track `t` of one input sits in the concat's layout, by title as the core plans
+/// it (titles are unique in a layout): a segment that read `Spotify` as a Device (its
+/// sidecar lost) and another that read it as an App fill one stream.
+fn layout_place(layout: &TrackSet, t: &Track) -> Option<usize> {
+    layout.iter().position(|x| x.title == t.title)
+}
+
 /// MF URLs are wide strings; a path never goes through ANSI.
 fn open(path: &Path) -> Result<IMFSourceReader> {
     unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None) }
@@ -473,7 +480,10 @@ fn copy_all(
         // The k-th audio trak is the k-th track of this input; its output stream is
         // that track's place in the layout.
         for (k, index) in audio_streams_in_trak_order(reader)?.into_iter().enumerate() {
-            let place = scans[i].tracks.get(k).and_then(|t| plan.layout.index_of(t));
+            let place = scans[i]
+                .tracks
+                .get(k)
+                .and_then(|t| layout_place(&plan.layout, t));
             if let Some(o) = place.and_then(|p| out.audio.get(p)) {
                 stream_map.insert(index, *o);
             }
@@ -487,7 +497,7 @@ fn copy_all(
         let mut gaps: Vec<(i64, i64, u32)> = Vec::new();
         if out.silence.is_some() {
             for t in &fills[i] {
-                if let Some(o) = plan.layout.index_of(t).and_then(|p| out.audio.get(p)) {
+                if let Some(o) = layout_place(&plan.layout, t).and_then(|p| out.audio.get(p)) {
                     gaps.extend(
                         filler_times(scans[i].info.duration_100ns)
                             .into_iter()
@@ -1193,6 +1203,24 @@ mod tests {
     use windows::Win32::Foundation::E_FAIL;
 
     const READER_ERROR: u32 = MF_SOURCE_READERF_ERROR.0 as u32;
+
+    #[test]
+    fn layout_place_matches_by_title_not_kind() {
+        let mut layout = TrackSet::default();
+        layout.insert(Track::mix());
+        layout.insert(Track::app("spotify", "Spotify"));
+        layout.insert(Track::mic());
+        // A segment whose sidecar was lost reads the app back as a Device.
+        assert_eq!(layout_place(&layout, &Track::device("Spotify")), Some(1));
+        assert_eq!(
+            layout_place(&layout, &Track::app("spotify", "Spotify")),
+            Some(1)
+        );
+        assert_eq!(layout_place(&layout, &Track::mic()), Some(2));
+        assert_eq!(layout_place(&layout, &Track::device("Headset")), None);
+        // Whole-value matching is what lost that audio.
+        assert_eq!(layout.index_of(&Track::device("Spotify")), None);
+    }
 
     #[test]
     fn copy_file_stops_on_reader_error() {
