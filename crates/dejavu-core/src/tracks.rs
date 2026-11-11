@@ -22,6 +22,10 @@ impl TrackKind {
 /// Longest track title in bytes of UTF-8.
 const TITLE_MAX_BYTES: usize = 64;
 
+/// Longest key stem inside a ` (<stem>)` title suffix, in bytes. With the longest
+/// number suffix after it the base title still keeps 24 bytes.
+const SUFFIX_STEM_MAX_BYTES: usize = 24;
+
 /// The most audio tracks one file holds (the measured limit).
 pub const MAX_AUDIO_TRACKS: usize = 6;
 
@@ -53,13 +57,27 @@ fn clean_title(raw: &str) -> String {
             last_space = false;
         }
     }
-    let mut end = out.trim_end().len().min(TITLE_MAX_BYTES);
-    while !out.is_char_boundary(end) {
+    let end = cut(&out, TITLE_MAX_BYTES).len();
+    out.truncate(end);
+    out
+}
+
+/// `s` cut to at most `max` bytes on a char boundary, with no space left at the end.
+fn cut(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
         end -= 1;
     }
-    out.truncate(end);
-    out.truncate(out.trim_end().len());
-    out
+    s[..end].trim_end()
+}
+
+/// `title` with `tail` after it in at most 64 bytes: the title is cut to make room,
+/// never the tail, so a suffix that settles a clash cannot be cut off again.
+fn with_tail(title: &str, tail: &str) -> String {
+    let room = TITLE_MAX_BYTES.saturating_sub(tail.len());
+    format!("{}{tail}", cut(title, room))
+        .trim_start()
+        .to_string()
 }
 
 impl Track {
@@ -110,16 +128,9 @@ impl Track {
     /// An app track for `key` titled `title` (cleaned and cut; an empty title falls
     /// back to the key).
     pub fn app(key: &str, title: &str) -> Self {
-        let mut t = clean_title(title);
-        if t.is_empty() {
-            t = clean_title(key);
-        }
-        if t.is_empty() {
-            t = "App".to_string();
-        }
         Self {
             kind: TrackKind::App,
-            title: t,
+            title: app_title(Some(title), key),
             app: Some(key.to_string()),
         }
     }
@@ -244,26 +255,31 @@ fn is_role_title(title: &str) -> bool {
     ROLE_TITLES.iter().any(|r| r.eq_ignore_ascii_case(title))
 }
 
-/// A title distinct from the role titles and `taken`: the wanted title, else with
-/// ` (<suffix>)` when a suffix is given, else ` (2)`, ` (3)`, and so on.
+/// A title distinct from the role titles and `taken`: the wanted title (already
+/// cleaned), else with ` (<suffix>)` when a suffix is given, else with ` (2)`, ` (3)`
+/// and so on after that. The title is cut so the whole fits in 64 bytes; the suffix
+/// itself is cleaned and cut to `SUFFIX_STEM_MAX_BYTES`. Every number gives another
+/// title, so the search ends after at most `taken.len() + 6` tries.
 fn distinct_title(title: &str, suffix: Option<&str>, taken: &[String]) -> String {
     let clash = |t: &str| is_role_title(t) || taken.iter().any(|x| x == t);
     if !clash(title) {
         return title.to_string();
     }
-    let base = match suffix {
-        Some(s) => {
-            let t = clean_title(&format!("{title} ({s})"));
-            if !clash(&t) {
-                return t;
-            }
-            t
+    let stem = suffix.map(clean_title).unwrap_or_default();
+    let stem = cut(&stem, SUFFIX_STEM_MAX_BYTES);
+    let stem_tail = if stem.is_empty() {
+        String::new()
+    } else {
+        let tail = format!(" ({stem})");
+        let t = with_tail(title, &tail);
+        if !clash(&t) {
+            return t;
         }
-        None => title.to_string(),
+        tail
     };
-    let mut n = 2u32;
+    let mut n = 2u64;
     loop {
-        let t = clean_title(&format!("{base} ({n})"));
+        let t = with_tail(title, &format!("{stem_tail} ({n})"));
         if !clash(&t) {
             return t;
         }
@@ -283,14 +299,17 @@ pub fn app_title(file_description: Option<&str>, key: &str) -> String {
 }
 
 /// Settles title clashes, keys in key order: a title equal to a role title or to one of
-/// `taken` gets ` (<key>)`, then ` (2)`; the first key to use a title keeps it.
+/// `taken` gets ` (<key>)`, then ` (2)`; the first key to use a title keeps it. Each
+/// wanted title is cleaned and cut first (an empty one is the key), as `Track::app`
+/// does, so the titles compared are the titles written; the results fit in 64 bytes
+/// and `Track::app` leaves them as they are.
 pub fn resolve_titles(wanted: &[(String, String)], taken: &[String]) -> Vec<(String, String)> {
     let mut sorted: Vec<&(String, String)> = wanted.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut used: Vec<String> = taken.to_vec();
     let mut out = Vec::with_capacity(sorted.len());
     for (key, title) in sorted {
-        let t = distinct_title(title, Some(key), &used);
+        let t = distinct_title(&app_title(Some(title), key), Some(key), &used);
         used.push(t.clone());
         out.push((key.clone(), t));
     }
@@ -336,7 +355,7 @@ pub fn plan_slots(
     let taken: Vec<String> = set.iter().map(|t| t.title.clone()).collect();
     let wanted: Vec<(String, String)> = chosen
         .iter()
-        .map(|w| (w.key.clone(), clean_title(&w.title)))
+        .map(|w| (w.key.clone(), w.title.clone()))
         .collect();
     for (key, title) in resolve_titles(&wanted, &taken) {
         set.insert(Track::app(&key, &title));
@@ -874,6 +893,170 @@ mod tests {
         let set = plan_with(true, false, false, &[], &apps, false);
         assert_eq!(names(&set), ["Mix", "Game", "Same", "Same (two)"]);
         assert_eq!(set.iter().filter(|t| t.kind == TrackKind::App).count(), 2);
+    }
+
+    /// Every title fits, differs from the others and survives `Track::app` unchanged.
+    fn assert_titles_hold(resolved: &[(String, String)]) {
+        let mut set = TrackSet::default();
+        for (key, title) in resolved {
+            assert!(title.len() <= TITLE_MAX_BYTES, "{title:?} is too long");
+            let t = Track::app(key, title);
+            assert_eq!(&t.title, title, "the title must already be clean");
+            set.insert(t);
+        }
+        assert_eq!(set.len(), resolved.len(), "an app was dropped");
+    }
+
+    #[test]
+    fn long_title_clash_makes_room_for_the_suffix() {
+        // At the cut and past it: the suffix must fit, not be cut off again.
+        for len in [64, 70] {
+            let long = "x".repeat(len);
+            let r = resolve_titles(
+                &[("a".into(), long.clone()), ("b".into(), long.clone())],
+                &[],
+            );
+            assert_eq!(r[0], ("a".to_string(), "x".repeat(64)));
+            assert_eq!(r[1], ("b".to_string(), format!("{} (b)", "x".repeat(60))));
+            assert_titles_hold(&r);
+
+            // The stem suffix is taken too: the number goes after it.
+            let taken = [format!("{} (b)", "x".repeat(60))];
+            let r = resolve_titles(
+                &[("a".into(), long.clone()), ("b".into(), long.clone())],
+                &taken,
+            );
+            assert_eq!(r[1].1, format!("{} (b) (2)", "x".repeat(56)));
+            assert_titles_hold(&r);
+
+            let apps = [want("one", &long, false, 5), want("two", &long, false, 4)];
+            let mut base = TrackSet::default();
+            base.insert(Track::mix());
+            let plan = plan_slots(&base, &apps, &[], false);
+            assert!(plan.no_slot.is_empty());
+            assert_eq!(
+                names(&plan.tracks),
+                [
+                    "Mix".to_string(),
+                    "x".repeat(64),
+                    format!("{} (two)", "x".repeat(58))
+                ]
+            );
+            let keys: Vec<_> = plan.tracks.iter().filter_map(|t| t.app.clone()).collect();
+            assert_eq!(keys, ["one", "two"]);
+        }
+    }
+
+    #[test]
+    fn long_title_clash_cuts_on_a_char_boundary() {
+        let long = "é".repeat(40);
+        let r = resolve_titles(&[("a".into(), long.clone()), ("b".into(), long)], &[]);
+        assert_eq!(r[0].1, "é".repeat(32));
+        assert_eq!(r[1].1, format!("{} (b)", "é".repeat(30)));
+        // 61 bytes of room would split the last `é`.
+        let odd = format!("y{}", "é".repeat(40));
+        let r = resolve_titles(&[("a".into(), odd.clone()), ("b".into(), odd)], &[]);
+        assert_eq!(r[1].1, format!("y{} (b)", "é".repeat(29)));
+        assert_titles_hold(&r);
+        // A space left at the cut is not kept before the suffix.
+        let spaced = format!("{} {}", "z".repeat(59), "w".repeat(10));
+        let r = resolve_titles(&[("a".into(), spaced.clone()), ("b".into(), spaced)], &[]);
+        assert_eq!(r[1].1, format!("{} (b)", "z".repeat(59)));
+        assert_titles_hold(&r);
+    }
+
+    #[test]
+    fn resolve_titles_cleans_before_it_compares() {
+        // Uncut, these differ only past the cut; cut, they are one title.
+        let r = resolve_titles(
+            &[("a".into(), "x".repeat(70)), ("b".into(), "x".repeat(71))],
+            &[],
+        );
+        assert_eq!(r[0].1, "x".repeat(64));
+        assert_eq!(r[1].1, format!("{} (b)", "x".repeat(60)));
+        assert_titles_hold(&r);
+        let r = resolve_titles(
+            &[
+                ("a".into(), "Foo\r\nBar".into()),
+                ("b".into(), " Foo  Bar ".into()),
+            ],
+            &[],
+        );
+        assert_eq!(r[0].1, "Foo Bar");
+        assert_eq!(r[1].1, "Foo Bar (b)");
+        // An empty title is the key, as `Track::app` has it, and clashes as the key.
+        let r = resolve_titles(
+            &[
+                ("a".into(), "".into()),
+                ("b".into(), " \n".into()),
+                ("c".into(), "a".into()),
+            ],
+            &[],
+        );
+        assert_eq!(r[0].1, "a");
+        assert_eq!(r[1].1, "b");
+        assert_eq!(r[2].1, "a (c)");
+        assert_titles_hold(&r);
+    }
+
+    #[test]
+    fn long_keys_never_push_the_title_out() {
+        // A stem longer than the title limit is cut inside the suffix; two keys that
+        // share that cut get a number.
+        let k1 = format!("{}1", "k".repeat(100));
+        let k2 = format!("{}2", "k".repeat(100));
+        let wanted = [
+            ("a".to_string(), "Player".to_string()),
+            (k1, "Player".to_string()),
+            (k2, "Player".to_string()),
+        ];
+        let r = resolve_titles(&wanted, &[]);
+        assert_eq!(r[0].1, "Player");
+        let stem = "k".repeat(SUFFIX_STEM_MAX_BYTES);
+        assert_eq!(r[1].1, format!("Player ({stem})"));
+        assert_eq!(r[2].1, format!("Player ({stem}) (2)"));
+        assert_titles_hold(&r);
+
+        let long = "x".repeat(64);
+        let wanted: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("{}{i:02}", "k".repeat(100)), long.clone()))
+            .collect();
+        let r = resolve_titles(&wanted, &[]);
+        assert_eq!(r[11].1.len(), 64);
+        assert!(r[11].1.ends_with(&format!(" ({stem}) (11)")));
+        assert_titles_hold(&r);
+    }
+
+    #[test]
+    fn long_device_names_that_clash_get_a_number_that_fits() {
+        for len in [64, 70] {
+            let long = "d".repeat(len);
+            let set = plan_with(true, false, false, &[&long, &long], &[], false);
+            assert_eq!(
+                names(&set),
+                [
+                    "Mix".to_string(),
+                    "Game".to_string(),
+                    "d".repeat(64),
+                    format!("{} (2)", "d".repeat(60)),
+                ]
+            );
+            // A third one, and an app that holds the title first.
+            let apps = [want("app", &long, false, 1)];
+            let mut base = TrackSet::default();
+            base.insert(Track::mix());
+            let plan = plan_slots(&base, &apps, &[long.clone(), long.clone()], false);
+            assert_eq!(
+                names(&plan.tracks),
+                [
+                    "Mix".to_string(),
+                    "d".repeat(64),
+                    format!("{} (2)", "d".repeat(60)),
+                    format!("{} (3)", "d".repeat(60)),
+                ]
+            );
+            assert!(plan.tracks.iter().all(|t| t.title.len() <= TITLE_MAX_BYTES));
+        }
     }
 
     #[test]
