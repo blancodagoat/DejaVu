@@ -21,15 +21,19 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetEvent;
+use windows::Win32::System::Variant::VT_CLSID;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, RegisterClassExW,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
     WINDOW_EX_STYLE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
 };
-use windows::core::{BSTR, HRESULT, HSTRING, Interface, PCWSTR, Result as WinResult, implement, w};
+use windows::core::{
+    BSTR, GUID, HRESULT, HSTRING, Interface, PCWSTR, Result as WinResult, implement, w,
+};
 
 use crate::com::{self, spawn_mta};
 use crate::dll;
@@ -431,6 +435,16 @@ pub enum PlayerEvent {
     Error(String),
 }
 
+/// Which audio streams the engine plays, one entry per audio `trak` in `trak` order
+/// (entry 0 is track 1, the `Mix`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSelection {
+    /// What the engine had selected when the metadata arrived, before the player chose.
+    pub default: Vec<bool>,
+    /// What it has selected now.
+    pub selected: Vec<bool>,
+}
+
 enum Cmd {
     Open(PathBuf),
     Play,
@@ -443,6 +457,8 @@ enum Cmd {
     Presenting(bool),
     Close,
     ReadBack(SyncSender<Option<Rgba>>),
+    SelectAudio(usize),
+    AudioSelection(SyncSender<Option<AudioSelection>>),
     Quit,
 }
 
@@ -552,6 +568,21 @@ impl Player {
         self.send(Cmd::Close);
     }
 
+    /// Plays only the `k`-th audio `trak` (0 is track 1, the `Mix`). A clip opens on
+    /// track 1; an index past the clip's last audio track changes nothing.
+    pub fn select_audio_track(&self, k: usize) {
+        self.send(Cmd::SelectAudio(k));
+    }
+
+    /// The engine's audio selection, `None` before the metadata arrived or when the
+    /// engine cannot report it.
+    #[doc(hidden)]
+    pub fn audio_selection(&self) -> Option<AudioSelection> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send(Cmd::AudioSelection(tx));
+        rx.recv_timeout(ENGINE_OP).ok().flatten()
+    }
+
     /// The current frame drawn at the swapchain's size, as the screen would show it.
     #[doc(hidden)]
     pub fn read_back(&self) -> Option<Rgba> {
@@ -652,6 +683,11 @@ struct Clip {
     was_playing: bool,
     /// A seek or step asked for before the metadata arrived.
     early: Option<Request>,
+    /// The engine's audio stream indices in `trak` order, known once the metadata
+    /// arrived; empty when the engine could not say which streams are audio.
+    audio: Vec<u32>,
+    /// The engine's own audio selection at load, in `trak` order.
+    default_audio: Option<Vec<bool>>,
 }
 
 impl Clip {
@@ -719,6 +755,106 @@ struct Video {
     occluded_retry: Instant,
     dirty: bool,
     lost: bool,
+}
+
+/// What an engine stream carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamKind {
+    Audio,
+    Other,
+}
+
+/// The audio stream indices in `trak` order from the engine's per-stream kinds.
+/// Unlike the source reader (reverse `trak` order, `mf::audio_streams_in_trak_order`),
+/// IMFMediaEngine lists audio streams in `trak` order: measured by ear in
+/// `media_selected_track_is_heard` (stage 4 spike A, Task 18 row), where the engine's
+/// default, its last audio stream, plays the last `trak`.
+pub(crate) fn audio_in_trak_order(kinds: &[StreamKind]) -> Vec<u32> {
+    (0u32..)
+        .zip(kinds)
+        .filter(|(_, k)| **k == StreamKind::Audio)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// `(engine index, selected)` for every audio stream so that only the `k`-th audio
+/// `trak` plays; empty when the clip has no `k`-th audio track.
+pub(crate) fn only_audio(audio: &[u32], k: usize) -> Vec<(u32, bool)> {
+    if k >= audio.len() {
+        return Vec::new();
+    }
+    audio
+        .iter()
+        .enumerate()
+        .map(|(n, &i)| (i, n == k))
+        .collect()
+}
+
+/// The engine's audio stream indices in `trak` order, from each stream's
+/// `MF_MT_MAJOR_TYPE`. An error when any stream's kind cannot be read, so no stream is
+/// ever picked by a guessed position.
+fn audio_streams(engine: &IMFMediaEngine) -> WinResult<Vec<u32>> {
+    let ex: IMFMediaEngineEx = engine.cast()?;
+    let n = unsafe { ex.GetNumberOfStreams()? };
+    let mut kinds = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let v = unsafe { ex.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)? };
+        kinds.push(match variant_guid(&v) {
+            Some(g) if g == MFMediaType_Audio => StreamKind::Audio,
+            Some(_) => StreamKind::Other,
+            None => return Err(windows::core::Error::from(E_POINTER)),
+        });
+    }
+    Ok(audio_in_trak_order(&kinds))
+}
+
+/// The GUID a `VT_CLSID` PROPVARIANT holds.
+fn variant_guid(v: &PROPVARIANT) -> Option<GUID> {
+    // SAFETY: the union is read only as the member its `vt` names, and the pointer is
+    // checked before it is read; the PROPVARIANT owns the GUID while `v` lives.
+    unsafe {
+        let inner = &v.Anonymous.Anonymous;
+        if inner.vt != VT_CLSID {
+            return None;
+        }
+        let p = inner.Anonymous.puuid;
+        (!p.is_null()).then(|| *p)
+    }
+}
+
+/// The selection of each audio stream in `trak` order; `None` when the engine cannot
+/// report one.
+fn audio_selected(engine: &IMFMediaEngine, audio: &[u32]) -> Option<Vec<bool>> {
+    let ex: IMFMediaEngineEx = engine.cast().ok()?;
+    audio
+        .iter()
+        .map(|&i| {
+            unsafe { ex.GetStreamSelection(i) }
+                .ok()
+                .map(|b| b.as_bool())
+        })
+        .collect()
+}
+
+/// Selects only the `k`-th audio `trak`; `true` when that changed the selection (then
+/// it is applied), `false` when it was already so.
+fn select_audio(engine: &IMFMediaEngine, audio: &[u32], k: usize) -> Result<bool, String> {
+    let plan = only_audio(audio, k);
+    if plan.is_empty() {
+        return Err(format!("the clip has {} audio tracks", audio.len()));
+    }
+    let want: Vec<bool> = plan.iter().map(|p| p.1).collect();
+    if audio_selected(engine, audio).as_ref() == Some(&want) {
+        return Ok(false);
+    }
+    let ex: IMFMediaEngineEx = engine.cast().map_err(hr_text)?;
+    unsafe {
+        for (i, on) in plan {
+            ex.SetStreamSelection(i, on).map_err(hr_text)?;
+        }
+        ex.ApplyStreamSelections().map_err(hr_text)?;
+    }
+    Ok(true)
 }
 
 /// 0..1; NaN is silence.
@@ -983,6 +1119,30 @@ impl Video {
             Cmd::ReadBack(tx) => {
                 let _ = tx.send(self.read_back());
             }
+            Cmd::SelectAudio(k) => {
+                let Some(c) = self.clip.as_ref().filter(|c| c.loaded) else {
+                    return true;
+                };
+                match select_audio(&c.engine, &c.audio, k) {
+                    Ok(true) if !c.playing() => {
+                        let at = c.position();
+                        self.reprime(at, Instant::now());
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        log::write(&format!("player: audio track {} not selected: {e}", k + 1))
+                    }
+                }
+            }
+            Cmd::AudioSelection(tx) => {
+                let sel = self.clip.as_ref().filter(|c| c.loaded).and_then(|c| {
+                    Some(AudioSelection {
+                        default: c.default_audio.clone()?,
+                        selected: audio_selected(&c.engine, &c.audio)?,
+                    })
+                });
+                let _ = tx.send(sel);
+            }
             Cmd::Quit => return false,
         }
         true
@@ -1047,6 +1207,8 @@ impl Video {
                     have_frame: false,
                     was_playing: false,
                     early: None,
+                    audio: Vec::new(),
+                    default_audio: None,
                 }),
                 Err(e) => {
                     let _ = engine.Shutdown();
@@ -1144,6 +1306,30 @@ impl Video {
         if !ok {
             // Settles on the frame already shown.
             self.seeker.engine_done(op, now);
+        }
+    }
+
+    /// After a changed audio selection the engine does not present the frame of a seek
+    /// from frame 0 to frame 1 until it has seeked once (measured on the shrunk AV1
+    /// clip, `shrunk_av1_two_track_clip_plays_and_seeks`). A hidden hop two frames on,
+    /// then back to `at`, primes it, through the seeker like any hop; a seek already in
+    /// flight does the same, so nothing is added then.
+    fn reprime(&mut self, at: i64, now: Instant) {
+        let Some(clip) = &self.clip else {
+            return;
+        };
+        if self.seeker.busy() {
+            return;
+        }
+        let frame = 10_000_000_000 / clip.fps_milli().max(1) as i64;
+        let ahead = at + 2 * frame;
+        if clip.duration_100ns > 0 && ahead >= clip.duration_100ns {
+            return;
+        }
+        if unsafe { clip.engine.SetCurrentTime(ahead as f64 / 1e7) }.is_ok() {
+            self.seeker.started(Op::Seek, now);
+            self.seeker.hide();
+            self.seeker.then(Request::Seek(at));
         }
     }
 
@@ -1302,6 +1488,25 @@ impl Video {
                 _ => 0,
             };
             clip.loaded = true;
+            // Track 1 (the Mix) is selected explicitly: the engine's default selection
+            // plays the last audio `trak` of an MF-written file whatever its `tkhd`
+            // flags (stage 4 spike A), which would be a device or Discord track.
+            let mut reselected = false;
+            match audio_streams(&clip.engine) {
+                Ok(audio) => {
+                    clip.default_audio = audio_selected(&clip.engine, &audio);
+                    if audio.len() > 1 {
+                        match select_audio(&clip.engine, &audio, 0) {
+                            Ok(changed) => reselected = changed,
+                            Err(e) => {
+                                log::write(&format!("player: audio track 1 not selected: {e}"))
+                            }
+                        }
+                    }
+                    clip.audio = audio;
+                }
+                Err(e) => log::write(&format!("player: audio streams unknown: {}", hr_text(e))),
+            }
             clip.native = (w, h);
             clip.duration_100ns = duration;
             let early = clip.early.take();
@@ -1310,6 +1515,9 @@ impl Video {
                 width: w,
                 height: h,
             });
+            if reselected {
+                self.reprime(0, now);
+            }
             if let Some(r) = early {
                 self.request(r);
             }
@@ -1698,6 +1906,28 @@ mod tests {
         let hop = click - 2 * 166_666;
         assert_eq!(step_target(click, -1, FPS60, 600), at(298));
         assert_ne!(step_target(hop, -1, FPS60, 600), at(298));
+    }
+
+    #[test]
+    fn engine_audio_streams_are_in_trak_order() {
+        use StreamKind::{Audio, Other};
+        // The engine lists video, then audio 1, 2, 3 in `trak` order.
+        let audio = audio_in_trak_order(&[Other, Audio, Audio, Audio]);
+        assert_eq!(audio, vec![1, 2, 3]);
+        assert_eq!(
+            only_audio(&audio, 0),
+            vec![(1, true), (2, false), (3, false)]
+        );
+        assert_eq!(
+            only_audio(&audio, 1),
+            vec![(1, false), (2, true), (3, false)]
+        );
+        assert!(only_audio(&audio, 3).is_empty());
+        assert_eq!(audio_in_trak_order(&[Other]), Vec::<u32>::new());
+        assert_eq!(
+            only_audio(&audio_in_trak_order(&[Audio, Other]), 0),
+            vec![(0, true)]
+        );
     }
 
     #[test]

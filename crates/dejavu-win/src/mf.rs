@@ -848,6 +848,44 @@ pub fn audio_sample_times(path: &Path) -> std::result::Result<Vec<i64>, String> 
     run().map_err(hr_text)
 }
 
+/// `audio_sample_times` of the `track`-th audio stream in `trak` order (0-based).
+/// For tests and diagnostics.
+pub fn audio_sample_times_track(path: &Path, track: u32) -> std::result::Result<Vec<i64>, String> {
+    let run = || -> Result<Vec<i64>> {
+        ensure_started()?;
+        let probe = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None)? };
+        let stream = audio_stream_index(&probe, track)?;
+        drop(probe);
+        let reader = open_reader(path, stream, None)?;
+        let mut times = Vec::new();
+        read_samples(&reader, stream, |_, ts| {
+            times.push(ts);
+            Ok(true)
+        })?;
+        Ok(times)
+    };
+    run().map_err(hr_text)
+}
+
+/// `audio_duration_100ns` of the `track`-th audio stream in `trak` order (0-based).
+/// For tests and diagnostics.
+pub fn audio_duration_100ns_track(path: &Path, track: u32) -> std::result::Result<i64, String> {
+    let run = || -> Result<i64> {
+        ensure_started()?;
+        let probe = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None)? };
+        let stream = audio_stream_index(&probe, track)?;
+        drop(probe);
+        let reader = open_reader(path, stream, None)?;
+        let mut end = 0i64;
+        read_samples(&reader, stream, |s, ts| {
+            end = end.max(ts + unsafe { s.GetSampleDuration() }.unwrap_or(0));
+            Ok(true)
+        })?;
+        Ok(end)
+    };
+    run().map_err(hr_text)
+}
+
 /// The AAC frames of the stage 1 audio format (`AAC_RATE` Hz, stereo, 16-bit source,
 /// 24000 B/s) that `silent_aac_payload` encodes.
 const AAC_RATE: u32 = 48_000;

@@ -1,8 +1,8 @@
 //! The clip player on a real D3D11 device and IMFMediaEngine. Run with
 //! `cargo test -p dejavu-win --test player --locked -- --ignored --test-threads=1`.
 //!
-//! Nothing here makes sound: every player is muted (volume 0); only the shrunk AV1
-//! fixture carries audio, and it is never played unmuted.
+//! Only `media_selected_track_is_heard` makes sound (fixture tones at `TONE_PEAK`, run
+//! under the GPU lock); every other player is muted (volume 0).
 //! The parent is an off-screen tool window shown without activation, so no test takes
 //! the foreground; each test destroys its windows before it returns.
 
@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use dejavu_win::com::ComGuard;
 use dejavu_win::imaging::Rgba;
 use dejavu_win::player::{
-    Player, PlayerEvent, PlayerOptions, create_surface, destroy_surface, place_surface,
+    AudioSelection, Player, PlayerEvent, PlayerOptions, create_surface, destroy_surface,
+    place_surface,
 };
 use dejavu_win::testutil::{FixtureExtras, FixtureSpec, write_fixture_ex};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -722,5 +723,239 @@ fn shrunk_av1_two_track_clip_plays_and_seeks() {
     .expect("no Closed within 3 s");
     drop(p);
     drop(stage);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A 3 s clip with `extras`' audio tracks, patched like a saved clip (track 1 flags 3,
+/// the rest flags 2 in one group). Tones are `fixture_track_hz(n)`; the Mix copy
+/// repeats track 1's.
+fn tracks_clip(d: &Path, name: &str, extras: FixtureExtras) -> PathBuf {
+    let _g = ComGuard::mta();
+    let p = d.join(name);
+    let spec = FixtureSpec {
+        width: W,
+        height: H,
+        frames: 180,
+        fps: 60,
+        luma: 120,
+        fragmented: false,
+        audio: true,
+    };
+    let extras = FixtureExtras {
+        gop: Some(60),
+        index_strip: true,
+        ..extras
+    };
+    write_fixture_ex(&p, &spec, &extras).unwrap();
+    p
+}
+
+fn three_tracks() -> FixtureExtras {
+    FixtureExtras {
+        track_titles: vec!["Mix".into(), "Game".into(), "Microphone".into()],
+        ..FixtureExtras::default()
+    }
+}
+
+/// The engine's audio selection, polled until `want` holds or 3 s pass. `None` when
+/// the engine cannot report a selection.
+fn selection_until(p: &Player, want: impl Fn(&AudioSelection) -> bool) -> Option<AudioSelection> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last = None;
+    while Instant::now() < deadline {
+        pump();
+        last = p.audio_selection();
+        match &last {
+            Some(s) if want(s) => return last,
+            None => return None,
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    last
+}
+
+#[test]
+#[ignore = "desktop"]
+fn media_plays_only_track_one() {
+    let d = dir("track-one");
+    let three = tracks_clip(&d, "three.mp4", three_tracks());
+    let copy = tracks_clip(
+        &d,
+        "copy.mp4",
+        FixtureExtras {
+            audio_tracks: 3,
+            mix_copy_last: true,
+            ..FixtureExtras::default()
+        },
+    );
+    let stage = Stage::new();
+    let (p, rx) = spawn(&stage, (W, H));
+    for (clip, n) in [(&three, 3usize), (&copy, 4)] {
+        p.open(clip);
+        loaded(&rx);
+        let mut want = vec![false; n];
+        want[0] = true;
+        let Some(sel) = selection_until(&p, |s| s.selected == want) else {
+            println!("SKIP: the engine does not report its audio selection");
+            return;
+        };
+        println!(
+            "{}: engine default {:?}, now {:?}",
+            clip.file_name().unwrap().to_string_lossy(),
+            sel.default,
+            sel.selected
+        );
+        assert_eq!(sel.default.len(), n, "one entry per audio trak");
+        // Left alone, the engine plays the last trak (stage 4 spike A); the mapping
+        // that names engine streams by trak must agree with that.
+        let mut last = vec![false; n];
+        last[n - 1] = true;
+        assert_eq!(sel.default, last, "the engine's default, trak order");
+        // Only the Mix plays: never the last trak (MF's default), never the copy.
+        assert_eq!(sel.selected, want, "selected audio, trak order");
+    }
+    p.close();
+    drop(p);
+    drop(stage);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+#[ignore = "desktop"]
+fn media_selects_a_not_enabled_track() {
+    let d = dir("not-enabled");
+    let three = tracks_clip(&d, "three.mp4", three_tracks());
+    let flags: Vec<u32> = dejavu_core::mp4::read_tracks_path(&three)
+        .unwrap()
+        .iter()
+        .filter(|t| &t.handler == b"soun")
+        .map(|t| t.tkhd_flags)
+        .collect();
+    assert_eq!(flags, [3, 2, 2], "the Game trak is not enabled");
+    let stage = Stage::new();
+    let (p, rx) = spawn(&stage, (W, H));
+    open_ready(&p, &rx, &three);
+    p.select_audio_track(1);
+    let Some(sel) = selection_until(&p, |s| s.selected == [false, true, false]) else {
+        println!("SKIP: the engine does not report its audio selection");
+        return;
+    };
+    assert_eq!(sel.selected, [false, true, false], "the Game trak alone");
+    // Past the last track nothing changes.
+    p.select_audio_track(3);
+    let sel = selection_until(&p, |_| true).unwrap();
+    assert_eq!(sel.selected, [false, true, false]);
+
+    // It plays (muted) on the Game trak: the clock moves past half a second.
+    p.play();
+    let moved = wait_for(&rx, Duration::from_secs(3), |e| match e {
+        PlayerEvent::Time {
+            position_100ns,
+            playing: true,
+        } if *position_100ns >= t100(0.5) => Some(*position_100ns),
+        PlayerEvent::Error(m) => panic!("error while playing: {m}"),
+        _ => None,
+    });
+    p.pause();
+    assert!(moved.is_some(), "playback did not advance half a second");
+    p.close();
+    drop(p);
+    drop(stage);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Include-captures this process while the player plays `clip` unmuted at full volume
+/// (on audio track `track` when given) and returns the level of fixture tones 0..4.
+fn heard_while_playing(clip: &Path, track: Option<usize>) -> Option<[f64; 4]> {
+    use dejavu_win::audio::AudioLoopback;
+    use dejavu_win::mf::measure_tone_level_track;
+    use dejavu_win::testutil::fixture_track_hz;
+
+    let stage = Stage::new();
+    let (tx, rx) = channel();
+    let p = Player::spawn(
+        stage.surface,
+        (W, H),
+        PlayerOptions {
+            muted: false,
+            volume: 1.0,
+        },
+        Box::new(move |e| {
+            let _ = tx.send(e);
+        }),
+    )
+    .unwrap();
+    open_ready(&p, &rx, clip);
+    if let Some(k) = track {
+        p.select_audio_track(k);
+        selection_until(&p, |s| s.selected.get(k) == Some(&true))?;
+    }
+    let cap = clip.with_extension("heard.mp4");
+    let _ = std::fs::remove_file(&cap);
+    let capture = AudioLoopback::try_start(&cap, std::process::id(), true, true, false)?;
+    std::thread::sleep(Duration::from_millis(300));
+    p.play();
+    collect(&rx, Duration::from_millis(2000));
+    p.pause();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(capture);
+    p.close();
+    drop(p);
+    drop(stage);
+    let mut levels = [0.0; 4];
+    for (n, l) in levels.iter_mut().enumerate() {
+        *l = measure_tone_level_track(&cap, fixture_track_hz(n as u32), 0).unwrap_or(0.0);
+    }
+    Some(levels)
+}
+
+/// The loudest fixture tone, when it is clearly louder than every other.
+fn loudest(levels: &[f64; 4]) -> Option<usize> {
+    let (i, v) = levels
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))?;
+    let clear = levels
+        .iter()
+        .enumerate()
+        .all(|(j, l)| j == i || *l * 5.0 < *v);
+    (*v >= 0.0004 && clear).then_some(i)
+}
+
+/// Audible at `TONE_PEAK` (run it under the GPU lock): the clip opens on the Mix, and a
+/// flags-2 trak picked with `select_audio_track` plays its own tone.
+#[test]
+#[ignore = "desktop"]
+fn media_selected_track_is_heard() {
+    use dejavu_win::testutil::TONE_PEAK;
+
+    let _g = ComGuard::mta();
+    let d = dir("heard");
+    let clip = tracks_clip(
+        &d,
+        "four.mp4",
+        FixtureExtras {
+            track_titles: vec![
+                "Mix".into(),
+                "Game".into(),
+                "Microphone".into(),
+                "Chat".into(),
+            ],
+            tone_peak: Some(TONE_PEAK),
+            ..FixtureExtras::default()
+        },
+    );
+    let Some(opened) = heard_while_playing(&clip, None) else {
+        println!("SKIP: no include loopback capture of this process");
+        return;
+    };
+    println!("opened: levels {opened:?}");
+    let Some(game) = heard_while_playing(&clip, Some(1)) else {
+        println!("SKIP: no include loopback capture of this process");
+        return;
+    };
+    println!("Game selected: levels {game:?}");
+    assert_eq!(loudest(&opened), Some(0), "a clip opens on the Mix");
+    assert_eq!(loudest(&game), Some(1), "the flags-2 Game trak plays");
     let _ = std::fs::remove_dir_all(&d);
 }

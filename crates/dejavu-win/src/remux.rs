@@ -756,7 +756,9 @@ fn trim_checked(
     part.push(dejavu_core::naming::PART_SUFFIX);
     let part = PathBuf::from(part);
     let written = match (&reader, &marker) {
-        (Some(reader), _) => write_trim(reader, start_key, out, &part),
+        (Some(reader), _) => {
+            write_trim(reader, start_key, out, &part).inspect(|_| name_trim(src, reader, &part))
+        }
         (None, Some(m)) => write_marked_trim(src, start_key, out, &part, m),
         (None, None) => Err("The clip could not be opened.".into()),
     };
@@ -800,9 +802,45 @@ fn frame_duration(t: &IMFMediaType) -> i64 {
     }
 }
 
+/// Patches the MF trim's part file with the source's audio titles (in `trak` order,
+/// track 1 enabled, the rest flags 2 in one group, as a save writes them) and the
+/// source's video `colr` when it has one. A trim whose tracks could not be named is
+/// still kept: unnamed tracks lose labels, never the clip.
+fn name_trim(src: &Path, reader: &IMFSourceReader, part: &Path) {
+    let count = audio_streams_in_trak_order(reader).map_or(0, |a| a.len());
+    let titles = titles_of(reader_tracks(count, Some(src)).iter());
+    let colr = dejavu_core::mp4::read_tracks_path(src).ok().and_then(|t| {
+        t.iter()
+            .find(|t| &t.handler == b"vide")
+            .and_then(|v| v.colour)
+    });
+    if titles.is_empty() && colr.is_none() {
+        return;
+    }
+    let patch = TrackPatch {
+        names: titles.iter().cloned().map(Some).collect(),
+        group_audio: !titles.is_empty(),
+        colr,
+    };
+    if let Err(e) = mp4_tracks::patch_file(part, &patch) {
+        dejavu_core::log::write(&format!("trim: could not name audio tracks: {e}"));
+    }
+}
+
+/// One audio stream of an MF trim: its reader and writer indices, the gate that holds
+/// it until the video start is known, and the samples the gate may still write.
+struct TrimAudio {
+    input: u32,
+    output: u32,
+    gate: dejavu_core::trim_plan::AudioGate,
+    pending: HashMap<u64, IMFSample>,
+    ended: bool,
+}
+
 /// Copies the trim into `part` and returns the actual start and the video end, both in
-/// source time. The writer is dropped before this returns, so the part file is closed
-/// for the rename or the delete.
+/// source time. Every audio stream is kept, declared in `trak` order, each behind its
+/// own gate. The writer is dropped before this returns, so the part file is closed for
+/// the patch, the rename or the delete.
 fn write_trim(
     reader: &IMFSourceReader,
     start_key: i64,
@@ -812,33 +850,44 @@ fn write_trim(
     use dejavu_core::trim_plan::{AudioGate, VideoCutter};
 
     let mut video = None;
-    let mut audio = None;
     for (i, t) in native_types(reader) {
         let major = unsafe { t.GetMajorType() }.map_err(hr_text)?;
         if major == MFMediaType_Video && video.is_none() {
             video = Some((i, t));
-        } else if major == MFMediaType_Audio && audio.is_none() {
-            audio = Some((i, t));
         }
     }
     let Some((video_in, video_type)) = video else {
         return Err("The clip has no video to trim.".into());
     };
+    let audio_types = audio_streams_in_trak_order(reader)
+        .and_then(|a| {
+            a.into_iter()
+                .map(|i| unsafe { reader.GetNativeMediaType(i, 0) }.map(|t| (i, t)))
+                .collect::<Result<Vec<_>>>()
+        })
+        .map_err(hr_text)?;
 
     let run = || -> std::result::Result<(i64, i64), String> {
         let writer = file_writer(part).map_err(hr_text)?;
         let video_out = add_stream(&writer, &video_type).map_err(hr_text)?;
-        let audio_io = match &audio {
-            Some((i, t)) => Some((*i, add_stream(&writer, t).map_err(hr_text)?)),
-            None => None,
-        };
+        // Output audio stream k is the source's k-th audio trak.
+        let mut audio = Vec::with_capacity(audio_types.len());
+        for (input, t) in &audio_types {
+            audio.push(TrimAudio {
+                input: *input,
+                output: add_stream(&writer, t).map_err(hr_text)?,
+                gate: AudioGate::new(out),
+                pending: HashMap::new(),
+                ended: false,
+            });
+        }
         unsafe {
             reader
                 .SetStreamSelection(ALL_STREAMS, false)
                 .and_then(|()| reader.SetStreamSelection(video_in, true))
                 .map_err(hr_text)?;
-            if let Some((a, _)) = audio_io {
-                reader.SetStreamSelection(a, true).map_err(hr_text)?;
+            for a in &audio {
+                reader.SetStreamSelection(a.input, true).map_err(hr_text)?;
             }
             let position =
                 windows::Win32::System::Com::StructuredStorage::PROPVARIANT::from(start_key);
@@ -849,12 +898,10 @@ fn write_trim(
         }
 
         let mut cutter = VideoCutter::new(start_key, out, frame_duration(&video_type));
-        let mut gate = AudioGate::new(out);
-        // Samples the cutter or the gate may still write, by id.
+        // Video samples the cutter may still write, by id.
         let mut pending_video: HashMap<u64, (IMFSample, i64)> = HashMap::new();
-        let mut pending_audio: HashMap<u64, IMFSample> = HashMap::new();
         let mut next_id = 0u64;
-        let (mut video_ended, mut audio_ended) = (false, audio_io.is_none());
+        let mut video_ended = false;
         let mut written_video = 0u64;
         let mut end = i64::MIN;
 
@@ -874,28 +921,32 @@ fn write_trim(
             }
             Ok(())
         };
-        let write_audio =
-            |id: u64, time: i64, pending: &mut HashMap<u64, IMFSample>| -> Result<()> {
-                if let (Some(s), Some((_, a_out))) = (pending.remove(&id), audio_io) {
-                    unsafe {
-                        s.SetSampleTime(time)?;
-                        writer.WriteSample(a_out, &s)?;
-                    }
+        let write_audio = |a: &mut TrimAudio, id: u64, time: i64| -> Result<()> {
+            if let Some(s) = a.pending.remove(&id) {
+                unsafe {
+                    s.SetSampleTime(time)?;
+                    writer.WriteSample(a.output, &s)?;
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
 
-        while !(video_ended && audio_ended) {
-            if (cutter.done() || video_ended) && (gate.done() || audio_ended) {
+        loop {
+            let audio_done = audio.iter().all(|a| a.ended || a.gate.done());
+            if (cutter.done() || video_ended) && audio_done {
                 break;
             }
             let r = read_sample(reader, ANY_STREAM).map_err(hr_text)?;
             let is_video = r.index == video_in;
+            let slot = audio.iter().position(|a| a.input == r.index);
             if r.flags & EOS != 0 {
                 if is_video {
                     video_ended = true;
+                } else if let Some(k) = slot {
+                    audio[k].ended = true;
                 } else {
-                    audio_ended = true;
+                    // An end of stream for no stream of ours: nothing more will come.
+                    break;
                 }
             }
             let Some(sample) = r.sample else { continue };
@@ -914,25 +965,32 @@ fn write_trim(
                         written_video += 1;
                     }
                     if !had_start {
-                        for (a, time) in gate.release(start) {
-                            write_audio(a, time, &mut pending_audio).map_err(hr_text)?;
+                        for a in audio.iter_mut() {
+                            for (id, time) in a.gate.release(start) {
+                                write_audio(a, id, time).map_err(hr_text)?;
+                            }
+                            a.pending.clear();
                         }
-                        pending_audio.clear();
                     }
                 }
                 let held = cutter.held();
                 pending_video.retain(|k, _| held.contains(k));
-            } else if Some(r.index) == audio_io.map(|a| a.0) {
-                pending_audio.insert(id, sample);
-                for (a, time) in gate.push(id, pts, cutter.start()) {
-                    write_audio(a, time, &mut pending_audio).map_err(hr_text)?;
+            } else if let Some(k) = slot {
+                let a = &mut audio[k];
+                a.pending.insert(id, sample);
+                for (id, time) in a.gate.push(id, pts, cutter.start()) {
+                    write_audio(a, id, time).map_err(hr_text)?;
                 }
                 if cutter.start().is_some() {
-                    pending_audio.clear();
-                } else if let Some(oldest) = gate.held().next() {
-                    // The gate drops its oldest first and ids only grow, so what it
-                    // holds is every audio id from its oldest on.
-                    pending_audio.retain(|k, _| *k >= oldest);
+                    a.pending.clear();
+                } else {
+                    // Each gate drops its oldest first and ids only grow, so what it
+                    // holds is every id of its stream from its oldest on (at most
+                    // `AUDIO_HOLD_100NS` of audio per stream).
+                    match a.gate.held().next() {
+                        Some(oldest) => a.pending.retain(|k, _| *k >= oldest),
+                        None => a.pending.clear(),
+                    }
                 }
             }
         }

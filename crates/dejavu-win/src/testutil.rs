@@ -68,6 +68,15 @@ pub struct FixtureExtras {
     pub track_titles: Vec<String>,
     /// `track_silent[n]` makes track `n` silence; tracks past the end keep their tone.
     pub track_silent: Vec<bool>,
+    /// Adds one more audio track after the others, as the last `trak`, carrying the
+    /// first track's tone (the Mix copy of the per-app design). Without `track_titles`
+    /// the tracks are titled "Mix", "Track 2" ... and "Mix (copy)", and the patch's
+    /// `group_audio` gives the last one `tkhd` flags 2 like every non-first track. With
+    /// `track_titles` the caller names the copy itself and the length already counts it.
+    pub mix_copy_last: bool,
+    /// Peak amplitude of the tones in 16-bit units (default 8000). A test that plays the
+    /// file through the speakers passes `TONE_PEAK`.
+    pub tone_peak: Option<f64>,
 }
 
 /// Length of one `audio_marks` block, in 48 kHz samples (100 ms).
@@ -85,10 +94,43 @@ impl FixtureExtras {
         if !self.track_titles.is_empty() {
             self.track_titles.len() as u32
         } else if self.audio_tracks == 0 {
-            spec.audio as u32
+            spec.audio as u32 + self.mix_copy_last as u32
         } else {
-            self.audio_tracks
+            self.audio_tracks + self.mix_copy_last as u32
         }
+    }
+
+    /// The tone of track `track` in a file of `total` audio tracks: the Mix copy (the
+    /// last track with `mix_copy_last`) repeats the first track's tone.
+    fn track_hz(&self, track: u32, total: u32) -> f64 {
+        if self.mix_copy_last && total > 1 && track + 1 == total {
+            fixture_track_hz(0)
+        } else {
+            fixture_track_hz(track)
+        }
+    }
+
+    /// The titles patched into the file: the caller's, else the generated ones for a
+    /// `mix_copy_last` file, else none.
+    fn effective_titles(&self, total: u32) -> Vec<String> {
+        if !self.track_titles.is_empty() {
+            return self.track_titles.clone();
+        }
+        if !self.mix_copy_last || total < 2 {
+            return Vec::new();
+        }
+        (0..total)
+            .map(|i| match i {
+                0 => "Mix".to_string(),
+                i if i + 1 == total => "Mix (copy)".to_string(),
+                i => format!("Track {}", i + 1),
+            })
+            .collect()
+    }
+
+    /// The tone amplitude in 16-bit units.
+    fn amplitude(&self) -> f64 {
+        self.tone_peak.unwrap_or(8000.0)
     }
 }
 
@@ -111,9 +153,10 @@ pub fn write_fixture_ex(
         return Err("no AV1 encoder".into());
     }
     write(path, spec, extras, None, 1_000_000).map_err(hr_text)?;
-    if !extras.track_titles.is_empty() {
+    let titles = extras.effective_titles(extras.tracks(spec));
+    if !titles.is_empty() {
         let patch = dejavu_core::mp4_tracks::TrackPatch {
-            names: extras.track_titles.iter().cloned().map(Some).collect(),
+            names: titles.into_iter().map(Some).collect(),
             group_audio: true,
             colr: None,
         };
@@ -434,13 +477,14 @@ fn write(
         }
 
         let mut audio = Vec::new();
-        for track in 0..extras.tracks(spec) {
+        let total = extras.tracks(spec);
+        for track in 0..total {
             let aac = create_audio_type(&MFAudioFormat_AAC, RATE as u32, 2, 16, 24_000, 0)?;
             let a = writer.AddStream(&aac)?;
             let pcm =
                 create_audio_type(&MFAudioFormat_PCM, RATE as u32, 2, 16, RATE as u32 * 4, 4)?;
             writer.SetInputMediaType(a, &pcm, None)?;
-            audio.push((a, track, fixture_track_hz(track)));
+            audio.push((a, track, extras.track_hz(track, total)));
         }
         writer.BeginWriting()?;
 
@@ -476,7 +520,11 @@ fn write(
                 for n in from..to {
                     let on = !extras.audio_marks || fixture_audio_on(track, n as u64);
                     let silent = extras.track_silent.get(track as usize) == Some(&true);
-                    let amp = if on && !silent { 8000.0 } else { 0.0 };
+                    let amp = if on && !silent {
+                        extras.amplitude()
+                    } else {
+                        0.0
+                    };
                     let v = ((TAU * hz * n as f64 / RATE as f64).sin() * amp) as i16;
                     pcm.extend_from_slice(&v.to_le_bytes());
                     pcm.extend_from_slice(&v.to_le_bytes());
@@ -1053,6 +1101,46 @@ mod tests {
         };
         assert_eq!(two.tracks(&s), 2);
         assert_eq!(FixtureExtras::default().codec, FixtureCodec::H264);
+    }
+
+    #[test]
+    fn mix_copy_last_adds_a_track_that_plays_the_mix_tone() {
+        let s = spec(320, 10);
+        let plain = FixtureExtras {
+            audio_tracks: 4,
+            ..FixtureExtras::default()
+        };
+        assert_eq!(plain.tracks(&s), 4);
+        assert_eq!(plain.track_hz(3, 4), fixture_track_hz(3));
+        let copy = FixtureExtras {
+            mix_copy_last: true,
+            ..plain.clone()
+        };
+        assert_eq!(copy.tracks(&s), 5);
+        assert_eq!(copy.track_hz(0, 5), fixture_track_hz(0));
+        assert_eq!(copy.track_hz(3, 5), fixture_track_hz(3));
+        assert_eq!(copy.track_hz(4, 5), fixture_track_hz(0));
+        assert_eq!(copy.effective_titles(5).len(), 5);
+        assert_eq!(copy.effective_titles(5)[0], "Mix");
+        assert_eq!(copy.effective_titles(5)[4], "Mix (copy)");
+        assert!(plain.effective_titles(4).is_empty());
+        let named = FixtureExtras {
+            track_titles: vec!["Mix".into(), "Game".into(), "Mix (copy)".into()],
+            mix_copy_last: true,
+            ..FixtureExtras::default()
+        };
+        assert_eq!(named.tracks(&s), 3);
+        assert_eq!(named.effective_titles(3), named.track_titles);
+    }
+
+    #[test]
+    fn tone_peak_scales_the_fixture_amplitude() {
+        assert_eq!(FixtureExtras::default().amplitude(), 8000.0);
+        let quiet = FixtureExtras {
+            tone_peak: Some(TONE_PEAK),
+            ..FixtureExtras::default()
+        };
+        assert_eq!(quiet.amplitude(), TONE_PEAK);
     }
 
     #[test]
