@@ -842,23 +842,18 @@ fn sum(args: &[String]) -> ExitCode {
             None => "unknown (the endpoint has no Disable_SysFx value)",
         }
     );
-    // The exclude route leaves out an idle helper, so every member stays in it.
-    let Some(mut helper) = spawn_piped(&exe, &["idle".into(), "60000".into()]) else {
-        return ExitCode::from(1);
-    };
-    if !first_line(&mut helper) {
-        let _ = helper.kill();
-        let _ = helper.wait();
-        return ExitCode::from(1);
-    }
     if let Some(d) = &out {
         let _ = std::fs::create_dir_all(d);
     }
-    let mut worst_onset: f64 = 0.0;
-    let mut missing = 0usize;
-    let (mut lo_db, mut hi_db) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut holes_total = 0usize;
-    let mut measured = 0usize;
+    let mut t = SumTally {
+        runs,
+        measured: 0,
+        worst_onset: 0.0,
+        missing: 0,
+        lo_db: f64::INFINITY,
+        hi_db: f64::NEG_INFINITY,
+        holes: 0,
+    };
     for i in 0..runs {
         let wav = out.as_ref().map(|d| {
             (
@@ -866,18 +861,32 @@ fn sum(args: &[String]) -> ExitCode {
                 d.join(format!("s1_endpoint_n{n}_r{i}.wav")),
             )
         });
-        match sum_run(&exe, n, helper.id(), wav) {
+        // The exclude route leaves out an idle helper, so every member stays in it. A fresh
+        // helper per run: `idle` sleeps at most 60 s, and a dead helper's PID could be
+        // reused by a member child.
+        let Some(mut helper) = spawn_piped(&exe, &["idle".into(), "60000".into()]) else {
+            println!("S1 run n={n} i={i} NOT MEASURED: the exclude helper did not start");
+            continue;
+        };
+        let result = if first_line(&mut helper) {
+            sum_run(&exe, n, helper.id(), wav)
+        } else {
+            Err("the exclude helper did not report".to_string())
+        };
+        let _ = helper.kill();
+        let _ = helper.wait();
+        match result {
             Ok((r, act_ms)) => {
-                measured += 1;
+                t.measured += 1;
                 for d in r.sum_vs_exclude.iter() {
                     match d {
-                        Some(d) => worst_onset = worst_onset.max(d.abs()),
-                        None => missing += 1,
+                        Some(d) => t.worst_onset = t.worst_onset.max(d.abs()),
+                        None => t.missing += 1,
                     }
                 }
-                lo_db = lo_db.min(r.level_db);
-                hi_db = hi_db.max(r.level_db);
-                holes_total += r.unmatched_holes.len();
+                t.lo_db = t.lo_db.min(r.level_db);
+                t.hi_db = t.hi_db.max(r.level_db);
+                t.holes += r.unmatched_holes.len();
                 println!(
                     "S1 run n={n} i={i} act_ms {act_ms:.0} sum_minus_exclude_ms [{}] endpoint_minus_exclude_ms [{}] level_sum_vs_endpoint_db {:+.2} level_exclude_vs_endpoint_db {:+.2} holes sum {} endpoint {} sum_only {:?} unstamped {}",
                     fmt_opt(&r.sum_vs_exclude),
@@ -897,18 +906,43 @@ fn sum(args: &[String]) -> ExitCode {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    let _ = helper.kill();
-    let _ = helper.wait();
-    let pass = measured == runs
-        && missing == 0
-        && worst_onset <= ONSET_BAR_MS
-        && lo_db >= -LEVEL_BAR_DB
-        && hi_db <= LEVEL_BAR_DB
-        && holes_total == 0;
+    let (pass, level) = s1_verdict(&t, sysfx_disabled);
     println!(
-        "S1 verdict n={n} runs {measured}/{runs} worst_onset_ms {worst_onset:.2} missing_onsets {missing} level_db [{lo_db:+.2},{hi_db:+.2}] sum_only_holes {holes_total} pass {pass}"
+        "S1 verdict n={n} runs {}/{} worst_onset_ms {:.2} missing_onsets {} {level} sum_only_holes {} pass {pass}",
+        t.measured, t.runs, t.worst_onset, t.missing, t.holes
     );
     ExitCode::SUCCESS
+}
+
+/// What the S1 runs of one `apps sum` added up to.
+#[derive(Clone, Copy, Debug)]
+struct SumTally {
+    runs: usize,
+    measured: usize,
+    worst_onset: f64,
+    missing: usize,
+    lo_db: f64,
+    hi_db: f64,
+    holes: usize,
+}
+
+/// The S1 verdict and its level field. The level bar holds only with effects off
+/// (Disable_SysFx 1); otherwise the level is printed as not judged and left out of `pass`.
+fn s1_verdict(t: &SumTally, sysfx_disabled: Option<bool>) -> (bool, String) {
+    let judged = sysfx_disabled == Some(true);
+    let level_ok = t.lo_db >= -LEVEL_BAR_DB && t.hi_db <= LEVEL_BAR_DB;
+    let range = format!("level_db [{:+.2},{:+.2}]", t.lo_db, t.hi_db);
+    let level = if judged {
+        range
+    } else {
+        format!("{range} not judged (effects not disabled)")
+    };
+    let pass = t.measured == t.runs
+        && t.missing == 0
+        && t.worst_onset <= ONSET_BAR_MS
+        && (!judged || level_ok)
+        && t.holes == 0;
+    (pass, level)
 }
 
 #[cfg(test)]
@@ -1085,6 +1119,60 @@ mod tests {
         assert_eq!(parse_sum(&a(&["9"])), None);
         assert_eq!(parse_sum(&a(&["2", "runs", "0"])), None);
         assert_eq!(parse_sum(&a(&["2", "bogus"])), None);
+    }
+
+    #[test]
+    fn level_bar_is_judged_only_with_effects_disabled() {
+        let clean = SumTally {
+            runs: 10,
+            measured: 10,
+            worst_onset: 3.0,
+            missing: 0,
+            lo_db: -0.2,
+            hi_db: 0.4,
+            holes: 0,
+        };
+        let loud = SumTally {
+            hi_db: 1.9,
+            ..clean
+        };
+        let late = SumTally {
+            worst_onset: 11.0,
+            ..clean
+        };
+        let (pass, level) = s1_verdict(&clean, Some(true));
+        assert!(
+            pass && level.starts_with("level_db [-0.20,+0.40]"),
+            "{level}"
+        );
+        assert!(!s1_verdict(&loud, Some(true)).0);
+        for fx in [Some(false), None] {
+            let (pass, level) = s1_verdict(&loud, fx);
+            assert!(pass, "level must not fail the verdict with effects {fx:?}");
+            assert!(level.contains("not judged"), "{level}");
+            assert!(!s1_verdict(&late, fx).0);
+        }
+        assert!(
+            !s1_verdict(
+                &SumTally {
+                    measured: 9,
+                    ..clean
+                },
+                Some(true)
+            )
+            .0
+        );
+        assert!(
+            !s1_verdict(
+                &SumTally {
+                    missing: 1,
+                    ..clean
+                },
+                Some(true)
+            )
+            .0
+        );
+        assert!(!s1_verdict(&SumTally { holes: 1, ..clean }, Some(true)).0);
     }
 
     #[test]

@@ -321,7 +321,8 @@ fn apps_s0_default_player_track() {
 /// S1 bars (design 5): every onset of the sum within 10 ms of the exclude route's, the
 /// sum's 1 kHz level within 1 dB of the endpoint's, and no hole over 2 ms that the endpoint
 /// capture lacks. Effects and master volume are left as the PC has them (owner rows); the
-/// probe prints the endpoint's effects state.
+/// probe prints the endpoint's effects state and judges the level bar only with effects off.
+/// It plays on the default endpoint, so nextest must run it in the `audio` group.
 #[test]
 #[ignore = "desktop"]
 fn apps_s1_sum_matches_endpoint() {
