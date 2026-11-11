@@ -1759,6 +1759,173 @@ fn audio_discord_started_mid_segment_stays_out() {
     }
 }
 
+/// Two stand-in clients under names of their own (`testutil::child_idle_named`), so a
+/// probe child another test starts is never taken for one of them.
+const STAND_IN_A: &str = "dejavu-standin-a";
+const STAND_IN_B: &str = "dejavu-standin-b";
+
+/// With two Discord clients running, the plan excludes the first name's tree, knows
+/// the second one (so the guard does not count it) and says so once; a client started
+/// after the plan is a hit. Process snapshots only: no audio device is needed.
+#[test]
+fn audio_plan_knows_a_second_discord_client() {
+    use dejavu_core::audio_math::{GuardCheck, guard_check};
+    use dejavu_win::testutil::child_idle_named;
+    let d = dir("plan-two-clients");
+    let names = [STAND_IN_A.to_string(), STAND_IN_B.to_string()];
+    let first = child_idle_named(STAND_IN_A, 30_000).expect("first client");
+    let second = child_idle_named(STAND_IN_B, 30_000).expect("second client");
+    assert_eq!(
+        native::process_name(second.pid).as_deref(),
+        Some(STAND_IN_B),
+        "a stand-in runs under its own name"
+    );
+    let (b, _, _, _) = audio_buffer(&d, 20, &[STAND_IN_A, STAND_IN_B], |c| {
+        c.discord_track = false;
+    });
+    let plan = b.audio_plan_for_test();
+    assert_eq!(plan.mix_pid, first.pid, "the first name's tree is excluded");
+    assert!(!plan.mix_include);
+    assert_eq!(plan.discord_names, names);
+    assert!(plan.discord_baseline.contains(&first.pid));
+    assert!(plan.discord_baseline.contains(&second.pid));
+    assert!(
+        log_text().contains(&format!(
+            "audio: more than one Discord client is running; only one can be kept out of track 1, so {STAND_IN_B} can be heard there"
+        )),
+        "the second client is reported"
+    );
+    let check = |baseline: &[u32]| {
+        let rows = native::process_rows().expect("process list");
+        guard_check(Some(&rows), &names, plan.mix_pid, baseline)
+    };
+    // The client that was there when the route was picked is no hit; without the
+    // baseline it was one at every segment start.
+    assert_eq!(check(&plan.discord_baseline), GuardCheck::Clear);
+    assert_eq!(check(&[]), GuardCheck::Hit);
+    // A client started after the route was picked is.
+    let third = child_idle_named("dejavu-standin-c", 30_000).expect("third client");
+    let late = [
+        names[0].clone(),
+        names[1].clone(),
+        "dejavu-standin-c".into(),
+    ];
+    let rows = native::process_rows().expect("process list");
+    assert_eq!(
+        guard_check(Some(&rows), &late, plan.mix_pid, &plan.discord_baseline),
+        GuardCheck::Hit
+    );
+    // The next segment's plan knows it too: one early rotation, not one per segment.
+    b.set_discord_names_for_test(late.to_vec());
+    let next = b.audio_plan_for_test();
+    assert!(next.discord_baseline.contains(&third.pid));
+    let rows = native::process_rows().expect("process list");
+    assert_eq!(
+        guard_check(Some(&rows), &late, next.mix_pid, &next.discord_baseline),
+        GuardCheck::Clear
+    );
+    // The excluded client back under a new pid is a hit as well.
+    let old = first.pid;
+    drop(first);
+    let again = child_idle_named(STAND_IN_A, 30_000).expect("restarted client");
+    assert_ne!(again.pid, old);
+    assert_eq!(check(&plan.discord_baseline), GuardCheck::Hit);
+    // Every stand-in goes with its copy of the probe.
+    let copies: Vec<PathBuf> = [STAND_IN_A, STAND_IN_B, "dejavu-standin-c"]
+        .iter()
+        .map(|n| std::env::temp_dir().join(format!("dejavu-standin-{}-{n}", std::process::id())))
+        .collect();
+    drop((again, second, third));
+    for c in copies {
+        assert!(!c.exists(), "{} is removed", c.display());
+    }
+}
+
+/// The start stamps of the buffer's segments, the live one (a `vid_` half) included.
+fn segment_starts(buffer_dir: &Path) -> Vec<chrono::NaiveDateTime> {
+    let mut starts: Vec<_> = std::fs::read_dir(buffer_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let name = match name.strip_prefix("vid_") {
+                Some(rest) => format!("seg_{rest}"),
+                None => name,
+            };
+            dejavu_core::naming::parse_segment_start(Path::new(&name))
+        })
+        .collect();
+    starts.sort();
+    starts.dedup();
+    starts
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_second_discord_client_does_not_spin_the_cycle() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("two-clients");
+    // Two clients run before the buffer starts: process loopback excludes the first
+    // name's tree only, and the second one was there when the route was picked.
+    let first = dejavu_win::testutil::child_idle_named(STAND_IN_A, 40_000).expect("first client");
+    let second = dejavu_win::testutil::child_idle_named(STAND_IN_B, 40_000).expect("second client");
+    let (b, failures, buffer_dir, _) = audio_buffer(&d, 20, &[STAND_IN_A, STAND_IN_B], |c| {
+        c.discord_track = false;
+    });
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    // Longer than two early-rotation gaps: an early rotation per gap would show. Our
+    // tone plays for 3 s in the middle, well after a guard that counted the second
+    // client would have taken the system audio out of track 1.
+    thread::sleep(secs(6));
+    let ours = Tone::play();
+    thread::sleep(secs(3));
+    drop(ours);
+    thread::sleep(secs(3));
+    let starts = segment_starts(&buffer_dir);
+    let clip = save_one(&b, "twoclients");
+    b.shutdown();
+    drop(second);
+    drop(first);
+    println!("two clients: segment starts {starts:?}");
+    assert_eq!(starts.len(), 1, "no early rotation in a 20 s segment");
+    let text = log_text();
+    assert!(
+        text.contains(&format!(
+            "audio: more than one Discord client is running; only one can be kept out of track 1, so {STAND_IN_B} can be heard there"
+        )),
+        "the second client is reported"
+    );
+    // Track 1 keeps the system audio: our tone is in it.
+    let levels = tone_windows(&clip, 0, TONE_HZ, 1000);
+    println!("two clients: 440 Hz per second {levels:.5?}");
+    assert!(levels.len() >= 10, "the clip holds the whole run");
+    let heard = levels.iter().filter(|&&l| l > 0.0005).count();
+    if heard == 0 {
+        // A muted track 1 leaves exactly this; only a muted device may excuse it.
+        let reference = d.join("reference.mp4");
+        let capture =
+            dejavu_win::audio::AudioLoopback::try_start(&reference, 0, false, true, false)
+                .expect("reference capture");
+        let ours = Tone::play();
+        thread::sleep(secs(2));
+        drop(ours);
+        drop(capture);
+        let unguarded = tone(&reference, 0, TONE_HZ);
+        assert!(
+            unguarded < 0.0005,
+            "track 1 lost the system audio (an unguarded capture reads {unguarded:.5})"
+        );
+        println!("SKIP: our tone is not measurable on this device");
+        return;
+    }
+    assert!(heard >= 2, "track 1 holds our 3 s tone");
+}
+
 #[test]
 #[ignore = "desktop"]
 fn audio_discord_profile_game_pid_is_refused() {

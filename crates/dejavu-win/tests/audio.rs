@@ -363,6 +363,7 @@ fn plan(tracks: &[Track], mix_pid: u32, mix_include: bool, game: u32, discord: u
         mic: false,
         extras: Extras::default(),
         discord_names: Vec::new(),
+        discord_baseline: Vec::new(),
     }
 }
 
@@ -914,4 +915,62 @@ fn audio_mix_only_writes_no_sidecar() {
     assert!(!dejavu_core::naming::tracks_sidecar(&path).exists());
     assert_eq!(dejavu_win::mf::audio_stream_count(&path).unwrap(), 1);
     let _ = std::fs::remove_file(&path);
+}
+
+// ---- the mix guard (stage 4, Task 14) ----
+
+/// A capture whose mix guard cannot read the process list keeps the system audio out
+/// of track 1 until a check works again, and asks for no new segment.
+#[test]
+#[ignore = "desktop"]
+fn audio_guard_fails_closed_while_it_cannot_check() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP guard blind: no default render device");
+        return;
+    }
+    let (guarded_path, reference_path) = (tmp("guard_blind.mp4"), tmp("guard_blind_ref.mp4"));
+    let mut p = plan(&[Track::mix()], 0, false, 0, 0);
+    // No such process: every check that runs is clear.
+    p.discord_names = vec!["dejavu-no-such-client".into()];
+    // The checks at about 0, 1, 2 and 3 s cannot run; the one at about 4 s can. What
+    // was captured up to about 2.5 s is then written without its system part, the
+    // rest with it.
+    dejavu_win::audio::blind_guard_checks_for_test(4);
+    let guarded = AudioLoopback::try_start_plan(&guarded_path, &p).expect("guarded capture");
+    let reference =
+        AudioLoopback::try_start(&reference_path, 0, false, true, false).expect("reference");
+    std::thread::sleep(Duration::from_millis(1000));
+    let ours = Tone::play();
+    std::thread::sleep(Duration::from_millis(3000));
+    drop(ours);
+    std::thread::sleep(Duration::from_millis(600));
+    let wants = guarded.wants_new_segment();
+    drop(guarded);
+    drop(reference);
+    dejavu_win::audio::blind_guard_checks_for_test(0);
+    let windows = |path: &PathBuf| {
+        dejavu_win::mf::stream_tone_windows(path, 0, TONE_HZ, 500).expect("tone windows")
+    };
+    let (g, r) = (windows(&guarded_path), windows(&reference_path));
+    let _ = std::fs::remove_file(&guarded_path);
+    let _ = std::fs::remove_file(&reference_path);
+    println!("guard blind: guarded {g:.5?}, unguarded {r:.5?}");
+    assert!(!wants, "a check that cannot run asks for no new segment");
+    assert!(g.len() >= 8 && r.len() >= 8, "both captures ran 4 s");
+    // Windows 2 and 3 are 1.0 to 2.0 s (the tone, inside the blind span); window 6 is
+    // 3.0 to 3.5 s (the tone, after the check that ran).
+    let (blind_ref, clear_ref) = (r[2].min(r[3]), r[6]);
+    if blind_ref < 0.0005 || clear_ref < 0.0005 {
+        println!("SKIP guard blind: our tone is not measurable unguarded");
+        return;
+    }
+    assert!(
+        g[2].max(g[3]) < blind_ref / 10.0,
+        "no system audio in track 1 while the guard cannot check"
+    );
+    assert!(
+        g[6] > clear_ref / 2.0,
+        "the system audio is back once a check ran"
+    );
 }

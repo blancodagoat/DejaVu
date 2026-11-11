@@ -176,6 +176,12 @@ pub struct AudioPlan {
     /// track 1's system part is held `GUARD_HOLD` before it is written. Empty: no
     /// guard, track 1 is written as it is captured (the stage 1 and A3 behavior).
     pub discord_names: Vec<String>,
+    /// Every Discord process that ran just before the route was picked
+    /// (`audio_math::discord_at_route`). Process loopback excludes one tree, so a
+    /// second client that was already there cannot be kept out by this route or by the
+    /// next one: the guard does not count it (`audio_math::guard_check`). Empty: every
+    /// Discord process outside the excluded tree counts.
+    pub discord_baseline: Vec<u32>,
 }
 
 impl AudioPlan {
@@ -193,6 +199,7 @@ impl AudioPlan {
             mic,
             extras: extras.clone(),
             discord_names: Vec::new(),
+            discord_baseline: Vec::new(),
         }
     }
 }
@@ -403,58 +410,128 @@ impl SideGuard {
 /// The mid-segment Discord check on track 1. The mix route is fixed for the segment, so
 /// a Discord client that starts (or restarts with a new pid) after the route was
 /// picked would be in the mix: on the exclude route a Discord-name process outside
-/// the excluded tree, on the default-device route any Discord-name process. One
-/// Toolhelp snapshot per check, on the guard's own thread, never on the pump's.
+/// the excluded tree, on the default-device route any Discord-name process. A client
+/// that already ran when the route was picked is not counted (`baseline`): no route
+/// can keep a second tree out, so muting and rotating for it would cost the game audio
+/// every segment and change nothing. One Toolhelp snapshot per check, on the guard's
+/// own thread, never on the pump's.
 #[derive(Debug, Clone)]
 struct MixGuard {
     names: Vec<String>,
     /// The excluded tree's root; 0 when the mix excludes nothing.
     root: u32,
+    /// The Discord processes that ran when the route was picked.
+    baseline: Vec<u32>,
+}
+
+/// Guard checks that report a failed process snapshot, for the tests.
+static GUARD_BLIND_CHECKS: AtomicU32 = AtomicU32::new(0);
+
+/// Makes the next `checks` mix guard checks, process-wide, fail as a process snapshot
+/// that could not be taken does.
+#[doc(hidden)]
+pub fn blind_guard_checks_for_test(checks: u32) {
+    GUARD_BLIND_CHECKS.store(checks, Ordering::SeqCst);
 }
 
 impl MixGuard {
-    /// Whether a Discord-name process now runs outside the excluded tree. A snapshot
-    /// that cannot be taken says nothing about Discord: the next check retries.
-    fn discord_outside(&self) -> bool {
-        let Some(rows) = crate::native::process_rows() else {
-            return false;
-        };
-        let discord = dejavu_core::procs::excluded_tree(&self.names, &rows);
-        if discord.is_empty() {
-            return false;
-        }
-        let allowed = if self.root != 0 {
-            dejavu_core::procs::pid_tree(self.root, &rows)
+    /// One check (`audio_math::guard_check`) over a fresh process snapshot. A snapshot
+    /// that cannot be taken is `Blind`, never `Clear`.
+    fn check(&self) -> am::GuardCheck {
+        let forced = GUARD_BLIND_CHECKS
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        let rows = if forced {
+            None
         } else {
-            Vec::new()
+            crate::native::process_rows()
         };
-        discord.iter().any(|p| !allowed.contains(p))
+        am::guard_check(rows.as_deref(), &self.names, self.root, &self.baseline)
     }
 }
 
-/// Marks track 1's system part as lost for the rest of the segment, logged once.
-fn mark_guard_hit(hit: &AtomicBool) {
-    if !hit.swap(true, Ordering::SeqCst) {
-        log::write(
-            "audio: Discord appeared mid-segment; track 1 holds the microphone only until the next segment",
-        );
+/// What the mix guard found this segment, shared by its thread, the pump and `Drop`.
+#[derive(Debug, Default)]
+struct GuardFlags {
+    /// A Discord client the route cannot keep out; stays set for the segment.
+    hit: AtomicBool,
+    /// The last check could not read the process list. Until one can, nothing says
+    /// that no Discord client started, so track 1 is written without its system part
+    /// (fail closed, as the extras' keep-out is).
+    blind: AtomicBool,
+    blind_logged: AtomicBool,
+}
+
+impl GuardFlags {
+    /// Takes one check's result; true on a hit, which ends the checking. A hit is
+    /// logged once, a blind check once per segment.
+    fn record(&self, check: am::GuardCheck) -> bool {
+        match check {
+            am::GuardCheck::Hit => {
+                if !self.hit.swap(true, Ordering::SeqCst) {
+                    log::write(
+                        "audio: Discord appeared mid-segment; track 1 holds the microphone only until the next segment",
+                    );
+                }
+                true
+            }
+            am::GuardCheck::Blind => {
+                if !self.blind.swap(true, Ordering::SeqCst)
+                    && !self.blind_logged.swap(true, Ordering::SeqCst)
+                {
+                    log::write(
+                        "audio: could not check for Discord; track 1 holds the microphone only until a check works",
+                    );
+                }
+                false
+            }
+            am::GuardCheck::Clear => {
+                self.blind.store(false, Ordering::SeqCst);
+                false
+            }
+        }
+    }
+
+    /// The guard found a Discord client: the buffer starts the next segment early. A
+    /// blind check never asks for that; a new segment would be as blind.
+    fn hit(&self) -> bool {
+        self.hit.load(Ordering::SeqCst)
+    }
+
+    /// Track 1 is written without its system and extra-device part.
+    fn muted(&self) -> bool {
+        self.hit() || self.blind.load(Ordering::SeqCst)
     }
 }
 
-/// Runs `guard` now and then every `DEFAULT_POLL` until it hits or `stop` is dropped.
-fn spawn_mix_guard(guard: MixGuard, hit: Arc<AtomicBool>) -> (mpsc::Sender<()>, JoinHandle<()>) {
+/// Checks now and then every `poll` until a hit or until `stop`'s sender is dropped.
+///
+/// A blind check mutes from the moment it is recorded, so the frames it could not
+/// vouch for (captured since the last clear check, at most `poll` plus a snapshot
+/// before, and all still inside the hold) are written without their system part. The
+/// next clear check vouches for everything captured before it, held frames included.
+fn run_mix_guard(
+    mut check: impl FnMut() -> am::GuardCheck,
+    flags: &GuardFlags,
+    stop: &mpsc::Receiver<()>,
+    poll: Duration,
+) {
+    loop {
+        if flags.record(check()) {
+            return;
+        }
+        match stop.recv_timeout(poll) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            _ => return,
+        }
+    }
+}
+
+/// Runs `guard` on its own thread (`run_mix_guard`, every `DEFAULT_POLL`).
+fn spawn_mix_guard(guard: MixGuard, flags: Arc<GuardFlags>) -> (mpsc::Sender<()>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<()>();
     let handle = spawn_mta("DejaVu audio guard", move || {
-        loop {
-            if guard.discord_outside() {
-                mark_guard_hit(&hit);
-                return;
-            }
-            match rx.recv_timeout(DEFAULT_POLL) {
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                _ => return,
-            }
-        }
+        run_mix_guard(|| guard.check(), &flags, &rx, DEFAULT_POLL);
     });
     (tx, handle)
 }
@@ -467,9 +544,27 @@ struct MixHold {
     from: i64,
     sys: VecDeque<i16>,
     mic: VecDeque<i16>,
-    /// Set by the guard: every frame written from then on is the mic alone.
-    hit: Arc<AtomicBool>,
+    /// The guard's findings: while `muted`, every frame written is the mic alone.
+    flags: Arc<GuardFlags>,
     out: Vec<i16>,
+}
+
+impl MixHold {
+    /// Takes the oldest `frames` held frames out as they are written: the system part
+    /// plus the mic, or the mic alone when `muted`.
+    fn take(&mut self, frames: usize, muted: bool) -> &[i16] {
+        let k = (frames * CHANNELS as usize).min(self.sys.len());
+        self.out.clear();
+        self.out
+            .extend(self.sys.drain(..k).zip(self.mic.drain(..k)).map(|(s, m)| {
+                if muted {
+                    m
+                } else {
+                    (s as i32 + m as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                }
+            }));
+        &self.out
+    }
 }
 
 /// The QPC clock now, in seconds (the unit of `stamp`).
@@ -505,8 +600,8 @@ pub struct AudioLoopback {
     /// Dropped to stop the guard thread.
     guard_stop: Option<mpsc::Sender<()>>,
     guard_thread: Option<JoinHandle<()>>,
-    /// The guard found Discord in track 1's reach this segment.
-    guard_hit: Arc<AtomicBool>,
+    /// What the guard found this segment.
+    guard_flags: Arc<GuardFlags>,
 }
 
 impl AudioLoopback {
@@ -567,11 +662,12 @@ impl AudioLoopback {
         self.tracks.clone()
     }
 
-    /// True once the mix guard found a Discord client the route cannot keep out: the
-    /// buffer then starts the next segment early, whose route excludes it (or opens its
-    /// track). Never true without a guard.
+    /// True once the mix guard found a Discord client that started after the route was
+    /// picked: the buffer then starts the next segment early, whose route excludes it
+    /// (or opens its track). A client that already ran when the route was picked never
+    /// sets it, and neither does a check that could not run. Never true without a guard.
     pub fn wants_new_segment(&self) -> bool {
-        self.guard_hit.load(Ordering::SeqCst)
+        self.guard_flags.hit()
     }
 
     /// The extra devices this capture opened, by name, for the log and the tests.
@@ -810,17 +906,18 @@ impl AudioLoopback {
         // Every route that hears more than one app's tree can hear a Discord started
         // after this point; only an include capture of a non-Discord app cannot (the
         // buffer never includes a Discord pid).
-        let guard_hit = Arc::new(AtomicBool::new(false));
+        let guard_flags = Arc::new(GuardFlags::default());
         let mix_guard = (system && !(include_only && pid > 0) && !plan.discord_names.is_empty())
             .then(|| MixGuard {
                 names: plan.discord_names.clone(),
                 root: pid,
+                baseline: plan.discord_baseline.clone(),
             });
         let hold = mix_guard.as_ref().map(|_| MixHold {
             from: 0,
             sys: VecDeque::new(),
             mic: VecDeque::new(),
-            hit: Arc::clone(&guard_hit),
+            flags: Arc::clone(&guard_flags),
             out: Vec::new(),
         });
 
@@ -858,7 +955,7 @@ impl AudioLoopback {
         };
         let (guard_stop, guard_thread) = match &mix_guard {
             Some(g) => {
-                let (tx, h) = spawn_mix_guard(g.clone(), Arc::clone(&guard_hit));
+                let (tx, h) = spawn_mix_guard(g.clone(), Arc::clone(&guard_flags));
                 (Some(tx), Some(h))
             }
             None => (None, None),
@@ -878,7 +975,7 @@ impl AudioLoopback {
             mix_guard,
             guard_stop,
             guard_thread,
-            guard_hit,
+            guard_flags,
         })
     }
 }
@@ -967,11 +1064,12 @@ impl Drop for AudioLoopback {
             p.level_sides()?;
             // The held part of track 1 is written now, after one last check, so the
             // second since the guard's last one cannot carry a new Discord in either.
+            // A last check that cannot run leaves the held part without its system
+            // audio.
             if let Some(g) = &self.mix_guard
-                && !self.guard_hit.load(Ordering::SeqCst)
-                && g.discord_outside()
+                && !self.guard_flags.hit()
             {
-                mark_guard_hit(&self.guard_hit);
+                self.guard_flags.record(g.check());
             }
             p.flush_hold(0)?;
             for side in &p.sides {
@@ -1752,30 +1850,20 @@ impl Pump {
         if n <= 0 {
             return Ok(());
         }
-        let muted = h.hit.load(Ordering::SeqCst);
-        let k = n as usize * ch;
-        h.out.clear();
-        h.out
-            .extend(h.sys.drain(..k).zip(h.mic.drain(..k)).map(|(s, m)| {
-                if muted {
-                    m
-                } else {
-                    (s as i32 + m as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
-                }
-            }));
+        let muted = h.flags.muted();
+        let from = h.from;
+        h.from += n;
+        let out = h.take(n as usize, muted);
         // SAFETY: an i16 slice viewed as its little-endian bytes (x64 only).
-        let raw =
-            unsafe { std::slice::from_raw_parts(h.out.as_ptr() as *const u8, h.out.len() * 2) };
+        let raw = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 2) };
         mf::write_pcm(
             &self.writer,
             self.stream,
             Some(raw),
             (n * BLOCK_ALIGN as i64) as u32,
-            am::ts_100ns(h.from),
+            am::ts_100ns(from),
             am::ts_100ns(n),
-        )?;
-        h.from += n;
-        Ok(())
+        )
     }
 
     fn emit(&mut self, data: Option<&[u8]>, frames: i64) -> Result<()> {
@@ -2517,6 +2605,108 @@ pub fn dump_audio_sessions() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_flags_mute_while_blind_and_stay_hit() {
+        use am::GuardCheck::{Blind, Clear, Hit};
+        let f = GuardFlags::default();
+        assert!(!f.record(Clear));
+        assert!(!f.muted() && !f.hit());
+        // A check that could not run mutes, and asks for no new segment.
+        assert!(!f.record(Blind));
+        assert!(f.muted() && !f.hit());
+        assert!(!f.record(Blind));
+        assert!(f.muted() && !f.hit());
+        // The next one that runs vouches for what is held.
+        assert!(!f.record(Clear));
+        assert!(!f.muted() && !f.hit());
+        // A hit ends the checking and stays for the segment.
+        assert!(f.record(Hit));
+        assert!(f.muted() && f.hit());
+        assert!(!f.record(Clear));
+        assert!(f.muted() && f.hit());
+    }
+
+    #[test]
+    fn guard_loop_runs_until_a_hit_or_its_stop() {
+        use am::GuardCheck::{Blind, Clear, Hit};
+        let poll = Duration::from_millis(1);
+        // Blind, clear, hit: three checks, then no more.
+        let f = GuardFlags::default();
+        let (_tx, rx) = mpsc::channel::<()>();
+        let mut script = [Blind, Clear, Hit, Clear].into_iter();
+        let mut checks = 0;
+        run_mix_guard(
+            || {
+                checks += 1;
+                script.next().unwrap()
+            },
+            &f,
+            &rx,
+            poll,
+        );
+        assert_eq!(checks, 3);
+        assert!(f.hit());
+        // Blind throughout: muted, never a new segment, and the loop ends on its stop.
+        let f = Arc::new(GuardFlags::default());
+        let (tx, rx) = mpsc::channel::<()>();
+        let seen = Arc::new(AtomicU32::new(0));
+        let t = {
+            let (f, seen) = (Arc::clone(&f), Arc::clone(&seen));
+            thread::spawn(move || {
+                run_mix_guard(
+                    || {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        Blind
+                    },
+                    &f,
+                    &rx,
+                    poll,
+                )
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            thread::sleep(poll);
+        }
+        assert!(seen.load(Ordering::SeqCst) >= 3);
+        assert!(f.muted() && !f.hit());
+        drop(tx);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn a_forced_blind_check_is_blind_then_the_real_list_is_read() {
+        // No process has this name, so a check that runs is clear.
+        let g = MixGuard {
+            names: vec!["dejavu-no-such-client".into()],
+            root: 0,
+            baseline: Vec::new(),
+        };
+        blind_guard_checks_for_test(2);
+        assert_eq!(g.check(), am::GuardCheck::Blind);
+        assert_eq!(g.check(), am::GuardCheck::Blind);
+        assert_eq!(g.check(), am::GuardCheck::Clear);
+    }
+
+    #[test]
+    fn held_frames_lose_the_system_part_when_muted() {
+        let hold = || MixHold {
+            from: 0,
+            sys: VecDeque::from(vec![100, 100, 200, 200, i16::MAX, i16::MIN, 7, 7]),
+            mic: VecDeque::from(vec![1, 2, 3, 4, 5, -5, 9, 9]),
+            flags: Arc::default(),
+            out: Vec::new(),
+        };
+        let mut h = hold();
+        assert_eq!(h.take(3, false), [101, 102, 203, 204, i16::MAX, i16::MIN]);
+        assert_eq!((h.sys.len(), h.mic.len()), (2, 2));
+        // More than is held: what is there.
+        assert_eq!(h.take(5, false), [16, 16]);
+        let mut h = hold();
+        assert_eq!(h.take(3, true), [1, 2, 3, 4, 5, -5]);
+        assert_eq!(h.take(1, false), [16, 16]);
+    }
 
     /// Held frames numbered 1.. (one value per frame, both channels).
     fn held(frames: i16) -> VecDeque<i16> {

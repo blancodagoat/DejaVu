@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, NaiveDateTime};
+use dejavu_core::audio_math;
 use dejavu_core::buffer_logic::{FailureState, buffered_secs, parse_test_fill, status_window_secs};
 use dejavu_core::capture_math::{
     AV1_SELF_TEST_TIMEOUT, AV1_SELF_TEST_WORST_CASE, Codec, HDR10_SELF_TEST_TIMEOUT,
@@ -26,8 +27,8 @@ use dejavu_core::hdr_math::AdvancedColor;
 use dejavu_core::log;
 use dejavu_core::naming::{
     SegmentPaths, emergency_clip_path, emergency_clip_paths, enough_space, parse_segment_start,
-    path_too_long, prune_keep, prune_victims, segment_halves, segment_paths, select_segments,
-    tracks_sidecar, unique_clip_path, unique_clip_paths,
+    path_too_long, prune_keep, prune_span_secs, prune_victims, segment_halves, segment_paths,
+    select_segments, tracks_sidecar, unique_clip_path, unique_clip_paths,
 };
 use dejavu_core::tracks::{TrackInputs, TrackKind, TrackSet, plan_tracks};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -821,6 +822,7 @@ impl ReplayBuffer {
                 keep_out: mix_exclude.clone(),
             },
             discord_names: discord.clone(),
+            discord_baseline: Vec::new(),
         };
         // App-only mode needs a single process: the captured window's. Monitor and
         // auto targets (and a window whose process is gone) record the mix minus the
@@ -846,13 +848,38 @@ impl ReplayBuffer {
                 plan.game_pid = app_pid;
             }
         } else {
+            // The Discord processes are read before the route is picked: the guard
+            // counts only what starts after this list. A client that starts between
+            // the two reads is either the excluded tree or a hit at the first check.
+            let rows = native::process_rows();
             plan.mix_pid = native::find_exclude_pid(&mix_exclude);
+            if let Some(rows) = &rows {
+                plan.discord_baseline = audio_math::discord_at_route(&discord, rows);
+                // Process loopback excludes one tree. A second client is audible in
+                // track 1, as in 1.4; the guard leaves it alone (see `guard_check`).
+                let others = audio_math::unexcluded_discord(&discord, plan.mix_pid, rows);
+                let excludes_discord = rows
+                    .iter()
+                    .any(|r| r.0 == plan.mix_pid && named_in(&discord, &r.2));
+                if excludes_discord && !others.is_empty() {
+                    self.note_once(format!(
+                        "audio: more than one Discord client is running; only one can be kept out of track 1, so {} can be heard there",
+                        others.join(", ")
+                    ));
+                }
+            }
             plan.game_pid = self.checked_game_pid(&self.game_excluded(&c));
         }
         if plan.tracks.contains_kind(TrackKind::Discord) {
             plan.discord_pid = native::find_exclude_pid(&discord);
         }
         plan
+    }
+
+    /// The audio plan a segment started now would get in monitor mode. For tests.
+    #[doc(hidden)]
+    pub fn audio_plan_for_test(&self) -> AudioPlan {
+        self.audio_plan(0)
     }
 
     /// `game_pid()` re-checked here, whatever decided it upstream: a process that is
@@ -1823,11 +1850,14 @@ impl ReplayBuffer {
 
     /// Deletes segments beyond the largest possible window. By count, not wall clock: a
     /// forward clock jump (first NTP sync, dual-boot RTC offset) used to age out the
-    /// entire buffer in one sweep.
+    /// entire buffer in one sweep. Segments within the window of the newest one are
+    /// kept whatever the count says, so segments cut short by an early rotation never
+    /// shrink the buffer.
     fn prune(&self) {
         let buffer_minutes = self.config().buffer_minutes;
         let keep = prune_keep(buffer_minutes, self.inner.segment_seconds);
-        for victim in prune_victims(&list_segments(&self.inner.buffer_dir), keep) {
+        let span = prune_span_secs(buffer_minutes, self.inner.segment_seconds);
+        for victim in prune_victims(&list_segments(&self.inner.buffer_dir), keep, span) {
             try_delete(&victim);
             try_delete(&tracks_sidecar(&victim));
             // Kept by a join that could not finish, or left by a crash between deletes.

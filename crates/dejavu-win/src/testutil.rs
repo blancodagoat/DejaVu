@@ -833,6 +833,9 @@ impl crate::swap::Journal for FileJournal {
 pub struct ChildProc {
     pub pid: u32,
     child: std::process::Child,
+    /// The folder holding a renamed copy of the probe (`child_idle_named`), removed
+    /// once the child is gone.
+    copy: Option<std::path::PathBuf>,
 }
 
 impl ChildProc {
@@ -858,6 +861,9 @@ impl Drop for ChildProc {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(dir) = self.copy.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -882,9 +888,18 @@ fn probe_exe() -> std::result::Result<std::path::PathBuf, String> {
 
 /// Spawns `dejavu-probe <args>` and returns once it printed a line.
 fn spawn_probe(args: &[String]) -> std::result::Result<ChildProc, String> {
+    spawn_exe(&probe_exe()?, args, None)
+}
+
+/// `spawn_probe` for the probe at `exe`; `copy` is the folder to remove with the child.
+fn spawn_exe(
+    exe: &std::path::Path,
+    args: &[String],
+    copy: Option<std::path::PathBuf>,
+) -> std::result::Result<ChildProc, String> {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(probe_exe()?)
+    let mut child = Command::new(exe)
         .args(args)
         .stdout(Stdio::piped())
         .spawn()
@@ -894,7 +909,7 @@ fn spawn_probe(args: &[String]) -> std::result::Result<ChildProc, String> {
     let mut line = String::new();
     // The pipe is dropped after the first line: the child prints nothing else.
     let read = std::io::BufReader::new(out).read_line(&mut line);
-    let proc = ChildProc { pid, child };
+    let proc = ChildProc { pid, child, copy };
     match read {
         Ok(n) if n > 0 => Ok(proc),
         Ok(_) => Err("the probe exited before printing".into()),
@@ -989,6 +1004,24 @@ pub fn child_silent_stream(ms: u32, wait_ms: u32) -> std::result::Result<ChildPr
 /// `ready`.
 pub fn child_idle(ms: u32) -> std::result::Result<ChildProc, String> {
     spawn_probe(&["idle".to_string(), ms.to_string()])
+}
+
+/// `child_idle` under another process name: the probe is copied to `<name>.exe` in a
+/// folder of its own under the temp folder and run from there, so a test can stand in
+/// two differently named Discord clients. The copy is removed with the child.
+pub fn child_idle_named(name: &str, ms: u32) -> std::result::Result<ChildProc, String> {
+    let dir = std::env::temp_dir().join(format!("dejavu-standin-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let exe = dir.join(format!("{name}.exe"));
+    let args = ["idle".to_string(), ms.to_string()];
+    let spawned = std::fs::copy(probe_exe()?, &exe)
+        .map_err(|e| e.to_string())
+        .and_then(|_| spawn_exe(&exe, &args, Some(dir.clone())));
+    if spawned.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    spawned
 }
 
 #[cfg(test)]
