@@ -826,6 +826,11 @@ impl ReplayBuffer {
             },
             discord_names: discord.clone(),
             discord_baseline: Vec::new(),
+            // P9 plans the route (`audio_route::plan_track_one`) and shares one
+            // `LiveApps`; until then the fields above decide.
+            route: None,
+            route_label: String::new(),
+            live: Default::default(),
         };
         // App-only mode needs a single process: the captured window's. Monitor and
         // auto targets (and a window whose process is gone) record the mix minus the
@@ -1201,6 +1206,15 @@ impl ReplayBuffer {
         self.stop();
         drop(op);
         let finalize_ms = clock.elapsed().as_millis();
+        // A session that hit the activation cap (or came near it) lost app captures for
+        // good; the count explains that in a field log.
+        let leaks = crate::audio::activation_leaks();
+        if leaks > 0 {
+            log::write(&format!(
+                "shutdown: {leaks} audio activation(s) timed out this session (cap {})",
+                crate::audio::MAX_LEAKED_ACTIVATIONS
+            ));
+        }
         let _ = lock(&self.inner.timer).send(TimerCmd::Quit);
 
         let buffered = own.is_some() && !self.window_segments().is_empty();

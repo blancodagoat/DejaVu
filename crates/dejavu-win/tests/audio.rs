@@ -364,6 +364,9 @@ fn plan(tracks: &[Track], mix_pid: u32, mix_include: bool, game: u32, discord: u
         extras: Extras::default(),
         discord_names: Vec::new(),
         discord_baseline: Vec::new(),
+        route: None,
+        route_label: String::new(),
+        live: Default::default(),
     }
 }
 
@@ -972,5 +975,381 @@ fn audio_guard_fails_closed_while_it_cannot_check() {
     assert!(
         g[6] > clear_ref / 2.0,
         "the system audio is back once a check ran"
+    );
+}
+
+// Stage 4b, P7: track 1 on the calibrated sum route. The members are the probe's S1
+// children (`apps member <k>`: a sweep to measure the lag on, then a tone), the apps
+// kept out are plain tone children, and the reference tee (tests only) puts the default
+// device's capture beside track 1 in the same file, frame for frame.
+
+use dejavu_core::audio_route::TrackOne;
+use dejavu_win::audio::{LiveApps, member_activations, sum_reference_tee_for_test};
+use dejavu_win::testutil::{child_idle_named, child_member};
+use std::sync::Arc;
+
+/// The owner's bar (2026-11-11): track 1 on the sum route within 3 ms of the endpoint
+/// capture.
+const SUM_BAR_MS: i64 = 3;
+
+fn sum_plan(tracks: &[Track], members: Vec<u32>) -> AudioPlan {
+    let mut p = plan(tracks, 0, false, 0, 0);
+    p.route = Some(TrackOne::Sum { members });
+    p
+}
+
+/// `record` for a sum segment, with the members' lags (ms) and whether track 1 was
+/// held, both read just before the segment ends.
+fn record_sum(name: &str, plan: &AudioPlan, ms: u64) -> Recorded {
+    let path = tmp(name);
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, plan).expect("capture starts");
+    let route = capture.route().to_string();
+    let tracks = capture.tracks();
+    std::thread::sleep(Duration::from_millis(ms));
+    let lags: Vec<Option<f64>> = capture
+        .sum_lags()
+        .iter()
+        .map(|l| l.map(|f| f / 48.0))
+        .collect();
+    println!(
+        "{name}: member lags {lags:.2?} ms, held {}, wants a new segment {}",
+        capture.track_one_held(),
+        capture.wants_new_segment()
+    );
+    drop(capture);
+    Recorded {
+        path,
+        route,
+        tracks,
+    }
+}
+
+/// Turns the reference tee off again when the test ends, also on a panic.
+struct ReferenceTee;
+
+impl ReferenceTee {
+    fn on() -> ReferenceTee {
+        sum_reference_tee_for_test(true);
+        ReferenceTee
+    }
+}
+
+impl Drop for ReferenceTee {
+    fn drop(&mut self) {
+        sum_reference_tee_for_test(false);
+    }
+}
+
+/// The level of `hz` in the loudest half second of stream `k`: the test sounds are
+/// short, so a level over the whole file would read near nothing.
+fn tone_top(r: &Recorded, stream: usize, hz: f64) -> f64 {
+    dejavu_win::mf::stream_tone_windows(&r.path, stream, hz, 500)
+        .expect("tone windows")
+        .into_iter()
+        .fold(0.0, f64::max)
+}
+
+/// The first two rises of a stream's 1 ms peaks over half its top level, the second one
+/// looked for from 1 s after the first (member 0: its sweep, then its tone 2.1 s later).
+fn two_onsets(p: &[f64]) -> Option<(usize, usize)> {
+    let top = p.iter().copied().fold(0.0, f64::max);
+    let first = onset(p, 0, top / 2.0)?;
+    let second = onset(p, first + 1000, top / 2.0)?;
+    Some((first, second))
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_matches_the_endpoint_within_3_ms() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum timing: no default render device");
+        return;
+    }
+    let _tee = ReferenceTee::on();
+    let member = child_member(0).expect("member child");
+    let before = member_activations();
+    let p = sum_plan(&[Track::mix(), Track::game()], vec![member.pid]);
+    let r = record_sum("sum_timing.mp4", &p, 6200);
+    drop(member);
+    assert_eq!(member_activations(), before + 1, "one include capture");
+    assert!(r.route.contains("sum of 1 app capture"), "{}", r.route);
+    let (sum, endpoint) = (peaks(&r, 0, 1), peaks(&r, 1, 1));
+    let top = endpoint.iter().copied().fold(0.0, f64::max);
+    println!(
+        "sum timing: endpoint top {top:.5}, sum top {:.5}; {}",
+        sum.iter().copied().fold(0.0, f64::max),
+        r.route
+    );
+    if top < DUAL_MEASURABLE {
+        println!("SKIP sum timing: the member is not measurable on the default device");
+        return;
+    }
+    let e = two_onsets(&endpoint).expect("sweep and tone in the endpoint capture");
+    let s = two_onsets(&sum).expect("sweep and tone in track 1");
+    println!(
+        "sum timing: sweep at {} ms in track 1, {} ms on the endpoint; tone at {} and {} ms",
+        s.0, e.0, s.1, e.1
+    );
+    assert!(
+        (s.0 as i64 - e.0 as i64).abs() <= SUM_BAR_MS,
+        "the sweep is {} ms off the endpoint capture",
+        s.0 as i64 - e.0 as i64
+    );
+    assert!(
+        (s.1 as i64 - e.1 as i64).abs() <= SUM_BAR_MS,
+        "the tone is {} ms off the endpoint capture",
+        s.1 as i64 - e.1 as i64
+    );
+    // The same sound at the same level (the tone, 1 kHz).
+    let (s1k, e1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!("sum timing: 1 kHz {s1k:.5} in track 1, {e1k:.5} on the endpoint");
+    assert!(s1k > e1k * 0.8 && s1k < e1k * 1.25, "the level differs");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_keeps_an_app_out() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum keep-out: no default render device");
+        return;
+    }
+    let _tee = ReferenceTee::on();
+    // The app kept out plays 880 Hz from before the segment to past the member's sweep.
+    let kept_out = child_tone(880.0, 3000, true).expect("kept-out child");
+    let member = child_member(0).expect("member child");
+    let p = sum_plan(&[Track::mix(), Track::game()], vec![member.pid]);
+    let r = record_sum("sum_keep_out.mp4", &p, 6200);
+    drop(member);
+    drop(kept_out);
+    let (s880, e880) = (tone_top(&r, 0, 880.0), tone_top(&r, 1, 880.0));
+    let (s1k, e1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!(
+        "sum keep-out: 880 Hz {s880:.6} in track 1, {e880:.6} on the endpoint; 1 kHz {s1k:.5} and {e1k:.5}; {}",
+        r.route
+    );
+    if e880 < DUAL_MEASURABLE / 4.0 || e1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP sum keep-out: the tones are not measurable on the default device");
+        return;
+    }
+    assert!(s880 < e880 / 10.0, "the app kept out is in track 1 (20 dB)");
+    assert!(s1k > e1k / 2.0, "the member is missing from track 1");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_dead_member_does_not_shorten() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum dead member: no default render device");
+        return;
+    }
+    // A member that never plays, and one that is gone before the segment starts.
+    let quiet = child_idle(8000).expect("idle child");
+    let gone = child_idle(8000).expect("idle child");
+    let gone_pid = gone.pid;
+    drop(gone);
+    let p = sum_plan(&[Track::mix()], vec![quiet.pid, gone_pid]);
+    let path = tmp("sum_dead_member.mp4");
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, &p).expect("capture starts");
+    let clock = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(3000));
+    let ran = clock.elapsed().as_millis() as i64;
+    let held = capture.track_one_held();
+    drop(capture);
+    drop(quiet);
+    let r = Recorded {
+        path,
+        route: String::new(),
+        tracks: TrackSet::default(),
+    };
+    let ms = stream_ms(&r, 0);
+    println!("sum dead member: track 1 is {ms} ms for {ran} ms of segment");
+    assert!(!held, "a dead member is not a reason to hold track 1");
+    assert!(
+        (ms - ran).abs() <= 50,
+        "track 1 is {ms} ms, the segment {ran} ms"
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_mid_segment_join_and_refusal() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum join: no default render device");
+        return;
+    }
+    let _tee = ReferenceTee::on();
+    let stand_in = format!("dejavu-standin-{}", std::process::id());
+    let kept_out = child_idle_named(&stand_in, 15_000).expect("kept-out stand-in");
+    let live = Arc::new(LiveApps::default());
+    *live.k_keys.write().unwrap() = vec![stand_in.clone()];
+    let mut p = sum_plan(&[Track::mix(), Track::game()], Vec::new());
+    p.live = Arc::clone(&live);
+    let path = tmp("sum_join.mp4");
+    let _ = std::fs::remove_file(&path);
+    let before = member_activations();
+    let capture = AudioLoopback::try_start_plan(&path, &p).expect("capture starts");
+    let join = live
+        .join_tx
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the sum segment takes joins");
+    std::thread::sleep(Duration::from_millis(500));
+    // An app kept out asks to join: refused, never activated.
+    join.send(kept_out.pid).unwrap();
+    // So is this process (DejaVu's own tree), and a pid that does not exist.
+    join.send(std::process::id()).unwrap();
+    join.send(u32::MAX - 7).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        member_activations(),
+        before,
+        "an app kept out was activated"
+    );
+    assert!(live.members.read().unwrap().is_empty());
+    // An ordinary app that starts playing mid-segment joins.
+    // The member is this process's child, and DejaVu's own tree never joins: for the
+    // join, DejaVu is somebody else.
+    dejavu_win::audio::join_self_pid_for_test(0);
+    let member = child_member(0).expect("member child");
+    join.send(member.pid).unwrap();
+    std::thread::sleep(Duration::from_millis(6000));
+    dejavu_win::audio::join_self_pid_for_test(u32::MAX);
+    let members = live.members.read().unwrap().clone();
+    let wants = capture.wants_new_segment();
+    let lags = capture.sum_lags();
+    drop(capture);
+    drop(member);
+    drop(kept_out);
+    let r = Recorded {
+        path,
+        route: String::new(),
+        tracks: TrackSet::default(),
+    };
+    assert_eq!(
+        member_activations(),
+        before + 1,
+        "the join is one activation"
+    );
+    assert_eq!(members.len(), 1, "the joined app is a member: {members:?}");
+    assert!(!wants, "a join asks for no new segment");
+    let (s1k, e1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!("sum join: lags {lags:?}; 1 kHz {s1k:.5} in track 1, {e1k:.5} on the endpoint");
+    if e1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP sum join: the member is not measurable on the default device");
+        return;
+    }
+    assert!(s1k > e1k / 2.0, "the joined app is not heard in track 1");
+    let (sum, endpoint) = (peaks(&r, 0, 1), peaks(&r, 1, 1));
+    let e = two_onsets(&endpoint).expect("sweep and tone in the endpoint capture");
+    let s = two_onsets(&sum).expect("sweep and tone in track 1");
+    println!("sum join: onsets {s:?} in track 1, {e:?} on the endpoint");
+    assert!((s.0 as i64 - e.0 as i64).abs() <= SUM_BAR_MS);
+    assert!((s.1 as i64 - e.1 as i64).abs() <= SUM_BAR_MS);
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_parallel_activation_within_budget() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum parallel: no default render device");
+        return;
+    }
+    let children: Vec<_> = (0..8)
+        .map(|_| child_idle(15_000).expect("idle child"))
+        .collect();
+    let pids: Vec<u32> = children.iter().map(|c| c.pid).collect();
+    // One activation hangs for 4 s; the other seven do not wait for it.
+    dejavu_win::audio::delay_member_activation_for_test(pids[3], 4000);
+    let before = member_activations();
+    let p = sum_plan(&[Track::mix()], pids.clone());
+    let path = tmp("sum_parallel.mp4");
+    let _ = std::fs::remove_file(&path);
+    let clock = std::time::Instant::now();
+    let capture = AudioLoopback::try_start_plan(&path, &p).expect("capture starts");
+    let took = clock.elapsed();
+    let lags = capture.sum_lags();
+    drop(capture);
+    drop(children);
+    let _ = std::fs::remove_file(&path);
+    println!(
+        "sum parallel: start took {took:?}, {} members opened",
+        lags.len()
+    );
+    assert_eq!(member_activations(), before + 8);
+    assert!(lags.len() >= 7, "a stuck activation cost the others");
+    assert!(
+        took <= dejavu_win::audio::TRACKS_START_BUDGET + Duration::from_millis(500),
+        "start took {took:?}"
+    );
+}
+
+#[test]
+#[ignore = "desktop"]
+fn audio_activation_cap_fails_closed() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP activation cap: no default render device");
+        return;
+    }
+    let child = child_idle(8000).expect("idle child");
+    dejavu_win::audio::set_activation_leaks_for_test(dejavu_win::audio::MAX_LEAKED_ACTIVATIONS);
+    let before = (activations(TrackKind::Mic), member_activations());
+    // The exclude route, with the microphone and a Game track.
+    let mut p = plan(
+        &[Track::mix(), Track::game()],
+        child.pid,
+        false,
+        child.pid,
+        0,
+    );
+    p.mic = true;
+    let path = tmp("cap_fail_closed.mp4");
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, &p);
+    let state = capture
+        .as_ref()
+        .map(|c| (c.route().to_string(), c.track_one_held(), c.tracks()));
+    std::thread::sleep(Duration::from_millis(1200));
+    drop(capture);
+    // The sum route at the cap: no member activates, the segment still records.
+    let sum = sum_plan(&[Track::mix()], vec![child.pid]);
+    let sum_path = tmp("cap_fail_closed_sum.mp4");
+    let _ = std::fs::remove_file(&sum_path);
+    let sum_capture = AudioLoopback::try_start_plan(&sum_path, &sum);
+    let sum_lags = sum_capture.as_ref().map(|c| c.sum_lags());
+    drop(sum_capture);
+    dejavu_win::audio::set_activation_leaks_for_test(0);
+    drop(child);
+    let r = Recorded {
+        path,
+        route: String::new(),
+        tracks: TrackSet::default(),
+    };
+    let _ = std::fs::remove_file(&sum_path);
+    let (route, held, tracks) = state.expect("the capture starts at the cap");
+    println!("activation cap: {route}");
+    assert!(route.contains("failed closed"), "{route}");
+    assert!(held, "track 1 is reported as held");
+    assert_eq!(titles(&tracks), ["Mix", "Game"]);
+    assert_eq!(
+        activations(TrackKind::Mic),
+        before.0 + 1,
+        "the microphone opened"
+    );
+    assert_eq!(dejavu_win::mf::audio_stream_count(&r.path).unwrap(), 2);
+    assert!(stream_ms(&r, 0) >= 1000, "track 1 has its timeline");
+    assert_eq!(sum_lags, Some(Vec::new()), "no member at the cap");
+    assert_eq!(
+        member_activations(),
+        before.1,
+        "a member was activated at the cap"
     );
 }

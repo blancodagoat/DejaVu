@@ -1067,6 +1067,15 @@ pub fn child_idle(ms: u32) -> std::result::Result<ChildProc, String> {
     spawn_probe(&["idle".to_string(), ms.to_string()])
 }
 
+/// The probe's `apps member <k>` (spike S1): a child with its own WASAPI stream on the
+/// default output that plays a 100 ms sweep from 1500 to 3000 Hz at 1500 ms + 250 ms
+/// per `k`, then a tone (`k` 0: 1 kHz from 3600 to 5200 ms; else a 100 ms 660 Hz burst
+/// at 3700 ms + 200 ms per `k - 1`), everything at `TONE_PEAK_DUAL`; the stream ends
+/// with the tone. Returns once the child printed `playing`.
+pub fn child_member(k: usize) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&["apps".to_string(), "member".to_string(), k.to_string()])
+}
+
 /// `child_idle` under another process name: the probe is copied to `<name>.exe` in a
 /// folder of its own under the temp folder and run from there, so a test can stand in
 /// two differently named Discord clients. The copy is removed with the child.

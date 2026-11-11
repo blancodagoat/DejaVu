@@ -25,7 +25,7 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use dejavu_core::audio_math::{
     self as am, AUDCLNT_BUFFERFLAGS_SILENT, BITS_PER_SAMPLE, BLOCK_ALIGN, BYTES_PER_SEC, CHANNELS,
     JITTER_FRAMES, MicRing, PaceAction, RATE, TrackClock,
 };
-use dejavu_core::audio_route::SessionRow;
+use dejavu_core::audio_route::{self, SessionRow, TrackOne};
 use dejavu_core::drift_mixer::DriftMixer;
 use dejavu_core::tracks::{self, Track, TrackKind, TrackSet};
 use dejavu_core::{log, naming};
@@ -183,6 +183,15 @@ pub struct AudioPlan {
     /// next one: the guard does not count it (`audio_math::guard_check_legacy`). Empty: every
     /// Discord process outside the excluded tree counts.
     pub discord_baseline: Vec<u32>,
+    /// Track 1's route as `audio_route::plan_track_one` picked it (stage 4b). `None`: the
+    /// fields above decide, as before (the buffer's plan until P9 rewrites it). With a
+    /// route the guard checks every app kept out (`live.k_keys`, read per check) and
+    /// `mix_pid`, `mix_include`, `discord_names` and `discord_baseline` are not read.
+    pub route: Option<TrackOne>,
+    /// The route's log line (`RoutePlan::label`); empty: one is made here.
+    pub route_label: String,
+    /// The buffer's live channel; a plan built without one gets its own.
+    pub live: Arc<LiveApps>,
 }
 
 impl AudioPlan {
@@ -201,6 +210,9 @@ impl AudioPlan {
             extras: extras.clone(),
             discord_names: Vec::new(),
             discord_baseline: Vec::new(),
+            route: None,
+            route_label: String::new(),
+            live: Arc::default(),
         }
     }
 }
@@ -462,6 +474,11 @@ struct MixGuard {
     root: u32,
     /// The Discord processes that ran when the route was picked.
     baseline: Vec<u32>,
+    /// A planned route (stage 4b): checked with `audio_math::guard_route_check` against
+    /// `live`'s kept-out keys and members as they are at each check, with no baseline
+    /// exemption. `None`: the legacy check on the three fields above.
+    route: Option<TrackOne>,
+    live: Arc<LiveApps>,
 }
 
 /// Guard checks that report a failed process snapshot, for the tests.
@@ -487,8 +504,37 @@ impl MixGuard {
         } else {
             crate::native::process_rows()
         };
-        am::guard_check_legacy(rows.as_deref(), &self.names, self.root, &self.baseline)
+        let Some(route) = &self.route else {
+            return am::guard_check_legacy(rows.as_deref(), &self.names, self.root, &self.baseline);
+        };
+        // Leaf locks: each cloned out and dropped before the check.
+        let k_keys = read(&self.live.k_keys).clone();
+        let members = read(&self.live.members).clone();
+        let route = match route {
+            TrackOne::MicOnly => return am::GuardCheck::Clear,
+            TrackOne::Endpoint => am::GuardRoute::Endpoint,
+            TrackOne::Exclude { root } => am::GuardRoute::Exclude { root: *root },
+            TrackOne::Sum { .. } => am::GuardRoute::Sum { members: &members },
+            TrackOne::FailClosed {
+                root, held_roots, ..
+            } => am::GuardRoute::FailClosed {
+                root: *root,
+                held_roots,
+            },
+            TrackOne::AppOnly { pid } => am::GuardRoute::AppOnly { pid: *pid },
+        };
+        am::guard_route_check(rows.as_deref(), &k_keys, &route)
     }
+}
+
+/// A leaf `RwLock` read with poison recovery.
+fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A leaf `RwLock` write with poison recovery.
+fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// What the mix guard found this segment, shared by its thread, the pump and `Drop`.
@@ -638,6 +684,291 @@ fn stamp(qpc: u64, flags: u32) -> f64 {
     }
 }
 
+/// How long past `TRACKS_START_BUDGET` the start waits for its parallel activations to
+/// answer (each already gave up at the budget).
+const OPEN_GRACE: Duration = Duration::from_millis(250);
+/// How long the members keep recording after the reference stopped, at the segment's
+/// end: an include capture hands a sound over up to 34 ms after the endpoint capture
+/// did (spike S1), so the tail of the segment still has its members.
+const SUM_TAIL_WAIT: Duration = Duration::from_millis(45);
+/// How long the segment's end waits for lag measurements already running.
+const SUM_LAG_WAIT: Duration = Duration::from_millis(100);
+
+/// Sum-member captures activated (at start and by a join), process-wide, for the tests.
+static MEMBER_ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
+
+#[doc(hidden)]
+pub fn member_activations() -> u32 {
+    MEMBER_ACTIVATIONS.load(Ordering::SeqCst)
+}
+
+/// `(pid, ms)`: the next member activation of `pid` sleeps `ms` first, for the tests.
+static MEMBER_DELAY: Mutex<Option<(u32, u64)>> = Mutex::new(None);
+
+#[doc(hidden)]
+pub fn delay_member_activation_for_test(pid: u32, ms: u64) {
+    *com::lock(&MEMBER_DELAY) = Some((pid, ms));
+}
+
+/// Tests only: a sum segment's Game track is a tee of the reference capture (the
+/// default device whole), so a test can read track 1 against it frame for frame. Never
+/// set in the app: the reference hears the apps kept out.
+static SUM_REFERENCE_TEE: AtomicBool = AtomicBool::new(false);
+
+#[doc(hidden)]
+pub fn sum_reference_tee_for_test(on: bool) {
+    SUM_REFERENCE_TEE.store(on, Ordering::SeqCst);
+}
+
+/// Tests only: the pid a join takes for DejaVu's own (`u32::MAX`: this process). The
+/// gated tests' members are children of the test process, which stands in for DejaVu,
+/// and DejaVu's own tree never joins.
+static JOIN_SELF: AtomicU32 = AtomicU32::new(u32::MAX);
+
+#[doc(hidden)]
+pub fn join_self_pid_for_test(pid: u32) {
+    JOIN_SELF.store(pid, Ordering::SeqCst);
+}
+
+/// Pids whose member activation timed out, with how often. Twice in a session and the
+/// pid is not tried again (design 2.13).
+static TIMED_OUT: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+const TIMED_OUT_TEXT: &str = "Audio interface activation timed out.";
+const CAP_TEXT: &str = "Audio interface activation cap reached.";
+
+/// The activation cap refused this activation (`MAX_LEAKED_ACTIVATIONS`).
+fn activation_capped(e: &Error) -> bool {
+    e.code() == TIMEOUT_HR && e.message() == CAP_TEXT
+}
+
+/// One sum member's include capture, opened and not yet started.
+struct MemberCap {
+    pid: u32,
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+}
+
+/// Activates the include capture of `pid`'s tree for the sum, waiting at most `wait`.
+/// Runs on an MTA worker, never on the pump.
+fn open_member(pid: u32, wait: Duration) -> Result<MemberCap> {
+    if com::lock(&TIMED_OUT).iter().any(|t| t.0 == pid && t.1 >= 2) {
+        return Err(Error::new(
+            TIMEOUT_HR,
+            "Audio interface activation timed out twice; not tried again.",
+        ));
+    }
+    let delay = {
+        let mut d = com::lock(&MEMBER_DELAY);
+        match *d {
+            Some((p, ms)) if p == pid => {
+                *d = None;
+                Some(ms)
+            }
+            _ => None,
+        }
+    };
+    if let Some(ms) = delay {
+        thread::sleep(Duration::from_millis(ms));
+    }
+    if activation_leaks() >= MAX_LEAKED_ACTIVATIONS {
+        // Refused before anything runs; the call below logs the cap once.
+        return activate_process_loopback(pid, true, wait).map(|_| unreachable!());
+    }
+    MEMBER_ACTIVATIONS.fetch_add(1, Ordering::SeqCst);
+    let client = match activate_process_loopback(pid, true, wait) {
+        Ok(c) => c,
+        Err(e) => {
+            if e.code() == TIMEOUT_HR && e.message() == TIMED_OUT_TEXT {
+                let mut t = com::lock(&TIMED_OUT);
+                match t.iter_mut().find(|x| x.0 == pid) {
+                    Some(x) => x.1 += 1,
+                    None => t.push((pid, 1)),
+                }
+            }
+            return Err(e);
+        }
+    };
+    let flags = am::choose_route(pid, true, true, Some(true)).flags;
+    let capture = initialize_capture(&client, flags)?;
+    Ok(MemberCap {
+        pid,
+        client,
+        capture,
+    })
+}
+
+/// What one parallel activation of a segment's start brought back.
+enum Opened {
+    Side((Source, String)),
+    Member(Result<MemberCap>),
+}
+
+/// Runs every job at once, each on its own MTA worker under `panic::contained`, and
+/// waits for the answers until `until`. `None`: the job did not answer in time (its
+/// worker ends on its own and releases what it opened there) or it panicked. One stuck
+/// activation never delays or skips another.
+fn open_all<T: 'static>(
+    jobs: Vec<Box<dyn FnOnce() -> T + Send>>,
+    until: Instant,
+) -> Vec<Option<T>> {
+    let n = jobs.len();
+    let (tx, rx) = mpsc::channel::<(usize, MtaSend<T>)>();
+    for (i, job) in jobs.into_iter().enumerate() {
+        let tx = tx.clone();
+        drop(spawn_mta("DejaVu audio open", move || {
+            if let Some(r) = dejavu_core::panic::contained("audio open", job) {
+                let _ = tx.send((i, MtaSend(r)));
+            }
+        }));
+    }
+    drop(tx);
+    let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for _ in 0..n {
+        let wait = until.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok((i, r)) => out[i] = Some(r.0),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// A member that could not be captured this segment: logged once per pid and reason,
+/// silent in track 1 until the next segment tries again.
+fn report_member(pid: u32, what: &str) {
+    report_side(
+        &format!("app capture (pid {pid})"),
+        &format!("unavailable this segment: {what}"),
+    );
+}
+
+/// One sum member's running include capture. Pump thread only.
+struct SumCap {
+    pid: u32,
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    /// Its calls failed (the app's audio graph went away); silent from then on.
+    dead: bool,
+}
+
+/// Track 1 on the sum route: the members, the assembler that places them against the
+/// reference (the pump's main capture, the default device whole, never written), the
+/// lag worker's channels and the join channels. Pump thread only.
+struct SumState {
+    asm: am::SumAssembler,
+    /// `caps[i]` is the assembler's member `i`.
+    caps: Vec<SumCap>,
+    /// The reference wrote synthesized silence, or the pump resynced, since its last
+    /// packet: the next one starts a new stretch of it.
+    ref_gap: bool,
+    out: Vec<i16>,
+    jobs: mpsc::Sender<am::LagJob>,
+    lags: mpsc::Receiver<(usize, Option<am::Lag>)>,
+    /// Pids posted on `LiveApps::join_tx`.
+    join_rx: mpsc::Receiver<u32>,
+    joined_tx: mpsc::Sender<MtaSend<MemberCap>>,
+    joined_rx: mpsc::Receiver<MtaSend<MemberCap>>,
+    live: Arc<LiveApps>,
+}
+
+/// The lag worker: runs each measurement (tens of ms) off the pump and hands the result
+/// back. Ends when the pump's sender is dropped.
+fn spawn_lag_worker(
+    jobs: mpsc::Receiver<am::LagJob>,
+    lags: mpsc::Sender<(usize, Option<am::Lag>)>,
+) {
+    drop(spawn_mta("DejaVu audio lag", move || {
+        while let Ok(job) = jobs.recv() {
+            // A measurement that panics counts as one that found no match.
+            let lag = dejavu_core::panic::contained("audio lag", || job.run()).flatten();
+            if lags.send((job.member, lag)).is_err() {
+                return;
+            }
+        }
+    }));
+}
+
+/// A pid that opened a session mid-segment asks to join the sum: checked against a
+/// fresh process list (`audio_route::admit_member`, which refuses every app kept out,
+/// Discord, mixers and DejaVu, and splits a tree that holds one), then activated here,
+/// on a worker of its own. `live.members` is updated before the capture reaches the
+/// pump, so the guard watches the new tree from its first frame. An unreadable process
+/// list refuses the join (fail closed).
+fn spawn_join(pid: u32, live: Arc<LiveApps>, joined: mpsc::Sender<MtaSend<MemberCap>>) {
+    drop(spawn_mta("DejaVu audio join", move || {
+        let Some(rows) = crate::native::process_rows() else {
+            return;
+        };
+        let k_keys = read(&live.k_keys).clone();
+        let me = match JOIN_SELF.load(Ordering::SeqCst) {
+            u32::MAX => std::process::id(),
+            pid => pid,
+        };
+        let Some(pids) = audio_route::admit_member(&[], &k_keys, &rows, me, pid) else {
+            return;
+        };
+        for p in pids {
+            // Already recorded: a member itself, or inside a member's tree.
+            let members = read(&live.members).clone();
+            if members
+                .iter()
+                .any(|m| dejavu_core::procs::pid_tree(*m, &rows).contains(&p))
+            {
+                continue;
+            }
+            match open_member(p, ACTIVATION_WAIT) {
+                Ok(cap) => {
+                    write(&live.members).push(p);
+                    let _ = joined.send(MtaSend(cap));
+                }
+                Err(e) => report_member(p, &error_text(e)),
+            }
+        }
+    }));
+}
+
+/// Reads every pending packet of one member into the assembler, each stamped on the
+/// mix's timeline: `written` is the mix's next position and `timeline` its capture time.
+fn read_member(c: &mut SumCap, i: usize, asm: &mut am::SumAssembler, written: i64, timeline: f64) {
+    if c.dead {
+        return;
+    }
+    let r = (|| -> Result<()> {
+        loop {
+            if unsafe { c.capture.GetNextPacketSize()? } == 0 {
+                return Ok(());
+            }
+            let mut data = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let mut qpc = 0u64;
+            unsafe {
+                c.capture
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?
+            };
+            if frames == 0 {
+                // Phantom packet: see `Pump::drain`.
+                let _ = unsafe { c.capture.ReleaseBuffer(0) };
+                return Ok(());
+            }
+            let at = written as f64 + (stamp(qpc, flags) - timeline) * RATE as f64;
+            let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null();
+            // SAFETY: WASAPI hands over `frames` frames of our 16-bit stereo format,
+            // valid until ReleaseBuffer; its buffers are at least 2-byte aligned.
+            let pcm = (!silent).then(|| unsafe {
+                std::slice::from_raw_parts(data as *const i16, frames as usize * CHANNELS as usize)
+            });
+            asm.push_member(i, at, frames, flags, pcm);
+            let _ = unsafe { c.capture.ReleaseBuffer(frames) };
+        }
+    })();
+    if let Err(e) = r {
+        c.dead = true;
+        report_member(c.pid, &error_text(e));
+    }
+}
+
 /// A live capture writing one AAC file. Dropping it stops the capture and finalizes
 /// the file (1.4's `Dispose`).
 pub struct AudioLoopback {
@@ -656,6 +987,9 @@ pub struct AudioLoopback {
     guard_thread: Option<JoinHandle<()>>,
     /// What the guard found this segment.
     guard_flags: Arc<GuardFlags>,
+    /// The activation cap refused track 1's system capture: this segment's track 1 is
+    /// the microphone alone.
+    failed_closed: bool,
 }
 
 impl AudioLoopback {
@@ -727,7 +1061,18 @@ impl AudioLoopback {
     /// Track 1's system part is held right now: the last guard check was `Held` (fail
     /// closed) or `Blind`. A hit is not counted; it ends the segment instead.
     pub fn track_one_held(&self) -> bool {
-        self.guard_flags.blind.load(Ordering::SeqCst)
+        self.failed_closed || self.guard_flags.blind.load(Ordering::SeqCst)
+    }
+
+    /// The lag each sum member's newest stretch is placed by, in frames (`None`: not
+    /// measured, so not written); empty off the sum route. For the log and the tests.
+    pub fn sum_lags(&self) -> Vec<Option<f64>> {
+        com::lock(&self.state)
+            .0
+            .sum
+            .as_ref()
+            .map(|s| s.asm.lags())
+            .unwrap_or_default()
     }
 
     /// The extra devices this capture opened, by name, for the log and the tests.
@@ -755,8 +1100,24 @@ impl AudioLoopback {
     fn start(path: &Path, plan: &AudioPlan) -> Result<AudioLoopback> {
         mf::ensure_started()?;
         let began = Instant::now();
-        let (pid, include_only, system, mic) =
-            (plan.mix_pid, plan.mix_include, plan.system, plan.mic);
+        let sum_members: Option<Vec<u32>> = match &plan.route {
+            Some(TrackOne::Sum { members }) if plan.system => Some(members.clone()),
+            _ => None,
+        };
+        let (pid, include_only, system) = match &plan.route {
+            None => (plan.mix_pid, plan.mix_include, plan.system),
+            // The sum is timed by the default device whole, which is captured as on the
+            // endpoint route and never written.
+            Some(TrackOne::Sum { .. } | TrackOne::Endpoint) => (0, false, plan.system),
+            Some(TrackOne::MicOnly) => (0, false, false),
+            Some(TrackOne::Exclude { root }) => (*root, false, plan.system),
+            // No tree to exclude: held all segment, so nothing is captured for it.
+            Some(TrackOne::FailClosed { root, .. }) => (*root, false, plan.system && *root != 0),
+            Some(TrackOne::AppOnly { pid }) => (*pid, true, plan.system),
+        };
+        let mic = plan.mic;
+        // The side tracks follow the setting, whatever track 1's route does.
+        let side_system = plan.system;
         let wanted = &plan.extras;
 
         // Device first, writer last: activation is the step that fails on machines with
@@ -769,6 +1130,7 @@ impl AudioLoopback {
         let mut guard = None;
         let mut main_hears = MainHears::Endpoint;
         let mut mix_vad = false;
+        let mut failed_closed = false;
         if system {
             // Per-app routing (SteelSeries Sonar/GG, Windows' per-app output devices)
             // moves the app's session to its own endpoint, where the process-loopback
@@ -799,24 +1161,53 @@ impl AudioLoopback {
                 Some(am::Path::RoutedDevice) => match &session {
                     Some((device, _)) => {
                         main_device_id = device_id(device);
-                        activate_device(device)?
+                        Some(activate_device(device)?)
                     }
                     None => return Err(E_POINTER.into()),
                 },
                 Some(am::Path::ProcessLoopback { pid, include }) => {
-                    activate_process_loopback(pid, include, ACTIVATION_WAIT)?
+                    match activate_process_loopback(pid, include, ACTIVATION_WAIT) {
+                        Ok(c) => Some(c),
+                        // At the cap nothing new activates for the rest of the session.
+                        // Track 1 fails closed (the microphone alone) and the segment
+                        // keeps its microphone and its other tracks, instead of losing
+                        // all audio from here on.
+                        Err(e) if activation_capped(&e) => None,
+                        Err(e) => return Err(e),
+                    }
                 }
-                Some(am::Path::DefaultEndpoint) | None => activate_default(eRender)?,
+                Some(am::Path::DefaultEndpoint) | None => Some(activate_default(eRender)?),
             };
             drop(session);
-            capture = Some(initialize_capture(&c, chosen.flags)?);
-            client = Some(c);
             route = chosen.label;
-            let (opened, suffix, watching) =
-                open_extras(wanted, main_device_id.as_deref(), main_hears, pid);
-            extras = opened;
-            guard = watching;
-            route.push_str(&suffix);
+            if plan.route.is_some() && !plan.route_label.is_empty() {
+                route = plan.route_label.clone();
+            } else if let Some(m) = &sum_members {
+                route = format!(
+                    "system mix as a sum of {} app capture{}, timed by the default device",
+                    m.len(),
+                    if m.len() == 1 { "" } else { "s" }
+                );
+            }
+            match c {
+                Some(c) => {
+                    capture = Some(initialize_capture(&c, chosen.flags)?);
+                    client = Some(c);
+                }
+                None => {
+                    failed_closed = true;
+                    route.push_str("; failed closed at the activation cap, microphone only");
+                }
+            }
+            // An extra device is recorded whole and would carry the apps kept out into
+            // the sum, and nothing is mixed into a track 1 that failed closed.
+            if sum_members.is_none() && !failed_closed {
+                let (opened, suffix, watching) =
+                    open_extras(wanted, main_device_id.as_deref(), main_hears, pid);
+                extras = opened;
+                guard = watching;
+                route.push_str(&suffix);
+            }
         } else {
             route = am::choose_route(pid, include_only, false, None).label;
         }
@@ -867,24 +1258,75 @@ impl AudioLoopback {
                 }
             }
         }
-        let game_tee = system && include_only && pid != 0 && plan.game_pid == pid;
+        let reference_tee = sum_members.is_some() && SUM_REFERENCE_TEE.load(Ordering::SeqCst);
+        let game_tee =
+            reference_tee || (system && include_only && pid != 0 && plan.game_pid == pid);
+        // Every capture that is its own activation (the side tracks' and the sum's
+        // members) opens at once, each on its own worker with the whole budget: one that
+        // hangs costs only itself.
+        let mut jobs: Vec<Box<dyn FnOnce() -> Opened + Send>> = Vec::new();
+        let mut side_jobs: Vec<Option<usize>> = Vec::new();
+        for t in tracks.iter().skip(1) {
+            let own = match t.kind {
+                TrackKind::Game if !game_tee => Some((plan.game_pid, wanted.keep_out.clone())),
+                TrackKind::Discord => Some((plan.discord_pid, Vec::new())),
+                _ => None,
+            };
+            side_jobs.push(own.map(|(side_pid, keep_out)| {
+                let t = t.clone();
+                jobs.push(Box::new(move || {
+                    Opened::Side(open_side(
+                        &t,
+                        side_pid,
+                        side_system,
+                        began,
+                        mix_vad,
+                        &keep_out,
+                    ))
+                }));
+                jobs.len() - 1
+            }));
+        }
+        let first_member = jobs.len();
+        for m in sum_members.iter().flatten().copied() {
+            jobs.push(Box::new(move || {
+                Opened::Member(open_member(
+                    m,
+                    TRACKS_START_BUDGET.saturating_sub(began.elapsed()),
+                ))
+            }));
+        }
+        let mut opened = if jobs.is_empty() {
+            Vec::new()
+        } else {
+            open_all(jobs, began + TRACKS_START_BUDGET + OPEN_GRACE)
+        };
+        let mut members = Vec::new();
+        for (k, m) in sum_members.iter().flatten().enumerate() {
+            match opened[first_member + k].take() {
+                Some(Opened::Member(Ok(c))) => members.push(c),
+                Some(Opened::Member(Err(e))) => report_member(*m, &error_text(e)),
+                _ => report_member(*m, "audio start took too long"),
+            }
+        }
         let mut sides = Vec::new();
         let mut labels = vec![String::from("Mix")];
-        for t in tracks.iter().skip(1) {
-            let (source, label) = match t.kind {
-                TrackKind::Game if game_tee => {
+        for (t, job) in tracks.iter().skip(1).zip(side_jobs) {
+            let (source, label) = match (t.kind, job) {
+                (_, Some(j)) => match opened[j].take() {
+                    Some(Opened::Side(side)) => side,
+                    _ => {
+                        report_side(&t.title, "skipped: audio start took too long");
+                        (Source::Silence, format!("{} (skipped)", t.title))
+                    }
+                },
+                (TrackKind::Game, None) => {
                     (Source::SystemTee, format!("Game (pid {})", plan.game_pid))
                 }
-                TrackKind::Game => {
-                    open_side(t, plan.game_pid, system, began, mix_vad, &wanted.keep_out)
-                }
-                TrackKind::Discord => open_side(t, plan.discord_pid, system, began, mix_vad, &[]),
-                TrackKind::Mic if ring.is_some() => (Source::MicTee, t.title.clone()),
-                TrackKind::Mic => (Source::Silence, format!("{} (unavailable)", t.title)),
+                (TrackKind::Mic, None) if ring.is_some() => (Source::MicTee, t.title.clone()),
+                (TrackKind::Mic, None) => (Source::Silence, format!("{} (unavailable)", t.title)),
                 // Device tracks get their own capture in a later stage 4 task.
-                TrackKind::Mix | TrackKind::Device | TrackKind::App | TrackKind::MixCopy => {
-                    (Source::Silence, format!("{} (silent)", t.title))
-                }
+                _ => (Source::Silence, format!("{} (silent)", t.title)),
             };
             labels.push(label);
             sides.push(Side {
@@ -967,18 +1409,71 @@ impl AudioLoopback {
         // after this point; only an include capture of a non-Discord app cannot (the
         // buffer never includes a Discord pid).
         let guard_flags = Arc::new(GuardFlags::default());
-        let mix_guard = (system && !(include_only && pid > 0) && !plan.discord_names.is_empty())
-            .then(|| MixGuard {
-                names: plan.discord_names.clone(),
+        let mix_guard = match &plan.route {
+            None => (system && !(include_only && pid > 0) && !plan.discord_names.is_empty()).then(
+                || MixGuard {
+                    names: plan.discord_names.clone(),
+                    root: pid,
+                    baseline: plan.discord_baseline.clone(),
+                    route: None,
+                    live: Arc::clone(&plan.live),
+                },
+            ),
+            // A planned route is always watched: an app can be turned off mid-segment,
+            // and the sum is written out of the guard's hold.
+            Some(r) => system.then(|| MixGuard {
+                names: Vec::new(),
                 root: pid,
-                baseline: plan.discord_baseline.clone(),
-            });
+                baseline: Vec::new(),
+                route: Some(r.clone()),
+                live: Arc::clone(&plan.live),
+            }),
+        };
         let hold = mix_guard.as_ref().map(|_| MixHold {
             from: 0,
             sys: VecDeque::new(),
             mic: VecDeque::new(),
             flags: Arc::clone(&guard_flags),
             out: Vec::new(),
+        });
+
+        // The live channel follows the segment: the guard reads the members per check,
+        // and a pid posted on `join_tx` reaches this pump (or nobody, off the sum route).
+        let (join_tx, join_rx) = mpsc::channel::<u32>();
+        *write(&plan.live.members) = sum_members.clone().unwrap_or_default();
+        *com::lock(&plan.live.join_tx) = sum_members.is_some().then_some(join_tx);
+        let sum = sum_members.as_ref().map(|_| {
+            let (jobs, jobs_rx) = mpsc::channel();
+            let (lags_tx, lags) = mpsc::channel();
+            spawn_lag_worker(jobs_rx, lags_tx);
+            let (joined_tx, joined_rx) = mpsc::channel();
+            let caps: Vec<SumCap> = members
+                .into_iter()
+                .map(|m| {
+                    let started = unsafe { m.client.Start() };
+                    if let Err(e) = &started {
+                        report_member(m.pid, &error_text(e.clone()));
+                    }
+                    SumCap {
+                        pid: m.pid,
+                        client: m.client,
+                        capture: m.capture,
+                        dead: started.is_err(),
+                    }
+                })
+                .collect();
+            SumState {
+                asm: am::SumAssembler::new(caps.len()),
+                caps,
+                ref_gap: false,
+                out: Vec::new(),
+                jobs,
+                lags,
+                join_rx,
+                joined_tx,
+                joined_rx,
+                live: Arc::clone(&plan.live),
+            }
         });
 
         let state = Arc::new(Mutex::new(MtaSend(Pump {
@@ -1006,6 +1501,8 @@ impl AudioLoopback {
             mic_copy: Vec::new(),
             side_shift: ShiftCarry::default(),
             hold,
+            sum,
+            main_discontinuity: false,
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -1036,6 +1533,7 @@ impl AudioLoopback {
             guard_stop,
             guard_thread,
             guard_flags,
+            failed_closed,
         })
     }
 }
@@ -1119,6 +1617,7 @@ impl Drop for AudioLoopback {
             }
             p.drain(true)?;
             p.drain(false)?;
+            p.finish_sum();
             p.drain_sides()?;
             // Every track ends where the mix does.
             p.level_sides()?;
@@ -1193,6 +1692,11 @@ struct Pump {
     side_shift: ShiftCarry,
     /// Track 1 held for the mix guard; `None` when no guard runs.
     hold: Option<MixHold>,
+    /// The sum route's members and assembler; `None` on every other route. With it,
+    /// `capture` is the reference (the default device whole) and `hold` is always there.
+    sum: Option<SumState>,
+    /// The main capture flagged lost frames since the last write.
+    main_discontinuity: bool,
 }
 
 /// One track after the mix.
@@ -1283,6 +1787,7 @@ impl Pump {
             self.drain_extra(i);
         }
         self.drain(false)?;
+        self.tick_sum();
         self.drain_sides()?;
 
         // Loopback goes quiet when nothing renders; keep the timeline continuous. One
@@ -1312,6 +1817,9 @@ impl Pump {
                 self.base = self.written;
                 self.timeline = qpc_now();
                 self.side_shift.reset();
+                if let Some(s) = self.sum.as_mut() {
+                    s.ref_gap = true;
+                }
                 // Whatever the side captures held is from before the gap; they are
                 // placed afresh on the new timeline.
                 for side in &mut self.sides {
@@ -1345,6 +1853,74 @@ impl Pump {
             self.side_silence(i - 1, fill)?;
         }
         Ok(())
+    }
+
+    /// The sum route's part of a tick: takes in the captures that joined, starts a
+    /// worker for each pid that asks to, reads every member, takes the lag worker's
+    /// results and hands it the measurements that can run now.
+    fn tick_sum(&mut self) {
+        let (written, timeline) = (self.written, self.timeline);
+        let Some(s) = self.sum.as_mut() else {
+            return;
+        };
+        while let Ok(pid) = s.join_rx.try_recv() {
+            spawn_join(pid, Arc::clone(&s.live), s.joined_tx.clone());
+        }
+        while let Ok(cap) = s.joined_rx.try_recv() {
+            let cap = cap.0;
+            if let Err(e) = unsafe { cap.client.Start() } {
+                report_member(cap.pid, &error_text(e));
+                continue;
+            }
+            s.asm.add_member();
+            s.caps.push(SumCap {
+                pid: cap.pid,
+                client: cap.client,
+                capture: cap.capture,
+                dead: false,
+            });
+        }
+        for (i, c) in s.caps.iter_mut().enumerate() {
+            read_member(c, i, &mut s.asm, written, timeline);
+        }
+        while let Ok((i, lag)) = s.lags.try_recv() {
+            match lag {
+                Some(l) => s.asm.set_lag(i, l),
+                None => s.asm.lag_failed(i),
+            }
+        }
+        for job in s.asm.calibration_jobs() {
+            if let Err(e) = s.jobs.send(job) {
+                s.asm.lag_failed(e.0.member);
+            }
+        }
+    }
+
+    /// The sum route's part of the segment's end, after the reference stopped and was
+    /// read out: the members record `SUM_TAIL_WAIT` longer (their frames for the
+    /// reference's last moment arrive that much later), are read out and stopped, and
+    /// measurements already running get `SUM_LAG_WAIT` to land.
+    fn finish_sum(&mut self) {
+        let (written, timeline) = (self.written, self.timeline);
+        let Some(s) = self.sum.as_mut() else {
+            return;
+        };
+        if s.caps.iter().any(|c| !c.dead) {
+            thread::sleep(SUM_TAIL_WAIT);
+        }
+        for (i, c) in s.caps.iter_mut().enumerate() {
+            read_member(c, i, &mut s.asm, written, timeline);
+            let _ = unsafe { c.client.Stop() };
+        }
+        let until = Instant::now() + SUM_LAG_WAIT;
+        while (0..s.caps.len()).any(|i| s.asm.job_out(i)) {
+            let wait = until.saturating_duration_since(Instant::now());
+            match s.lags.recv_timeout(wait) {
+                Ok((i, Some(l))) => s.asm.set_lag(i, l),
+                Ok((i, None)) => s.asm.lag_failed(i),
+                Err(_) => break,
+            }
+        }
     }
 
     /// Reads every pending packet of each side capture and writes it, holding back
@@ -1684,6 +2260,9 @@ impl Pump {
                 return Ok(());
             }
             if !mic {
+                if flags & am::DATA_DISCONTINUITY != 0 {
+                    self.main_discontinuity = true;
+                }
                 let t = stamp(qpc, flags);
                 if !t.is_nan() {
                     if !self.timeline.is_nan() {
@@ -1867,6 +2446,27 @@ impl Pump {
             self.tee.clear();
             self.tee.extend_from_slice(&self.mix);
         }
+        if let Some(s) = self.sum.as_mut() {
+            // On the sum route these frames are the reference: they give track 1 its
+            // positions (the same ones the endpoint route would write them at) and the
+            // members their timing, and they are never written, since the default
+            // device hears the apps kept out. The hold gets silence here and the sum of
+            // the members when it is flushed.
+            let mut flags = 0;
+            if bytes.is_none() {
+                s.ref_gap = true;
+            } else if std::mem::take(&mut s.ref_gap) | std::mem::take(&mut self.main_discontinuity)
+            {
+                flags = am::DATA_DISCONTINUITY;
+            }
+            s.asm.push_reference(
+                self.written as f64,
+                frames as u32,
+                flags,
+                bytes.is_some().then_some(&self.mix[..]),
+            );
+            self.mix.fill(0);
+        }
         for e in &mut self.extras {
             e.mixer.mix_into(&mut self.mix, time);
         }
@@ -1912,6 +2512,16 @@ impl Pump {
         }
         let muted = h.flags.muted();
         let from = h.from;
+        if let Some(s) = self.sum.as_mut() {
+            // The members' sum for exactly these positions, each at its measured lag.
+            s.asm.take(from + n, &mut s.out);
+            let want = n as usize * ch;
+            let skip = want.saturating_sub(s.out.len());
+            let extra = s.out.len().saturating_sub(want);
+            for (d, v) in h.sys.iter_mut().skip(skip).zip(&s.out[extra..]) {
+                *d = (*d as i32 + *v as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            }
+        }
         h.from += n;
         let out = h.take(n as usize, muted);
         // SAFETY: an i16 slice viewed as its little-endian bytes (x64 only).
@@ -2291,10 +2901,7 @@ fn activate_process_loopback(pid: u32, include: bool, wait: Duration) -> Result<
                 "audio: {MAX_LEAKED_ACTIVATIONS} activations timed out; no new app capture starts this session"
             ));
         }
-        return Err(Error::new(
-            TIMEOUT_HR,
-            "Audio interface activation cap reached.",
-        ));
+        return Err(Error::new(TIMEOUT_HR, CAP_TEXT));
     }
     crate::sessions::note_activation();
     let activate = activate_async()?;
@@ -2341,10 +2948,7 @@ fn activate_process_loopback(pid: u32, include: bool, wait: Duration) -> Result<
         Box::leak(variant);
         std::mem::forget(handler);
         LEAKED_ACTIVATIONS.fetch_add(1, Ordering::SeqCst);
-        return Err(Error::new(
-            TIMEOUT_HR,
-            "Audio interface activation timed out.",
-        ));
+        return Err(Error::new(TIMEOUT_HR, TIMED_OUT_TEXT));
     }
 
     let mut hr = HRESULT(0);
@@ -2957,11 +3561,66 @@ mod tests {
             names: vec!["dejavu-no-such-client".into()],
             root: 0,
             baseline: Vec::new(),
+            route: None,
+            live: Arc::default(),
         };
         blind_guard_checks_for_test(2);
         assert_eq!(g.check(), am::GuardCheck::Blind);
         assert_eq!(g.check(), am::GuardCheck::Blind);
         assert_eq!(g.check(), am::GuardCheck::Clear);
+        // A planned route reads the keys kept out and the members at every check: an
+        // app turned off mid-segment is a hit at the next one.
+        let me = std::env::current_exe().unwrap();
+        let me = me.file_stem().unwrap().to_string_lossy().to_string();
+        let live = Arc::new(LiveApps::default());
+        let endpoint = MixGuard {
+            route: Some(TrackOne::Endpoint),
+            live: Arc::clone(&live),
+            ..g.clone()
+        };
+        // (No Clear is asserted on the endpoint route: a Discord client running on
+        // this PC is a hit there, with no key listed.)
+        *write(&live.k_keys) = vec![me.clone()];
+        assert_eq!(endpoint.check(), am::GuardCheck::Hit);
+        // On the sum route a kept-out process counts only inside a member's tree.
+        let sum = MixGuard {
+            route: Some(TrackOne::Sum {
+                members: Vec::new(),
+            }),
+            live: Arc::clone(&live),
+            ..g.clone()
+        };
+        assert_eq!(sum.check(), am::GuardCheck::Clear);
+        *write(&live.members) = vec![std::process::id()];
+        assert_eq!(sum.check(), am::GuardCheck::Hit);
+    }
+
+    #[test]
+    fn parallel_opens_do_not_wait_on_a_stuck_one() {
+        let began = Instant::now();
+        let jobs: Vec<Box<dyn FnOnce() -> u32 + Send>> = vec![
+            Box::new(|| 1),
+            Box::new(|| {
+                thread::sleep(Duration::from_millis(1500));
+                2
+            }),
+            Box::new(|| 3),
+            Box::new(|| panic!("an activation that panics")),
+        ];
+        let out = open_all(jobs, began + Duration::from_millis(300));
+        assert_eq!(out, [Some(1), None, Some(3), None]);
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(250) && took < Duration::from_millis(1000),
+            "{took:?}"
+        );
+    }
+
+    #[test]
+    fn the_cap_error_is_told_from_a_timeout() {
+        assert!(activation_capped(&Error::new(TIMEOUT_HR, CAP_TEXT)));
+        assert!(!activation_capped(&Error::new(TIMEOUT_HR, TIMED_OUT_TEXT)));
+        assert!(!activation_capped(&Error::from(E_POINTER)));
     }
 
     #[test]
