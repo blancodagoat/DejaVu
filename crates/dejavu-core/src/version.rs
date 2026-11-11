@@ -75,7 +75,8 @@ pub const RELEASES_API_PATH: &str = "/api/v4/projects/blancodadev%2FDejaVu/relea
 /// `upcoming_release` is not out yet) and GitHub's, which Forgejo uses (`html_url`, `draft`,
 /// `prerelease`). Prereleases never count: GitLab has no flag for them, so only lowercase
 /// `v` + a 2-4 part version does, and the rolling `latest` tag and `v2.0.0-beta.N` are
-/// skipped. Versions compare on three parts. Malformed JSON fails where `JsonDocument`
+/// skipped. A page that is not https on `RELEASES_HOST` gives `RELEASES_URL` instead.
+/// Versions compare on three parts. Malformed JSON fails where `JsonDocument`
 /// would throw.
 pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Release>, String> {
     use serde_json::Value;
@@ -131,14 +132,25 @@ pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Relea
                 Some(other) => return Err(wrong_kind("Object", other)),
             };
             let url = match gitlab {
-                Some(u) => u,
-                None => page(fields.get("html_url"))?.unwrap_or_else(|| RELEASES_URL.to_string()),
+                Some(u) => Some(u),
+                None => page(fields.get("html_url"))?,
             };
+            // The balloon shell-opens this, so only a page on the public home counts.
+            let url = url
+                .filter(|u| is_public_page(u))
+                .unwrap_or_else(|| RELEASES_URL.to_string());
             best = Some((version, url));
         }
     }
     // Components come from `i32`-range parses, so they fit `u32`.
     Ok(best.map(|((a, b, c), url)| ((a as u32, b as u32, c as u32), url)))
+}
+
+/// Whether `url` is an https page on `RELEASES_HOST` (`https://gitlab.com/...`).
+fn is_public_page(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.strip_prefix(RELEASES_HOST))
+        .is_some_and(|path| path.starts_with('/'))
 }
 
 /// `JsonElement`'s InvalidOperationException text.
@@ -193,7 +205,7 @@ mod tests {
         assert_eq!(current("2.1.4"), (2, 1, 4));
     }
 
-    const RELEASES: &str = r#"[{"tag_name":"latest","html_url":"x"},{"tag_name":"v2.0.0","prerelease":true},{"tag_name":"v1.2.0","html_url":"https://example/v120"},{"tag_name":"v1.0.0"}]"#;
+    const RELEASES: &str = r#"[{"tag_name":"latest","html_url":"x"},{"tag_name":"v2.0.0","prerelease":true},{"tag_name":"v1.2.0","html_url":"https://gitlab.com/v120"},{"tag_name":"v1.0.0"}]"#;
     const FALLBACK: &str = "https://gitlab.com/blancodadev/DejaVu/-/releases";
 
     fn newest(json: &str, current: (u32, u32, u32)) -> Option<((u32, u32, u32), String)> {
@@ -204,7 +216,7 @@ mod tests {
     fn parse_newest_ports_the_1_4_tests() {
         assert_eq!(
             newest(RELEASES, (1, 0, 0)),
-            Some(((1, 2, 0), "https://example/v120".into()))
+            Some(((1, 2, 0), "https://gitlab.com/v120".into()))
         );
         // The rolling "latest" tag and the prerelease are ignored.
         assert_eq!(newest(RELEASES, (1, 2, 0)), None);
@@ -258,17 +270,17 @@ mod tests {
         // A tie keeps the first; a later greater one wins.
         assert_eq!(
             newest(
-                r#"[{"tag_name":"v1.1.0","html_url":"a"},{"tag_name":"v1.1","html_url":"b"}]"#,
+                r#"[{"tag_name":"v1.1.0","html_url":"https://gitlab.com/a"},{"tag_name":"v1.1","html_url":"https://gitlab.com/b"}]"#,
                 (1, 0, 0)
             ),
-            Some(((1, 1, 0), "a".into()))
+            Some(((1, 1, 0), "https://gitlab.com/a".into()))
         );
         assert_eq!(
             newest(
-                r#"[{"tag_name":"v1.1.0","html_url":"a"},{"tag_name":"v1.3","html_url":"b"},{"tag_name":"v1.2","html_url":"c"}]"#,
+                r#"[{"tag_name":"v1.1.0","html_url":"https://gitlab.com/a"},{"tag_name":"v1.3","html_url":"https://gitlab.com/b"},{"tag_name":"v1.2","html_url":"https://gitlab.com/c"}]"#,
                 (1, 0, 0)
             ),
-            Some(((1, 3, 0), "b".into()))
+            Some(((1, 3, 0), "https://gitlab.com/b".into()))
         );
         // prerelease false is a stable release.
         assert_eq!(
@@ -311,15 +323,16 @@ mod tests {
         let forgejo = r#"[{"id":96,"tag_name":"v1.5.0","name":"v1.5.0","draft":false,"prerelease":false,"html_url":"https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v1.5.0"}]"#;
         let (v, url) = newest(forgejo, (1, 4, 0)).unwrap();
         assert_eq!(v, (1, 5, 0));
-        assert_eq!(
-            url,
-            "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v1.5.0"
-        );
+        // 2.0 opens only pages on the public home; a Forgejo page gives the releases page.
+        assert_eq!(url, FALLBACK);
         // A draft never counts, even above the running version; a later published one does.
         let draft = r#"[{"tag_name":"v9.0.0","draft":true,"prerelease":false,"html_url":"x"}]"#;
         assert_eq!(newest(draft, (1, 0, 0)), None);
-        let mixed = r#"[{"tag_name":"v9.0.0","draft":true},{"tag_name":"v2.0.0","draft":false,"html_url":"y"}]"#;
-        assert_eq!(newest(mixed, (1, 0, 0)), Some(((2, 0, 0), "y".into())));
+        let mixed = r#"[{"tag_name":"v9.0.0","draft":true},{"tag_name":"v2.0.0","draft":false,"html_url":"https://gitlab.com/y"}]"#;
+        assert_eq!(
+            newest(mixed, (1, 0, 0)),
+            Some(((2, 0, 0), "https://gitlab.com/y".into()))
+        );
         // No html_url: the releases page.
         assert_eq!(
             newest(r#"[{"tag_name":"v3.0.0"}]"#, (1, 0, 0)).unwrap().1,
@@ -347,25 +360,32 @@ mod tests {
         );
         assert_eq!(RELEASES_URL, FALLBACK);
         // An upcoming release never counts; a released one below it does.
-        let upcoming = r#"[{"tag_name":"v9.0.0","upcoming_release":true,"_links":{"self":"x"}},{"tag_name":"v2.0.0","upcoming_release":false,"_links":{"self":"y"}}]"#;
-        assert_eq!(newest(upcoming, (1, 0, 0)), Some(((2, 0, 0), "y".into())));
+        let upcoming = r#"[{"tag_name":"v9.0.0","upcoming_release":true,"_links":{"self":"x"}},{"tag_name":"v2.0.0","upcoming_release":false,"_links":{"self":"https://gitlab.com/y"}}]"#;
+        assert_eq!(
+            newest(upcoming, (1, 0, 0)),
+            Some(((2, 0, 0), "https://gitlab.com/y".into()))
+        );
         // _links.self wins over html_url; a null self, or no self, falls back to html_url,
         // then to the releases page.
         assert_eq!(
             newest(
-                r#"[{"tag_name":"v2.0.0","html_url":"h","_links":{"self":"s"}}]"#,
+                r#"[{"tag_name":"v2.0.0","html_url":"https://gitlab.com/h","_links":{"self":"https://gitlab.com/s"}}]"#,
                 (1, 0, 0)
             )
             .unwrap()
             .1,
-            "s"
+            "https://gitlab.com/s"
         );
         for json in [
-            r#"[{"tag_name":"v2.0.0","html_url":"h","_links":{"self":null}}]"#,
-            r#"[{"tag_name":"v2.0.0","html_url":"h","_links":{}}]"#,
-            r#"[{"tag_name":"v2.0.0","html_url":"h","_links":null}]"#,
+            r#"[{"tag_name":"v2.0.0","html_url":"https://gitlab.com/h","_links":{"self":null}}]"#,
+            r#"[{"tag_name":"v2.0.0","html_url":"https://gitlab.com/h","_links":{}}]"#,
+            r#"[{"tag_name":"v2.0.0","html_url":"https://gitlab.com/h","_links":null}]"#,
         ] {
-            assert_eq!(newest(json, (1, 0, 0)).unwrap().1, "h", "{json}");
+            assert_eq!(
+                newest(json, (1, 0, 0)).unwrap().1,
+                "https://gitlab.com/h",
+                "{json}"
+            );
         }
         assert_eq!(
             newest(r#"[{"tag_name":"v2.0.0","_links":{}}]"#, (1, 0, 0))
@@ -384,6 +404,39 @@ mod tests {
         assert_eq!(
             newest(r#"[{"tag_name":"v0.9","_links":"s"}]"#, (1, 0, 0)),
             None
+        );
+    }
+
+    #[test]
+    fn parse_newest_opens_only_https_pages_on_the_public_home() {
+        let page = |u: &str| {
+            let json = serde_json::json!([{"tag_name": "v2.0.0", "_links": {"self": u}}]);
+            newest(&json.to_string(), (1, 0, 0)).unwrap().1
+        };
+        let ok = "https://gitlab.com/blancodadev/DejaVu/-/releases/v2.0.0";
+        assert_eq!(page(ok), ok);
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "http://gitlab.com/blancodadev/DejaVu/-/releases/v2.0.0",
+            "https://gitlab.com.example/x",
+            "https://gitlab.com@example.com/x",
+            "https://gitlab.com",
+            "HTTPS://GITLAB.COM/x",
+            "https://example.com/",
+            "",
+        ] {
+            assert_eq!(page(bad), FALLBACK, "{bad}");
+        }
+        // The same goes for html_url.
+        assert_eq!(
+            newest(
+                r#"[{"tag_name":"v2.0.0","html_url":"file:///C:/x.exe"}]"#,
+                (1, 0, 0)
+            )
+            .unwrap()
+            .1,
+            FALLBACK
         );
     }
 

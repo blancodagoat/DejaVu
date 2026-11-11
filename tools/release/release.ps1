@@ -642,8 +642,13 @@ try {
             $f = $null
             if ($have.ContainsKey($a.Name)) { $f = $have[$a.Name] }
             $sum = [string](Get-Prop $f 'file_sha256' '')
-            if ($null -eq $f -or [long](Get-Prop $f 'size' -1) -ne [long]$a.Size -or ($sum -ne '' -and $sum -cne $a.Sha256)) {
+            if ($null -eq $f -or [long](Get-Prop $f 'size' -1) -ne [long]$a.Size -or ($sum -ne '' -and $sum -ne $a.Sha256)) {
                 Say "verification failed: $($a.Name) is missing, or its size or SHA-256 differs, in package $pkgId; no release was created"
+                exit 10
+            }
+            # A missing hash would leave only name and size checked.
+            if ($sum -eq '') {
+                Say "verification failed: GitLab gave no SHA-256 for $($a.Name) in package $pkgId; no release was created"
                 exit 10
             }
         }

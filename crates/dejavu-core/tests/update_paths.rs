@@ -196,12 +196,21 @@ fn a_forgejo_release_list_still_offers_1_5_the_final() {
     let list: Vec<Value> = serde_json::from_str(FORGEJO_FIXTURE).unwrap();
     let forgejo_final = "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v2.0.0";
     for from in [(1, 5, 2), (1, 5, 0), (1, 4, 0)] {
+        // 2.0's port opens only pages on gitlab.com, so it gives the releases page here;
+        // 1.5's ParseNewest opens html_url as it stands, checked on the fixture below.
         assert_eq!(
             newest(&list, from),
-            Some(((2, 0, 0), forgejo_final.to_string())),
+            Some(((2, 0, 0), RELEASES_URL.to_string())),
             "from {from:?}"
         );
     }
+    let final_release = list
+        .iter()
+        .find(|r| r["tag_name"] == "v2.0.0")
+        .expect("fixture holds v2.0.0");
+    assert_eq!(final_release["html_url"], forgejo_final);
+    assert_eq!(final_release["draft"], false);
+    assert_eq!(final_release["prerelease"], false);
     // Its draft v2.0.1 never counts.
     assert_eq!(newest(&list, current("2.0.0")), None);
 }
