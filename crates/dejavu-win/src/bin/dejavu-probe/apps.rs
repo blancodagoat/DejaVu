@@ -659,7 +659,8 @@ const LOST_STEP_MS: f64 = 20.0;
 /// itself glitched while the run was measured, so the endpoint capture (the reference)
 /// lost frames (`DATA_DISCONTINUITY` after its first packet, or its stamps stepped) or a
 /// process-loopback capture lost whole packets. Measured when other work loaded the PC.
-/// A disturbed run is still judged; the verdict also says how the clean runs read.
+/// A disturbed run is printed and kept apart, not judged, and measured again
+/// (`SumTally::wants_another_run`).
 fn disturbance(cap: &Captured) -> Option<String> {
     let cuts = cap
         .endpoint
@@ -1285,12 +1286,21 @@ fn sum(args: &[String]) -> ExitCode {
         runs,
         ..SumTally::default()
     };
-    for i in 0..runs {
+    // A disturbed run (the audio engine glitched, `disturbance`) is printed, kept apart and
+    // measured again, at most `runs` times in all; the verdict judges clean runs only.
+    let mut attempts = 0;
+    while t.wants_another_run(attempts) {
+        let i = attempts;
+        attempts += 1;
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
         let wav = out.as_ref().map(|d| d.join(format!("s1_n{n}_r{i}")));
         // The exclude route leaves out an idle helper, so every member stays in it. A fresh
         // helper per run: `idle` sleeps at most 60 s, and a dead helper's PID could be
         // reused by a member child.
         let Some(mut helper) = spawn_piped(&exe, &["idle".into(), "60000".into()]) else {
+            t.failed += 1;
             println!("S1 run n={n} i={i} NOT MEASURED: the exclude helper did not start");
             continue;
         };
@@ -1309,7 +1319,9 @@ fn sum(args: &[String]) -> ExitCode {
                     "S1 run n={n} i={i} {} act_ms {:.0} lag_ms [{}] score_min {:.2} sum_minus_endpoint_ms [{}] qpc_sum_minus_endpoint_ms [{}] exclude_minus_endpoint_ms [{}] stamp_moves [{}] level_sum_vs_endpoint_db {:+.2} level_exclude_vs_endpoint_db {:+.2} holes sum {} endpoint {} sum_only {:?} exclude_only {:?} unstamped {}",
                     run.disturbed
                         .as_ref()
-                        .map_or("clean".to_string(), |d| format!("DISTURBED ({d})")),
+                        .map_or("clean".to_string(), |d| format!(
+                            "DISTURBED ({d}; not judged, measured again)"
+                        )),
                     run.act_ms,
                     fmt_opt(&run.lags.iter().map(|l| l.map(|l| l.0)).collect::<Vec<_>>()),
                     run.lags
@@ -1333,14 +1345,16 @@ fn sum(args: &[String]) -> ExitCode {
                     r.unstamped
                 );
             }
-            Err(e) => println!("S1 run n={n} i={i} NOT MEASURED: {e}"),
+            Err(e) => {
+                t.failed += 1;
+                println!("S1 run n={n} i={i} NOT MEASURED: {e}");
+            }
         }
-        std::thread::sleep(Duration::from_millis(300));
     }
     let (pass, level) = s1_verdict(&t, sysfx_disabled);
     let within = |bar: f64| t.onsets.iter().filter(|d| d.abs() <= bar).count();
     println!(
-        "S1 verdict n={n} runs {}/{} onsets {} within_1ms {} within_2ms {} within_3ms {} worst_onset_ms {:.2} range_ms {} runs_within_1ms {} disturbed_runs {} clean_runs_range_ms {} missing_onsets {} uncalibrated {} lag_ms {} qpc_only_ms {} exclude_vs_endpoint_ms {} exclude_only_holes {} longest_ms {:.1} {level} sum_only_holes {} pass {pass}",
+        "S1 verdict n={n} runs {}/{} onsets {} within_1ms {} within_2ms {} within_3ms {} worst_onset_ms {:.2} range_ms {} runs_within_1ms {} not_measured {} disturbed_runs_redone {} disturbed_range_ms {} missing_onsets {} uncalibrated {} lag_ms {} qpc_only_ms {} exclude_vs_endpoint_ms {} exclude_only_holes {} longest_ms {:.1} {level} sum_only_holes {} pass {pass}",
         t.measured,
         t.runs,
         t.onsets.len(),
@@ -1350,8 +1364,9 @@ fn sum(args: &[String]) -> ExitCode {
         t.worst_onset(),
         fmt_range(&t.onsets),
         t.runs_within_1ms,
+        t.failed,
         t.disturbed,
-        fmt_range(&t.clean_onsets),
+        fmt_range(&t.disturbed_onsets),
         t.missing,
         t.uncalibrated,
         fmt_range(&t.lags),
@@ -1368,15 +1383,20 @@ fn sum(args: &[String]) -> ExitCode {
 #[derive(Clone, Debug)]
 struct SumTally {
     runs: usize,
+    /// Runs measured clean, the ones the verdict judges.
     measured: usize,
-    /// Every onset of the calibrated sum against the endpoint capture, in ms.
+    /// Runs that could not run (a member or the helper did not start, a read failed).
+    failed: usize,
+    /// Every onset of the calibrated sum against the endpoint capture in the clean runs, in
+    /// ms.
     onsets: Vec<f64>,
     /// Runs whose every onset is within 1 ms.
     runs_within_1ms: usize,
-    /// Runs in which the audio engine glitched (`disturbance`), and the onsets of the
-    /// other runs alone. Findings: the verdict judges every run.
+    /// Runs in which the audio engine glitched (`disturbance`), and their onsets. A
+    /// finding, not judged: each one is measured again. Whether a run is disturbed is
+    /// read from the capture flags and stamps alone, never from its onsets.
     disturbed: usize,
-    clean_onsets: Vec<f64>,
+    disturbed_onsets: Vec<f64>,
     /// Onsets not found in the calibrated sum or the endpoint capture.
     missing: usize,
     /// Members whose sweep could not be placed.
@@ -1400,10 +1420,11 @@ impl Default for SumTally {
         SumTally {
             runs: 0,
             measured: 0,
+            failed: 0,
             onsets: Vec::new(),
             runs_within_1ms: 0,
             disturbed: 0,
-            clean_onsets: Vec::new(),
+            disturbed_onsets: Vec::new(),
             missing: 0,
             uncalibrated: 0,
             lags: Vec::new(),
@@ -1419,14 +1440,16 @@ impl Default for SumTally {
 }
 
 impl SumTally {
+    /// Adds one run. A disturbed run is a finding only: its onsets are kept apart and the
+    /// run is measured again (`wants_another_run`).
     fn add(&mut self, r: &RunResult, lags: &[Option<(f64, f64)>], disturbed: bool) {
-        self.measured += 1;
         let found: Vec<f64> = r.cal_vs_endpoint.iter().flatten().copied().collect();
         if disturbed {
             self.disturbed += 1;
-        } else {
-            self.clean_onsets.extend(&found);
+            self.disturbed_onsets.extend(found);
+            return;
         }
+        self.measured += 1;
         self.missing += r.cal_vs_endpoint.len() - found.len();
         if found.len() == r.cal_vs_endpoint.len() && found.iter().all(|d| d.abs() <= 1.0) {
             self.runs_within_1ms += 1;
@@ -1445,12 +1468,18 @@ impl SumTally {
         }
     }
 
+    /// Whether another run is owed after `attempts` runs: until `runs` runs are measured
+    /// clean or could not run, and at most `runs` disturbed runs are measured again.
+    fn wants_another_run(&self, attempts: usize) -> bool {
+        self.measured + self.failed < self.runs && attempts < 2 * self.runs
+    }
+
     fn worst_onset(&self) -> f64 {
         self.onsets.iter().map(|d| d.abs()).fold(0.0, f64::max)
     }
 }
 
-/// The S1 verdict and its level field: every run measured, every member calibrated,
+/// The S1 verdict and its level field: every run owed measured clean, every member calibrated,
 /// every onset found and within `ONSET_BAR_MS` of the endpoint capture's, no hole the
 /// endpoint lacks. The level bar holds only with effects off (Disable_SysFx 1); otherwise
 /// the level is printed as not judged and left out of `pass`.
@@ -2099,11 +2128,8 @@ mod tests {
             &[Some((30.0, 0.9)), None],
             false,
         );
-        t.add(&run(&[Some(0.1), None]), &[Some((21.0, 0.9)); 2], true);
+        t.add(&run(&[Some(0.1), None]), &[Some((21.0, 0.9)); 2], false);
         assert_eq!(t.measured, 3);
-        // The disturbed run is judged like the others and also counted apart.
-        assert_eq!(t.disturbed, 1);
-        assert_eq!(fmt_range(&t.clean_onsets), "[-1.00,+1.20]");
         assert_eq!(t.onsets.len(), 5);
         assert_eq!(t.runs_within_1ms, 1);
         assert_eq!(t.missing, 1);
@@ -2111,6 +2137,69 @@ mod tests {
         assert_eq!(fmt_range(&t.lags), "[+21.00,+30.00]");
         assert_eq!(fmt_range(&t.qpc), "[+28.00,+28.00]");
         assert_eq!(fmt_range(&[]), "[none]");
+    }
+
+    #[test]
+    fn a_disturbed_run_is_kept_apart_and_measured_again() {
+        let mut t = SumTally {
+            runs: 2,
+            ..SumTally::default()
+        };
+        let run = |cal: &[Option<f64>]| RunResult {
+            cal_vs_endpoint: cal.to_vec(),
+            ..RunResult::default()
+        };
+        assert!(t.wants_another_run(0));
+        t.add(
+            &run(&[Some(0.1), Some(-0.1)]),
+            &[Some((28.0, 1.0)); 2],
+            false,
+        );
+        // The engine glitched: its onsets, missing ones and lags are a finding only.
+        t.add(&run(&[Some(-10.0), None]), &[None; 2], true);
+        assert_eq!((t.measured, t.disturbed), (1, 1));
+        assert_eq!(fmt_range(&t.disturbed_onsets), "[-10.00,-10.00]");
+        assert_eq!(fmt_range(&t.onsets), "[-0.10,+0.10]");
+        assert_eq!((t.missing, t.uncalibrated), (0, 0));
+        // One run is still owed, so the disturbed one is measured again.
+        assert!(t.wants_another_run(2));
+        t.add(
+            &run(&[Some(0.0), Some(0.2)]),
+            &[Some((29.0, 1.0)); 2],
+            false,
+        );
+        assert!(!t.wants_another_run(3));
+        assert!(s1_verdict(&t, Some(false)).0);
+    }
+
+    #[test]
+    fn redoing_disturbed_runs_stops_at_its_budget_and_fails() {
+        let mut t = SumTally {
+            runs: 2,
+            ..SumTally::default()
+        };
+        let quiet = RunResult {
+            cal_vs_endpoint: vec![Some(0.0)],
+            ..RunResult::default()
+        };
+        let mut attempts = 0;
+        while t.wants_another_run(attempts) {
+            t.add(&quiet, &[Some((28.0, 1.0))], true);
+            attempts += 1;
+        }
+        // At most `runs` runs are measured again: a PC that keeps glitching is not measured.
+        assert_eq!(attempts, 2 * 2);
+        assert_eq!(t.measured, 0);
+        assert!(!s1_verdict(&t, Some(false)).0);
+        // A run that could not run counts against the runs owed; it is never redone.
+        let mut t = SumTally {
+            runs: 2,
+            ..SumTally::default()
+        };
+        t.failed += 1;
+        t.add(&quiet, &[Some((28.0, 1.0))], false);
+        assert!(!t.wants_another_run(2));
+        assert!(!s1_verdict(&t, Some(false)).0);
     }
 
     fn rows() -> Vec<(u32, u32, String)> {

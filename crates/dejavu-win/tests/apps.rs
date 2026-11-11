@@ -228,11 +228,13 @@ fn apps_s0_fixture_marks_the_copy() {
     }
 }
 
+/// Named `dev_*`: the players sound on the default endpoint, so the test shares nextest's
+/// `audio` group with the S1 tests, whose endpoint reference capture would hear it.
 #[test]
 #[ignore = "desktop"]
-fn apps_s0_default_player_track() {
+fn dev_s0_default_player_track() {
     if !session_is_active() {
-        println!("SKIP apps_s0_default_player_track: no active desktop session");
+        println!("SKIP dev_s0_default_player_track: no active desktop session");
         return;
     }
     let plain = scratch("s0_plain.mp4");
@@ -354,8 +356,11 @@ fn dev_s1_tools_read_known_shifts() {
 /// endpoint capture's, the sum's 1 kHz level within 1 dB of the endpoint's, and no hole
 /// over 2 ms that the endpoint capture lacks. Effects and master volume are left as the
 /// PC has them (owner rows); the probe prints the endpoint's effects state and judges the
-/// level bar only with effects off. Named `dev_*`: it plays on the default endpoint
-/// (nextest `audio` group).
+/// level bar only with effects off. A run in which the audio engine glitched (endpoint
+/// discontinuity or stamp step, or a process capture losing 20 ms or more) is printed as
+/// DISTURBED, not judged, and measured again, at most 10 times per member count. Named
+/// `dev_*`: it plays on the default endpoint (nextest `audio` group). It is also
+/// load-sensitive and belongs in the run-alone override.
 #[test]
 #[ignore = "desktop"]
 fn dev_s1_sum_matches_endpoint() {
