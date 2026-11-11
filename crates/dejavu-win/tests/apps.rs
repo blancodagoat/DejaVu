@@ -8,3 +8,302 @@ fn apps_suite_links() {
     let linked = std::mem::size_of::<u8>() == 1;
     assert!(linked);
 }
+
+// ---- Spike S0: which audio track default players play (P1a) ----
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use dejavu_core::mp4_tracks::read_audio_tracks;
+use dejavu_core::tracks::TrackKind;
+use dejavu_win::audio::AudioLoopback;
+use dejavu_win::mf::measure_tone_level_track;
+use dejavu_win::native::process_rows;
+use dejavu_win::testutil::{
+    FixtureExtras, FixtureSpec, TONE_PEAK, fixture_track_hz, write_fixture_ex,
+};
+
+/// A tone this loud (amplitude 0..1; `TONE_PEAK` is about 0.01 at full player volume, a
+/// player at a low app volume reads a fraction of it) counts as heard.
+const HEARD: f64 = 0.0004;
+/// Fixture length: long enough that a slow player start still has sound left.
+const FIXTURE_SECS: u32 = 40;
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dejavu-apps-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+/// The Mix (440 Hz) plus three tracks (660, 880, 1100 Hz), with a Mix copy last when
+/// `mix_copy`. Quiet, so nothing is loud while the player runs.
+fn s0_fixture(path: &Path, mix_copy: bool) -> Result<(), String> {
+    let spec = FixtureSpec {
+        width: 320,
+        height: 240,
+        frames: 10 * FIXTURE_SECS,
+        fps: 10,
+        luma: 100,
+        fragmented: false,
+        audio: true,
+    };
+    let mut titles: Vec<String> = ["Mix", "Game", "Discord", "Microphone"]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    if mix_copy {
+        titles.push("Mix (copy)".into());
+    }
+    let extras = FixtureExtras {
+        audio_tracks: 4,
+        mix_copy_last: mix_copy,
+        tone_peak: Some(TONE_PEAK),
+        track_titles: titles,
+        ..FixtureExtras::default()
+    };
+    write_fixture_ex(path, &spec, &extras)
+}
+
+fn session_is_active() -> bool {
+    let out = std::process::Command::new("query").arg("session").output();
+    out.map(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.starts_with('>') && l.contains("Active"))
+    })
+    .unwrap_or(false)
+}
+
+/// Process ids named `name` (no .exe, case-insensitive).
+fn pids_named(name: &str) -> Vec<u32> {
+    process_rows()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, _, n)| n.eq_ignore_ascii_case(name))
+        .map(|(p, _, _)| p)
+        .collect()
+}
+
+/// The pid whose parent is not another process of the same name: the root of the
+/// player's tree.
+fn tree_root(name: &str) -> Option<u32> {
+    let rows = process_rows()?;
+    rows.iter()
+        .filter(|(_, _, n)| n.eq_ignore_ascii_case(name))
+        .find(|(_, parent, _)| {
+            !rows
+                .iter()
+                .any(|(p, _, n)| p == parent && n.eq_ignore_ascii_case(name))
+        })
+        .map(|(p, _, _)| *p)
+}
+
+/// Closes every process named `name` that was not running before the test started.
+struct Closer {
+    name: &'static str,
+    before: Vec<u32>,
+}
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        for pid in pids_named(self.name) {
+            if !self.before.contains(&pid) {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .output();
+            }
+        }
+    }
+}
+
+/// Include-captures the tree rooted at `pid` for `listen` and returns the level of each
+/// of the four fixture tones (index = fixture track).
+fn heard_levels(pid: u32, listen: Duration) -> Option<[f64; 4]> {
+    let path = scratch("s0_cap.mp4");
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start(&path, pid, true, true, false)?;
+    std::thread::sleep(listen);
+    drop(capture);
+    let mut levels = [0.0; 4];
+    let overall = dejavu_win::mf::measure_audio_level(&path).unwrap_or(-1.0);
+    println!("S0   overall level in the window: {overall:.4}");
+    for (i, l) in levels.iter_mut().enumerate() {
+        *l = measure_tone_level_track(&path, fixture_track_hz(i as u32), 0).unwrap_or(0.0);
+    }
+    let _ = std::fs::remove_file(&path);
+    Some(levels)
+}
+
+/// The fixture track whose tone is loudest, when it is loud enough to count as heard.
+fn heard_track(levels: &[f64; 4]) -> Option<usize> {
+    let (i, v) = levels
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, v)| (i, *v))?;
+    (v >= HEARD).then_some(i)
+}
+
+/// Opens `file` in `exe` and returns which fixture track the player's tree plays, with
+/// the levels. `None` when the player never became audible.
+fn play_and_listen(exe: &str, process: &'static str, file: &Path) -> Option<(usize, [f64; 4])> {
+    let _closer = Closer {
+        name: process,
+        before: pids_named(process),
+    };
+    std::process::Command::new(exe).arg(file).spawn().ok()?;
+    let start = Instant::now();
+    let mut best = None;
+    while start.elapsed() < Duration::from_secs(30) && best.is_none() {
+        std::thread::sleep(Duration::from_secs(3));
+        let Some(root) = tree_root(process) else {
+            println!("S0 {process}: no process yet");
+            if start.elapsed() > Duration::from_secs(9) {
+                // A launcher that exits without leaving a player (the legacy stub).
+                break;
+            }
+            continue;
+        };
+        let levels = heard_levels(root, Duration::from_secs(3));
+        println!("S0 {process} root {root}: levels {levels:.4?}");
+        if let Some(levels) = levels
+            && let Some(track) = heard_track(&levels)
+        {
+            best = Some((track, levels));
+        }
+    }
+    best
+}
+
+fn ffprobe_default_audio(path: &Path) -> Option<Vec<bool>> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream_disposition=default",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim() == "1")
+            .collect()
+    })
+}
+
+/// Whether a Store app is installed, by package name (`None`: could not ask).
+fn store_app_installed(package: &str) -> Option<bool> {
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("(Get-AppxPackage -Name {package} | Measure-Object).Count"),
+        ])
+        .output()
+        .ok()?;
+    let n: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(n > 0)
+}
+
+#[test]
+#[ignore = "media"]
+fn apps_s0_fixture_marks_the_copy() {
+    let path = scratch("s0_layout.mp4");
+    s0_fixture(&path, true).unwrap();
+    let tracks = read_audio_tracks(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(tracks.len(), 5);
+    assert_eq!(tracks[0].kind, TrackKind::Mix);
+    assert_eq!(tracks[4].kind, TrackKind::MixCopy);
+    for t in &tracks[1..4] {
+        assert_ne!(t.kind, TrackKind::MixCopy);
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
+fn apps_s0_default_player_track() {
+    if !session_is_active() {
+        println!("SKIP apps_s0_default_player_track: no active desktop session");
+        return;
+    }
+    let plain = scratch("s0_plain.mp4");
+    let copy = scratch("s0_copy.mp4");
+    s0_fixture(&plain, false).unwrap();
+    s0_fixture(&copy, true).unwrap();
+
+    // The ffprobe half: only the first audio stream is default, in both layouts.
+    for (name, path) in [("plain", &plain), ("copy", &copy)] {
+        match ffprobe_default_audio(path) {
+            Some(flags) => {
+                println!("S0 ffprobe {name}: default per audio stream {flags:?}");
+                assert_eq!(flags.iter().filter(|d| **d).count(), 1, "{name}: {flags:?}");
+                assert!(flags[0], "{name}: track 1 is the default");
+            }
+            None => println!("SKIP S0 ffprobe {name}: ffprobe is not on PATH"),
+        }
+    }
+
+    // (label, launcher exe, process name): `explorer.exe <file>` opens the file in the
+    // PC's default app, which is the Photos app here; the legacy Media Player launches
+    // through its own exe.
+    let players = [
+        ("Photos (default app for .mp4)", "explorer.exe", "Photos"),
+        (
+            "Windows Media Player Legacy",
+            r"C:\Program Files\Windows Media Player\wmplayer.exe",
+            "wmplayer",
+        ),
+    ];
+    let mut failures = Vec::new();
+    let mut measured = 0;
+    for (label, exe, process) in players {
+        let installed = exe == "explorer.exe" || Path::new(exe).exists();
+        if !installed || !pids_named(process).is_empty() {
+            println!("SKIP S0 {label}: not installed or already running");
+            continue;
+        }
+        for (layout, file) in [("plain", &plain), ("copy", &copy)] {
+            match play_and_listen(exe, process, file) {
+                Some((track, levels)) => {
+                    measured += 1;
+                    println!(
+                        "S0 {label} {layout}: plays fixture track {} ({} Hz), levels {levels:.4?}",
+                        track + 1,
+                        fixture_track_hz(track as u32)
+                    );
+                    if layout == "copy" && track != 0 {
+                        failures.push(format!(
+                            "{label} plays track {} for the Mix copy layout",
+                            track + 1
+                        ));
+                    }
+                }
+                None => println!("S0 {label} {layout}: never audible (not measured)"),
+            }
+        }
+    }
+    for (label, package) in [
+        ("Windows Media Player (Store)", "Microsoft.ZuneMusic"),
+        ("Films and TV", "Microsoft.ZuneVideo"),
+    ] {
+        match store_app_installed(package) {
+            Some(true) => println!(
+                "SKIP S0 {label}: installed, but launching a Store app with a file is not automated here"
+            ),
+            _ => println!("SKIP S0 {label}: not installed"),
+        }
+    }
+    let _ = std::fs::remove_file(&plain);
+    let _ = std::fs::remove_file(&copy);
+    println!("S0 players measured (layout runs): {measured}");
+    assert!(failures.is_empty(), "{failures:?}");
+}
