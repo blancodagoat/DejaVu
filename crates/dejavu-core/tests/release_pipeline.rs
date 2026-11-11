@@ -620,6 +620,17 @@ fn workflow_file() {
         .position(|s| s.run.contains("git init"))
         .expect("a checkout step");
     assert!(checkout > 0);
+    // cmd echoes each command it runs; the token line must never be printed, masked or not.
+    assert!(
+        st[checkout].run.trim_start().starts_with("@echo off\n"),
+        "{}",
+        st[checkout].text
+    );
+    assert!(
+        st[checkout].text.contains("shell: cmd"),
+        "{}",
+        st[checkout].text
+    );
 
     let last = y.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
     assert_eq!(last.trim(), "exit $LASTEXITCODE", "{y}");
@@ -651,6 +662,11 @@ struct Stub {
 
 impl Stub {
     fn new(commit_status: u16) -> Stub {
+        Stub::with_branch(commit_status, None)
+    }
+
+    /// `branch_tip`: the commit id the branches API reports, or None for a 404.
+    fn with_branch(commit_status: u16, branch_tip: Option<&str>) -> Stub {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::atomic::AtomicBool;
         use std::sync::{Arc, Mutex};
@@ -659,6 +675,7 @@ impl Stub {
         let log = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (log2, stop2) = (log.clone(), stop.clone());
+        let branch_tip = branch_tip.map(str::to_string);
         let thread = std::thread::spawn(move || {
             for conn in listener.incoming() {
                 if stop2.load(Ordering::SeqCst) {
@@ -695,6 +712,14 @@ impl Stub {
                     .push(format!("{method} {path} auth={auth}"));
                 let (status, text) = if method == "GET" && path.contains("/git/commits/") {
                     (commit_status, "{\"sha\":\"x\"}".to_string())
+                } else if method == "GET" && path.contains("/branches/") {
+                    match &branch_tip {
+                        Some(id) => (
+                            200,
+                            format!("{{\"name\":\"b\",\"commit\":{{\"id\":\"{id}\"}}}}"),
+                        ),
+                        None => (404, "{}".to_string()),
+                    }
                 } else if method == "GET" && path.contains("/releases/tags/") {
                     (404, "{}".to_string())
                 } else if method == "GET" {
@@ -907,26 +932,82 @@ fn real_run_accepts_public_branch_tip() {
     );
 }
 
-#[test]
-fn real_run_skips_branch_check_without_the_ref() {
-    let stub = Stub::new(200);
+const NO_REF: &str = "s5r-no-such-branch-anywhere";
+
+/// A real run with -Target FAKE_SHA and a -PublicBranch that has no local ref, as on the
+/// runner, whose checkout fetches only the tagged commit.
+fn run_without_the_ref(stub: &Stub) -> (Run, Vec<String>) {
     let s = Sandbox::new();
     s.notes("v2.0.0", NOTES);
     let mut c = s.real_command(&stub.api);
-    c.args([
-        "-Target",
-        FAKE_SHA,
-        "-PublicBranch",
-        "s5r-no-such-branch-anywhere",
-    ]);
+    c.args(["-Target", FAKE_SHA, "-PublicBranch", NO_REF]);
     let r = Run::of(c);
-    assert_eq!(r.code, 5, "{}", r.text);
+    assert!(s.out_names().is_empty(), "{}", r.text);
+    let reqs = stub.requests();
     assert!(
-        r.text
-            .contains("no local ref s5r-no-such-branch-anywhere; skipped the public branch check"),
+        reqs.iter()
+            .all(|q| !q.starts_with("POST") && !q.starts_with("PATCH")),
+        "{reqs:?}"
+    );
+    (r, reqs)
+}
+
+#[test]
+fn real_run_checks_the_remote_branch_without_the_ref() {
+    // The target check passes against the public repo's branch; the setup check stops it.
+    let stub = Stub::with_branch(200, Some(FAKE_SHA));
+    let (r, reqs) = run_without_the_ref(&stub);
+    assert_eq!(r.code, 5, "{}", r.text);
+    assert!(!r.text.contains("skipped"), "{}", r.text);
+    assert!(
+        r.text.contains(&format!(
+            "target {FAKE_SHA} is on blancodagoat/DejaVu and is the tip of {NO_REF} there"
+        )),
         "{}",
         r.text
     );
+    assert_eq!(
+        reqs[..2],
+        [
+            format!("GET /api/v1/repos/blancodagoat/DejaVu/git/commits/{FAKE_SHA} auth=false"),
+            format!("GET /api/v1/repos/blancodagoat/DejaVu/branches/{NO_REF} auth=false"),
+        ],
+        "{}",
+        r.text
+    );
+}
+
+#[test]
+fn real_run_refuses_a_target_that_is_not_the_remote_tip() {
+    // A commit that is on the public repo but is not its branch tip: an older or side commit.
+    let other = "fedcba9876543210fedcba9876543210fedcba98";
+    let stub = Stub::with_branch(200, Some(other));
+    let (r, reqs) = run_without_the_ref(&stub);
+    assert_eq!(r.code, 12, "{}", r.text);
+    assert!(
+        r.text.contains(&format!(
+            "target {FAKE_SHA} is not the tip of {NO_REF} on blancodagoat/DejaVu ({other})"
+        )),
+        "{}",
+        r.text
+    );
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+}
+
+#[test]
+fn real_run_refuses_when_the_remote_branch_is_unknown() {
+    // No local ref and no such branch on the public repo: refuse, never skip.
+    let stub = Stub::with_branch(200, None);
+    let (r, reqs) = run_without_the_ref(&stub);
+    assert_eq!(r.code, 12, "{}", r.text);
+    assert!(
+        r.text.contains(&format!(
+            "cannot read the tip of {NO_REF} on blancodagoat/DejaVu"
+        )),
+        "{}",
+        r.text
+    );
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
 }
 
 #[test]

@@ -12,9 +12,11 @@
   The target is a commit on the public branch (e1-public, the PUBLIC=1 rewrite), never a v2-rust
   commit: v2-rust commits do not exist on the public repo and their tree holds private files.
   A real run takes -Target, or GITHUB_SHA (set by Forgejo for tag runs), and refuses to guess.
-  Before the draft is created it checks, with an anonymous GET, that the commit is on -Repo, and,
-  when a local ref named by -PublicBranch exists, that -Target is its tip. A dry run falls back to
-  the local HEAD and only prints the checks a real run would make.
+  Before the draft is created it checks, with an anonymous GET, that the commit is on -Repo, and
+  that -Target is the tip of -PublicBranch: of the local ref when one exists (a manual release
+  from an e1-public checkout), else of that branch on -Repo, read with a second anonymous GET (the
+  runner's checkout fetches only the tagged commit). It never skips the tip check. A dry run falls
+  back to the local HEAD and only prints the checks a real run would make.
 
   Exit codes: 0 ok; 2 bad tag or unsupported prerelease; 3 final without notes; 4 setup missing;
   5 version mismatch; 6 notices missing; 7 asset over 100 MB; 8 tag already published;
@@ -191,22 +193,39 @@ function Fail-Write([string]$what, $r) {
 
 $CommitPath = "$RepoPath/git/commits/$Target"
 if ($DryRun) {
-    Say "DRYRUN: a real run checks GET $Api$CommitPath (anonymous) and that -Target is the tip of $PublicBranch, when that ref exists"
+    Say "DRYRUN: a real run checks GET $Api$CommitPath (anonymous) and that -Target is the tip of $PublicBranch (the local ref, else GET $Api$RepoPath/branches/$PublicBranch)"
 }
 else {
     if ($Target -cnotmatch '^[0-9a-f]{40}\z') {
         Stop-With 11 "target $Target is not a full commit sha; pass -Target <sha of the e1-public commit>"
     }
-    try { $r = Invoke-Curl 'GET' $CommitPath '' '' '' $false }
+    $BranchSha = Resolve-Rev $PublicBranch
+    $BranchPath = "$RepoPath/branches/" + [Uri]::EscapeDataString($PublicBranch)
+    $rb = $null
+    try {
+        $r = Invoke-Curl 'GET' $CommitPath '' '' '' $false
+        if ($r.Status -eq '200' -and $BranchSha -eq '') { $rb = Invoke-Curl 'GET' $BranchPath '' '' '' $false }
+    }
     finally {
         if (Test-Path -LiteralPath $TempDir) { Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
     if ($r.Status -ne '200') {
         Stop-With 11 "target $Target is not on $Repo; push e1-public first (GET $CommitPath -> HTTP $($r.Status))"
     }
-    $BranchSha = Resolve-Rev $PublicBranch
-    if ($BranchSha -eq '') {
-        Say "target $Target is on $Repo; no local ref $PublicBranch; skipped the public branch check"
+    if ($null -ne $rb) {
+        # No local ref (the runner): the public repo's branch tip decides.
+        $RemoteSha = ''
+        if ($rb.Status -eq '200') {
+            try { $RemoteSha = [string](Get-Prop (Get-Prop (ConvertFrom-Json $rb.Body) 'commit' $null) 'id' '') }
+            catch { $RemoteSha = '' }
+        }
+        if ($RemoteSha -cnotmatch '^[0-9a-f]{40}\z') {
+            Stop-With 12 "cannot read the tip of $PublicBranch on $Repo (GET $BranchPath -> HTTP $($rb.Status)); refusing to release an unchecked target"
+        }
+        if ($RemoteSha -cne $Target) {
+            Stop-With 12 "target $Target is not the tip of $PublicBranch on $Repo ($RemoteSha); tag and release the e1-public tip"
+        }
+        Say "target $Target is on $Repo and is the tip of $PublicBranch there"
     }
     elseif ($BranchSha -cne $Target) {
         Stop-With 12 "target $Target is not the tip of $PublicBranch ($BranchSha); tag and release the e1-public tip"

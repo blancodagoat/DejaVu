@@ -30,7 +30,9 @@ jobs:
           if ($env:GITHUB_REPOSITORY -ne 'blancodagoat/DejaVu') { Write-Host "release.yml runs only in blancodagoat/DejaVu, not in '$env:GITHUB_REPOSITORY'"; exit 1 }
 
       # Plain git with the job token, as in build.yml: no checkout action, no Node needed.
-      # SVT-AV1 is a pinned submodule that svt-av1-sys builds from source.
+      # SVT-AV1 is a pinned submodule that svt-av1-sys builds from source. Echo is off so cmd
+      # never prints the line with the token, whether or not the runner masks it. Only the
+      # tagged commit is fetched; release.ps1 reads the e1-public tip from the API instead.
       - name: Checkout
         shell: cmd
         env:
@@ -38,6 +40,7 @@ jobs:
           SHA: ${{ github.sha }}
           JOB_TOKEN: ${{ github.token }}
         run: |
+          @echo off
           git init -q . || exit /b 1
           git remote add origin "%REPO_URL%" || exit /b 1
           git -c http.extraheader="Authorization: token %JOB_TOKEN%" fetch -q --depth 1 origin %SHA% || exit /b 1
