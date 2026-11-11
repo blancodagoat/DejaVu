@@ -25,6 +25,8 @@ exe = { max-threads = 4 }
 capture = { max-threads = 1 }
 # The default audio endpoints (loopback and microphone).
 audio = { max-threads = 1 }
+# Stage 4b per-app audio suite: real audio sessions and per-process capture.
+apps = { max-threads = 1 }
 # The recording encoder tests (encode suite): rate control, key placement, pool use.
 encoder = { max-threads = 1 }
 # Tests that write or decode fixture clips on the hardware encoder and decoder. GeForce
@@ -184,3 +186,8 @@ test-group = "encoder"
 [[profile.gated.overrides]]
 filter = 'binary_id(dejavu-win::hdr) & test(/^desk_/)'
 test-group = "desktop"
+
+# Stage 4b: the apps suite plays and captures audio sessions, one test at a time.
+[[profile.gated.overrides]]
+filter = 'binary_id(dejavu-win::apps)'
+test-group = "apps"

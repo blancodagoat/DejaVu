@@ -17,6 +17,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
 };
 
+#[path = "dejavu-probe/apps.rs"]
+mod apps;
 #[path = "dejavu-probe/hdr.rs"]
 mod hdr;
 #[path = "dejavu-probe/tracks.rs"]
@@ -28,6 +30,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("tracksspike" | "tone" | "idle") => tracks::run(&args[1..]),
+        Some("appsspike") => apps::run(&args[1..]),
         Some("hdrspike" | "hdrpattern") => hdr::run(&args[1..]),
         Some("pin") => report(pin()),
         Some("probe") => probe(),
