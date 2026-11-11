@@ -533,6 +533,64 @@ fn steps(y: &str) -> Vec<Step> {
     out
 }
 
+fn check_binary(file: &Path) -> Run {
+    let mut c = Command::new("powershell.exe");
+    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(repo_root().join("tools/release/check-binary.ps1"))
+        .arg("-Path")
+        .arg(file);
+    Run::of(c)
+}
+
+#[test]
+fn check_binary_catches_paths() {
+    let dir = std::env::temp_dir().join(format!("dejavu-chkbin-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let clean = dir.join("clean.bin");
+    fs::write(
+        &clean,
+        b"MZ\0\0 /dejavu/crates/dejavu/src/main.rs /cargo/registry/src/x \0\0",
+    )
+    .unwrap();
+    let r = check_binary(&clean);
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert!(r.text.contains("clean:"), "{}", r.text);
+
+    let wide: Vec<u8> = r"Users\x"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    for (name, bytes) in [
+        ("users", b"..\0C:\\Users\\someone\\x.rs\0".to_vec()),
+        ("dev", b"..\0src/dejavu-dev/x\0".to_vec()),
+        (
+            "registry",
+            b"..\0C:\\home\\.cargo\\registry\\src\\a.rs\0".to_vec(),
+        ),
+        ("pdb", b"..\0D:\\build\\out\\DejaVu.pdb\0".to_vec()),
+        ("wide", wide),
+    ] {
+        let f = dir.join(format!("{name}.bin"));
+        fs::write(&f, bytes).unwrap();
+        let r = check_binary(&f);
+        assert_eq!(r.code, 1, "{name}: {}", r.text);
+        assert!(r.text.contains("offset"), "{name}: {}", r.text);
+    }
+
+    let both = dir.join("both.bin");
+    fs::write(&both, b"C:\\Users\\someone\\x.rs dejavu-dev").unwrap();
+    let r = check_binary(&both);
+    assert_eq!(r.code, 1, "{}", r.text);
+    assert!(
+        r.text.contains(r"Users\") && r.text.contains("dejavu-dev"),
+        "{}",
+        r.text
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn workflow_file() {
     let path = repo_root().join(".forgejo/workflows/release.yml");
@@ -554,6 +612,8 @@ fn workflow_file() {
     );
     assert!(y.contains("tools/installer/build.ps1"));
     assert!(y.contains("tools/release/release.ps1"));
+    assert!(y.contains("tools/release/release-flags.ps1"));
+    assert!(y.contains("tools/release/check-binary.ps1"));
     assert!(y.contains("FORGEJO_TOKEN: ${{ secrets.RELEASE_TOKEN }}"));
 
     // Repository guard: a job-level if, and a first step that stops on its own too.
@@ -588,6 +648,35 @@ fn workflow_file() {
             assert!(call < s.run.find("cargo ").unwrap(), "{}", s.text);
         }
     }
+    // The shipped exe is built with the path-remap flags, then scanned before packaging.
+    let build = st
+        .iter()
+        .position(|s| s.run.contains("cargo build --release"))
+        .expect("a build step");
+    let flags = st
+        .iter()
+        .position(|s| s.run.contains("release-flags.ps1"))
+        .expect("a flags step");
+    assert!(flags < build, "{y}");
+    let scan = st
+        .iter()
+        .position(|s| s.run.contains("check-binary.ps1"))
+        .expect("a scan step");
+    let pack = st
+        .iter()
+        .position(|s| s.run.contains("tools/installer/build.ps1"))
+        .expect("an installer step");
+    assert!(build < scan && scan < pack, "{y}");
+    assert!(
+        st[scan].run.contains("target/release/DejaVu.exe"),
+        "{}",
+        st[scan].text
+    );
+    assert!(
+        st[scan].run.contains("exit $LASTEXITCODE"),
+        "{}",
+        st[scan].text
+    );
     let publish = st
         .iter()
         .find(|s| s.run.contains("tools/release/release.ps1"))

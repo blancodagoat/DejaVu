@@ -25,6 +25,23 @@ The setup's version resource: `ProductName` `DejaVu`, `ProductVersion` the versi
 `1.99.N.0`). Prereleases other than `2.0.0-*` are refused. Inno pads these strings with trailing
 spaces, so trim them before comparing.
 
+## Building the shipped exe
+
+The exe that goes into a release is built so it names no folder of the build PC:
+
+```
+. tools/release/release-flags.ps1
+cargo build --release --locked -p dejavu
+tools/release/check-binary.ps1 -Path target/release/DejaVu.exe
+```
+
+`release-flags.ps1` sets `RUSTFLAGS` (path remaps for the checkout, the cargo home and the toolchain,
+and `/PDBALTPATH` so the debug directory names only the PDB file) and `CFLAGS` (`/d1trimfile` for the
+SVT-AV1 C sources) for the current shell only. The profile setting `trim-paths` is not used because it
+is still nightly-only. `check-binary.ps1` fails on the user name, `Users\`, `dejavu-dev`, an absolute
+`.cargo\registry` path and an absolute `.pdb` path. Run it on `DejaVu.exe`, not on the setup, which is
+LZMA-compressed. Panic locations in `log.txt` read `/dejavu/crates/...` in such a build.
+
 ## What setup does
 
 - **A running DejaVu (1.x or 2.0)** is found by its single-instance mutex. Setup asks before closing

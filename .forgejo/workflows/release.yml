@@ -53,11 +53,24 @@ jobs:
           call "%VCVARS%" >nul 2>&1
           cargo test --workspace --locked
 
+      # The shipped exe is built with path-remap flags, so it names no build-PC folder. The script
+      # sets RUSTFLAGS here and, on a runner, writes it to GITHUB_ENV for the later steps.
+      - name: Shipped-build flags
+        shell: pwsh
+        run: |
+          . tools/release/release-flags.ps1
+
       - name: Build the app
         shell: cmd
         run: |
           call "%VCVARS%" >nul 2>&1
           cargo build --release --locked -p dejavu
+
+      - name: Scan the app for build-PC paths
+        shell: pwsh
+        run: |
+          tools/release/check-binary.ps1 -Path target/release/DejaVu.exe
+          exit $LASTEXITCODE
 
       - name: Build the installer
         shell: pwsh
