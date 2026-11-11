@@ -790,6 +790,7 @@ impl ReplayBuffer {
     /// Every Discord-name decision goes through the buffer's wrappers, so a test's
     /// stand-in names reach it. Takes a process snapshot or two; never holds a lock
     /// across them.
+    #[allow(deprecated)] // the `_legacy` guard helpers until P9 rewrites this plan
     fn audio_plan(&self, window: isize) -> AudioPlan {
         let c = self.config().clone();
         let discord = self.discord_names();
@@ -856,10 +857,10 @@ impl ReplayBuffer {
             let rows = native::process_rows();
             plan.mix_pid = native::find_exclude_pid(&mix_exclude);
             if let Some(rows) = &rows {
-                plan.discord_baseline = audio_math::discord_at_route(&discord, rows);
+                plan.discord_baseline = audio_math::discord_at_route_legacy(&discord, rows);
                 // Process loopback excludes one tree. A second client is audible in
-                // track 1, as in 1.4; the guard leaves it alone (see `guard_check`).
-                let others = audio_math::unexcluded_discord(&discord, plan.mix_pid, rows);
+                // track 1, as in 1.4; the guard leaves it alone (see `guard_check_legacy`).
+                let others = audio_math::unexcluded_discord_legacy(&discord, plan.mix_pid, rows);
                 let excludes_discord = rows
                     .iter()
                     .any(|r| r.0 == plan.mix_pid && named_in(&discord, &r.2));

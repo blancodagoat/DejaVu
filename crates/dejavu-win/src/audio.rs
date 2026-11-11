@@ -177,9 +177,9 @@ pub struct AudioPlan {
     /// guard, track 1 is written as it is captured (the stage 1 and A3 behavior).
     pub discord_names: Vec<String>,
     /// Every Discord process that ran just before the route was picked
-    /// (`audio_math::discord_at_route`). Process loopback excludes one tree, so a
+    /// (`audio_math::discord_at_route_legacy`). Process loopback excludes one tree, so a
     /// second client that was already there cannot be kept out by this route or by the
-    /// next one: the guard does not count it (`audio_math::guard_check`). Empty: every
+    /// next one: the guard does not count it (`audio_math::guard_check_legacy`). Empty: every
     /// Discord process outside the excluded tree counts.
     pub discord_baseline: Vec<u32>,
 }
@@ -435,8 +435,9 @@ pub fn blind_guard_checks_for_test(checks: u32) {
 }
 
 impl MixGuard {
-    /// One check (`audio_math::guard_check`) over a fresh process snapshot. A snapshot
-    /// that cannot be taken is `Blind`, never `Clear`.
+    /// One check (`audio_math::guard_check_legacy`) over a fresh process snapshot. A
+    /// snapshot that cannot be taken is `Blind`, never `Clear`.
+    #[allow(deprecated)] // P7 moves the guard to `guard_route_check`
     fn check(&self) -> am::GuardCheck {
         let forced = GUARD_BLIND_CHECKS
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -446,7 +447,7 @@ impl MixGuard {
         } else {
             crate::native::process_rows()
         };
-        am::guard_check(rows.as_deref(), &self.names, self.root, &self.baseline)
+        am::guard_check_legacy(rows.as_deref(), &self.names, self.root, &self.baseline)
     }
 }
 
@@ -483,6 +484,12 @@ impl GuardFlags {
                         "audio: could not check for Discord; track 1 holds the microphone only until a check works",
                     );
                 }
+                false
+            }
+            // The legacy check never holds. `Held` mutes as `Blind` does and never ends
+            // the checking; P7 gives it its own log line.
+            am::GuardCheck::Held => {
+                self.blind.store(true, Ordering::SeqCst);
                 false
             }
             am::GuardCheck::Clear => {
@@ -2608,8 +2615,13 @@ mod tests {
 
     #[test]
     fn guard_flags_mute_while_blind_and_stay_hit() {
-        use am::GuardCheck::{Blind, Clear, Hit};
+        use am::GuardCheck::{Blind, Clear, Held, Hit};
         let f = GuardFlags::default();
+        assert!(!f.record(Clear));
+        assert!(!f.muted() && !f.hit());
+        // A held tree mutes like a blind check and asks for no new segment either.
+        assert!(!f.record(Held));
+        assert!(f.muted() && !f.hit());
         assert!(!f.record(Clear));
         assert!(!f.muted() && !f.hit());
         // A check that could not run mutes, and asks for no new segment.

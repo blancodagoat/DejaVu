@@ -366,22 +366,232 @@ pub fn dump_line(id: Option<&str>, is_default: bool, pids: &[(u32, Option<String
 /// What one check of track 1's mix guard found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardCheck {
-    /// No Discord client beyond the ones the route was picked with.
+    /// Nothing kept out of track 1 can be heard on its route.
     Clear,
-    /// A Discord client that started after the route was picked.
+    /// A kept-out process the route hears started after it was picked (or the user
+    /// turned an app Off): track 1 is muted and the next segment re-plans.
     Hit,
     /// The process list could not be read, so nothing is known: track 1 keeps its
     /// system part back until a check works again (fail closed).
     Blind,
+    /// A kept-out tree the route cannot separate is running (the fail-closed route), or
+    /// the route may hear an app the keys cannot name (`UNLISTED_OFF`). Muted like
+    /// `Blind`; never asks for a new segment, which would pick the same route.
+    Held,
+}
+
+/// Track 1's route as the guard sees it, borrowed from `audio_route::TrackOne`. There is
+/// no microphone-only arm: with no system part there is nothing to guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardRoute<'a> {
+    /// The default device whole.
+    Endpoint,
+    /// The system mix minus one tree.
+    Exclude { root: u32 },
+    /// The include captures of `members`' trees, summed.
+    Sum { members: &'a [u32] },
+    /// The exclude route on `root` with the system part held while any of `held_roots`
+    /// runs; `root: 0` holds it all segment.
+    FailClosed { root: u32, held_roots: &'a [u32] },
+    /// The include capture of `pid`'s tree (`appAudioOnly`).
+    AppOnly { pid: u32 },
+}
+
+/// The keys the guard checks: `k_keys` through `apps::app_key`, without the two markers
+/// that name no process and without DejaVu (never in K for the route, Task 17': it would
+/// be a hit at every check), plus every Discord client whatever the list says (Discord
+/// is kept out by the route code, never by a list).
+fn guard_keys(k_keys: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = k_keys
+        .iter()
+        .filter(|k| !is_marker(k, crate::audio_route::UNLISTED_OFF))
+        .filter(|k| !is_marker(k, crate::apps::SYSTEM_SOUNDS_KEY))
+        .filter_map(|k| crate::apps::app_key(k))
+        .filter(|k| k != crate::apps::SELF_KEY)
+        .collect();
+    out.extend(
+        crate::config::DEFAULT_AUDIO_EXCLUDE
+            .iter()
+            .filter_map(|d| crate::apps::app_key(d)),
+    );
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn is_marker(k: &str, marker: &str) -> bool {
+    k.trim() == marker || crate::apps::app_key(k).as_deref() == Some(marker)
+}
+
+fn has_marker(k_keys: &[String], marker: &str) -> bool {
+    k_keys.iter().any(|k| is_marker(k, marker))
+}
+
+fn is_discord_key(k: &str) -> bool {
+    crate::config::DEFAULT_AUDIO_EXCLUDE
+        .iter()
+        .any(|d| crate::apps::app_key(d).as_deref() == Some(k))
+}
+
+fn row_key(rows: &[(u32, u32, String)], pid: u32) -> Option<String> {
+    rows.iter()
+        .find(|r| r.0 == pid)
+        .and_then(|r| crate::apps::app_key(&r.2))
+}
+
+/// Every kept-out process in `rows`: each process of a guard key and its descendants.
+fn k_pids(rows: &[(u32, u32, String)], keys: &[String]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for (_, pids) in crate::procs::trees_of(keys, rows) {
+        for p in pids {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The union of `roots`' trees (a root not in `rows` is its own tree; 0 is none).
+fn trees_union(roots: &[u32], rows: &[(u32, u32, String)]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for r in roots.iter().filter(|r| **r != 0) {
+        for p in crate::procs::pid_tree(*r, rows) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// With `UNLISTED_OFF`, whether an include of `roots` takes in a process of another key
+/// than its root's: that app may have no entry, so it may be Off. A root that is not in
+/// `rows` captures nothing.
+fn foreign_in_include(rows: &[(u32, u32, String)], roots: &[u32]) -> bool {
+    roots.iter().any(|r| {
+        let Some(own) = row_key(rows, *r) else {
+            return false;
+        };
+        crate::procs::pid_tree(*r, rows)
+            .iter()
+            .any(|p| row_key(rows, *p).is_some_and(|k| k != own))
+    })
+}
+
+/// The track 1 guard's check over one process list (`None`: it could not be read),
+/// against the keys kept out right now (`k_keys`, read from `LiveApps` at every check,
+/// so an Off toggle is a hit at the next one). There is no baseline: a kept-out process
+/// the route hears is a hit however long it has run. Every name is compared through
+/// `apps::app_key`, and every Discord client counts whatever `k_keys` says.
+///
+/// - Endpoint: any kept-out process is a hit.
+/// - Exclude: one outside the excluded tree is a hit.
+/// - Sum and AppOnly: one inside an included tree is a hit; outside, it is not heard.
+/// - FailClosed: one outside the excluded and the held trees is a hit (the next segment
+///   re-plans); else one in a held tree holds; `root: 0` always holds.
+/// - Windows sounds Off (`SYSTEM_SOUNDS_KEY`) is a hit on the routes that hear the
+///   system mix, and nothing on the include routes.
+/// - `UNLISTED_OFF` holds on the mix routes and holds an include that takes in a
+///   process of another key than its root's: the keys do not say which apps have an
+///   entry that is not Off. A hit still comes first.
+///
+/// The orphan rule for the sum route (D-P4) is off until S7 measures it.
+pub fn guard_route_check(
+    rows: Option<&[(u32, u32, String)]>,
+    k_keys: &[String],
+    route: &GuardRoute,
+) -> GuardCheck {
+    let Some(rows) = rows else {
+        return GuardCheck::Blind;
+    };
+    if let GuardRoute::FailClosed { root: 0, .. } = route {
+        return GuardCheck::Held;
+    }
+    let k = k_pids(rows, &guard_keys(k_keys));
+    let sounds = has_marker(k_keys, crate::apps::SYSTEM_SOUNDS_KEY);
+    let unlisted = has_marker(k_keys, crate::audio_route::UNLISTED_OFF);
+    let mix_route = |kept: &[u32], held: &[u32]| {
+        if sounds || k.iter().any(|p| !kept.contains(p) && !held.contains(p)) {
+            GuardCheck::Hit
+        } else if unlisted || k.iter().any(|p| held.contains(p)) {
+            GuardCheck::Held
+        } else {
+            GuardCheck::Clear
+        }
+    };
+    let include_route = |roots: &[u32]| {
+        let heard = trees_union(roots, rows);
+        if k.iter().any(|p| heard.contains(p)) {
+            GuardCheck::Hit
+        } else if unlisted && foreign_in_include(rows, roots) {
+            GuardCheck::Held
+        } else {
+            GuardCheck::Clear
+        }
+    };
+    match *route {
+        GuardRoute::Endpoint => mix_route(&[], &[]),
+        GuardRoute::Exclude { root } => mix_route(&trees_union(&[root], rows), &[]),
+        GuardRoute::FailClosed { root, held_roots } => {
+            mix_route(&trees_union(&[root], rows), &trees_union(held_roots, rows))
+        }
+        GuardRoute::Sum { members } => include_route(members),
+        GuardRoute::AppOnly { pid } => include_route(&[pid]),
+    }
+}
+
+/// Whether an Own, Game or Discord-track capture of `roots` takes in a kept-out
+/// process right now: any process of a guard key (`k_keys` plus every Discord client)
+/// or a descendant of one, inside the tree of any root. The Discord track's own client
+/// (a Discord tree holding the root, when the root is a Discord process) is no hit for
+/// it. With `UNLISTED_OFF`, a process of another key than its root's is a hit too. The
+/// side-track writer writes silence while this is true (P8).
+pub fn side_track_hit(rows: &[(u32, u32, String)], k_keys: &[String], roots: &[u32]) -> bool {
+    let keys = guard_keys(k_keys);
+    let unlisted = has_marker(k_keys, crate::audio_route::UNLISTED_OFF);
+    let trees: Vec<(String, Vec<u32>)> = keys
+        .iter()
+        .flat_map(|key| {
+            crate::procs::trees_of(std::slice::from_ref(key), rows)
+                .into_iter()
+                .map(move |(_, pids)| (key.clone(), pids))
+        })
+        .collect();
+    for r in roots.iter().filter(|r| **r != 0) {
+        let Some(own) = row_key(rows, *r) else {
+            continue;
+        };
+        let captured = crate::procs::pid_tree(*r, rows);
+        let own_client = |key: &str, pids: &[u32]| {
+            is_discord_key(&own) && is_discord_key(key) && pids.contains(r)
+        };
+        if trees
+            .iter()
+            .any(|(key, pids)| !own_client(key, pids) && pids.iter().any(|p| captured.contains(p)))
+        {
+            return true;
+        }
+        if unlisted
+            && captured
+                .iter()
+                .any(|p| row_key(rows, *p).is_some_and(|k| k != own))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Every Discord process (`names`, with their descendants) in `rows`, read just before
 /// the mix route is picked: the guard's baseline.
-pub fn discord_at_route(names: &[String], rows: &[(u32, u32, String)]) -> Vec<u32> {
+#[deprecated(note = "removed in P9")]
+pub fn discord_at_route_legacy(names: &[String], rows: &[(u32, u32, String)]) -> Vec<u32> {
     crate::procs::excluded_tree(names, rows)
 }
 
-/// The mix guard's check over one process list (`None`: it could not be read).
+/// The stage 4 mix guard's check over one process list (`None`: it could not be read),
+/// with the baseline exemption that P9 removes; it never returns `Held`.
 ///
 /// Process loopback excludes one tree (`root`; 0: none). A Discord client that already
 /// ran when the route was picked (`baseline`) and is not that tree cannot be kept out
@@ -390,7 +600,8 @@ pub fn discord_at_route(names: &[String], rows: &[(u32, u32, String)]) -> Vec<u3
 /// change nothing (1.4 recorded the game with that client audible). A hit is a Discord
 /// process outside the excluded tree and outside the baseline trees: a client started
 /// after the route was picked, or the excluded one back under a new pid.
-pub fn guard_check(
+#[deprecated(note = "removed in P9")]
+pub fn guard_check_legacy(
     rows: Option<&[(u32, u32, String)]>,
     names: &[String],
     root: u32,
@@ -422,7 +633,12 @@ pub fn guard_check(
 
 /// The Discord clients in `rows` that the excluded tree (`root`) does not cover, by
 /// process name, each once, sorted: what track 1 can still hear on the exclude route.
-pub fn unexcluded_discord(names: &[String], root: u32, rows: &[(u32, u32, String)]) -> Vec<String> {
+#[deprecated(note = "removed in P9")]
+pub fn unexcluded_discord_legacy(
+    names: &[String],
+    root: u32,
+    rows: &[(u32, u32, String)],
+) -> Vec<String> {
     let tree = crate::procs::pid_tree(root, rows);
     let mut out: Vec<String> = rows
         .iter()
@@ -437,6 +653,7 @@ pub fn unexcluded_discord(names: &[String], root: u32, rows: &[(u32, u32, String
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // the `_legacy` guard keeps its tests until P9
 mod tests {
     use super::*;
 
@@ -852,15 +1069,18 @@ mod tests {
             (21, 20, "vesktop"),
             (30, 1, "game"),
         ]);
-        let baseline = discord_at_route(&discord, &at_start);
+        let baseline = discord_at_route_legacy(&discord, &at_start);
         assert_eq!(
-            guard_check(Some(&at_start), &discord, 10, &baseline),
+            guard_check_legacy(Some(&at_start), &discord, 10, &baseline),
             GuardCheck::Clear
         );
-        assert_eq!(unexcluded_discord(&discord, 10, &at_start), ["vesktop"]);
+        assert_eq!(
+            unexcluded_discord_legacy(&discord, 10, &at_start),
+            ["vesktop"]
+        );
         // Without the baseline the same rows are a hit: the old behavior.
         assert_eq!(
-            guard_check(Some(&at_start), &discord, 10, &[]),
+            guard_check_legacy(Some(&at_start), &discord, 10, &[]),
             GuardCheck::Hit
         );
         // A helper the second client spawns later is still that client.
@@ -868,7 +1088,7 @@ mod tests {
         later.push((22, 21, "vesktop".into()));
         later.push((13, 10, "Discord".into()));
         assert_eq!(
-            guard_check(Some(&later), &discord, 10, &baseline),
+            guard_check_legacy(Some(&later), &discord, 10, &baseline),
             GuardCheck::Clear
         );
     }
@@ -877,31 +1097,34 @@ mod tests {
     fn guard_hits_on_a_discord_client_started_after_the_route() {
         let discord = names(&["Discord", "Vesktop"]);
         let at_start = rows(&[(10, 1, "Discord"), (20, 1, "vesktop"), (30, 1, "game")]);
-        let baseline = discord_at_route(&discord, &at_start);
+        let baseline = discord_at_route_legacy(&discord, &at_start);
         // A new client, a restart of the excluded one with a new pid, and a first
         // client on a route that excludes nothing.
         let mut ptb = at_start.clone();
         ptb.push((40, 1, "Vesktop".into()));
         assert_eq!(
-            guard_check(Some(&ptb), &discord, 10, &baseline),
+            guard_check_legacy(Some(&ptb), &discord, 10, &baseline),
             GuardCheck::Hit
         );
         let restarted = rows(&[(50, 1, "discord"), (20, 1, "vesktop"), (30, 1, "game")]);
         assert_eq!(
-            guard_check(Some(&restarted), &discord, 10, &baseline),
+            guard_check_legacy(Some(&restarted), &discord, 10, &baseline),
             GuardCheck::Hit
         );
         let none = rows(&[(30, 1, "game")]);
         assert_eq!(
-            guard_check(Some(&none), &discord, 0, &[]),
+            guard_check_legacy(Some(&none), &discord, 0, &[]),
             GuardCheck::Clear
         );
         let first = rows(&[(30, 1, "game"), (60, 1, "Discord")]);
-        assert_eq!(guard_check(Some(&first), &discord, 0, &[]), GuardCheck::Hit);
+        assert_eq!(
+            guard_check_legacy(Some(&first), &discord, 0, &[]),
+            GuardCheck::Hit
+        );
         // Its child is no hit while the excluded tree covers it.
         let child = rows(&[(10, 1, "Discord"), (14, 10, "Discord"), (30, 1, "game")]);
         assert_eq!(
-            guard_check(Some(&child), &discord, 10, &[10]),
+            guard_check_legacy(Some(&child), &discord, 10, &[10]),
             GuardCheck::Clear
         );
     }
@@ -909,8 +1132,14 @@ mod tests {
     #[test]
     fn guard_is_blind_without_a_process_list() {
         let discord = names(&["Discord"]);
-        assert_eq!(guard_check(None, &discord, 10, &[10]), GuardCheck::Blind);
-        assert_eq!(guard_check(None, &discord, 0, &[]), GuardCheck::Blind);
+        assert_eq!(
+            guard_check_legacy(None, &discord, 10, &[10]),
+            GuardCheck::Blind
+        );
+        assert_eq!(
+            guard_check_legacy(None, &discord, 0, &[]),
+            GuardCheck::Blind
+        );
     }
 
     #[test]
@@ -925,12 +1154,376 @@ mod tests {
             (30, 1, "game"),
         ]);
         assert_eq!(
-            unexcluded_discord(&discord, 10, &r),
+            unexcluded_discord_legacy(&discord, 10, &r),
             ["DiscordCanary", "Vesktop"]
         );
-        assert!(unexcluded_discord(&discord, 10, &r[..2]).is_empty());
+        assert!(unexcluded_discord_legacy(&discord, 10, &r[..2]).is_empty());
         // A second tree of the same name is a second client too.
         let twice = rows(&[(10, 1, "Discord"), (70, 1, "Discord")]);
-        assert_eq!(unexcluded_discord(&discord, 10, &twice), ["Discord"]);
+        assert_eq!(unexcluded_discord_legacy(&discord, 10, &twice), ["Discord"]);
+    }
+
+    // P5: the guard per route. `k_keys` is `audio_route::kept_out_keys`'s list.
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn check(rows: &[(u32, u32, String)], k: &[String], route: &GuardRoute) -> GuardCheck {
+        guard_route_check(Some(rows), k, route)
+    }
+
+    #[test]
+    fn endpoint_any_k_process_hits() {
+        let k = keys(&["discord", "spotify"]);
+        let quiet = rows(&[(30, 1, "game"), (31, 30, "helper")]);
+        assert_eq!(check(&quiet, &k, &GuardRoute::Endpoint), GuardCheck::Clear);
+        let off_app = rows(&[(30, 1, "game"), (40, 1, "spotify")]);
+        assert_eq!(check(&off_app, &k, &GuardRoute::Endpoint), GuardCheck::Hit);
+        // A K app's child counts as the app, whatever its name.
+        let child = rows(&[(30, 1, "game"), (41, 40, "renderer"), (40, 1, "spotify")]);
+        assert_eq!(check(&child, &k, &GuardRoute::Endpoint), GuardCheck::Hit);
+        // Discord is kept out even when the caller's list lacks it: the guard adds the
+        // clients itself, so no list can let one into track 1.
+        let discord = rows(&[(30, 1, "game"), (50, 1, "Vesktop")]);
+        assert_eq!(check(&discord, &[], &GuardRoute::Endpoint), GuardCheck::Hit);
+    }
+
+    #[test]
+    fn exclude_k_outside_tree_hits_inside_clear() {
+        let k = keys(&["discord"]);
+        let route = GuardRoute::Exclude { root: 10 };
+        let inside = rows(&[(10, 1, "Discord"), (11, 10, "Discord"), (30, 1, "game")]);
+        assert_eq!(check(&inside, &k, &route), GuardCheck::Clear);
+        // The excluded client back under a new pid, and a second tree of it.
+        let restarted = rows(&[(50, 1, "Discord"), (30, 1, "game")]);
+        assert_eq!(check(&restarted, &k, &route), GuardCheck::Hit);
+        let second = rows(&[(10, 1, "Discord"), (60, 1, "discord"), (30, 1, "game")]);
+        assert_eq!(check(&second, &k, &route), GuardCheck::Hit);
+        // An Off app excluded as the one tree; Discord is still checked.
+        let k = keys(&["spotify"]);
+        let route = GuardRoute::Exclude { root: 40 };
+        let spotify = rows(&[(40, 1, "Spotify"), (41, 40, "Spotify"), (30, 1, "game")]);
+        assert_eq!(check(&spotify, &k, &route), GuardCheck::Clear);
+        let mut with_discord = spotify.clone();
+        with_discord.push((70, 1, "DiscordCanary".into()));
+        assert_eq!(check(&with_discord, &k, &route), GuardCheck::Hit);
+    }
+
+    #[test]
+    fn sum_k_inside_member_tree_hits_outside_clear() {
+        let k = keys(&["discord", "vesktop", "spotify"]);
+        let members = [30u32, 80];
+        let route = GuardRoute::Sum { members: &members };
+        // Discord, Vesktop and Spotify run outside every member tree: not summed.
+        let base = rows(&[
+            (10, 1, "Discord"),
+            (20, 1, "Vesktop"),
+            (40, 1, "spotify"),
+            (30, 1, "game"),
+            (31, 30, "game"),
+            (80, 1, "browser"),
+        ]);
+        assert_eq!(check(&base, &k, &route), GuardCheck::Clear);
+        // A K process a member starts is summed with it.
+        let mut launched = base.clone();
+        launched.push((90, 80, "Discord".into()));
+        assert_eq!(check(&launched, &k, &route), GuardCheck::Hit);
+        let mut deep = base.clone();
+        deep.push((91, 31, "Spotify".into()));
+        assert_eq!(check(&deep, &k, &route), GuardCheck::Hit);
+        // A K process under a member's pid (reused, or the member itself turned Off).
+        let mut off = base.clone();
+        off.retain(|r| r.0 != 80);
+        off.push((80, 1, "spotify".into()));
+        assert_eq!(check(&off, &k, &route), GuardCheck::Hit);
+        // A member's own new child is no hit.
+        let mut child = base.clone();
+        child.push((32, 30, "crashreporter".into()));
+        assert_eq!(check(&child, &k, &route), GuardCheck::Clear);
+    }
+
+    #[test]
+    fn app_only_k_child_hits() {
+        let k = keys(&["discord", "spotify"]);
+        let route = GuardRoute::AppOnly { pid: 30 };
+        let base = rows(&[(30, 1, "game"), (31, 30, "game"), (10, 1, "Discord")]);
+        assert_eq!(check(&base, &k, &route), GuardCheck::Clear);
+        let mut child = base.clone();
+        child.push((32, 31, "Discord".into()));
+        assert_eq!(check(&child, &k, &route), GuardCheck::Hit);
+        let mut off = base.clone();
+        off.push((33, 30, "Spotify".into()));
+        assert_eq!(check(&off, &k, &route), GuardCheck::Hit);
+    }
+
+    #[test]
+    fn blind_on_every_route() {
+        let k = keys(&["discord"]);
+        let held = [20u32];
+        let members = [30u32];
+        for route in [
+            GuardRoute::Endpoint,
+            GuardRoute::Exclude { root: 10 },
+            GuardRoute::Sum { members: &members },
+            GuardRoute::FailClosed {
+                root: 10,
+                held_roots: &held,
+            },
+            GuardRoute::FailClosed {
+                root: 0,
+                held_roots: &[],
+            },
+            GuardRoute::AppOnly { pid: 30 },
+        ] {
+            assert_eq!(
+                guard_route_check(None, &k, &route),
+                GuardCheck::Blind,
+                "{route:?}"
+            );
+            assert_eq!(
+                guard_route_check(None, &[], &route),
+                GuardCheck::Blind,
+                "{route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn second_discord_client_already_running_is_a_hit() {
+        // The rows of the baseline exemption test: Discord (10) is the excluded tree and
+        // Vesktop (20) already ran when the route was picked. With no exemption, Vesktop
+        // is heard on this route, so it is a hit (the planner holds it instead).
+        let at_start = rows(&[
+            (10, 1, "Discord"),
+            (11, 10, "Discord"),
+            (12, 11, "voice"),
+            (20, 1, "vesktop"),
+            (21, 20, "vesktop"),
+            (30, 1, "game"),
+        ]);
+        let k = keys(&["discord", "discordcanary", "discordptb", "vesktop"]);
+        assert_eq!(
+            check(&at_start, &k, &GuardRoute::Exclude { root: 10 }),
+            GuardCheck::Hit
+        );
+        // The fail-closed route the planner picks for the same rows holds instead.
+        let held = [20u32];
+        let route = GuardRoute::FailClosed {
+            root: 10,
+            held_roots: &held,
+        };
+        assert_eq!(check(&at_start, &k, &route), GuardCheck::Held);
+    }
+
+    #[test]
+    fn fail_closed_holds_while_other_k_runs() {
+        let k = keys(&["discord", "vesktop", "spotify"]);
+        let held = [20u32, 40];
+        let route = GuardRoute::FailClosed {
+            root: 10,
+            held_roots: &held,
+        };
+        let r = rows(&[
+            (10, 1, "Discord"),
+            (20, 1, "Vesktop"),
+            (21, 20, "Vesktop"),
+            (40, 1, "spotify"),
+            (30, 1, "game"),
+        ]);
+        assert_eq!(check(&r, &k, &route), GuardCheck::Held);
+        // Held whatever the held app's audio does: it is running, that is enough. A
+        // child it starts later is still held, not a new tree to re-plan for.
+        let mut child = r.clone();
+        child.push((22, 21, "Vesktop".into()));
+        assert_eq!(check(&child, &k, &route), GuardCheck::Held);
+        // One held tree gone: still held for the other.
+        let one = rows(&[(10, 1, "Discord"), (40, 1, "spotify"), (30, 1, "game")]);
+        assert_eq!(check(&one, &k, &route), GuardCheck::Held);
+        // Both gone: the exclude route alone keeps K out.
+        let none = rows(&[(10, 1, "Discord"), (30, 1, "game")]);
+        assert_eq!(check(&none, &k, &route), GuardCheck::Clear);
+    }
+
+    #[test]
+    fn fail_closed_new_k_tree_is_a_hit() {
+        let k = keys(&["discord", "vesktop", "spotify"]);
+        let held = [20u32];
+        let route = GuardRoute::FailClosed {
+            root: 10,
+            held_roots: &held,
+        };
+        let mut r = rows(&[(10, 1, "Discord"), (20, 1, "Vesktop"), (30, 1, "game")]);
+        r.push((40, 1, "Spotify".into()));
+        assert_eq!(check(&r, &k, &route), GuardCheck::Hit);
+        // The excluded client back under a new pid, with the held one still there.
+        let restarted = rows(&[(50, 1, "Discord"), (20, 1, "Vesktop"), (30, 1, "game")]);
+        assert_eq!(check(&restarted, &k, &route), GuardCheck::Hit);
+    }
+
+    #[test]
+    fn fail_closed_root_zero_always_held() {
+        let route = GuardRoute::FailClosed {
+            root: 0,
+            held_roots: &[],
+        };
+        let quiet = rows(&[(30, 1, "game")]);
+        assert_eq!(check(&quiet, &[], &route), GuardCheck::Held);
+        let k = keys(&["discord", crate::apps::SYSTEM_SOUNDS_KEY]);
+        let busy = rows(&[(10, 1, "Discord"), (30, 1, "game")]);
+        assert_eq!(check(&busy, &k, &route), GuardCheck::Held);
+        assert_eq!(check(&[], &k, &route), GuardCheck::Held);
+    }
+
+    #[test]
+    fn off_toggle_is_a_hit_at_next_check() {
+        // The route was picked with Spotify on Mix; the user turns it Off. The next check
+        // reads the new keys, so it is a hit with the same rows.
+        let r = rows(&[(10, 1, "Discord"), (40, 1, "Spotify"), (30, 1, "game")]);
+        let route = GuardRoute::Exclude { root: 10 };
+        let before = keys(&["discord", "vesktop"]);
+        assert_eq!(check(&r, &before, &route), GuardCheck::Clear);
+        let after = keys(&["discord", "spotify", "vesktop"]);
+        assert_eq!(check(&r, &after, &route), GuardCheck::Hit);
+        // Windows sounds turned Off mid-segment: no tree, but the mix hears them.
+        let sounds = keys(&["discord", crate::apps::SYSTEM_SOUNDS_KEY]);
+        assert_eq!(check(&r, &sounds, &route), GuardCheck::Hit);
+        let no_discord = rows(&[(40, 1, "Spotify"), (30, 1, "game")]);
+        assert_eq!(
+            check(&no_discord, &sounds, &GuardRoute::Endpoint),
+            GuardCheck::Hit
+        );
+        // A sum or an app-only include never takes Windows sounds in.
+        let members = [30u32];
+        assert_eq!(
+            check(&r, &sounds, &GuardRoute::Sum { members: &members }),
+            GuardCheck::Clear
+        );
+        assert_eq!(
+            check(&r, &sounds, &GuardRoute::AppOnly { pid: 30 }),
+            GuardCheck::Clear
+        );
+    }
+
+    #[test]
+    fn unlisted_off_holds_instead_of_spinning() {
+        // `UNLISTED_OFF`: the default is Off, and the keys do not say which apps have an
+        // entry that is not. Any process the route hears may be Off, so the system part
+        // is held (never rotated for: every new segment would be the same).
+        let k = keys(&["discord", crate::audio_route::UNLISTED_OFF]);
+        let r = rows(&[(10, 1, "Discord"), (30, 1, "game"), (31, 30, "game")]);
+        assert_eq!(
+            check(&r, &k, &GuardRoute::Exclude { root: 10 }),
+            GuardCheck::Held
+        );
+        let route = GuardRoute::FailClosed {
+            root: 10,
+            held_roots: &[],
+        };
+        assert_eq!(check(&r, &k, &route), GuardCheck::Held);
+        let no_discord = rows(&[(30, 1, "game")]);
+        assert_eq!(
+            check(&no_discord, &k, &GuardRoute::Endpoint),
+            GuardCheck::Held
+        );
+        // An include hears only its trees: the app's own processes are not held, a
+        // process of another name in them is.
+        let members = [30u32];
+        let sum = GuardRoute::Sum { members: &members };
+        assert_eq!(check(&r, &k, &sum), GuardCheck::Clear);
+        assert_eq!(
+            check(&r, &k, &GuardRoute::AppOnly { pid: 30 }),
+            GuardCheck::Clear
+        );
+        let mut other = r.clone();
+        other.push((32, 31, "launcher".into()));
+        assert_eq!(check(&other, &k, &sum), GuardCheck::Held);
+        assert_eq!(
+            check(&other, &k, &GuardRoute::AppOnly { pid: 30 }),
+            GuardCheck::Held
+        );
+        // A known K process is still a hit first.
+        other.push((33, 30, "Discord".into()));
+        assert_eq!(check(&other, &k, &sum), GuardCheck::Hit);
+    }
+
+    #[test]
+    fn guard_matches_keys_case_insensitively() {
+        let route = GuardRoute::Endpoint;
+        // Key `discordptb` against a row `DiscordPTB`; a key spelled as a config name.
+        let r = rows(&[(10, 1, "DiscordPTB"), (30, 1, "game")]);
+        assert_eq!(check(&r, &keys(&["discordptb"]), &route), GuardCheck::Hit);
+        let s = rows(&[(40, 1, "spotify"), (30, 1, "game")]);
+        assert_eq!(check(&s, &keys(&["Spotify.exe"]), &route), GuardCheck::Hit);
+        assert_eq!(check(&s, &keys(&[" SPOTIFY "]), &route), GuardCheck::Hit);
+        let t = rows(&[(40, 1, "SPOTIFY"), (30, 1, "game")]);
+        assert_eq!(check(&t, &keys(&["spotify"]), &route), GuardCheck::Hit);
+        assert!(side_track_hit(&t, &keys(&["Spotify.EXE"]), &[40]));
+        // DejaVu is never kept out by the guard, however the list names it.
+        let me = rows(&[(5, 1, "DejaVu"), (30, 1, "game")]);
+        assert_eq!(
+            check(&me, &keys(&["DejaVu.exe"]), &route),
+            GuardCheck::Clear
+        );
+    }
+
+    #[test]
+    fn side_track_hit_on_k_child() {
+        let k = keys(&["discord", "spotify"]);
+        // An Own launcher (30) with a game child; Discord outside.
+        let base = rows(&[(30, 1, "launcher"), (31, 30, "game"), (10, 1, "Discord")]);
+        assert!(!side_track_hit(&base, &k, &[30]));
+        assert!(!side_track_hit(&base, &k, &[31]));
+        let mut child = base.clone();
+        child.push((32, 30, "Discord".into()));
+        assert!(side_track_hit(&child, &k, &[30]));
+        assert!(
+            !side_track_hit(&child, &k, &[31]),
+            "the game's own tree holds none"
+        );
+        assert!(side_track_hit(&child, &k, &[31, 30]), "any root");
+        let mut off = base.clone();
+        off.push((33, 31, "Spotify".into()));
+        assert!(side_track_hit(&off, &k, &[31]));
+        // Discord is a hit for every other track even when the list lacks it.
+        assert!(side_track_hit(&child, &[], &[30]));
+        // The Discord track's own client is not a hit for it; another K app in its tree
+        // is, and so is an Own app turned Off (its key now in the list).
+        assert!(!side_track_hit(&base, &k, &[10]));
+        let mut in_discord = base.clone();
+        in_discord.push((11, 10, "Discord".into()));
+        assert!(!side_track_hit(&in_discord, &k, &[10]));
+        in_discord.push((12, 11, "Spotify".into()));
+        assert!(side_track_hit(&in_discord, &k, &[10]));
+        assert!(side_track_hit(&base, &keys(&["launcher"]), &[30]));
+        // A Discord track split around that Off app (roots 11's other children and 13):
+        // the client's own processes are no hit for it.
+        let mut split = in_discord.clone();
+        split.push((13, 10, "Discord".into()));
+        assert!(!side_track_hit(&split, &k, &[13]));
+        assert!(side_track_hit(&split, &k, &[11]), "11 still holds Spotify");
+        // `UNLISTED_OFF`: a process of another name in the tree may be Off.
+        let unlisted = keys(&["discord", crate::audio_route::UNLISTED_OFF]);
+        assert!(!side_track_hit(&base, &unlisted, &[31]));
+        assert!(side_track_hit(&base, &unlisted, &[30]));
+        assert!(!side_track_hit(&split, &unlisted, &[13]));
+        // No roots, or roots that have exited: nothing captured, nothing to mute.
+        assert!(!side_track_hit(&child, &k, &[]));
+        assert!(!side_track_hit(&child, &k, &[99]));
+    }
+
+    /// D-P4 (S7): only if include follows orphans. Rows carry no start time, so the rule
+    /// needs a new input when it is switched on.
+    #[test]
+    #[ignore = "D-P4"]
+    fn orphan_k_in_sum_is_a_hit() {
+        let k = keys(&["discord"]);
+        let members = [30u32];
+        // Discord whose parent (its updater, pid 5) has exited.
+        let r = rows(&[(30, 1, "game"), (10, 5, "Discord")]);
+        assert_eq!(
+            check(&r, &k, &GuardRoute::Sum { members: &members }),
+            GuardCheck::Hit
+        );
     }
 }

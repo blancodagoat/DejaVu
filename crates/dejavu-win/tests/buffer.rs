@@ -1768,8 +1768,9 @@ const STAND_IN_B: &str = "dejavu-standin-b";
 /// the second one (so the guard does not count it) and says so once; a client started
 /// after the plan is a hit. Process snapshots only: no audio device is needed.
 #[test]
+#[allow(deprecated)] // the `_legacy` guard until P9 rewrites this test
 fn audio_plan_knows_a_second_discord_client() {
-    use dejavu_core::audio_math::{GuardCheck, guard_check};
+    use dejavu_core::audio_math::{GuardCheck, guard_check_legacy as guard_check};
     use dejavu_win::testutil::child_idle_named;
     let d = dir("plan-two-clients");
     let names = [STAND_IN_A.to_string(), STAND_IN_B.to_string()];
