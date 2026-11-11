@@ -5,6 +5,7 @@
 //! (`AUDCLNT_S_NO_SINGLE_PROCESS`) or belongs to the system sounds is visible.
 //! `apps orphan`: spike S7 step 2, does include process loopback on a parent still hear
 //! a grandchild whose own parent has already exited.
+//! `apps level <pid> <include|exclude> [s]` measures one capture; `apps fixture <mp4>` writes a clip.
 //! `apps spawn-child --orphan` and `apps tone-child <ms>` are its helpers.
 
 use std::path::PathBuf;
@@ -32,6 +33,33 @@ pub fn run(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("trees") => trees(),
         Some("orphan") => orphan(),
+        Some("fixture") => match args.get(1) {
+            Some(path) => match write_fixture(&PathBuf::from(path)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("fixture failed: {e}");
+                    ExitCode::from(1)
+                }
+            },
+            None => {
+                eprintln!("usage: apps fixture <path.mp4>");
+                ExitCode::from(2)
+            }
+        },
+        Some("level") => match parse_level(&args[1..]) {
+            Some((pid, include, secs)) => {
+                println!(
+                    "level pid {pid} {}: {:.4}",
+                    if include { "include" } else { "exclude" },
+                    level_for(pid, include, secs)
+                );
+                ExitCode::SUCCESS
+            }
+            None => {
+                eprintln!("usage: apps level <pid> <include|exclude> [seconds]");
+                ExitCode::from(2)
+            }
+        },
         Some("spawn-child") if args.iter().any(|a| a == "--orphan") => spawn_orphan(),
         Some("tone-child") => {
             tone_child(args.get(1).and_then(|m| m.parse().ok()).unwrap_or(10_000))
@@ -225,11 +253,48 @@ fn spawn_orphan() -> ExitCode {
     }
 }
 
+/// A 40 s clip with one quiet tone track, for opening in a player.
+fn write_fixture(path: &std::path::Path) -> std::result::Result<(), String> {
+    let spec = testutil::FixtureSpec {
+        width: 320,
+        height: 240,
+        frames: 400,
+        fps: 10,
+        luma: 100,
+        fragmented: false,
+        audio: true,
+    };
+    let extras = testutil::FixtureExtras {
+        tone_peak: Some(testutil::TONE_PEAK),
+        ..testutil::FixtureExtras::default()
+    };
+    testutil::write_fixture_ex(path, &spec, &extras)
+}
+
+/// `<pid> <include|exclude> [seconds]`, seconds default 4 and clamp to 1..=30.
+fn parse_level(args: &[String]) -> Option<(u32, bool, u64)> {
+    let pid = args.first()?.parse().ok()?;
+    let include = match args.get(1)?.as_str() {
+        "include" => true,
+        "exclude" => false,
+        _ => return None,
+    };
+    let secs = match args.get(2) {
+        Some(s) => s.parse::<u64>().ok()?.clamp(1, 30),
+        None => 4,
+    };
+    Some((pid, include, secs))
+}
+
 fn level(pid: u32, include: bool) -> f64 {
+    level_for(pid, include, 4)
+}
+
+fn level_for(pid: u32, include: bool, secs: u64) -> f64 {
     let path: PathBuf = std::env::temp_dir().join(format!("s7_orphan_{}.mp4", std::process::id()));
     let value = match AudioLoopback::try_start(&path, pid, include, true, false) {
         Some(capture) => {
-            std::thread::sleep(Duration::from_secs(4));
+            std::thread::sleep(Duration::from_secs(secs));
             drop(capture);
             mf::measure_audio_level(&path).unwrap_or(-1.0)
         }
@@ -329,6 +394,19 @@ mod tests {
             r(21, 20, "game"),
             r(30, 30, "loop"),
         ]
+    }
+
+    #[test]
+    fn level_args_parse_and_reject_bad_input() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_level(&a(&["12", "include"])), Some((12, true, 4)));
+        assert_eq!(
+            parse_level(&a(&["12", "exclude", "99"])),
+            Some((12, false, 30))
+        );
+        assert_eq!(parse_level(&a(&["x", "include"])), None);
+        assert_eq!(parse_level(&a(&["12", "both"])), None);
+        assert_eq!(parse_level(&a(&["12"])), None);
     }
 
     #[test]
