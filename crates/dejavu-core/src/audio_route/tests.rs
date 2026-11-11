@@ -1013,3 +1013,43 @@ fn no_k_pid_reachable_from_members() {
         check_case(rows, true, true, "hand, launcher off");
     }
 }
+
+mod coalescer {
+    use super::super::{Coalescer, REBUILD_EVERY};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn coalescer_bursts_give_one_rebuild_per_window() {
+        let t0 = Instant::now();
+        let mut c = Coalescer::new();
+        let mut at_once = 0;
+        let mut scheduled = Vec::new();
+        for i in 0..100u64 {
+            let now = t0 + Duration::from_micros(i * 100);
+            match c.on_event(now) {
+                Some(t) if t <= now => at_once += 1,
+                Some(t) => scheduled.push(t),
+                None => {}
+            }
+            assert!(!c.on_tick(now), "no tick inside the window");
+        }
+        assert_eq!(at_once, 1);
+        assert_eq!(scheduled, vec![t0 + REBUILD_EVERY]);
+        assert!(!c.on_tick(t0 + REBUILD_EVERY - Duration::from_millis(1)));
+        assert!(c.on_tick(t0 + REBUILD_EVERY));
+        assert!(
+            !c.on_tick(t0 + REBUILD_EVERY * 2),
+            "one rebuild per schedule"
+        );
+    }
+
+    #[test]
+    fn coalescer_event_after_quiet_rebuilds_at_once() {
+        let t0 = Instant::now();
+        let mut c = Coalescer::new();
+        assert_eq!(c.on_event(t0), Some(t0));
+        let later = t0 + REBUILD_EVERY * 4;
+        assert_eq!(c.on_event(later), Some(later));
+        assert!(!c.on_tick(later + REBUILD_EVERY * 2), "nothing pending");
+    }
+}

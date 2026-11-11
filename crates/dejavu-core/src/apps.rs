@@ -556,5 +556,42 @@ pub fn set_pinned(m: &mut AppMap, key: &str, pinned: bool) {
     }
 }
 
+/// Latest-wins queue between the UI and the thread that writes `apps.json`. Only the
+/// newest map is ever written, and an older write finishing never marks a newer one done.
+#[derive(Debug, Default)]
+pub struct WriterQueue {
+    latest: Option<(u64, AppMap)>,
+    generation: u64,
+    written: u64,
+}
+
+impl WriterQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queues `m`, replacing any map not yet taken. Returns its generation.
+    pub fn push(&mut self, m: AppMap) -> u64 {
+        self.generation += 1;
+        self.latest = Some((self.generation, m));
+        self.generation
+    }
+
+    /// The newest pushed map, once.
+    pub fn take(&mut self) -> Option<(u64, AppMap)> {
+        self.latest.take()
+    }
+
+    /// Records that `generation` reached the disk.
+    pub fn written(&mut self, generation: u64) {
+        self.written = self.written.max(generation);
+    }
+
+    /// True while the newest pushed map is not on disk.
+    pub fn dirty(&self) -> bool {
+        self.written < self.generation
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -605,5 +605,55 @@ fn keys_of(trees: &[Tree]) -> Vec<String> {
     out
 }
 
+/// Rebuild period for the session snapshot: a burst of session events costs one rebuild
+/// at once and at most one more a window later.
+pub const REBUILD_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Coalesces session events into rebuilds. The clock is passed in, so it needs no thread.
+#[derive(Debug, Clone, Default)]
+pub struct Coalescer {
+    last: Option<std::time::Instant>,
+    pending: bool,
+}
+
+impl Coalescer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An event arrived. `Some(t)` is when to rebuild (`now` means at once); `None` means
+    /// a rebuild is already scheduled and this event is absorbed by it.
+    pub fn on_event(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let due = self.last.map(|l| l + REBUILD_EVERY);
+        match due {
+            Some(due) if now < due => {
+                if self.pending {
+                    None
+                } else {
+                    self.pending = true;
+                    Some(due)
+                }
+            }
+            _ => {
+                self.last = Some(now);
+                self.pending = false;
+                Some(now)
+            }
+        }
+    }
+
+    /// A timer fired. True when the scheduled rebuild is due and has not run yet.
+    pub fn on_tick(&mut self, now: std::time::Instant) -> bool {
+        let Some(last) = self.last else { return false };
+        if self.pending && now >= last + REBUILD_EVERY {
+            self.pending = false;
+            self.last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

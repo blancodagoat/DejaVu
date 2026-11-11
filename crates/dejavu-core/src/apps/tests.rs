@@ -765,3 +765,57 @@ fn route_state_needs_the_sum_route_for_windows_sounds_off() {
     assert_eq!(route_state(&m, &c, "chrome", false, false), AppState::Off);
     assert_eq!(route_state(&m, &c, "discord", false, false), AppState::Off);
 }
+
+mod writer_queue {
+    use super::super::*;
+
+    fn m(default: AppState) -> AppMap {
+        AppMap {
+            default,
+            discord: DiscordState::Off,
+            apps: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn writer_never_reorders() {
+        let mut q = WriterQueue::new();
+        let a = q.push(m(AppState::Off));
+        let b = q.push(m(AppState::Mix));
+        let c = q.push(m(AppState::Off));
+        assert!(a < b && b < c);
+        let (g, map) = q.take().unwrap();
+        assert_eq!(g, c);
+        assert_eq!(map.default, AppState::Off);
+        assert!(q.take().is_none());
+
+        let mut q = WriterQueue::new();
+        let a = q.push(m(AppState::Off));
+        let (ga, _) = q.take().unwrap();
+        assert_eq!(ga, a);
+        let b = q.push(m(AppState::Mix));
+        q.written(a);
+        assert!(
+            q.dirty(),
+            "an older write does not mark a newer map written"
+        );
+        let (gb, _) = q.take().unwrap();
+        assert_eq!(gb, b);
+        q.written(b);
+        assert!(!q.dirty());
+        q.written(a);
+        assert!(!q.dirty(), "an older generation never lowers the mark");
+    }
+
+    #[test]
+    fn writer_take_after_write_is_none() {
+        let mut q = WriterQueue::new();
+        assert!(!q.dirty());
+        let g = q.push(m(AppState::Mix));
+        assert!(q.dirty());
+        let _ = q.take().unwrap();
+        q.written(g);
+        assert!(q.take().is_none());
+        assert!(!q.dirty());
+    }
+}
