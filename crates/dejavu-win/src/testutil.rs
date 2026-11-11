@@ -880,10 +880,12 @@ impl crate::swap::Journal for FileJournal {
 /// A `dejavu-probe` child that is killed and waited on when dropped.
 pub struct ChildProc {
     pub pid: u32,
+    /// The first line the child printed (`playing`, `ready`, or `ready <pid>..`).
+    pub said: String,
     child: std::process::Child,
-    /// The folder holding a renamed copy of the probe (`child_idle_named`), removed
-    /// once the child is gone.
-    copy: Option<std::path::PathBuf>,
+    /// The folders holding renamed copies of the probe (`child_named`, `child_tree`),
+    /// removed once the child is gone.
+    copies: Vec<std::path::PathBuf>,
 }
 
 impl ChildProc {
@@ -909,8 +911,15 @@ impl Drop for ChildProc {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(dir) = self.copy.take() {
-            let _ = std::fs::remove_dir_all(dir);
+        for dir in self.copies.drain(..) {
+            // A copy run by a child of the child (`child_tree`) ends with its job a
+            // moment after the parent; its file is locked until then.
+            for _ in 0..40 {
+                if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
     }
 }
@@ -936,14 +945,15 @@ fn probe_exe() -> std::result::Result<std::path::PathBuf, String> {
 
 /// Spawns `dejavu-probe <args>` and returns once it printed a line.
 fn spawn_probe(args: &[String]) -> std::result::Result<ChildProc, String> {
-    spawn_exe(&probe_exe()?, args, None)
+    spawn_exe(&probe_exe()?, args, Vec::new())
 }
 
-/// `spawn_probe` for the probe at `exe`; `copy` is the folder to remove with the child.
+/// `spawn_probe` for the probe at `exe`; `copies` are the folders to remove with the
+/// child.
 fn spawn_exe(
     exe: &std::path::Path,
     args: &[String],
-    copy: Option<std::path::PathBuf>,
+    copies: Vec<std::path::PathBuf>,
 ) -> std::result::Result<ChildProc, String> {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
@@ -957,7 +967,12 @@ fn spawn_exe(
     let mut line = String::new();
     // The pipe is dropped after the first line: the child prints nothing else.
     let read = std::io::BufReader::new(out).read_line(&mut line);
-    let proc = ChildProc { pid, child, copy };
+    let proc = ChildProc {
+        pid,
+        said: line.trim().to_string(),
+        child,
+        copies,
+    };
     match read {
         Ok(n) if n > 0 => Ok(proc),
         Ok(_) => Err("the probe exited before printing".into()),
@@ -1080,18 +1095,89 @@ pub fn child_member(k: usize) -> std::result::Result<ChildProc, String> {
 /// folder of its own under the temp folder and run from there, so a test can stand in
 /// two differently named Discord clients. The copy is removed with the child.
 pub fn child_idle_named(name: &str, ms: u32) -> std::result::Result<ChildProc, String> {
-    let dir = std::env::temp_dir().join(format!("dejavu-standin-{}-{name}", std::process::id()));
+    child_named(name, &["idle", &ms.to_string()])
+}
+
+/// A copy of the probe as `<name>.exe` in a fresh folder of its own under the temp
+/// folder: `(folder, exe)`. The process it runs as is named `name`.
+fn probe_copy(name: &str) -> std::result::Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir =
+        std::env::temp_dir().join(format!("dejavu-standin-{}-{n}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let exe = dir.join(format!("{name}.exe"));
-    let args = ["idle".to_string(), ms.to_string()];
-    let spawned = std::fs::copy(probe_exe()?, &exe)
-        .map_err(|e| e.to_string())
-        .and_then(|_| spawn_exe(&exe, &args, Some(dir.clone())));
+    match std::fs::copy(probe_exe()?, &exe) {
+        Ok(_) => Ok((dir, exe)),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e.to_string())
+        }
+    }
+}
+
+/// The probe run with `args` under the process name `name` (see `child_idle_named`):
+/// a stand-in for an app the tests keep out by its name, a Discord client among them.
+/// Returns once it printed a line; the copy is removed with the child.
+pub fn child_named(name: &str, args: &[&str]) -> std::result::Result<ChildProc, String> {
+    let (dir, exe) = probe_copy(name)?;
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let spawned = spawn_exe(&exe, &args, vec![dir.clone()]);
     if spawned.is_err() {
         let _ = std::fs::remove_dir_all(&dir);
     }
     spawned
+}
+
+/// An app with child processes: a probe (`apps spawn-child`) that starts one child per
+/// entry of `children`, each the probe run with those arguments under the given process
+/// name (`None`: the probe's own). Returns the parent and the children's pids, in order,
+/// once every child printed its first line. The children end with the parent (a
+/// kill-on-close job), and the copies are removed with it.
+pub fn child_tree(
+    children: &[(Option<&str>, &[&str])],
+) -> std::result::Result<(ChildProc, Vec<u32>), String> {
+    let mut copies = Vec::new();
+    let mut args = vec!["apps".to_string(), "spawn-child".to_string()];
+    let build = (|| -> std::result::Result<(), String> {
+        for (i, (name, child_args)) in children.iter().enumerate() {
+            if i > 0 {
+                args.push("--".into());
+            }
+            match name {
+                Some(name) => {
+                    let (dir, exe) = probe_copy(name)?;
+                    copies.push(dir);
+                    args.push(exe.to_string_lossy().into_owned());
+                }
+                None => args.push("self".into()),
+            }
+            args.extend(child_args.iter().map(|a| a.to_string()));
+        }
+        Ok(())
+    })();
+    let spawned = build.and_then(|()| spawn_exe(&probe_exe()?, &args, copies.clone()));
+    let parent = match spawned {
+        Ok(p) => p,
+        Err(e) => {
+            for dir in copies {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return Err(e);
+        }
+    };
+    let pids: Vec<u32> = parent
+        .said
+        .strip_prefix("ready")
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if pids.len() != children.len() {
+        return Err(format!("the probe parent said {:?}", parent.said));
+    }
+    Ok((parent, pids))
 }
 
 #[cfg(test)]

@@ -190,6 +190,10 @@ pub struct AudioPlan {
     pub route: Option<TrackOne>,
     /// The route's log line (`RoutePlan::label`); empty: one is made here.
     pub route_label: String,
+    /// `RoutePlan::lost_roots`: apps whose tree holds an app kept out, so their own
+    /// process is not a sum member and only their clean children are recorded. Each is
+    /// logged once a session when the segment starts.
+    pub lost_roots: Vec<String>,
     /// The buffer's live channel; a plan built without one gets its own.
     pub live: Arc<LiveApps>,
 }
@@ -212,6 +216,7 @@ impl AudioPlan {
             discord_baseline: Vec::new(),
             route: None,
             route_label: String::new(),
+            lost_roots: Vec::new(),
             live: Arc::default(),
         }
     }
@@ -252,6 +257,20 @@ pub fn activation_leaks() -> u32 {
 pub fn set_activation_leaks_for_test(n: u32) {
     LEAKED_ACTIVATIONS.store(n, Ordering::SeqCst);
     CAP_LOGGED.store(false, Ordering::SeqCst);
+}
+
+/// The cap's refusal, checked before every process-loopback activation: `None` below
+/// `MAX_LEAKED_ACTIVATIONS`, else the error the caller turns into silence. Logged once.
+fn cap_refusal() -> Option<Error> {
+    if activation_leaks() < MAX_LEAKED_ACTIVATIONS {
+        return None;
+    }
+    if !CAP_LOGGED.swap(true, Ordering::SeqCst) {
+        log::write(&format!(
+            "audio: {MAX_LEAKED_ACTIVATIONS} activations timed out; no new app capture starts this session"
+        ));
+    }
+    Some(Error::new(TIMEOUT_HR, CAP_TEXT))
 }
 
 /// The live channel between app toggles and the running capture (stage 4b): one per
@@ -548,6 +567,11 @@ struct GuardFlags {
     blind: AtomicBool,
     blind_logged: AtomicBool,
     held_logged: AtomicBool,
+    /// A kept-out tree this route hears is running (the last check that ran was
+    /// `Held`), or may be (a fail-closed segment before its first check). Unlike a
+    /// blind span, a later clear check does not vouch for the frames captured under
+    /// it: they hold that app's sound, so they stay closed (`MixHold::closed_to`).
+    held: AtomicBool,
 }
 
 impl GuardFlags {
@@ -583,10 +607,12 @@ impl GuardFlags {
                         "audio: an app kept out of track 1 runs and this route cannot leave it out; track 1 holds the microphone only while it runs",
                     );
                 }
+                self.held.store(true, Ordering::SeqCst);
                 false
             }
             am::GuardCheck::Clear => {
                 self.blind.store(false, Ordering::SeqCst);
+                self.held.store(false, Ordering::SeqCst);
                 false
             }
         }
@@ -601,6 +627,11 @@ impl GuardFlags {
     /// Track 1 is written without its system and extra-device part.
     fn muted(&self) -> bool {
         self.hit() || self.blind.load(Ordering::SeqCst)
+    }
+
+    /// The frames captured right now hold a kept-out app's sound, or may.
+    fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
     }
 }
 
@@ -646,23 +677,53 @@ struct MixHold {
     mic: VecDeque<i16>,
     /// The guard's findings: while `muted`, every frame written is the mic alone.
     flags: Arc<GuardFlags>,
+    /// Mix position up to which the held frames were captured while a kept-out tree
+    /// ran (`GuardFlags::held`): they are written as the mic alone whatever the guard
+    /// says by then. Without it the last `GUARD_HOLD` of an app that just exited would
+    /// be written with its sound once the next check came back clear.
+    closed_to: i64,
     out: Vec<i16>,
 }
 
 impl MixHold {
-    /// Takes the oldest `frames` held frames out as they are written: the system part
-    /// plus the mic, or the mic alone when `muted`.
-    fn take(&mut self, frames: usize, muted: bool) -> &[i16] {
-        let k = (frames * CHANNELS as usize).min(self.sys.len());
+    /// The frames going into the hold end at mix position `end`; they stay closed when
+    /// a kept-out tree runs right now.
+    fn mark(&mut self, end: i64) {
+        if self.flags.held() {
+            self.closed_to = self.closed_to.max(end);
+        }
+    }
+
+    /// How many of the `n` frames from mix position `from` are written as the mic
+    /// alone: all of them while the guard mutes, else those captured under a hold.
+    fn closed(&self, from: i64, n: i64) -> usize {
+        if self.flags.muted() {
+            n.max(0) as usize
+        } else {
+            (self.closed_to - from).clamp(0, n.max(0)) as usize
+        }
+    }
+
+    /// Takes the oldest `frames` held frames out as they are written: the mic alone for
+    /// the first `closed` of them, the system part plus the mic for the rest.
+    fn take(&mut self, frames: usize, closed: usize) -> &[i16] {
+        let ch = CHANNELS as usize;
+        let k = (frames * ch).min(self.sys.len());
+        let shut = closed * ch;
         self.out.clear();
-        self.out
-            .extend(self.sys.drain(..k).zip(self.mic.drain(..k)).map(|(s, m)| {
-                if muted {
-                    m
-                } else {
-                    (s as i32 + m as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
-                }
-            }));
+        self.out.extend(
+            self.sys
+                .drain(..k)
+                .zip(self.mic.drain(..k))
+                .enumerate()
+                .map(|(i, (s, m))| {
+                    if i < shut {
+                        m
+                    } else {
+                        (s as i32 + m as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+                    }
+                }),
+        );
         &self.out
     }
 }
@@ -771,9 +832,9 @@ fn open_member(pid: u32, wait: Duration) -> Result<MemberCap> {
     if let Some(ms) = delay {
         thread::sleep(Duration::from_millis(ms));
     }
-    if activation_leaks() >= MAX_LEAKED_ACTIVATIONS {
-        // Refused before anything runs; the call below logs the cap once.
-        return activate_process_loopback(pid, true, wait).map(|_| unreachable!());
+    // Refused before anything runs, and not counted as an activation.
+    if let Some(refused) = cap_refusal() {
+        return Err(refused);
     }
     MEMBER_ACTIVATIONS.fetch_add(1, Ordering::SeqCst);
     let client = match activate_process_loopback(pid, true, wait) {
@@ -832,6 +893,23 @@ fn open_all<T: 'static>(
         }
     }
     out
+}
+
+/// Lost roots already logged this session (`AudioPlan::lost_roots`).
+static LOST_REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// An app whose tree holds an app kept out of track 1: its own process is not recorded
+/// in track 1, only its clean children are. Logged once per app and session.
+fn report_lost_root(key: &str) {
+    let mut r = com::lock(&LOST_REPORTED);
+    if r.iter().any(|k| k == key) {
+        return;
+    }
+    r.push(key.to_string());
+    drop(r);
+    log::write(&format!(
+        "audio: {key} runs an app kept out of track 1; its own sound is lost from track 1, its other processes are recorded"
+    ));
 }
 
 /// A member that could not be captured this segment: logged once per pid and reason,
@@ -969,6 +1047,44 @@ fn read_member(c: &mut SumCap, i: usize, asm: &mut am::SumAssembler, written: i6
     }
 }
 
+/// What track 1's system part is captured from (`main_source`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MainSource {
+    /// The process-loopback pid; 0: the default device whole.
+    pid: u32,
+    /// `pid`'s tree is the whole capture instead of the one part left out.
+    include: bool,
+    /// Whether anything is captured for it.
+    system: bool,
+    /// Held for the whole segment with no capture and no guard: the route has no tree
+    /// to exclude. `track_one_held` reports it.
+    held_whole: bool,
+}
+
+/// Track 1's system capture for `plan`: from its planned route, or from the plan's own
+/// fields when there is none (the buffer's plan until P9).
+fn main_source(plan: &AudioPlan) -> MainSource {
+    let (pid, include, system) = match &plan.route {
+        None => (plan.mix_pid, plan.mix_include, plan.system),
+        // The sum is timed by the default device whole, which is captured as on the
+        // endpoint route and never written.
+        Some(TrackOne::Sum { .. } | TrackOne::Endpoint) => (0, false, plan.system),
+        Some(TrackOne::MicOnly) => (0, false, false),
+        Some(TrackOne::Exclude { root }) => (*root, false, plan.system),
+        // No tree to exclude: held all segment, so nothing is captured for it.
+        Some(TrackOne::FailClosed { root, .. }) => (*root, false, plan.system && *root != 0),
+        Some(TrackOne::AppOnly { pid }) => (*pid, true, plan.system),
+    };
+    let held_whole =
+        plan.system && matches!(&plan.route, Some(TrackOne::FailClosed { root: 0, .. }));
+    MainSource {
+        pid,
+        include,
+        system,
+        held_whole,
+    }
+}
+
 /// A live capture writing one AAC file. Dropping it stops the capture and finalizes
 /// the file (1.4's `Dispose`).
 pub struct AudioLoopback {
@@ -987,8 +1103,9 @@ pub struct AudioLoopback {
     guard_thread: Option<JoinHandle<()>>,
     /// What the guard found this segment.
     guard_flags: Arc<GuardFlags>,
-    /// The activation cap refused track 1's system capture: this segment's track 1 is
-    /// the microphone alone.
+    /// Track 1 is the microphone alone for this whole segment: the activation cap
+    /// refused its system capture (or every sum member), or the route is held with no
+    /// tree to exclude (`FailClosed { root: 0 }`), which captures nothing to guard.
     failed_closed: bool,
 }
 
@@ -1059,7 +1176,9 @@ impl AudioLoopback {
     }
 
     /// Track 1's system part is held right now: the last guard check was `Held` (fail
-    /// closed) or `Blind`. A hit is not counted; it ends the segment instead.
+    /// closed) or `Blind`, or it is closed for the whole segment (the activation cap, or
+    /// a fail-closed route with no tree to exclude). A hit is not counted; it ends the
+    /// segment instead.
     pub fn track_one_held(&self) -> bool {
         self.failed_closed || self.guard_flags.blind.load(Ordering::SeqCst)
     }
@@ -1104,17 +1223,12 @@ impl AudioLoopback {
             Some(TrackOne::Sum { members }) if plan.system => Some(members.clone()),
             _ => None,
         };
-        let (pid, include_only, system) = match &plan.route {
-            None => (plan.mix_pid, plan.mix_include, plan.system),
-            // The sum is timed by the default device whole, which is captured as on the
-            // endpoint route and never written.
-            Some(TrackOne::Sum { .. } | TrackOne::Endpoint) => (0, false, plan.system),
-            Some(TrackOne::MicOnly) => (0, false, false),
-            Some(TrackOne::Exclude { root }) => (*root, false, plan.system),
-            // No tree to exclude: held all segment, so nothing is captured for it.
-            Some(TrackOne::FailClosed { root, .. }) => (*root, false, plan.system && *root != 0),
-            Some(TrackOne::AppOnly { pid }) => (*pid, true, plan.system),
-        };
+        let MainSource {
+            pid,
+            include: include_only,
+            system,
+            held_whole,
+        } = main_source(plan);
         let mic = plan.mic;
         // The side tracks follow the setting, whatever track 1's route does.
         let side_system = plan.system;
@@ -1130,7 +1244,7 @@ impl AudioLoopback {
         let mut guard = None;
         let mut main_hears = MainHears::Endpoint;
         let mut mix_vad = false;
-        let mut failed_closed = false;
+        let mut failed_closed = held_whole;
         if system {
             // Per-app routing (SteelSeries Sonar/GG, Windows' per-app output devices)
             // moves the app's session to its own endpoint, where the process-loopback
@@ -1210,6 +1324,10 @@ impl AudioLoopback {
             }
         } else {
             route = am::choose_route(pid, include_only, false, None).label;
+            // A planned route that captures nothing says why (held, or microphone only).
+            if plan.route.is_some() && !plan.route_label.is_empty() {
+                route = plan.route_label.clone();
+            }
         }
 
         let mut mic_client = None;
@@ -1302,12 +1420,25 @@ impl AudioLoopback {
             open_all(jobs, began + TRACKS_START_BUDGET + OPEN_GRACE)
         };
         let mut members = Vec::new();
+        let mut members_capped = false;
         for (k, m) in sum_members.iter().flatten().enumerate() {
             match opened[first_member + k].take() {
                 Some(Opened::Member(Ok(c))) => members.push(c),
-                Some(Opened::Member(Err(e))) => report_member(*m, &error_text(e)),
+                Some(Opened::Member(Err(e))) => {
+                    members_capped |= activation_capped(&e);
+                    report_member(*m, &error_text(e));
+                }
                 _ => report_member(*m, "audio start took too long"),
             }
+        }
+        // The cap left the sum without a single member, and no join can add one this
+        // session: track 1 is the microphone alone, and says so.
+        if members_capped && members.is_empty() && !failed_closed {
+            failed_closed = true;
+            route.push_str("; failed closed at the activation cap, microphone only");
+        }
+        for key in &plan.lost_roots {
+            report_lost_root(key);
         }
         let mut sides = Vec::new();
         let mut labels = vec![String::from("Mix")];
@@ -1429,11 +1560,17 @@ impl AudioLoopback {
                 live: Arc::clone(&plan.live),
             }),
         };
+        // A fail-closed segment is held from its first frame: the first check has not
+        // run yet, and a clear one later says nothing about the frames before it.
+        if matches!(&plan.route, Some(TrackOne::FailClosed { .. })) {
+            guard_flags.held.store(true, Ordering::SeqCst);
+        }
         let hold = mix_guard.as_ref().map(|_| MixHold {
             from: 0,
             sys: VecDeque::new(),
             mic: VecDeque::new(),
             flags: Arc::clone(&guard_flags),
+            closed_to: 0,
             out: Vec::new(),
         });
 
@@ -2484,6 +2621,7 @@ impl Pump {
         if let Some(h) = self.hold.as_mut() {
             h.sys.extend(self.mix.iter().copied());
             h.mic.extend(mic.iter().copied());
+            h.mark(self.written + frames);
         }
         self.written += frames;
         self.timeline += frames as f64 / RATE as f64;
@@ -2510,8 +2648,8 @@ impl Pump {
         if n <= 0 {
             return Ok(());
         }
-        let muted = h.flags.muted();
         let from = h.from;
+        let closed = h.closed(from, n);
         if let Some(s) = self.sum.as_mut() {
             // The members' sum for exactly these positions, each at its measured lag.
             s.asm.take(from + n, &mut s.out);
@@ -2523,7 +2661,7 @@ impl Pump {
             }
         }
         h.from += n;
-        let out = h.take(n as usize, muted);
+        let out = h.take(n as usize, closed);
         // SAFETY: an i16 slice viewed as its little-endian bytes (x64 only).
         let raw = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 2) };
         mf::write_pcm(
@@ -2895,13 +3033,8 @@ fn activate_async() -> Result<ActivateAsync> {
 /// Activates the process-loopback virtual device for `pid`, waiting at most
 /// `min(wait, ACTIVATION_WAIT)`; a timed-out activation leaks its parameters (see below).
 fn activate_process_loopback(pid: u32, include: bool, wait: Duration) -> Result<IAudioClient> {
-    if activation_leaks() >= MAX_LEAKED_ACTIVATIONS {
-        if !CAP_LOGGED.swap(true, Ordering::SeqCst) {
-            log::write(&format!(
-                "audio: {MAX_LEAKED_ACTIVATIONS} activations timed out; no new app capture starts this session"
-            ));
-        }
-        return Err(Error::new(TIMEOUT_HR, CAP_TEXT));
+    if let Some(refused) = cap_refusal() {
+        return Err(refused);
     }
     crate::sessions::note_activation();
     let activate = activate_async()?;
@@ -3458,15 +3591,83 @@ mod tests {
             "a hold never ends the checking"
         );
         assert!(f.muted() && !f.hit());
+        assert!(f.held());
         assert!(!f.record(am::GuardCheck::Held));
         assert!(!f.record(am::GuardCheck::Clear));
-        assert!(!f.muted() && !f.hit());
+        assert!(!f.muted() && !f.hit() && !f.held());
+        // A check that cannot run is not a hold, and does not end one.
+        assert!(!f.record(am::GuardCheck::Blind));
+        assert!(!f.held());
+        assert!(!f.record(am::GuardCheck::Held));
+        assert!(!f.record(am::GuardCheck::Blind));
+        assert!(f.held());
+    }
+
+    #[test]
+    fn main_source_follows_the_planned_route() {
+        let source = |route: Option<TrackOne>, system: bool| {
+            let mut p = AudioPlan::mix_only(7, true, system, false, &Extras::default());
+            p.route = route;
+            let m = main_source(&p);
+            (m.pid, m.include, m.system, m.held_whole)
+        };
+        // No planned route: the plan's own fields.
+        assert_eq!(source(None, true), (7, true, true, false));
+        assert_eq!(source(None, false), (7, true, false, false));
+        // The endpoint and the sum capture the default device whole.
+        assert_eq!(
+            source(Some(TrackOne::Endpoint), true),
+            (0, false, true, false)
+        );
+        let sum = TrackOne::Sum { members: vec![9] };
+        assert_eq!(source(Some(sum), true), (0, false, true, false));
+        assert_eq!(
+            source(Some(TrackOne::MicOnly), true),
+            (0, false, false, false)
+        );
+        assert_eq!(
+            source(Some(TrackOne::Exclude { root: 5 }), true),
+            (5, false, true, false)
+        );
+        assert_eq!(
+            source(Some(TrackOne::AppOnly { pid: 6 }), true),
+            (6, true, true, false)
+        );
+        // Fail closed on a tree: the exclude capture, held by the guard while it must.
+        let held = |root: u32| TrackOne::FailClosed {
+            root,
+            held_roots: vec![8],
+            held: vec!["b".into()],
+        };
+        assert_eq!(source(Some(held(5)), true), (5, false, true, false));
+        // Fail closed with nothing to exclude: no capture, held for the whole segment.
+        assert_eq!(source(Some(held(0)), true), (0, false, false, true));
+        // System audio off is not a hold.
+        assert_eq!(source(Some(held(0)), false), (0, false, false, false));
+        assert_eq!(source(Some(held(5)), false), (5, false, false, false));
+    }
+
+    #[test]
+    fn a_lost_root_is_logged_once_a_session() {
+        let key = format!("p7f-lost-root-{}", std::process::id());
+        report_lost_root(&key);
+        report_lost_root(&key);
+        let n = com::lock(&LOST_REPORTED)
+            .iter()
+            .filter(|k| **k == key)
+            .count();
+        assert_eq!(n, 1);
     }
 
     #[test]
     fn activation_cap_refuses_before_any_activation() {
+        assert!(cap_refusal().is_none(), "nothing is refused below the cap");
         set_activation_leaks_for_test(MAX_LEAKED_ACTIVATIONS);
         let r = activate_process_loopback(4, true, Duration::from_millis(10));
+        // A sum member is refused the same way, and is not counted as an activation.
+        let members = member_activations();
+        let m = open_member(4, Duration::from_millis(10));
+        let members_after = member_activations();
         assert_eq!(
             activation_leaks(),
             MAX_LEAKED_ACTIVATIONS,
@@ -3478,6 +3679,64 @@ mod tests {
         };
         assert_eq!(e.code(), TIMEOUT_HR);
         assert!(e.message().contains("cap reached"), "{}", e.message());
+        assert!(activation_capped(&e));
+        assert!(m.is_err_and(|e| activation_capped(&e)));
+        assert_eq!(members_after, members);
+    }
+
+    #[test]
+    fn frames_captured_while_a_kept_out_app_ran_stay_closed_after_it_exits() {
+        use am::GuardCheck::{Blind, Clear, Held, Hit};
+        let hold = |flags: &Arc<GuardFlags>| MixHold {
+            from: 0,
+            sys: VecDeque::new(),
+            mic: VecDeque::new(),
+            flags: Arc::clone(flags),
+            closed_to: 0,
+            out: Vec::new(),
+        };
+        let flags = Arc::new(GuardFlags::default());
+        let mut h = hold(&flags);
+        // Captured under a clear guard: open.
+        h.mark(100);
+        assert_eq!(h.closed_to, 0);
+        assert_eq!(h.closed(0, 100), 0);
+        // The held app runs: muted now, and what is captured meanwhile is closed.
+        flags.record(Held);
+        h.mark(300);
+        assert_eq!(h.closed(0, 100), 100);
+        // A check that cannot run in between changes nothing about that.
+        flags.record(Blind);
+        h.mark(400);
+        // The app exited and a check came back clear: the guard no longer mutes, but
+        // the frames captured up to that check still hold the app's last sound.
+        flags.record(Clear);
+        assert!(!flags.muted() && !flags.held());
+        h.mark(500);
+        assert_eq!(h.closed_to, 400);
+        assert_eq!(
+            h.closed(100, 200),
+            200,
+            "frames 100..300 were captured held"
+        );
+        assert_eq!(
+            h.closed(300, 200),
+            100,
+            "frames 300..400 too, 400..500 are open"
+        );
+        assert_eq!(h.closed(400, 100), 0);
+        assert_eq!(h.closed(450, 0), 0);
+        // A blind span alone is vouched for by the next clear check, as before.
+        let flags = Arc::new(GuardFlags::default());
+        let mut h = hold(&flags);
+        flags.record(Blind);
+        h.mark(100);
+        assert_eq!(h.closed(0, 100), 100);
+        flags.record(Clear);
+        assert_eq!(h.closed(0, 100), 0);
+        // A hit mutes everything written from then on.
+        flags.record(Hit);
+        assert_eq!(h.closed(0, 100), 100);
     }
 
     #[test]
@@ -3630,16 +3889,20 @@ mod tests {
             sys: VecDeque::from(vec![100, 100, 200, 200, i16::MAX, i16::MIN, 7, 7]),
             mic: VecDeque::from(vec![1, 2, 3, 4, 5, -5, 9, 9]),
             flags: Arc::default(),
+            closed_to: 0,
             out: Vec::new(),
         };
         let mut h = hold();
-        assert_eq!(h.take(3, false), [101, 102, 203, 204, i16::MAX, i16::MIN]);
+        assert_eq!(h.take(3, 0), [101, 102, 203, 204, i16::MAX, i16::MIN]);
         assert_eq!((h.sys.len(), h.mic.len()), (2, 2));
         // More than is held: what is there.
-        assert_eq!(h.take(5, false), [16, 16]);
+        assert_eq!(h.take(5, 0), [16, 16]);
         let mut h = hold();
-        assert_eq!(h.take(3, true), [1, 2, 3, 4, 5, -5]);
-        assert_eq!(h.take(1, false), [16, 16]);
+        assert_eq!(h.take(3, 3), [1, 2, 3, 4, 5, -5]);
+        assert_eq!(h.take(1, 0), [16, 16]);
+        // Closed for its first frames only: those are the mic alone, the rest is mixed.
+        let mut h = hold();
+        assert_eq!(h.take(4, 2), [1, 2, 3, 4, i16::MAX, i16::MIN, 16, 16]);
     }
 
     /// Held frames numbered 1.. (one value per frame, both channels).

@@ -830,6 +830,7 @@ impl ReplayBuffer {
             // `LiveApps`; until then the fields above decide.
             route: None,
             route_label: String::new(),
+            lost_roots: Vec::new(),
             live: Default::default(),
         };
         // App-only mode needs a single process: the captured window's. Monitor and

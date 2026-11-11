@@ -12,6 +12,10 @@
 //! a grandchild whose own parent has already exited.
 //! `apps level <pid> <include|exclude> [s]` measures one capture; `apps fixture <mp4>` writes a clip.
 //! `apps spawn-child --orphan` and `apps tone-child <ms>` are its helpers.
+//! `apps spawn-child <exe> <args..> [-- <exe> <args..>]..`: an app with child processes.
+//! It starts every command as its own child (`self` for this executable), waits for each
+//! one's first line, prints `ready <pid> <pid>..` and stays alive for up to 60 s. The
+//! children sit in a kill-on-close job, so they end with this process however it ends.
 //! `apps sum <n> [runs <r>] [out <dir>]`: spike S1, n include captures placed against
 //! one QPC origin, each with its measured lag against the endpoint capture taken off,
 //! and summed, beside the exclude route and the endpoint capture.
@@ -82,6 +86,7 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         },
         Some("spawn-child") if args.iter().any(|a| a == "--orphan") => spawn_orphan(),
+        Some("spawn-child") => spawn_children(&args[1..]),
         Some("tone-child") => {
             tone_child(args.get(1).and_then(|m| m.parse().ok()).unwrap_or(10_000))
         }
@@ -313,6 +318,90 @@ fn spawn_orphan() -> ExitCode {
         }
         Err(_) => ExitCode::from(1),
     }
+}
+
+/// `apps spawn-child <exe> <args..> [-- <exe> <args..>]..` (see the module doc).
+fn spawn_children(args: &[String]) -> ExitCode {
+    use std::io::{BufRead, Write};
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    let commands: Vec<&[String]> = args
+        .split(|a| a == "--")
+        .filter(|c| !c.is_empty())
+        .collect();
+    if commands.is_empty() {
+        eprintln!("usage: apps spawn-child <exe|self> <args..> [-- <exe|self> <args..>]..");
+        return ExitCode::from(2);
+    }
+    let Ok(me) = std::env::current_exe() else {
+        return ExitCode::from(1);
+    };
+    // SAFETY: plain job object calls on a handle this process owns until it exits; the
+    // limit struct is plain data passed with its own size. The handle is never closed
+    // here: it closes with the process, which is what ends the children.
+    let job = unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else {
+            return ExitCode::from(1);
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if set.is_err() {
+            return ExitCode::from(1);
+        }
+        job
+    };
+    let mut children = Vec::new();
+    let mut pids = Vec::new();
+    for c in commands {
+        let exe = if c[0] == "self" {
+            me.clone()
+        } else {
+            PathBuf::from(&c[0])
+        };
+        let mut cmd = Command::new(exe);
+        let spawned = quiet(cmd.args(&c[1..])).stdout(Stdio::piped()).spawn();
+        let Ok(mut child) = spawned else {
+            eprintln!("spawn-child: could not start {}", c[0]);
+            return ExitCode::from(1);
+        };
+        // SAFETY: the child's process handle is valid while `child` lives.
+        let assigned =
+            unsafe { AssignProcessToJobObject(job, HANDLE(child.as_raw_handle() as *mut _)) };
+        let mut line = String::new();
+        let read = child
+            .stdout
+            .take()
+            .map(|out| std::io::BufReader::new(out).read_line(&mut line));
+        pids.push(child.id().to_string());
+        children.push(child);
+        if assigned.is_err() || !matches!(read, Some(Ok(n)) if n > 0) {
+            eprintln!("spawn-child: {} did not start", c[0]);
+            for mut child in children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return ExitCode::from(1);
+        }
+    }
+    println!("ready {}", pids.join(" "));
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(Duration::from_secs(60));
+    for mut child in children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    ExitCode::SUCCESS
 }
 
 /// A 40 s clip with one quiet tone track, for opening in a player.

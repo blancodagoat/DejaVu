@@ -366,6 +366,7 @@ fn plan(tracks: &[Track], mix_pid: u32, mix_include: bool, game: u32, discord: u
         discord_baseline: Vec::new(),
         route: None,
         route_label: String::new(),
+        lost_roots: Vec::new(),
         live: Default::default(),
     }
 }
@@ -1300,6 +1301,8 @@ fn audio_activation_cap_fails_closed() {
         return;
     }
     let child = child_idle(8000).expect("idle child");
+    const CAP_LINE: &str = "activations timed out; no new app capture starts this session";
+    let cap_lines = log_count(CAP_LINE);
     dejavu_win::audio::set_activation_leaks_for_test(dejavu_win::audio::MAX_LEAKED_ACTIVATIONS);
     let before = (activations(TrackKind::Mic), member_activations());
     // The exclude route, with the microphone and a Game track.
@@ -1325,6 +1328,9 @@ fn audio_activation_cap_fails_closed() {
     let _ = std::fs::remove_file(&sum_path);
     let sum_capture = AudioLoopback::try_start_plan(&sum_path, &sum);
     let sum_lags = sum_capture.as_ref().map(|c| c.sum_lags());
+    let sum_state = sum_capture
+        .as_ref()
+        .map(|c| (c.route().to_string(), c.track_one_held()));
     drop(sum_capture);
     dejavu_win::audio::set_activation_leaks_for_test(0);
     drop(child);
@@ -1352,4 +1358,567 @@ fn audio_activation_cap_fails_closed() {
         before.1,
         "a member was activated at the cap"
     );
+    let (sum_route, sum_held) = sum_state.expect("the sum segment starts at the cap");
+    println!("activation cap, sum: {sum_route}");
+    assert!(sum_route.contains("failed closed"), "{sum_route}");
+    assert!(sum_held, "a sum without a member is reported as held");
+    assert_eq!(
+        log_count(CAP_LINE),
+        cap_lines + 1,
+        "the cap is logged once, however many activations it refuses"
+    );
+}
+
+// Stage 4b, P7: a sum member split around a kept-out child, a Discord client refused
+// by the join, and the fail-closed route. The apps kept out are copies of the probe
+// under another process name (`testutil::child_named`), so they are matched by name as
+// the real ones are. The plans come from `audio_route::plan_track_one` over this PC's
+// real process list.
+
+use dejavu_core::apps::{self, AppState};
+use dejavu_core::audio_route::{self, RoutePlan, SessionRow, Snapshot};
+use dejavu_win::testutil::{ChildProc, child_named, child_tree};
+
+/// A real Discord client name: the copy of the probe run under it is a Discord client
+/// to every name check (`config::is_discord_name`), with no key listed anywhere.
+const DISCORD_STAND_IN: &str = "DiscordPTB";
+
+/// One log file for the whole test binary: the logger is process-global.
+fn log_file() -> &'static std::path::Path {
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!("dejavu-audio-log-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        dejavu_core::log::init(p.clone());
+        p
+    })
+}
+
+/// How many log lines hold `needle`.
+fn log_count(needle: &str) -> usize {
+    std::fs::read_to_string(log_file())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(needle))
+        .count()
+}
+
+/// Until dropped, a join takes DejaVu for somebody else: the stand-ins and members
+/// are children of the test process, and DejaVu's own tree never joins.
+struct JoinAsStranger;
+
+impl JoinAsStranger {
+    fn on() -> JoinAsStranger {
+        dejavu_win::audio::join_self_pid_for_test(0);
+        JoinAsStranger
+    }
+}
+
+impl Drop for JoinAsStranger {
+    fn drop(&mut self) {
+        dejavu_win::audio::join_self_pid_for_test(u32::MAX);
+    }
+}
+
+/// Track 1's route as the buffer plans it, over the real process list: the apps in
+/// `off` are Off, everything else is as a fresh install has it. `sum_allowed` false is
+/// what the caller passes when the sum cannot start (the activation cap). Also the keys
+/// kept out, for `LiveApps`.
+fn planned(
+    off: &[&str],
+    sessions: &[SessionRow],
+    self_pid: u32,
+    sum_allowed: bool,
+) -> (RoutePlan, Vec<String>) {
+    let c = dejavu_core::config::Config::defaults(std::env::temp_dir());
+    let mut map = apps::initial(&c);
+    for key in off {
+        assert!(apps::set_state(&mut map, key, AppState::Off, true), "{key}");
+    }
+    let rows = dejavu_win::native::process_rows().expect("the process list");
+    let snap = Snapshot {
+        rows: &rows,
+        sessions,
+        self_pid,
+    };
+    let plan = audio_route::plan_track_one(&map, &c, &snap, true, None, None, sum_allowed);
+    (plan, audio_route::kept_out_keys(&map, &c, None))
+}
+
+/// The capture plan for a planned route.
+fn routed(tracks: &[Track], p: &RoutePlan, k_keys: Vec<String>) -> AudioPlan {
+    let mut a = plan(tracks, 0, false, 0, 0);
+    a.route = Some(p.track_one.clone());
+    a.route_label = p.label.clone();
+    a.lost_roots = p.lost_roots.clone();
+    let live = Arc::new(LiveApps::default());
+    *live.k_keys.write().unwrap() = k_keys;
+    a.live = live;
+    a
+}
+
+/// The names of the two stand-in apps of a fail-closed test; the first sorts first, so
+/// it is the tree the route excludes.
+fn stand_ins() -> (String, String) {
+    let me = std::process::id();
+    (
+        format!("dejavu-standin-a-{me}"),
+        format!("dejavu-standin-b-{me}"),
+    )
+}
+
+/// The fail-closed plan for two running stand-ins that are Off while the sum cannot
+/// start: the exclude route on the first, held while the second runs. Another app kept
+/// out on this PC (a real Discord client) changes that plan: its tree is the one
+/// excluded and both stand-ins are held. With `alone` the test needs the hold to end
+/// with the second stand-in, so that plan is `None` (after a SKIP line); without it any
+/// fail-closed plan that holds for the second stand-in will do.
+fn fail_closed_plan(
+    what: &str,
+    first: &ChildProc,
+    second: &ChildProc,
+    alone: bool,
+) -> Option<AudioPlan> {
+    let (a_key, b_key) = stand_ins();
+    let (p, keys) = planned(&[&a_key, &b_key], &[], std::process::id(), false);
+    let want = TrackOne::FailClosed {
+        root: first.pid,
+        held_roots: vec![second.pid],
+        held: vec![b_key],
+    };
+    let holds = matches!(
+        &p.track_one,
+        TrackOne::FailClosed { held_roots, .. } if held_roots.contains(&second.pid)
+    );
+    if p.track_one != want && (alone || !holds) {
+        println!(
+            "SKIP {what}: another app is kept out on this PC (a Discord client?), the route is {:?}",
+            p.track_one
+        );
+        return None;
+    }
+    if p.track_one != want {
+        println!(
+            "{what}: another app is kept out on this PC too: {}",
+            p.label
+        );
+    }
+    Some(routed(&[Track::mix()], &p, keys))
+}
+
+/// The level of `hz` in each half second of a file's first audio stream.
+fn half_seconds(path: &std::path::Path, hz: f64) -> Vec<f64> {
+    dejavu_win::mf::stream_tone_windows(path, 0, hz, 500).expect("tone windows")
+}
+
+fn top(v: &[f64]) -> f64 {
+    v.iter().copied().fold(0.0, f64::max)
+}
+
+fn low(v: &[f64]) -> f64 {
+    v.iter().copied().fold(f64::MAX, f64::min)
+}
+
+/// `testutil::child_tree` itself (silent): the children are the parent's, under their
+/// own names, and end with it.
+#[test]
+#[ignore = "desktop"]
+fn audio_child_tree_ends_with_its_parent() {
+    let name = format!("dejavu-standin-tree-{}", std::process::id());
+    let (app, pids) = child_tree(&[
+        (Some(name.as_str()), &["idle", "30000"]),
+        (None, &["idle", "30000"]),
+    ])
+    .expect("an app with two children");
+    let rows = dejavu_win::native::process_rows().expect("the process list");
+    let row = |pid: u32| rows.iter().find(|r| r.0 == pid).cloned().expect("a child");
+    assert_eq!(row(pids[0]).1, app.pid);
+    assert_eq!(row(pids[1]).1, app.pid);
+    assert_eq!(apps::app_key(&row(pids[0]).2), apps::app_key(&name));
+    assert_eq!(
+        apps::app_key(&row(pids[1]).2).as_deref(),
+        Some("dejavu-probe")
+    );
+    drop(app);
+    let clock = std::time::Instant::now();
+    let left = loop {
+        let rows = dejavu_win::native::process_rows().expect("the process list");
+        let left: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|p| rows.iter().any(|r| r.0 == *p))
+            .collect();
+        if left.is_empty() || clock.elapsed() > Duration::from_secs(3) {
+            break left;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(left.is_empty(), "children outlived their parent: {left:?}");
+}
+
+/// An app whose tree holds a Discord client is split: its clean child is the member,
+/// the client under it is not heard, and the app itself is logged as lost.
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_split_member_keeps_k_child_out() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum split: no default render device");
+        return;
+    }
+    const LOST_LINE: &str = "dejavu-probe runs an app kept out of track 1";
+    let lost_lines = log_count(LOST_LINE);
+    let _tee = ReferenceTee::on();
+    // The app: a probe parent with a stand-in Discord child (880 Hz from 2.5 s after its
+    // start, for 3 s) and a clean child (a member's sweep, then its 1 kHz tone).
+    let (app, pids) = child_tree(&[
+        (
+            Some(DISCORD_STAND_IN),
+            &["tone", "880", "3000", "dual", "wait", "2500"],
+        ),
+        (None, &["apps", "member", "0"]),
+    ])
+    .expect("an app with a Discord child and a clean child");
+    let (discord, clean) = (pids[0], pids[1]);
+    // The clean child's session is the app's (same key, the parent on top). DejaVu is
+    // somebody else here: the test process is the app's parent.
+    let session = SessionRow {
+        pid: clean,
+        key: "dejavu-probe".into(),
+        active: true,
+        system_sounds: false,
+        multi_process: false,
+        device: String::new(),
+        on_default: true,
+    };
+    let (p, keys) = planned(&[], &[session], 0, true);
+    println!(
+        "sum split: app {}, Discord child {discord}, clean child {clean}; {}; lost {:?}",
+        app.pid, p.label, p.lost_roots
+    );
+    assert_eq!(
+        p.track_one,
+        TrackOne::Sum {
+            members: vec![clean]
+        },
+        "the app is split into its clean child"
+    );
+    assert_eq!(p.lost_roots, ["dejavu-probe"]);
+    let before = member_activations();
+    let a = routed(&[Track::mix(), Track::game()], &p, keys);
+    let r = record_sum("sum_split.mp4", &a, 6000);
+    drop(app);
+    assert_eq!(member_activations(), before + 1, "one include capture");
+    assert!(r.route.contains("sum of 1 app"), "{}", r.route);
+    assert_eq!(
+        log_count(LOST_LINE),
+        lost_lines + 1,
+        "the split app is logged as lost, once"
+    );
+    let (s880, e880) = (tone_top(&r, 0, 880.0), tone_top(&r, 1, 880.0));
+    let (s1k, e1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!(
+        "sum split: 880 Hz {s880:.6} in track 1, {e880:.6} on the endpoint; 1 kHz {s1k:.5} and {e1k:.5}"
+    );
+    if e880 < DUAL_MEASURABLE / 4.0 || e1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP sum split: the tones are not measurable on the default device");
+        return;
+    }
+    assert!(
+        s880 < e880 / 10.0,
+        "the Discord child is in track 1 (20 dB)"
+    );
+    assert!(s1k > e1k / 2.0, "the clean child is missing from track 1");
+}
+
+/// A process named like a Discord client asks to join the sum, silent and then while
+/// it plays: never activated, never a member, never heard, with no key listed for it.
+/// An ordinary app posted on the same channel joins and is heard.
+#[test]
+#[ignore = "desktop"]
+fn audio_mid_segment_join_refuses_discord() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP join refusal: no default render device");
+        return;
+    }
+    let _tee = ReferenceTee::on();
+    let live = Arc::new(LiveApps::default());
+    let mut p = sum_plan(&[Track::mix(), Track::game()], Vec::new());
+    p.live = Arc::clone(&live);
+    let path = tmp("sum_join_discord.mp4");
+    let _ = std::fs::remove_file(&path);
+    let before = member_activations();
+    let capture = AudioLoopback::try_start_plan(&path, &p).expect("capture starts");
+    let join = live
+        .join_tx
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the sum segment takes joins");
+    // Without this the stand-in would be refused as a child of DejaVu's own process,
+    // and its name would never be looked at.
+    let _stranger = JoinAsStranger::on();
+    // The stand-in is silent for 2.5 s, then plays 660 Hz for 3 s.
+    let discord = child_named(
+        DISCORD_STAND_IN,
+        &["tone", "660", "3000", "dual", "wait", "2500"],
+    )
+    .expect("stand-in Discord");
+    join.send(discord.pid).unwrap();
+    let member = child_member(0).expect("member child");
+    join.send(member.pid).unwrap();
+    std::thread::sleep(Duration::from_millis(3000));
+    // Again while it plays, as the session watcher would post it.
+    join.send(discord.pid).unwrap();
+    std::thread::sleep(Duration::from_millis(3300));
+    let members = live.members.read().unwrap().clone();
+    let wants = capture.wants_new_segment();
+    let held = capture.track_one_held();
+    drop(capture);
+    let member_pid = member.pid;
+    drop(member);
+    drop(discord);
+    let r = Recorded {
+        path,
+        route: String::new(),
+        tracks: TrackSet::default(),
+    };
+    assert_eq!(
+        member_activations(),
+        before + 1,
+        "only the ordinary app was activated"
+    );
+    assert_eq!(members, [member_pid], "the Discord client became a member");
+    assert!(!wants && !held, "a refused join changes nothing else");
+    let (s660, e660) = (tone_top(&r, 0, 660.0), tone_top(&r, 1, 660.0));
+    let (s1k, e1k) = (tone_top(&r, 0, 1000.0), tone_top(&r, 1, 1000.0));
+    println!(
+        "join refusal: 660 Hz {s660:.6} in track 1, {e660:.6} on the endpoint; 1 kHz {s1k:.5} and {e1k:.5}"
+    );
+    if e660 < DUAL_MEASURABLE / 4.0 || e1k < DUAL_MEASURABLE / 4.0 {
+        println!("SKIP join refusal: the tones are not measurable on the default device");
+        return;
+    }
+    assert!(
+        s660 < e660 / 10.0,
+        "the Discord client is heard in track 1 (20 dB)"
+    );
+    assert!(s1k > e1k / 2.0, "the joined app is not heard in track 1");
+}
+
+/// The fail-closed route: track 1's system part is closed while the second kept-out
+/// app runs, that app's own sound never reaches track 1 (its last second and a half
+/// before it exits included), and the system part is back once it is gone.
+#[test]
+#[ignore = "desktop"]
+fn audio_fail_closed_mutes_while_second_k_runs() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP fail closed: no default render device");
+        return;
+    }
+    const HELD_LINE: &str = "this route cannot leave it out";
+    let held_lines = log_count(HELD_LINE);
+    let (a_key, b_key) = stand_ins();
+    let first = child_named(&a_key, &["idle", "20000"]).expect("first stand-in");
+    // The second one plays 660 Hz from 1 s after its start for 3 s, then exits.
+    let mut second = child_named(&b_key, &["tone", "660", "3000", "dual", "wait", "1000"])
+        .expect("second stand-in");
+    let Some(p) = fail_closed_plan("fail closed", &first, &second, true) else {
+        return;
+    };
+    let (guarded_path, reference_path) = (tmp("fail_closed.mp4"), tmp("fail_closed_ref.mp4"));
+    let _ = std::fs::remove_file(&guarded_path);
+    let _ = std::fs::remove_file(&reference_path);
+    let guarded = AudioLoopback::try_start_plan(&guarded_path, &p).expect("guarded capture");
+    let reference =
+        AudioLoopback::try_start(&reference_path, 0, false, true, false).expect("reference");
+    let route = guarded.route().to_string();
+    // Our 440 Hz from 0.5 to 3.3 s, while the second app runs.
+    std::thread::sleep(Duration::from_millis(500));
+    let ours = Tone::play_dual();
+    std::thread::sleep(Duration::from_millis(1500));
+    let (held, wants) = (guarded.track_one_held(), guarded.wants_new_segment());
+    std::thread::sleep(Duration::from_millis(1300));
+    drop(ours);
+    // The second app's tone ends near 3.8 s and the app with it; the guard sees that
+    // within a second. Our 440 Hz again from 6.0 to 8.2 s.
+    std::thread::sleep(Duration::from_millis(2700));
+    let gone = !second.alive();
+    let ours = Tone::play_dual();
+    std::thread::sleep(Duration::from_millis(2200));
+    let (held_after, wants_after) = (guarded.track_one_held(), guarded.wants_new_segment());
+    drop(ours);
+    std::thread::sleep(Duration::from_millis(500));
+    drop(guarded);
+    drop(reference);
+    drop(second);
+    drop(first);
+    let (g440, r440) = (
+        half_seconds(&guarded_path, TONE_HZ),
+        half_seconds(&reference_path, TONE_HZ),
+    );
+    let (g660, r660) = (
+        half_seconds(&guarded_path, CHILD_HZ),
+        half_seconds(&reference_path, CHILD_HZ),
+    );
+    let _ = std::fs::remove_file(&guarded_path);
+    let _ = std::fs::remove_file(&reference_path);
+    println!("fail closed: {route}");
+    println!("fail closed: 440 Hz guarded {g440:.5?}, unguarded {r440:.5?}");
+    println!("fail closed: 660 Hz guarded {g660:.5?}, unguarded {r660:.5?}");
+    assert!(route.contains("held while"), "{route}");
+    assert!(
+        held,
+        "track 1 is reported as held while the second app runs"
+    );
+    assert!(!wants, "a held track 1 asks for no new segment");
+    assert!(gone, "the second stand-in ended with its tone");
+    assert!(!held_after, "the hold ends with the second app");
+    assert!(!wants_after, "the end of a hold asks for no new segment");
+    assert_eq!(
+        log_count(HELD_LINE),
+        held_lines + 1,
+        "the hold is logged once"
+    );
+    assert!(
+        g440.len() >= 16 && r440.len() >= 16,
+        "both captures ran 8 s"
+    );
+    // Windows 2 to 4 are 1.0 to 2.5 s (our tone, the second app running); windows 13
+    // and 14 are 6.5 to 7.5 s (our tone again, the second app gone for 2.5 s).
+    let (while_ref, after_ref) = (low(&r440[2..=4]), low(&r440[13..=14]));
+    let heard = top(&r660);
+    if while_ref < DUAL_MEASURABLE || after_ref < DUAL_MEASURABLE || heard < DUAL_MEASURABLE {
+        println!("SKIP fail closed: the tones are not measurable unguarded");
+        return;
+    }
+    assert!(
+        top(&g440[2..=4]) < while_ref / 10.0,
+        "system audio in track 1 while the second app runs"
+    );
+    assert!(
+        top(&g660) < heard / 10.0,
+        "the second app's own sound reached track 1"
+    );
+    assert!(
+        low(&g440[13..=14]) > after_ref / 2.0,
+        "the system audio is not back once the second app is gone"
+    );
+}
+
+/// A kept-out app the route cannot separate holds track 1; it never asks for a new
+/// segment, so the buffer's timer loop (polled here as it polls, every 250 ms, with its
+/// 5 s gap between early rotations) rotates early at most once in 30 s. Silent.
+#[test]
+#[ignore = "desktop"]
+fn audio_fail_closed_never_rotates() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP fail closed rotation: no default render device");
+        return;
+    }
+    let (a_key, b_key) = stand_ins();
+    let first = child_named(&a_key, &["idle", "45000"]).expect("first stand-in");
+    let second = child_named(&b_key, &["idle", "45000"]).expect("second stand-in");
+    let span = Duration::from_secs(30);
+    let clock = std::time::Instant::now();
+    let mut last_early: Option<std::time::Instant> = None;
+    let (mut rotations, mut segments, mut polls, mut held_polls) = (0, 0, 0, 0);
+    while clock.elapsed() < span {
+        // Every segment is planned afresh, as the buffer plans it.
+        let Some(p) = fail_closed_plan("fail closed rotation", &first, &second, false) else {
+            return;
+        };
+        let path = tmp(&format!("fail_closed_rotation_{segments}.mp4"));
+        let _ = std::fs::remove_file(&path);
+        let capture = AudioLoopback::try_start_plan(&path, &p).expect("capture starts");
+        segments += 1;
+        while clock.elapsed() < span {
+            std::thread::sleep(Duration::from_millis(250));
+            polls += 1;
+            held_polls += capture.track_one_held() as u32;
+            let gap_over = last_early.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if capture.wants_new_segment() && gap_over {
+                rotations += 1;
+                last_early = Some(std::time::Instant::now());
+                break;
+            }
+        }
+        drop(capture);
+        let _ = std::fs::remove_file(&path);
+    }
+    drop(second);
+    drop(first);
+    println!(
+        "fail closed rotation: {rotations} early rotation(s), {segments} segment(s), held in {held_polls} of {polls} polls"
+    );
+    assert!(rotations <= 1, "{rotations} early rotations in 30 s");
+    assert!(
+        held_polls * 10 >= polls * 9,
+        "track 1 was held in {held_polls} of {polls} polls"
+    );
+}
+
+/// The measurement the session-activity refinement would need: a second kept-out app
+/// that is running but silent starts a 660 Hz sound mid-segment. Under the strict rule
+/// (held while it runs, playing or not) none of that onset is in track 1, 10 runs.
+#[test]
+#[ignore = "desktop"]
+fn audio_fail_closed_second_client_onset_not_in_track1() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP onset: no default render device");
+        return;
+    }
+    let (a_key, b_key) = stand_ins();
+    let mut measured = 0;
+    for run in 0..10 {
+        let first = child_named(&a_key, &["idle", "15000"]).expect("first stand-in");
+        // Silent for 1.5 s, then 660 Hz.
+        let second =
+            child_named(&b_key, &["tone", "660", "3000", "wait", "1500"]).expect("second stand-in");
+        let Some(p) = fail_closed_plan("onset", &first, &second, false) else {
+            return;
+        };
+        let (guarded_path, reference_path) = (tmp("onset.mp4"), tmp("onset_ref.mp4"));
+        let _ = std::fs::remove_file(&guarded_path);
+        let _ = std::fs::remove_file(&reference_path);
+        let guarded = AudioLoopback::try_start_plan(&guarded_path, &p).expect("guarded capture");
+        let reference =
+            AudioLoopback::try_start(&reference_path, 0, false, true, false).expect("reference");
+        std::thread::sleep(Duration::from_millis(3500));
+        let (held, wants) = (guarded.track_one_held(), guarded.wants_new_segment());
+        drop(guarded);
+        drop(reference);
+        drop(second);
+        drop(first);
+        let (g660, r660) = (
+            top(&half_seconds(&guarded_path, CHILD_HZ)),
+            top(&half_seconds(&reference_path, CHILD_HZ)),
+        );
+        let peak = top(&stream_peaks(&guarded_path, 0, 100 * 10_000).expect("peaks"));
+        let _ = std::fs::remove_file(&guarded_path);
+        let _ = std::fs::remove_file(&reference_path);
+        println!(
+            "onset run {run}: 660 Hz {g660:.6} in track 1, {r660:.6} unguarded; track 1 peak {peak:.6}"
+        );
+        assert!(held, "run {run}: track 1 is not held");
+        assert!(!wants, "run {run}: a held track 1 asked for a new segment");
+        if r660 < 0.0005 {
+            println!("SKIP onset run {run}: the onset is not measurable unguarded");
+            continue;
+        }
+        measured += 1;
+        assert!(
+            g660 < r660 / 10.0,
+            "run {run}: the second client's onset is in track 1"
+        );
+        // No microphone in this plan: a held track 1 is silence altogether.
+        assert!(peak < 0.001, "run {run}: track 1 peaks at {peak}");
+    }
+    if measured < 10 {
+        println!("SKIP onset: only {measured} of 10 runs were measurable");
+    }
 }
