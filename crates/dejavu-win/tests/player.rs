@@ -588,7 +588,7 @@ fn surface_is_transparent_to_clicks() {
     assert_eq!(hit.0, HTTRANSPARENT as isize);
 }
 
-/// HANDOFF 3.11 row 5, the app's own player: the real shrink (SVT-AV1, the first CRF of
+/// Stage 3 manual check, the app's own player: the real shrink (SVT-AV1, the first CRF of
 /// the ladder) of a 2-track H.264 clip opens in IMFMediaEngine, shows its first frame,
 /// lands frame-exact on seeks and steps, and plays. SKIP where no AV1 decoder exists.
 #[test]

@@ -1,4 +1,4 @@
-//! The DejaVu window: Slint on the main thread (HANDOFF 3.2).
+//! The DejaVu window: Slint on the main thread.
 //!
 //! The shell thread starts before the Slint loop does, so opens that arrive early wait
 //! in a readiness gate instead of being lost. Nothing here may hold up the recorder: a

@@ -1,6 +1,6 @@
 //! The clip player: a child video surface over the window, and one MTA video thread that
 //! owns the D3D11 device, the `IMFMediaEngine` (frame-server mode) and a flip-model
-//! swapchain on that surface (stage 2 spike, `.superpowers/spikes/stage2-mediaengine`).
+//! swapchain on that surface (the stage 2 MediaEngine spike).
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};

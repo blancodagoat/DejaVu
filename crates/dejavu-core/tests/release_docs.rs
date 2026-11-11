@@ -344,6 +344,68 @@ fn public_tree_is_clean() {
     );
 }
 
+/// Files outside our ownership that may keep a reference to the private notes (1.x sources and
+/// tests are never edited on this branch). Each entry is a path prefix and why. Empty today.
+const PRIVATE_REF_ALLOW_LIST: [(&str, &str); 0] = [];
+
+/// The public tree must stand alone: outside the private set no tracked text file names the
+/// handoff notes, the plans folder or the private working folder. This file names the prefixes
+/// itself, so it is the one exemption.
+#[test]
+fn public_tree_has_no_private_refs() {
+    let out = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(root())
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git ls-files failed");
+    let listing = String::from_utf8(out.stdout).unwrap();
+
+    let mut private: Vec<String> = PRIVATE_HEX.iter().map(|h| unhex(h)).collect();
+    private.extend(PRIVATE_PREFIXES.iter().map(|s| s.to_string()));
+    let needles = ["HANDOFF", "docs/superpowers/", ".superpowers/"];
+
+    let mut hits = Vec::new();
+    for rel in listing.split('\0').filter(|s| !s.is_empty()) {
+        if rel == "crates/dejavu-core/tests/release_docs.rs" {
+            continue;
+        }
+        let is_private = private.iter().any(|p| {
+            if p.ends_with('/') {
+                rel.starts_with(p.as_str())
+            } else {
+                rel == p
+            }
+        });
+        if is_private {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(root().join(rel)) else {
+            continue;
+        };
+        if !is_text(&bytes) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (n, line) in text.lines().enumerate() {
+            if let Some(w) = needles.iter().find(|w| line.contains(**w)) {
+                if PRIVATE_REF_ALLOW_LIST
+                    .iter()
+                    .any(|(prefix, _)| rel.starts_with(prefix))
+                {
+                    continue;
+                }
+                hits.push(format!("{rel}:{}: {w}", n + 1));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "public files point at private notes:\n{}",
+        hits.join("\n")
+    );
+}
+
 /// The public home of 2.0 is GitLab: every public document that names where releases live, or
 /// where the update check goes, names gitlab.com/blancodadev/DejaVu and not the Forgejo repo.
 /// (The private dev repo stays on Forgejo; it is not named in these files.)

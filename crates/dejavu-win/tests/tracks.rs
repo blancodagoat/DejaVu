@@ -1,8 +1,7 @@
 //! Stage 4 tracks suite. Gated tests run with
 //! `cargo test -p dejavu-win --test tracks --locked -- --ignored --test-threads=1`.
 //!
-//! The `media_` tests keep spike A's answers (docs/superpowers/specs/
-//! 2026-11-06-dejavu-2-stage4-spikes.md, section A) as regression tests. Every tone is
+//! The `media_` tests keep the stage 4 spike A answers as regression tests. Every tone is
 //! written to a file, never played.
 
 use std::path::{Path, PathBuf};

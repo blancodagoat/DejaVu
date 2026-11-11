@@ -63,7 +63,7 @@ store-failure-output = true
 # so nothing has to drain for them: CPU, GPU or timing readings with a bar, and a still
 # desktop. `player_live_capture` and `second_launch_opens_the_window` need the desktop and the
 # foreground to themselves (they fail beside capture tests and other windows, and on some
-# runs even alone, under cargo test too: HANDOFF 3.11).
+# runs even alone, under cargo test too).
 [[profile.gated.overrides]]
 filter = '''
     (binary_id(dejavu-win::idle) & test(/^(cpu_excludes_our_pids|windowed_game_detected|sample_is_cheap)$/))

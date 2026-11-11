@@ -2388,7 +2388,7 @@ fn no_hw_av1_shrink_end_to_end() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Stage 3 manual checks, automated (HANDOFF 3.11). Each drives the real exe with a temp
+// Stage 3 manual checks, automated. Each drives the real exe with a temp
 // config, mostly with the window open on Home or the player (`DEJAVU_TEST_TRACE_JOBS=1`
 // logs every change of the title bar's and the cards' jobs text), and checks what the
 // owner's checklist row says they should see. Release: `cargo build -p dejavu-win
@@ -2984,7 +2984,7 @@ fn luma_psnr(a: &[u8], b: &[u8]) -> f64 {
     }
 }
 
-/// HANDOFF 3.11 row 5: the shrunk clip against its original, decoded by ffmpeg (not the
+/// Stage 3 check, row 5: the shrunk clip against its original, decoded by ffmpeg (not the
 /// app's decoders). Picture: libvmaf on every frame, every `VMAF_WINDOW` window at or
 /// over the app's bar less the port's margin. Audio: as many tracks, each starting at
 /// the same offset from the video, and each track's PCM lined up with the original's
@@ -3084,7 +3084,7 @@ fn compare_shrunk(shrunk: &Path, original: &Path, fps: u32, dir: &Path) {
     }
 }
 
-/// HANDOFF 3.11 rows 1 and 5. Shrink on, a High-preset clip two hours old, the PC idle
+/// Stage 3 checks, rows 1 and 5. Shrink on, a High-preset clip two hours old, the PC idle
 /// (`DEJAVU_TEST_IDLE=quiet`: the load readings are off on this shared PC, the start hold
 /// and the fullscreen checks are real) and the window open on Home. The card waits for
 /// idle, then shows "Re-encoding N%" climbing, and the title bar "Re-encoding 1 clip ·
@@ -3234,7 +3234,7 @@ fn shrink_on_idle_end_to_end() {
     }
 }
 
-/// HANDOFF 3.11 row 2. A shrink runs (quiet idle hook, window on Home); a fullscreen 3D
+/// Stage 3 check, row 2. A shrink runs (quiet idle hook, window on Home); a fullscreen 3D
 /// app (`dejavu-probe spin3d-fullscreen`) takes the foreground: within 5 s the title bar
 /// reads "Re-encoding paused (game running)" and the worker uses no CPU; a hotkey save
 /// still lands; the app's frame rate is printed. After the app closes, the shrink
@@ -3354,7 +3354,7 @@ fn shrink_pauses_for_a_fullscreen_game() {
     home.assert_run_value_unchanged();
 }
 
-/// HANDOFF 3.11 row 3. The clip plays in the player while its shrink runs and ends; it
+/// Stage 3 check, row 3. The clip plays in the player while its shrink runs and ends; it
 /// is not replaced while open (the finished part waits); once the player is left
 /// (`DEJAVU_TEST_LEAVE_WHEN`), the waiting swap is retried at once and replaces it with
 /// no error.
@@ -3440,7 +3440,7 @@ fn open_clip_is_swapped_after_the_player_closes() {
     assert_eq!(std::fs::read(in_bin[0].path()).unwrap(), original);
 }
 
-/// HANDOFF 3.11 row 4. The clip is deleted (the player's Delete, the same library delete
+/// Stage 3 check, row 4. The clip is deleted (the player's Delete, the same library delete
 /// the card's menu runs) while its shrink runs: the delete lands at once, the worker
 /// ends, the title bar's progress clears, and after the next start no `*.part.mp4` or
 /// `*.mdat.tmp` is left in the save root. The deleted fixture is taken back out of the
@@ -3536,7 +3536,7 @@ fn delete_mid_shrink_leaves_nothing() {
     );
 }
 
-/// HANDOFF 3.11 row 6, through the tray: Exit picked from the tray menu (the test hook
+/// Stage 3 check, row 6, through the tray: Exit picked from the tray menu (the test hook
 /// runs the pick without opening the menu) while a shrink runs. The app is gone within
 /// 2 s with its emergency save, no worker is left, the clip is untouched and not
 /// counted as an attempt, and the next start shrinks it.
