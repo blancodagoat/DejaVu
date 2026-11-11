@@ -163,10 +163,15 @@ fn push_new(v: &mut Vec<u32>, from: impl IntoIterator<Item = u32>) {
     }
 }
 
+/// In `kept_out_keys`: an app with no entry is Off (`AppMap.default` is Off), so every
+/// key not listed is kept out too. `admit_member` then refuses every join.
+pub const UNLISTED_OFF: &str = "*";
+
 /// The keys K is made of, without a process list: the Discord clients, every key whose
-/// route state is Off (entries, 1.x `audioExclude` names, the game) and Windows sounds
-/// when Off. DejaVu is not one (Task 17'). `LiveApps` carries this for the guard and
-/// for joins, so an Off app that starts after the route was picked is still known.
+/// route state is Off (entries, 1.x `audioExclude` names, the game), Windows sounds
+/// when Off and `UNLISTED_OFF` when the map's default is Off. DejaVu is not one (Task
+/// 17'). `LiveApps` carries this for the guard and for joins, so an Off app that starts
+/// after the route was picked is still known.
 pub fn kept_out_keys(map: &AppMap, c: &Config, game_key: Option<&str>) -> Vec<String> {
     let game = game_key.and_then(key);
     let mut candidates: Vec<String> = discord_keys();
@@ -183,6 +188,9 @@ pub fn kept_out_keys(map: &AppMap, c: &Config, game_key: Option<&str>) -> Vec<St
                     == AppState::Off
         })
         .collect();
+    if map.default == AppState::Off {
+        out.push(UNLISTED_OFF.to_string());
+    }
     out.sort();
     out.dedup();
     out
@@ -246,13 +254,19 @@ fn keep_out_with(
 
 /// The K trees the route has to separate: those not inside another K tree (a mutual
 /// pair keeps the earlier one). Excluding the outer tree keeps the inner one out too.
+/// A Discord tree is never folded into a tree of another key: the parent link may be
+/// a stale pid reused by that app, which the OS does not treat as Discord's parent, so
+/// the outer exclude would not keep Discord out. It stays its own tree (fail closed).
 fn top_level(k: &[Tree]) -> Vec<&Tree> {
     k.iter()
         .enumerate()
         .filter(|(i, t)| {
             t.root == 0
                 || !k.iter().enumerate().any(|(j, u)| {
-                    j != *i && u.pids.contains(&t.root) && (j < *i || !t.pids.contains(&u.root))
+                    j != *i
+                        && u.pids.contains(&t.root)
+                        && (j < *i || !t.pids.contains(&u.root))
+                        && (!is_discord_key(&t.key) || u.key == t.key)
                 })
         })
         .map(|(_, t)| t)
@@ -371,11 +385,11 @@ pub fn sum_members(k: &[Tree], snap: &Snapshot) -> (Vec<u32>, Vec<String>) {
 }
 
 /// The include roots of an Own, Game or Discord-track capture of `root`, split like sum
-/// members so no K process is captured with it. A Discord client's own tree is not K
-/// for its own Discord track; any other root inside K gives no roots. The flag is true
-/// when `root` itself is not captured whole.
-pub fn own_capture_roots(root: u32, k: &[Tree], rows: Rows) -> (Vec<u32>, bool) {
-    let avoid = avoid_set(k, rows, 0, Some(root));
+/// members so no K process, mixer or DejaVu (`self_pid`'s tree) is captured with it. A
+/// Discord client's own tree is not K for its own Discord track; any other root inside
+/// K gives no roots. The flag is true when `root` itself is not captured whole.
+pub fn own_capture_roots(root: u32, k: &[Tree], rows: Rows, self_pid: u32) -> (Vec<u32>, bool) {
+    let avoid = avoid_set(k, rows, self_pid, Some(root));
     let (mut out, mut lost, mut seen) = (Vec::new(), Vec::new(), Vec::new());
     split(root, &avoid, rows, &mut out, &mut lost, &mut seen);
     let whole = out == [root];
@@ -385,7 +399,9 @@ pub fn own_capture_roots(root: u32, k: &[Tree], rows: Rows) -> (Vec<u32>, bool) 
 /// Whether a process that opened a session mid-segment may join the sum. Refused (None)
 /// for pid 0, DejaVu, a pid not in `rows`, a Discord client, a mixer, a key in
 /// `k_keys` (`kept_out_keys`) or a pid inside a K tree; a pid whose tree holds one is
-/// split; None also when nothing is left.
+/// split; None also when nothing is left. `k_keys` holding `UNLISTED_OFF` refuses
+/// every join: `k_keys` does not say which keys have an entry that is not Off, so an
+/// app with one waits for the next segment.
 pub fn admit_member(
     k: &[Tree],
     k_keys: &[String],
@@ -393,7 +409,7 @@ pub fn admit_member(
     self_pid: u32,
     pid: u32,
 ) -> Option<Vec<u32>> {
-    if pid == 0 || pid == self_pid {
+    if pid == 0 || pid == self_pid || k_keys.iter().any(|x| x == UNLISTED_OFF) {
         return None;
     }
     let pk = row_key(rows, pid)?;
@@ -490,6 +506,9 @@ fn plan_with(
             }
             // The include takes the window's whole tree: one holding a K process is
             // never included (it would rotate every segment if the guard caught it).
+            // DejaVu's tree is not checked here (1.5 parity): the include cannot be
+            // split, and refusing it would lose the window's audio whenever DejaVu
+            // was started from that app; the player's sound is the smaller loss.
             let avoid = avoid_set(&plan.k, rows, 0, None);
             if procs::pid_tree(pid, rows).iter().any(|p| avoid.contains(p)) {
                 plan.notes.push(format!(

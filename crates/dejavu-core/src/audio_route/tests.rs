@@ -252,11 +252,11 @@ fn own_capture_split_like_members() {
     ]);
     let s = snap(&rows, &[]);
     let k = keep_out(&map(), &cfg(&[]), &s, None);
-    let (roots, lost) = own_capture_roots(70, &k, &rows);
+    let (roots, lost) = own_capture_roots(70, &k, &rows, SELF);
     assert_eq!(sorted(roots), [72, 74]);
     assert!(lost);
     // A clean tree gives itself.
-    assert_eq!(own_capture_roots(72, &k, &rows), (vec![72], false));
+    assert_eq!(own_capture_roots(72, &k, &rows, SELF), (vec![72], false));
     // The Discord track's own root: its own children are not K for it.
     let rows2 = self::rows(&[
         (10, 100, "Discord"),
@@ -265,15 +265,18 @@ fn own_capture_split_like_members() {
     ]);
     let s2 = snap(&rows2, &[]);
     let k2 = keep_out(&map(), &cfg(&[]), &s2, None);
-    assert_eq!(own_capture_roots(10, &k2, &rows2), (vec![10], false));
+    assert_eq!(own_capture_roots(10, &k2, &rows2, SELF), (vec![10], false));
     // An Off app's root is in K: no roots.
     let rows3 = self::rows(&[(20, 100, "Spotify")]);
     let mut m = map();
     off(&mut m, "spotify");
     let k3 = keep_out(&m, &cfg(&[]), &snap(&rows3, &[]), None);
-    assert_eq!(own_capture_roots(20, &k3, &rows3), (vec![], true));
+    assert_eq!(own_capture_roots(20, &k3, &rows3, SELF), (vec![], true));
     // A pid inside a K tree that is not that tree's root gives nothing.
-    assert_eq!(own_capture_roots(11, &k2, &rows2).0, Vec::<u32>::new());
+    assert_eq!(
+        own_capture_roots(11, &k2, &rows2, SELF).0,
+        Vec::<u32>::new()
+    );
 }
 
 #[test]
@@ -706,10 +709,11 @@ fn route_kind_strings() {
 
 #[test]
 fn nested_k_trees_count_once() {
-    // Discord started by an Off app: one tree to exclude, not a fail-closed pair.
-    let rows = rows(&[(20, 100, "Spotify"), (21, 20, "Discord")]);
+    // An Off app started by another Off app: one tree to exclude, not a fail-closed pair.
+    let rows = rows(&[(20, 100, "Spotify"), (21, 20, "Foo")]);
     let mut m = map();
     off(&mut m, "spotify");
+    off(&mut m, "foo");
     let p = plan(&m, &cfg(&[]), &snap(&rows, &[]), false);
     assert_eq!(p.track_one, TrackOne::Exclude { root: 20 });
     assert_eq!(
@@ -717,6 +721,67 @@ fn nested_k_trees_count_once() {
         2,
         "both trees kept for the guard and own captures"
     );
+}
+
+#[test]
+fn discord_under_another_off_app_is_not_folded() {
+    // Discord's parent pid 20 may be a stale pid reused by the Off app, which the OS
+    // does not treat as its parent: the exclude of 20 alone could let Discord in.
+    let rows = rows(&[(20, 100, "Spotify"), (21, 20, "Discord")]);
+    let mut m = map();
+    off(&mut m, "spotify");
+    let p = plan(&m, &cfg(&[]), &snap(&rows, &[]), false);
+    match &p.track_one {
+        TrackOne::FailClosed {
+            root, held_roots, ..
+        } => {
+            let mut all = held_roots.clone();
+            all.push(*root);
+            assert_eq!(sorted(all), [20, 21]);
+        }
+        other => panic!("{other:?}"),
+    }
+    // With the sum route both stay out, and the Off app is no member.
+    let sessions = [sess(20, "spotify"), sess(21, "discord"), sess(30, "game")];
+    let rows2 = self::rows(&[(20, 100, "Spotify"), (21, 20, "Discord"), (30, 100, "game")]);
+    let p = plan(&m, &cfg(&[]), &snap(&rows2, &sessions), true);
+    assert_eq!(p.track_one, TrackOne::Sum { members: vec![30] });
+    // A Discord child of a Discord root still folds.
+    let rows3 = self::rows(&[(10, 100, "Discord"), (11, 10, "Discord")]);
+    let p = plan(&map(), &cfg(&[]), &snap(&rows3, &[]), false);
+    assert_eq!(p.track_one, TrackOne::Exclude { root: 10 });
+}
+
+#[test]
+fn own_capture_splits_out_dejavu() {
+    // DejaVu started from a launcher with its own track: the player's sound stays out.
+    let rows = vec![
+        r(0, 0, "[System Process]"),
+        r(100, 1, "explorer"),
+        r(70, 100, "launcher"),
+        r(SELF, 70, "DejaVu"),
+        r(72, 70, "helper"),
+    ];
+    let k = keep_out(&map(), &cfg(&[]), &snap(&rows, &[]), None);
+    assert_eq!(own_capture_roots(70, &k, &rows, SELF), (vec![72], true));
+    // Without a self pid nothing is split.
+    assert_eq!(own_capture_roots(70, &k, &rows, 0), (vec![70], false));
+}
+
+#[test]
+fn default_off_refuses_unlisted_joins() {
+    let rows = rows(&[(95, 100, "newapp"), (96, 100, "late")]);
+    let mut m = map();
+    m.default = AppState::Off;
+    let c = cfg(&[]);
+    let keys = kept_out_keys(&m, &c, None);
+    assert!(keys.iter().any(|x| x == UNLISTED_OFF), "{keys:?}");
+    assert_eq!(admit_member(&[], &keys, &rows, SELF, 95), None);
+    assert_eq!(admit_member(&[], &keys, &rows, SELF, 96), None);
+    // The default Mix map gives no marker and admits.
+    let keys = kept_out_keys(&map(), &c, None);
+    assert!(!keys.iter().any(|x| x == UNLISTED_OFF));
+    assert_eq!(admit_member(&[], &keys, &rows, SELF, 95), Some(vec![95]));
 }
 
 // ---------------------------------------------------------------------------
@@ -807,7 +872,7 @@ fn check_case(rows: &[(u32, u32, String)], off_launcher: bool, deep: bool, what:
         if *pid == 0 || name == "Discord" || (off_launcher && name == "launcher") {
             continue;
         }
-        for root in own_capture_roots(*pid, &k, rows).0 {
+        for root in own_capture_roots(*pid, &k, rows, SELF).0 {
             bad(root, "own root");
         }
     }
