@@ -374,6 +374,47 @@ fn apps_watcher_no_growth_over_churn() {
 
 #[test]
 #[ignore = "desktop"]
+fn apps_endpoint_dropped_is_opened_again() {
+    let w = watcher();
+    let first = child_tone(HZ, 5000, true).expect("tone child");
+    assert!(wait_for(Duration::from_secs(1), || has_pid(&w.snapshot(), first.pid)).is_some());
+    let device = {
+        let snap = w.snapshot();
+        let row = snap.sessions.iter().find(|r| r.pid == first.pid).unwrap();
+        row.device.clone()
+    };
+    let opened = sessions::endpoints_opened_for_test();
+    // The endpoint leaves the active state (as its notification posts it) while its id
+    // stays in the active list: the manager is released and opened again.
+    w.endpoint_down_for_test(&device);
+    let again = wait_for(Duration::from_secs(1), || {
+        sessions::endpoints_opened_for_test() > opened
+    });
+    println!("endpoint opened again after {again:?}");
+    assert!(again.is_some(), "the dropped endpoint was not opened again");
+    // The new manager's one enumeration finds the session that was playing.
+    let back = wait_for(Duration::from_secs(1), || has_pid(&w.snapshot(), first.pid));
+    assert!(
+        back.is_some(),
+        "the playing session is missing after the reopen"
+    );
+    // Its notification works: a new app is seen.
+    let second = child_tone(HZ, 1500, true).expect("tone child");
+    let seen = wait_for(Duration::from_secs(1), || {
+        has_pid(&w.snapshot(), second.pid)
+    });
+    println!("new session on the reopened endpoint seen after {seen:?}");
+    assert!(seen.is_some(), "no new session on the reopened endpoint");
+    assert_eq!(
+        sessions::endpoints_opened_for_test(),
+        opened + 1,
+        "one reopen, no loop"
+    );
+    w.stop();
+}
+
+#[test]
+#[ignore = "desktop"]
 fn apps_watcher_stops_within_2s() {
     let log_path = test_log("stop");
     let w = watcher();
