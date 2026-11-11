@@ -1,4 +1,6 @@
-//! Exclude-pid choice (`ReplayBuffer.FindExcludePid`).
+//! Exclude-pid choice (`ReplayBuffer.FindExcludePid`) and process trees.
+
+use crate::apps::app_key;
 
 /// The pid to exclude from loopback: the first configured name with any running
 /// process, and within it the earliest-started one (the root of the tree, which
@@ -44,6 +46,56 @@ pub fn excluded_tree(names: &[String], procs: &[(u32, u32, String)]) -> Vec<u32>
 /// captured app. `root` alone when it is not in `procs`.
 pub fn pid_tree(root: u32, procs: &[(u32, u32, String)]) -> Vec<u32> {
     with_descendants(vec![root], procs)
+}
+
+/// The running trees of every process whose key (`apps::app_key`, any spelling on
+/// either side) is one of `keys`, from `(pid, parent pid, name)` rows: `(root, root and
+/// its descendants)`. A root is a named process with no named ancestor (the oldest of
+/// its tree, as `excluded_tree` and `pid_tree` build them); a named process left out
+/// by a parent cycle roots its own tree, so every named process is in a tree. Pid 0
+/// (the idle process) is never a root, and a parent link to it is a dead parent.
+pub fn trees_of(keys: &[String], procs: &[(u32, u32, String)]) -> Vec<(u32, Vec<u32>)> {
+    let keys: Vec<String> = keys.iter().filter_map(|k| app_key(k)).collect();
+    let mut named: Vec<u32> = Vec::new();
+    for (pid, _, name) in procs {
+        if *pid != 0 && !named.contains(pid) && app_key(name).is_some_and(|k| keys.contains(&k)) {
+            named.push(*pid);
+        }
+    }
+    let mut out: Vec<(u32, Vec<u32>)> = Vec::new();
+    for pid in &named {
+        if !has_named_ancestor(*pid, &named, procs) {
+            out.push((*pid, pid_tree(*pid, procs)));
+        }
+    }
+    for pid in &named {
+        if !out.iter().any(|(_, t)| t.contains(pid)) {
+            out.push((*pid, pid_tree(*pid, procs)));
+        }
+    }
+    out
+}
+
+/// Whether any strict ancestor of `pid` (over every row of a pid) is in `named`.
+fn has_named_ancestor(pid: u32, named: &[u32], procs: &[(u32, u32, String)]) -> bool {
+    let mut seen = vec![pid];
+    let mut i = 0;
+    while i < seen.len() {
+        let cur = seen[i];
+        for (p, parent, _) in procs {
+            if *p != cur || *parent == 0 || seen.contains(parent) {
+                continue;
+            }
+            if named.contains(parent) {
+                return true;
+            }
+            if procs.iter().any(|r| r.0 == *parent) {
+                seen.push(*parent);
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn with_descendants(mut tree: Vec<u32>, procs: &[(u32, u32, String)]) -> Vec<u32> {
@@ -93,6 +145,61 @@ mod tests {
         t.sort();
         assert_eq!(t, [20, 22, 23]);
         assert_eq!(pid_tree(99, &rows), [99]);
+    }
+
+    fn rows(v: &[(u32, u32, &str)]) -> Vec<(u32, u32, String)> {
+        v.iter().map(|(p, q, n)| (*p, *q, n.to_string())).collect()
+    }
+
+    #[test]
+    fn trees_of_roots_at_the_top_named_process() {
+        let r = rows(&[
+            (10, 1, "Discord"),
+            (11, 10, "Discord"),
+            (12, 11, "helper"),
+            (13, 12, "discord"),
+            (30, 1, "Vesktop"),
+            (40, 1, "game"),
+            (41, 40, "DiscordPTB"),
+        ]);
+        let keys = [
+            "DISCORD.exe".to_string(),
+            "vesktop".into(),
+            "discordptb".into(),
+        ];
+        let t: Vec<(u32, Vec<u32>)> = trees_of(&keys, &r)
+            .into_iter()
+            .map(|(root, mut p)| {
+                p.sort();
+                (root, p)
+            })
+            .collect();
+        assert_eq!(
+            t,
+            [(10, vec![10, 11, 12, 13]), (30, vec![30]), (41, vec![41])]
+        );
+        assert!(trees_of(&[], &r).is_empty());
+    }
+
+    #[test]
+    fn trees_of_survives_cycles_pid_zero_and_repeats() {
+        // A two-row cycle of named processes still gives one tree.
+        let r = rows(&[(10, 11, "Discord"), (11, 10, "Discord"), (12, 11, "x")]);
+        let t = trees_of(&["discord".to_string()], &r);
+        assert_eq!(t.len(), 1);
+        let mut p = t[0].1.clone();
+        p.sort();
+        assert_eq!(p, [10, 11, 12]);
+        // Pid 0 is never a root; a self-parent row is a root of its own.
+        let r = rows(&[(0, 0, "Discord"), (10, 10, "Discord"), (11, 0, "Discord")]);
+        let roots: Vec<u32> = trees_of(&["discord".to_string()], &r)
+            .iter()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(roots, [10, 11]);
+        // A pid listed twice is one tree.
+        let r = rows(&[(10, 1, "Discord"), (10, 5, "Discord")]);
+        assert_eq!(trees_of(&["discord".to_string()], &r).len(), 1);
     }
 
     fn s(v: &[&str]) -> Vec<String> {

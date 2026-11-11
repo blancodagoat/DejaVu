@@ -298,6 +298,14 @@ pub fn choose_route(
     }
 }
 
+/// Adds `src` into `dst` sample by sample, clamped at full scale like the mix hold's
+/// mic sum; the sum route's members are added this way. Extra samples are ignored.
+pub fn sum_into(dst: &mut [i16], src: &[i16]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = (*d as i32 + *s as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    }
+}
+
 /// Stream flags for the default capture endpoint (the microphone).
 pub fn mic_flags() -> u32 {
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
@@ -431,6 +439,16 @@ pub fn unexcluded_discord(names: &[String], root: u32, rows: &[(u32, u32, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sum_saturates_at_full_scale() {
+        let mut dst = [1000i16, 30000, -30000, i16::MAX, i16::MIN, 7];
+        sum_into(&mut dst, &[-500, 5000, -5000, 1, -1]);
+        assert_eq!(dst, [500, i16::MAX, i16::MIN, i16::MAX, i16::MIN, 7]);
+        let mut short = [1i16, 2];
+        sum_into(&mut short, &[10, 20, 30]);
+        assert_eq!(short, [11, 22]);
+    }
 
     fn queued(ring: &mut MicRing, frames: usize, start: i16) {
         let data: Vec<i16> = (0..frames * 2)
