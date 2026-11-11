@@ -2,8 +2,8 @@
 //! (UpdateCheck.cs, UpdateNotifier.cs with ScoopInstall).
 //!
 //! User-initiated by default: the app never phones home on its own. With "Notify about
-//! new versions" on, one request to the project's Forgejo releases API shortly after launch and every six hours
-//! after.
+//! new versions" on, one request to the project's GitLab releases API shortly after launch and every
+//! six hours after.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -409,11 +409,26 @@ mod tests {
         drop(n);
     }
 
-    /// The request targets the Forgejo API with the 10-release limit 1.5 asks for.
+    /// The request targets GitLab's API with the 10 releases 1.5 asks for.
     #[test]
-    fn requests_the_forgejo_releases_list() {
-        assert_eq!(HOST, "git.blancodagoat.dev");
-        assert_eq!(PATH, "/api/v1/repos/blancodagoat/DejaVu/releases?limit=10");
+    fn requests_the_gitlab_releases_list() {
+        assert_eq!(HOST, "gitlab.com");
+        assert_eq!(
+            PATH,
+            "/api/v4/projects/blancodadev%2FDejaVu/releases?per_page=10"
+        );
+    }
+
+    /// The settings page and the failure balloon name the host the check really asks.
+    #[test]
+    fn the_ui_names_the_host_it_asks() {
+        let settings = include_str!("../ui/settings.slint");
+        let ui = include_str!("ui.rs");
+        assert!(!settings.contains("git.blancodagoat.dev"), "settings.slint");
+        assert!(!ui.contains("git.blancodagoat.dev"), "ui.rs");
+        assert!(settings.contains("Checks gitlab.com a few times a day"));
+        assert!(settings.contains("Asks gitlab.com once, now."));
+        assert!(ui.contains("\"Couldn't reach {}: {e}\", version::RELEASES_HOST"));
     }
 
     /// Live, read-only: one GET of the public releases list, never a write.
@@ -430,7 +445,10 @@ mod tests {
     #[test]
     #[ignore = "network"]
     fn live_status_error() {
-        match get(HOST, "/api/v1/repos/blancodagoat/DejaVu/no-such-endpoint") {
+        match get(
+            HOST,
+            "/api/v4/projects/blancodadev%2FDejaVu/no-such-endpoint",
+        ) {
             Err(e) if e.contains("does not indicate success") => {
                 assert!(
                     e.starts_with("Response status code does not indicate success: 404"),

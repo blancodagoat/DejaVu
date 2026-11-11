@@ -1,10 +1,15 @@
-# Publishes a release when a v2* tag is pushed.
+# Publishes a Forgejo release when a v2* tag is pushed. Not the documented release path.
 #
-# Runs only in the repository the tag is pushed to, and only in blancodagoat/DejaVu (the public
-# repo): the job-level if and the first step both stop it anywhere else, so a v2* tag on the
-# private dejavu-dev builds nothing and publishes nothing. On the public repo it runs only once
-# the owner registers a runner there and adds the RELEASE_TOKEN secret. Until then, releases are
-# made by hand with tools/release/release.ps1 from an e1-public checkout.
+# 2.0's public home is GitLab (gitlab.com/blancodadev/DejaVu), which has no Forgejo runner:
+# releases are made by hand, on the owner's go, with tools/release/release.ps1 (GitLab is its
+# default) from an e1-public checkout. This file stays for one case: a copy of a release on the
+# Forgejo repo blancodagoat/DejaVu, whose releases list shipped 1.5.x builds read for their
+# update check. It passes -Forge forgejo for that.
+#
+# Runs only in the repository the tag is pushed to, and only in blancodagoat/DejaVu: the
+# job-level if and the first step both stop it anywhere else, so a v2* tag on the private
+# dejavu-dev builds nothing and publishes nothing. There it runs only once the owner registers a
+# runner and adds the RELEASE_TOKEN secret.
 #
 # Trust: the windows runner is host mode and runs as the owner's own Windows account, like
 # build.yml. Inputs (the tag, the sha, the token) reach the scripts only through env, never
@@ -86,5 +91,5 @@ jobs:
           TARGET: ${{ github.sha }}
         run: |
           if ($env:TAG -cnotmatch '^v2\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?\z') { Write-Host 'refusing the tag: not v2.X.Y or v2.X.Y-beta.N'; exit 2 }
-          tools/release/release.ps1 -Tag $env:TAG -Target $env:TARGET
+          tools/release/release.ps1 -Tag $env:TAG -Target $env:TARGET -Forge forgejo
           exit $LASTEXITCODE

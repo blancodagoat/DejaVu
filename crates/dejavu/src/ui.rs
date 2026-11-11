@@ -24,6 +24,7 @@ use dejavu_core::ui::{
     BACKENDS, BalloonState, Click, INDICATOR_CHOICES, apply_indicator_choice, backend_label,
     display_label, indicator_choice, target_checked, tray_tip, window_label,
 };
+use dejavu_core::version;
 use dejavu_win::buffer::{BufferStatus, ReplayBuffer, StartParams};
 use dejavu_win::com::{ComGuard, lock, spawn_mta};
 use dejavu_win::{native, paths, shellops};
@@ -1477,7 +1478,7 @@ fn check_for_updates() {
             // actual reason beats a generic "try again later".
             Err(e) => show_balloon(
                 "Update check failed",
-                &format!("Couldn't reach git.blancodagoat.dev: {e}"),
+                &format!("Couldn't reach {}: {e}", version::RELEASES_HOST),
                 Icon::Warning,
             ),
         });

@@ -241,3 +241,61 @@ fn public_tree_is_clean() {
         hits.join("\n")
     );
 }
+
+/// The public home of 2.0 is GitLab: every public document that names where releases live, or
+/// where the update check goes, names gitlab.com/blancodadev/DejaVu and not the Forgejo repo.
+/// (The private dev repo stays on Forgejo; it is not named in these files.)
+#[test]
+fn release_home_is_gitlab() {
+    const HOME: &str = "https://gitlab.com/blancodadev/DejaVu";
+    const OLD: &str = "git.blancodagoat.dev/blancodagoat/DejaVu";
+    for f in [
+        "README.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "installer/dejavu.iss",
+        "packaging/scoop/README.md",
+    ] {
+        let t = read(f);
+        assert!(!t.contains(OLD), "{f} still names the Forgejo repo");
+        assert!(
+            t.contains(HOME) || t.contains("GitLab"),
+            "{f} does not name GitLab"
+        );
+    }
+    let iss = read("installer/dejavu.iss");
+    for line in [
+        "AppPublisherURL=https://gitlab.com/blancodadev/DejaVu",
+        "AppSupportURL=https://gitlab.com/blancodadev/DejaVu/-/issues",
+        "AppUpdatesURL=https://gitlab.com/blancodadev/DejaVu/-/releases",
+    ] {
+        assert!(
+            iss.lines().any(|l| l.trim_end() == line),
+            "dejavu.iss lacks {line}"
+        );
+    }
+    let readme = read("README.md");
+    assert!(readme.contains("https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest"));
+    assert!(
+        !readme.contains("git.blancodagoat.dev"),
+        "README names the old update host"
+    );
+    let security = read("SECURITY.md");
+    assert!(security.contains("https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest"));
+    assert!(security.contains("GitLab releases API"));
+    let contributing = read("CONTRIBUTING.md");
+    for needle in [
+        "<https://gitlab.com/blancodadev/DejaVu/-/releases>",
+        "by hand",
+        "GITLAB_TOKEN",
+        "/releases?per_page=10",
+        "-Forge forgejo",
+    ] {
+        assert!(
+            contributing.contains(needle),
+            "CONTRIBUTING.md lacks {needle}"
+        );
+    }
+    assert!(!contributing.contains("Forgejo prerelease"));
+    assert!(!contributing.contains("?limit=10"));
+}

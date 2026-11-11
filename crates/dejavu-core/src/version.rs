@@ -59,21 +59,24 @@ impl NetVersion {
 /// A release version and its page URL.
 pub type Release = ((u32, u32, u32), String);
 
-/// Where an update balloon leads when a release carries no `html_url`.
-pub const RELEASES_URL: &str = "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases";
+/// Where an update balloon leads when a release names no page of its own.
+pub const RELEASES_URL: &str = "https://gitlab.com/blancodadev/DejaVu/-/releases";
 
-/// The host of the project's Forgejo (`AppInfo.ProjectUrl`), where releases live.
-pub const RELEASES_HOST: &str = "git.blancodagoat.dev";
+/// The host of the project's public home on GitLab, where 2.0 releases live. Shipped 1.5.x
+/// builds ask the Forgejo at git.blancodagoat.dev instead (`UpdateCheck.cs`).
+pub const RELEASES_HOST: &str = "gitlab.com";
 
-/// Forgejo's releases list, newest first; `limit` is Forgejo's name for GitHub's
-/// `per_page` (`UpdateCheck.cs`).
-pub const RELEASES_API_PATH: &str = "/api/v1/repos/blancodagoat/DejaVu/releases?limit=10";
+/// GitLab's releases list (REST v4, the project path URL-encoded), newest `released_at`
+/// first; `per_page=10` matches the ten releases 1.5 reads.
+pub const RELEASES_API_PATH: &str = "/api/v4/projects/blancodadev%2FDejaVu/releases?per_page=10";
 
-/// The newest stable release above `current` in a Forgejo releases-API response (GitHub's field names), with
-/// its page URL (`UpdateCheck.ParseNewest`). Prereleases (every 2.0 beta) never count;
-/// only lowercase `v` + a 2-4 part version does, so the rolling `latest` tag and
-/// `v2.0.0-beta.N` are skipped. Versions compare on three parts. Malformed JSON fails
-/// where `JsonDocument` would throw.
+/// The newest stable release above `current` in a releases-API response, with its page URL
+/// (`UpdateCheck.ParseNewest`). It reads GitLab's shape (the page is `_links.self`, an
+/// `upcoming_release` is not out yet) and GitHub's, which Forgejo uses (`html_url`, `draft`,
+/// `prerelease`). Prereleases never count: GitLab has no flag for them, so only lowercase
+/// `v` + a 2-4 part version does, and the rolling `latest` tag and `v2.0.0-beta.N` are
+/// skipped. Versions compare on three parts. Malformed JSON fails where `JsonDocument`
+/// would throw.
 pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Release>, String> {
     use serde_json::Value;
 
@@ -89,14 +92,14 @@ pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Relea
         let fields = release
             .as_object()
             .ok_or_else(|| wrong_kind("Object", release))?;
-        // Prereleases and drafts never count (a draft is unpublished work).
+        // Prereleases, drafts and upcoming releases never count (none is out yet).
         let flagged = |name: &str| -> Result<bool, String> {
             match fields.get(name) {
                 Some(v) => v.as_bool().ok_or_else(|| wrong_kind("Boolean", v)),
                 None => Ok(false),
             }
         };
-        if flagged("prerelease")? || flagged("draft")? {
+        if flagged("prerelease")? || flagged("draft")? || flagged("upcoming_release")? {
             continue;
         }
         let tag = fields
@@ -114,10 +117,22 @@ pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Relea
         let [major, minor, build, _] = version.0;
         let version = (major, minor, build.max(0));
         if version > current && best.as_ref().is_none_or(|(b, _)| version > *b) {
-            let url = match fields.get("html_url") {
-                None | Some(Value::Null) => RELEASES_URL.to_string(),
-                Some(Value::String(u)) => u.clone(),
-                Some(other) => return Err(wrong_kind("String", other)),
+            let page = |v: Option<&Value>| -> Result<Option<String>, String> {
+                match v {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(u)) => Ok(Some(u.clone())),
+                    Some(other) => Err(wrong_kind("String", other)),
+                }
+            };
+            // GitLab's page first, then GitHub's field name, then the releases page.
+            let gitlab = match fields.get("_links") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(links)) => page(links.get("self"))?,
+                Some(other) => return Err(wrong_kind("Object", other)),
+            };
+            let url = match gitlab {
+                Some(u) => u,
+                None => page(fields.get("html_url"))?.unwrap_or_else(|| RELEASES_URL.to_string()),
             };
             best = Some((version, url));
         }
@@ -179,7 +194,7 @@ mod tests {
     }
 
     const RELEASES: &str = r#"[{"tag_name":"latest","html_url":"x"},{"tag_name":"v2.0.0","prerelease":true},{"tag_name":"v1.2.0","html_url":"https://example/v120"},{"tag_name":"v1.0.0"}]"#;
-    const FALLBACK: &str = "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases";
+    const FALLBACK: &str = "https://gitlab.com/blancodadev/DejaVu/-/releases";
 
     fn newest(json: &str, current: (u32, u32, u32)) -> Option<((u32, u32, u32), String)> {
         parse_newest(json, current).unwrap()
@@ -296,22 +311,80 @@ mod tests {
         let forgejo = r#"[{"id":96,"tag_name":"v1.5.0","name":"v1.5.0","draft":false,"prerelease":false,"html_url":"https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v1.5.0"}]"#;
         let (v, url) = newest(forgejo, (1, 4, 0)).unwrap();
         assert_eq!(v, (1, 5, 0));
-        assert!(url.starts_with(&format!(
-            "https://{RELEASES_HOST}/blancodagoat/DejaVu/releases/"
-        )));
-        assert!(RELEASES_API_PATH.starts_with("/api/v1/repos/blancodagoat/DejaVu/releases?limit="));
+        assert_eq!(
+            url,
+            "https://git.blancodagoat.dev/blancodagoat/DejaVu/releases/tag/v1.5.0"
+        );
         // A draft never counts, even above the running version; a later published one does.
         let draft = r#"[{"tag_name":"v9.0.0","draft":true,"prerelease":false,"html_url":"x"}]"#;
         assert_eq!(newest(draft, (1, 0, 0)), None);
         let mixed = r#"[{"tag_name":"v9.0.0","draft":true},{"tag_name":"v2.0.0","draft":false,"html_url":"y"}]"#;
         assert_eq!(newest(mixed, (1, 0, 0)), Some(((2, 0, 0), "y".into())));
-        // No html_url: the Forgejo releases page.
+        // No html_url: the releases page.
         assert_eq!(
             newest(r#"[{"tag_name":"v3.0.0"}]"#, (1, 0, 0)).unwrap().1,
             FALLBACK
         );
         // A non-boolean draft fails like GetBoolean would.
         assert!(parse_newest(r#"[{"tag_name":"v3.0.0","draft":"no"}]"#, (1, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn parse_newest_reads_a_gitlab_release() {
+        // GitLab's releases API: the page is _links.self, no draft or prerelease flag,
+        // and upcoming_release marks a release dated in the future.
+        let gitlab = r#"[{"name":"v1.5.2","tag_name":"v1.5.2","released_at":"2026-11-07T23:01:07.000Z","upcoming_release":false,"assets":{"count":0,"sources":[],"links":[]},"_links":{"closed_issues_url":"x","self":"https://gitlab.com/blancodadev/DejaVu/-/releases/v1.5.2"}}]"#;
+        let (v, url) = newest(gitlab, (1, 5, 0)).unwrap();
+        assert_eq!(v, (1, 5, 2));
+        assert_eq!(
+            url,
+            "https://gitlab.com/blancodadev/DejaVu/-/releases/v1.5.2"
+        );
+        assert_eq!(RELEASES_HOST, "gitlab.com");
+        assert_eq!(
+            RELEASES_API_PATH,
+            "/api/v4/projects/blancodadev%2FDejaVu/releases?per_page=10"
+        );
+        assert_eq!(RELEASES_URL, FALLBACK);
+        // An upcoming release never counts; a released one below it does.
+        let upcoming = r#"[{"tag_name":"v9.0.0","upcoming_release":true,"_links":{"self":"x"}},{"tag_name":"v2.0.0","upcoming_release":false,"_links":{"self":"y"}}]"#;
+        assert_eq!(newest(upcoming, (1, 0, 0)), Some(((2, 0, 0), "y".into())));
+        // _links.self wins over html_url; a null self, or no self, falls back to html_url,
+        // then to the releases page.
+        assert_eq!(
+            newest(
+                r#"[{"tag_name":"v2.0.0","html_url":"h","_links":{"self":"s"}}]"#,
+                (1, 0, 0)
+            )
+            .unwrap()
+            .1,
+            "s"
+        );
+        for json in [
+            r#"[{"tag_name":"v2.0.0","html_url":"h","_links":{"self":null}}]"#,
+            r#"[{"tag_name":"v2.0.0","html_url":"h","_links":{}}]"#,
+            r#"[{"tag_name":"v2.0.0","html_url":"h","_links":null}]"#,
+        ] {
+            assert_eq!(newest(json, (1, 0, 0)).unwrap().1, "h", "{json}");
+        }
+        assert_eq!(
+            newest(r#"[{"tag_name":"v2.0.0","_links":{}}]"#, (1, 0, 0))
+                .unwrap()
+                .1,
+            FALLBACK
+        );
+        // Wrong kinds fail like JsonDocument would, but only on a candidate.
+        for json in [
+            r#"[{"tag_name":"v2.0.0","upcoming_release":"no"}]"#,
+            r#"[{"tag_name":"v2.0.0","_links":"s"}]"#,
+            r#"[{"tag_name":"v2.0.0","_links":{"self":5}}]"#,
+        ] {
+            assert!(parse_newest(json, (1, 0, 0)).is_err(), "{json}");
+        }
+        assert_eq!(
+            newest(r#"[{"tag_name":"v0.9","_links":"s"}]"#, (1, 0, 0)),
+            None
+        );
     }
 
     #[test]

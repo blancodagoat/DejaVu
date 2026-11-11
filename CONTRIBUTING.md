@@ -108,21 +108,27 @@ They are build output: never commit anything from `target/`.
 
 ## Versions and releases
 
-Releases are made on the Forgejo instance at
-<https://git.blancodagoat.dev/blancodagoat/DejaVu/releases>. 2.0 ships as a per-user installer,
-`DejaVu-Setup-X.Y.Z.exe`; there is no portable exe.
+Releases live on GitLab at <https://gitlab.com/blancodadev/DejaVu/-/releases>. 2.0 ships as a
+per-user installer, `DejaVu-Setup-X.Y.Z.exe`; there is no portable exe.
+
+A release is made by hand, from a checkout of the public branch, with `GITLAB_TOKEN` set in that
+shell only: `tools/release/release.ps1 -Tag <tag> -Target <sha of that branch's tip>`. GitLab
+has no Forgejo runner, so no workflow publishes it. The script uploads the setup, its checksum
+and the notices as a generic package, checks each file's size and SHA-256, and only then creates
+the release that links to them. `-Forge forgejo` makes the same release on the Forgejo repo
+instead, for the update check of shipped 1.5.x builds, which reads that repo's releases list.
 
 - The tag, the `version` in the workspace `Cargo.toml` and the version inside the setup must be
   the same. Bump `Cargo.toml` first.
-- A beta `2.0.0-beta.N` is tagged `v2.0.0-beta.N` and published as a Forgejo prerelease. Its file
-  version is `1.99.N.0`, so 1.x's stale-copy tidy never deletes it and a newer beta always
-  compares higher.
+- A beta `2.0.0-beta.N` is tagged `v2.0.0-beta.N`. GitLab has no prerelease flag, so the update
+  check skips a beta by its tag. Its file version is `1.99.N.0`, so 1.x's stale-copy tidy never
+  deletes it and a newer beta always compares higher.
 - A final `vX.Y.Z` has file version `X.Y.Z.0`. It needs release notes in
   `docs/release-notes/vX.Y.Z.md`.
 - Prereleases are `v2.0.0-*` only. The file-version mapping cannot order any other prerelease
   name, so `release.ps1` refuses them.
 - Keep fewer than 10 releases newer than the newest final. Clients read
-  `/releases?limit=10`, and a longer run of newer prereleases would push the final out of view.
+  `/releases?per_page=10`, and a longer run of newer betas would push the final out of view.
 - `tools/release/release.ps1 -Tag <tag> -DryRun` prints what a release would do (checks, assets,
   notes) without touching the server. Run it before every release.
 - Regenerate `THIRD-PARTY-NOTICES.txt` after any `Cargo.lock` change and commit it:
@@ -150,9 +156,9 @@ scoop and winget are paused until GitHub is back; see `packaging/scoop/README.md
   calling a callback, and worker threads that touch COM run under `panic::contained`. A panic
   must never take down the always-on process.
 
-## Pull requests
+## Merge requests
 
-- One change per pull request, on Forgejo.
+- One change per merge request, on GitLab.
 - `cargo test --workspace --locked` passes and
   `cargo clippy --workspace --all-targets --locked -- -D warnings` is clean.
 - For behavior changes, say what you did and why; a before/after screenshot helps for anything
