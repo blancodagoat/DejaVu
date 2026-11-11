@@ -8,7 +8,14 @@ The version defaults to Cargo.toml's [workspace.package] version. FileVersion fo
 version::file_version: X.Y.Z -> X.Y.Z.0, 2.0.0-<pre>.N -> 1.99.N.0; any other
 prerelease is refused. Runs on Windows PowerShell 5.1 and pwsh 7.
 
-Exit codes: 0 ok, 1 bad input or compile failure, 2 ISCC.exe not found.
+Signing is off by default. With -Sign, -SignCommand (or $env:DEJAVU_SIGN_COMMAND) is a
+command template with $f for the file, for example
+  <your signing tool> sign ... $f
+The input exe is signed first, in a temp copy (never in place), then the setup and its
+uninstaller are signed by ISCC through the same template. See installer\README.md.
+
+Exit codes: 0 ok, 1 bad input or compile failure, 2 ISCC.exe not found,
+3 -Sign without a command template.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
@@ -16,7 +23,9 @@ param(
     [string]$CargoToml,
     [string]$OutDir,
     [string]$Test,
-    [string]$Iscc
+    [string]$Iscc,
+    [switch]$Sign,
+    [string]$SignCommand
 )
 
 $ErrorActionPreference = 'Stop'
@@ -85,6 +94,11 @@ function Find-Iscc([string]$Given) {
     return $null
 }
 
+if ($Sign) {
+    if (-not $SignCommand) { $SignCommand = $env:DEJAVU_SIGN_COMMAND }
+    if (-not $SignCommand) { Fail 'signing asked for but no -SignCommand or DEJAVU_SIGN_COMMAND' 3 }
+}
+
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Fail "no exe at $Exe" 1 }
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 
@@ -106,10 +120,32 @@ if (-not $compiler) {
 
 $isccArgs = @('/Q', "/DAppVersion=$Version", "/DFileVersion=$fileVersion", "/DSourceExe=$exePath", "/O$out")
 if ($Test) { $isccArgs += "/DTestId=$Test" }
+$signTemp = $null
+if ($Sign) {
+    # Sign a temp copy of the exe, never the input. Inno's own $f is filled in by ISCC.
+    $signTemp = Join-Path ([IO.Path]::GetTempPath()) ("dejavu-sign-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $signTemp | Out-Null
+    $signedExe = Join-Path $signTemp 'DejaVu.exe'
+    Copy-Item -LiteralPath $exePath -Destination $signedExe
+    $line = $SignCommand.Replace('$f', '"' + $signedExe + '"')
+    & cmd.exe /d /c ('"' + $line + '"')
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $signTemp -Recurse -Force -ErrorAction SilentlyContinue
+        Fail "signing the exe failed with exit code $LASTEXITCODE" 1
+    }
+    $isccArgs[3] = "/DSourceExe=$signedExe"
+    $isccArgs += '/DSign=1'
+    $isccArgs += "/SDejaVuSign=$SignCommand"
+}
 $isccArgs += $script
 
-& $compiler @isccArgs
-if ($LASTEXITCODE -ne 0) { Fail "ISCC failed with exit code $LASTEXITCODE" 1 }
+try {
+    & $compiler @isccArgs
+    $isccExit = $LASTEXITCODE
+} finally {
+    if ($signTemp) { Remove-Item -LiteralPath $signTemp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+if ($isccExit -ne 0) { Fail "ISCC failed with exit code $isccExit" 1 }
 
 if ($Test) { $name = "DejaVuTest-$Test-Setup.exe" } else { $name = "DejaVu-Setup-$Version.exe" }
 $setup = Join-Path $out $name

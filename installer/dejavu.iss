@@ -108,6 +108,11 @@ SolidCompression=yes
 CloseApplications=no
 RestartApplications=no
 RestartIfNeededByRun=no
+; Signing exists only when build.ps1 -Sign defines Sign and passes the DejaVuSign command.
+#ifdef Sign
+SignTool=DejaVuSign
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"

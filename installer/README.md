@@ -42,6 +42,29 @@ is still nightly-only. `check-binary.ps1` fails on the user name, `Users\`, `dej
 `.cargo\registry` path and an absolute `.pdb` path. Run it on `DejaVu.exe`, not on the setup, which is
 LZMA-compressed. Panic locations in `log.txt` read `/dejavu/crates/...` in such a build.
 
+## Signing (off by default)
+
+The setup is unsigned for now (SignPath is ruled out), so Windows SmartScreen warns on first run. A
+default build has no signing call and no signing directive, and its outputs report `NotSigned`. The two
+routes the owner named are Certum Open Source and Azure Trusted Signing. Either one plugs in through a
+command template kept on the owner's machine; no certificate, thumbprint, password or timestamp URL is
+in the repo.
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\installeruild.ps1 -Exe targetelease\DejaVu.exe -Sign -SignCommand "signtool sign /fd sha256 /tr <timestamp url> /td sha256 <certificate options> $f"
+```
+
+`$f` stands for the file. `-SignCommand` can instead come from `DEJAVU_SIGN_COMMAND`; with `-Sign` and
+neither set, `build.ps1` exits 3 before doing anything. A signed build:
+
+1. signs the input exe in a temp copy, never in place;
+2. passes `/DSign=1` and `/SDejaVuSign=<template>` to ISCC, which turns on `SignTool` and
+   `SignedUninstaller` in `dejavu.iss` and signs the setup and the uninstaller;
+3. keeps the same output names and version resource as an unsigned build.
+
+Inno runs the template through `cmd`, so keep its quoting simple. Quote a path that has spaces
+(`"C:\path with spaces\signtool.exe" sign ... $f`); Inno puts the quotes around `$f` itself.
+
 ## What setup does
 
 - **A running DejaVu (1.x or 2.0)** is found by its single-instance mutex. Setup asks before closing
