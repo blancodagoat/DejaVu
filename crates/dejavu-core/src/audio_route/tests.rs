@@ -146,7 +146,7 @@ fn two_discord_clients_give_sum_when_allowed() {
 }
 
 #[test]
-fn two_trees_fail_closed_until_verified() {
+fn two_trees_fail_closed_without_sum() {
     let rows = rows(&[
         (20, 100, "Spotify"),
         (10, 100, "Discord"),
@@ -164,8 +164,6 @@ fn two_trees_fail_closed_until_verified() {
         }
     );
     assert_eq!(p.kind, Some(RouteKind::Exclude));
-    // The const gate is what callers pass, and it is off until S1 passes.
-    const { assert!(!SUM_ROUTE_VERIFIED) };
 }
 
 #[test]
@@ -345,7 +343,8 @@ fn kept_out_keys_lists_discord_off_and_audio_exclude() {
         assert!(keys.contains(&k.to_string()), "{k}");
     }
     assert!(!keys.contains(&apps::SELF_KEY.to_string()));
-    // Windows sounds Off by hand without the sum route is clamped to Mix.
+    // Windows sounds Off by hand: kept out now that the sum route is verified (without
+    // it, route_state clamps it to Mix; `windows_sounds_off_forces_sum_or_fails_closed`).
     m.apps.insert(
         apps::SYSTEM_SOUNDS_KEY.into(),
         apps::AppEntry {
@@ -354,7 +353,7 @@ fn kept_out_keys_lists_discord_off_and_audio_exclude() {
             title: None,
         },
     );
-    assert!(!kept_out_keys(&m, &cfg(&[]), None).contains(&apps::SYSTEM_SOUNDS_KEY.to_string()));
+    assert!(kept_out_keys(&m, &cfg(&[]), None).contains(&apps::SYSTEM_SOUNDS_KEY.to_string()));
 }
 
 #[test]
@@ -503,10 +502,19 @@ fn windows_sounds_off_forces_sum_or_fails_closed() {
             held: vec!["discord".to_string(), apps::SYSTEM_SOUNDS_KEY.to_string()],
         }
     );
-    // Unverified (the shipped const): a hand-edited Off is Mix through route_state.
-    let p = plan(&m, &c, &s, false);
+    // Unverified (the S1 stop rule): a hand-edited Off is Mix through route_state.
+    let p = plan_with(&m, &c, &s, true, None, None, false, false);
     assert_eq!(p.track_one, TrackOne::Endpoint);
-    let p = plan(&m, &c, &snap(&rows2, &sessions), false);
+    let p = plan_with(
+        &m,
+        &c,
+        &snap(&rows2, &sessions),
+        true,
+        None,
+        None,
+        false,
+        false,
+    );
     assert_eq!(p.track_one, TrackOne::Exclude { root: 10 });
 }
 
@@ -1093,4 +1101,174 @@ fn mixers_are_the_names_s7_measured() {
     let k = keep_out(&map(), &cfg(&[]), &s, None);
     let (members, _) = sum_members(&k, &s);
     assert_eq!(members, [40]);
+}
+
+// ---------------------------------------------------------------------------
+// P7 route table (owner decision 2026-11-11): one or more apps kept out use the
+// calibrated sum; without it one tree falls back to the exclude route, two or more
+// fail closed.
+
+#[test]
+fn sum_route_is_verified() {
+    const { assert!(SUM_ROUTE_VERIFIED) };
+}
+
+#[test]
+fn route_row_no_k_is_endpoint_with_or_without_sum() {
+    let rows = rows(&[(40, 100, "game")]);
+    for sum in [true, false] {
+        let p = plan(&map(), &cfg(&[]), &snap(&rows, &[sess(40, "game")]), sum);
+        assert_eq!(p.track_one, TrackOne::Endpoint);
+        assert!(p.notes.is_empty());
+    }
+}
+
+#[test]
+fn route_row_one_discord_gives_sum() {
+    let rows = rows(&[(10, 100, "Discord"), (11, 10, "Discord"), (40, 100, "game")]);
+    let sessions = [sess(11, "discord"), sess(40, "game")];
+    for discord in [DiscordState::Off, DiscordState::Own] {
+        let mut m = map();
+        apps::set_discord(&mut m, discord);
+        let p = plan(&m, &cfg(&[]), &snap(&rows, &sessions), true);
+        assert_eq!(p.track_one, TrackOne::Sum { members: vec![40] });
+        assert_eq!(p.kind, Some(RouteKind::Sum));
+        assert!(p.label.contains("keeping out discord"), "{}", p.label);
+        assert!(p.notes.is_empty());
+    }
+}
+
+#[test]
+fn route_row_one_off_app_gives_sum() {
+    let rows = rows(&[(20, 100, "Spotify"), (40, 100, "game")]);
+    let sessions = [sess(20, "spotify"), sess(40, "game")];
+    let mut m = map();
+    off(&mut m, "spotify");
+    let p = plan(&m, &cfg(&[]), &snap(&rows, &sessions), true);
+    assert_eq!(p.track_one, TrackOne::Sum { members: vec![40] });
+    // The same from a 1.x audioExclude name.
+    let p = plan(
+        &map(),
+        &cfg(&["Spotify.exe"]),
+        &snap(&rows, &sessions),
+        true,
+    );
+    assert_eq!(p.track_one, TrackOne::Sum { members: vec![40] });
+}
+
+#[test]
+fn route_row_one_tree_without_sum_falls_back_to_exclude_with_a_note() {
+    let rows = rows(&[(10, 100, "Discord"), (40, 100, "game")]);
+    let p = plan(&map(), &cfg(&[]), &snap(&rows, &[sess(40, "game")]), false);
+    assert_eq!(p.track_one, TrackOne::Exclude { root: 10 });
+    assert_eq!(p.kind, Some(RouteKind::Exclude));
+    assert_eq!(
+        p.label,
+        audio_math::choose_route(10, false, true, None).label
+    );
+    assert_eq!(p.notes, [SUM_FALLBACK_NOTE]);
+    // Unverified (the S1 stop rule): the exclude route is the plain route, no note.
+    let p = plan_with(
+        &map(),
+        &cfg(&[]),
+        &snap(&rows, &[sess(40, "game")]),
+        true,
+        None,
+        None,
+        false,
+        false,
+    );
+    assert_eq!(p.track_one, TrackOne::Exclude { root: 10 });
+    assert!(p.notes.is_empty());
+}
+
+#[test]
+fn route_row_two_trees_sum_or_fail_closed() {
+    let rows = rows(&[
+        (20, 100, "Spotify"),
+        (10, 100, "Discord"),
+        (40, 100, "game"),
+    ]);
+    let mut m = map();
+    off(&mut m, "spotify");
+    let s = [sess(40, "game")];
+    let p = plan(&m, &cfg(&[]), &snap(&rows, &s), true);
+    assert_eq!(p.track_one, TrackOne::Sum { members: vec![40] });
+    let p = plan(&m, &cfg(&[]), &snap(&rows, &s), false);
+    assert!(
+        matches!(&p.track_one, TrackOne::FailClosed { root: 10, held_roots, .. } if held_roots == &[20]),
+        "{:?}",
+        p.track_one
+    );
+    assert!(p.notes.is_empty(), "two trees never fall back to exclude");
+}
+
+#[test]
+fn route_row_windows_sounds_alone_sum_or_held() {
+    let rows = rows(&[(40, 100, "game")]);
+    let mut m = map();
+    assert!(apps::set_state(
+        &mut m,
+        apps::SYSTEM_SOUNDS_KEY,
+        AppState::Off,
+        true
+    ));
+    let s = [sess(40, "game")];
+    let p = plan(&m, &cfg(&[]), &snap(&rows, &s), true);
+    assert_eq!(p.track_one, TrackOne::Sum { members: vec![40] });
+    // No tree to exclude: never the exclude fallback, held instead.
+    let p = plan(&m, &cfg(&[]), &snap(&rows, &s), false);
+    assert!(matches!(p.track_one, TrackOne::FailClosed { root: 0, .. }));
+}
+
+#[test]
+fn app_only_window_holding_k_child_records_its_tree_through_the_sum() {
+    let rows = rows(&[
+        (70, 100, "launcher"),
+        (71, 70, "Discord"),
+        (72, 70, "game"),
+        (73, 72, "game"),
+        (74, 70, "helper"),
+    ]);
+    let p = plan_track_one(
+        &map(),
+        &cfg(&[]),
+        &snap(&rows, &[sess(73, "game")]),
+        true,
+        Some(70),
+        None,
+        true,
+    );
+    let TrackOne::Sum { members } = &p.track_one else {
+        panic!("{:?}", p.track_one);
+    };
+    assert_eq!(sorted(members.clone()), [72, 74]);
+    assert!(!members.contains(&71) && !members.contains(&70));
+    assert_eq!(p.lost_roots, ["launcher"]);
+    assert_eq!(p.kind, Some(RouteKind::Sum));
+    assert!(p.label.contains("captured app launcher"), "{}", p.label);
+    // Without the sum it stays microphone only, with the note.
+    let p = plan_track_one(
+        &map(),
+        &cfg(&[]),
+        &snap(&rows, &[sess(73, "game")]),
+        true,
+        Some(70),
+        None,
+        false,
+    );
+    assert_eq!(p.track_one, TrackOne::MicOnly);
+    assert_eq!(p.notes.len(), 1);
+    // A window process inside a K tree leaves nothing to record: microphone only.
+    let rows2 = self::rows(&[(10, 100, "Discord"), (11, 10, "helper")]);
+    let p = plan_track_one(
+        &map(),
+        &cfg(&[]),
+        &snap(&rows2, &[]),
+        true,
+        Some(11),
+        None,
+        true,
+    );
+    assert_eq!(p.track_one, TrackOne::MicOnly);
 }

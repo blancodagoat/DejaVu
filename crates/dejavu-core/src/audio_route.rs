@@ -71,18 +71,30 @@ pub const VIRTUAL_MIXERS: &[&str] = &[
 ];
 
 /// The sum route ships only after spike S1 passes (the `CONVERT_SDR_ON_HDR` pattern).
-pub const SUM_ROUTE_VERIFIED: bool = false;
+/// S1's second pass passed (spike doc C.3.1, D-P2): every onset of the calibrated sum
+/// within 3 ms of the endpoint capture. Its conditions are part of the route: an
+/// endpoint capture runs beside the members as the timing reference and is never
+/// written, and every member is placed by frame count with its measured lag taken off.
+pub const SUM_ROUTE_VERIFIED: bool = true;
 
-/// Track 1's route for one segment.
+/// Logged once when one tree is kept out and the sum cannot start (the activation cap):
+/// track 1 falls back to the exclude route of that tree.
+pub const SUM_FALLBACK_NOTE: &str =
+    "audio: the sum route cannot start; track 1 excludes the one app kept out instead";
+
+/// Track 1's route for one segment. Owner decision 2026-11-11: with the sum route
+/// verified, one or more trees kept out take `Sum`; `Exclude` is the fallback for one
+/// tree when the sum cannot start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackOne {
     /// System audio off, or the captured window is Discord, an Off app or holds one.
     MicOnly,
     /// K empty.
     Endpoint,
-    /// K is one tree.
+    /// K is one tree and no sum (unverified, or the sum cannot start).
     Exclude { root: u32 },
-    /// K is two or more trees and the sum route is allowed.
+    /// K is one or more trees and the sum route is allowed; also an app-only window
+    /// whose tree holds a K process, split into its clean subtrees.
     Sum { members: Vec<u32> },
     /// K is two or more trees and no sum: the exclude route on `root` with the system
     /// part held while any of `held_roots` runs. `root: 0`: nothing to exclude (Windows
@@ -517,6 +529,29 @@ fn plan_with(
             // was started from that app; the player's sound is the smaller loss.
             let avoid = avoid_set(&plan.k, rows, 0, None);
             if procs::pid_tree(pid, rows).iter().any(|p| avoid.contains(p)) {
+                // With the sum, the window's tree is recorded with the K process split
+                // out (the members' split, DejaVu not split out, as above).
+                if verified && sum_allowed {
+                    let (mut members, mut lost, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+                    split(pid, &avoid, rows, &mut members, &mut lost, &mut seen);
+                    if !members.is_empty() {
+                        plan.label = format!(
+                            "captured app {wk} as a sum of {} (pids {}), keeping out {}",
+                            members.len(),
+                            members
+                                .iter()
+                                .map(u32::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            keys_of(&top_level(&plan.k).into_iter().cloned().collect::<Vec<_>>())
+                                .join(", ")
+                        );
+                        plan.track_one = TrackOne::Sum { members };
+                        plan.lost_roots = lost;
+                        plan.kind = Some(RouteKind::Sum);
+                        return plan;
+                    }
+                }
                 plan.notes.push(format!(
                     "audio: the captured window's process {wk} runs an app kept out of track 1; track 1 records no system audio"
                 ));
@@ -539,9 +574,12 @@ fn plan_with(
             plan.track_one = TrackOne::Endpoint;
             plan.kind = Some(RouteKind::Endpoint);
         }
-        [one] if one.root != 0 => {
+        [one] if one.root != 0 && !(verified && sum_allowed) => {
             plan.track_one = TrackOne::Exclude { root: one.root };
             plan.kind = Some(RouteKind::Exclude);
+            if verified {
+                plan.notes.push(SUM_FALLBACK_NOTE.into());
+            }
         }
         _ if sum_allowed => {
             let (members, lost) = sum_members(&plan.k, snap);

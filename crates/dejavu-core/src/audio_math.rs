@@ -3,6 +3,8 @@
 //! selection in the constructor, the `InitializeCapture` format, the
 //! `ActivateProcessLoopback` params, `LogDeviceError` and `DumpAudioSessions` lines).
 
+use std::collections::VecDeque;
+
 pub const RATE: u32 = 48000;
 pub const CHANNELS: u16 = 2;
 pub const BITS_PER_SAMPLE: u16 = 16;
@@ -780,6 +782,359 @@ pub const LAG_RECHECK_STEP_FRAMES: f64 = RATE as f64 / 1000.0;
 /// the packet follows the one before it.
 pub fn lag_needs_recheck(step_frames: f64) -> bool {
     step_frames.is_finite() && step_frames.abs() >= LAG_RECHECK_STEP_FRAMES
+}
+
+/// `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`: frames were lost before this packet.
+pub const DATA_DISCONTINUITY: u32 = 0x1;
+
+/// A stamp this far (2 ms) from where the packet before ended starts a new stretch of a
+/// capture's clock (spike S1, C.3.1). Below it the frames are placed by count: the
+/// endpoint capture's stamps jitter up to 0.7 ms either way around its count, a
+/// process-loopback capture's follow its count exactly between steps.
+pub const STRETCH_STEP_FRAMES: f64 = RATE as f64 / 500.0;
+
+/// Where a packet lands on the sum's timeline (`StretchClock::place`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    /// Timeline frame of the packet's first frame.
+    pub pos: i64,
+    /// The packet starts a stretch (the first one, a discontinuity, or a real step).
+    pub new_stretch: bool,
+    /// Its stamp stepped 1 ms or more (`lag_needs_recheck`), or a stretch starts here:
+    /// a lag measured before may no longer hold.
+    pub recheck: bool,
+}
+
+/// One capture's clock on the sum's timeline: frames placed by count from the stamp of
+/// the stretch's first packet. Live, so no later stamp can move a stretch already
+/// placed; a constant error of that first stamp is taken off with the member's lag,
+/// which is measured on the placed frames.
+#[derive(Debug, Clone, Default)]
+pub struct StretchClock {
+    zero: Option<f64>,
+    count: i64,
+}
+
+impl StretchClock {
+    /// Places one packet. `at`: its stamp in timeline frames, NaN when it has none (it
+    /// then follows the packet before). None for a first packet with no stamp: nothing
+    /// says where it belongs.
+    pub fn place(&mut self, at: f64, frames: u32, flags: u32) -> Option<Placed> {
+        let (new_stretch, recheck) = match self.zero {
+            None if at.is_nan() => return None,
+            None => {
+                self.zero = Some(at);
+                self.count = 0;
+                (true, true)
+            }
+            Some(_) if at.is_nan() => (false, false),
+            Some(zero) => {
+                let step = at - (zero + self.count as f64);
+                if flags & DATA_DISCONTINUITY != 0 || step.abs() >= STRETCH_STEP_FRAMES {
+                    self.zero = Some(at);
+                    self.count = 0;
+                    (true, true)
+                } else {
+                    (false, lag_needs_recheck(step))
+                }
+            }
+        };
+        let zero = self.zero.unwrap_or(0.0);
+        let pos = (zero + self.count as f64).round() as i64;
+        self.count += frames as i64;
+        Some(Placed {
+            pos,
+            new_stretch,
+            recheck,
+        })
+    }
+}
+
+/// How far either way a member's lag is searched for (80 ms, as spike S1).
+pub const SUM_LAG_SEARCH_FRAMES: usize = RATE as usize * 80 / 1000;
+/// The stretch of a member a lag is measured on (100 ms).
+pub const SUM_CAL_FRAMES: usize = RATE as usize / 10;
+/// A member is placed back by this until its lag is measured (28 ms, the middle of the
+/// 21.6 to 33.7 ms S1 measured): its sound is never left out for want of a match, and
+/// the hold (`GUARD_HOLD`, 1.5 s) gives the measurement time to land first.
+pub const SUM_DEFAULT_LAG_FRAMES: i64 = RATE as i64 * 28 / 1000;
+/// A lag is measured again after this much audio (2 s, the oldest calibration S1
+/// measured), besides after a stamp step and a reference discontinuity.
+pub const SUM_RECHECK_FRAMES: i64 = 2 * RATE as i64;
+/// A sample this loud (left channel) counts as sound for picking a stretch to measure on.
+const SUM_SOUND_LEVEL: i32 = 64;
+/// A gap past this (10 s) in one capture's positions empties its buffer, so a stamp
+/// that jumped can never grow it.
+const SUM_MAX_GAP_FRAMES: i64 = 10 * RATE as i64;
+
+/// Interleaved stereo frames addressed by timeline position.
+#[derive(Debug, Clone, Default)]
+struct PosBuf {
+    from: i64,
+    data: VecDeque<i16>,
+}
+
+impl PosBuf {
+    fn end(&self) -> i64 {
+        self.from + (self.data.len() / 2) as i64
+    }
+
+    /// Writes `frames` frames at `pos` (silence when `data` is None), over anything there.
+    fn write(&mut self, pos: i64, frames: u32, data: Option<&[i16]>) {
+        let frames = frames as i64;
+        if self.data.is_empty() || pos > self.end() + SUM_MAX_GAP_FRAMES {
+            self.data.clear();
+            self.from = pos;
+        }
+        let skip = (self.from - pos).clamp(0, frames);
+        if skip == frames {
+            return;
+        }
+        let at = pos + skip;
+        if at > self.end() {
+            let pad = (at - self.end()) as usize * 2;
+            self.data.extend(std::iter::repeat_n(0, pad));
+        } else {
+            self.data.truncate(((at - self.from) * 2) as usize);
+        }
+        let k = skip as usize * 2..frames as usize * 2;
+        match data {
+            Some(d) if d.len() >= k.end => self.data.extend(&d[k]),
+            _ => self.data.extend(std::iter::repeat_n(0, k.len())),
+        }
+    }
+
+    /// The frame at `pos`, silence outside the buffer.
+    fn frame(&self, pos: i64) -> (i16, i16) {
+        if pos < self.from || pos >= self.end() {
+            return (0, 0);
+        }
+        let i = ((pos - self.from) * 2) as usize;
+        (self.data[i], self.data[i + 1])
+    }
+
+    /// The left channel of `from..to`, silence outside the buffer.
+    fn left(&self, from: i64, to: i64) -> Vec<i16> {
+        (from..to).map(|p| self.frame(p).0).collect()
+    }
+
+    fn trim_before(&mut self, pos: i64) {
+        let k = (pos - self.from).clamp(0, (self.data.len() / 2) as i64);
+        self.data.drain(..k as usize * 2);
+        self.from += k;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SumMember {
+    clock: StretchClock,
+    buf: PosBuf,
+    lag: Option<f64>,
+    /// `emitted` when `lag` was taken (the recheck timer).
+    lag_at: i64,
+    want_lag: bool,
+    /// A job was handed out and has not come back.
+    job_out: bool,
+    /// The next measurement looks for sound from here (member positions).
+    cal_from: i64,
+}
+
+/// One lag measurement for the caller to run off the pump thread (`measure_lag` costs
+/// tens of ms), then hand back with `SumAssembler::set_lag` or `lag_failed`.
+#[derive(Debug, Clone)]
+pub struct LagJob {
+    pub member: usize,
+    reference: Vec<i16>,
+    clip: Vec<i16>,
+    at: usize,
+}
+
+impl LagJob {
+    pub fn run(&self) -> Option<Lag> {
+        measure_lag(&self.reference, &self.clip, self.at, SUM_LAG_SEARCH_FRAMES)
+    }
+}
+
+/// Track 1 on the sum route (D-P2 conditions): the endpoint reference and every member
+/// are placed by frame count on one timeline (frame 0 at the segment's QPC origin);
+/// each member's lag against the reference is measured on a stretch both hold and taken
+/// off its frames; the reference itself is never written, since it hears the apps kept
+/// out. `take` writes positions in order and always as many as asked, so a dead or
+/// silent member never shortens the track.
+#[derive(Debug, Clone, Default)]
+pub struct SumAssembler {
+    reference: StretchClock,
+    ref_buf: PosBuf,
+    ref_seen: bool,
+    members: Vec<SumMember>,
+    emitted: i64,
+}
+
+impl SumAssembler {
+    pub fn new(members: usize) -> Self {
+        SumAssembler {
+            members: vec![SumMember::default(); members],
+            ..Default::default()
+        }
+    }
+
+    /// A member that joined mid-segment; returns its index.
+    pub fn add_member(&mut self) -> usize {
+        self.members.push(SumMember {
+            cal_from: self.emitted,
+            ..Default::default()
+        });
+        self.members.len() - 1
+    }
+
+    pub fn members(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Timeline frames written so far.
+    pub fn emitted(&self) -> i64 {
+        self.emitted
+    }
+
+    /// One reference packet. A discontinuity or a real step after its first packet asks
+    /// every member for a new lag.
+    pub fn push_reference(&mut self, at: f64, frames: u32, flags: u32, data: Option<&[i16]>) {
+        let Some(p) = self.reference.place(at, frames, flags) else {
+            return;
+        };
+        if p.new_stretch && self.ref_seen {
+            for m in &mut self.members {
+                m.want_lag = true;
+                m.cal_from = m.cal_from.max(m.buf.end());
+            }
+        }
+        self.ref_seen = true;
+        self.ref_buf.write(p.pos, frames, data);
+    }
+
+    /// One packet of member `i`.
+    pub fn push_member(
+        &mut self,
+        i: usize,
+        at: f64,
+        frames: u32,
+        flags: u32,
+        data: Option<&[i16]>,
+    ) {
+        let Some(m) = self.members.get_mut(i) else {
+            return;
+        };
+        let Some(p) = m.clock.place(at, frames, flags) else {
+            return;
+        };
+        if p.recheck {
+            if m.lag.is_some() || !m.want_lag {
+                m.cal_from = p.pos;
+            }
+            m.want_lag = true;
+        }
+        m.buf.write(p.pos, frames, data);
+    }
+
+    /// The measured lag each member is placed by; `None`: not measured yet, placed by
+    /// `SUM_DEFAULT_LAG_FRAMES`.
+    pub fn lags(&self) -> Vec<Option<f64>> {
+        self.members.iter().map(|m| m.lag).collect()
+    }
+
+    pub fn wants_lag(&self, i: usize) -> bool {
+        self.members.get(i).is_some_and(|m| m.want_lag)
+    }
+
+    /// Lag measurements that can run now: one per member that wants one and holds a
+    /// stretch with sound in it that the reference covers with the search either side.
+    pub fn calibration_jobs(&mut self) -> Vec<LagJob> {
+        let mut jobs = Vec::new();
+        let n = SUM_CAL_FRAMES as i64;
+        let search = SUM_LAG_SEARCH_FRAMES as i64;
+        for (i, m) in self.members.iter_mut().enumerate() {
+            if !m.want_lag || m.job_out {
+                continue;
+            }
+            let from = m.cal_from.max(m.buf.from);
+            let loud = |p: &i64| (m.buf.frame(*p).0 as i32).abs() >= SUM_SOUND_LEVEL;
+            let Some(sound) = (from..m.buf.end()).find(loud) else {
+                continue;
+            };
+            let start = (sound - RATE as i64 / 100).max(from);
+            let (lo, hi) = (start - search, start + n + search);
+            if start + n > m.buf.end() || lo < self.ref_buf.from || hi > self.ref_buf.end() {
+                continue;
+            }
+            m.job_out = true;
+            jobs.push(LagJob {
+                member: i,
+                reference: self.ref_buf.left(lo, hi),
+                clip: m.buf.left(start, start + n),
+                at: search as usize,
+            });
+        }
+        jobs
+    }
+
+    /// A job's result. A usable lag is taken; anything else leaves the old lag and looks
+    /// for a later stretch.
+    pub fn set_lag(&mut self, i: usize, lag: Lag) {
+        self.job_done(i, Some(lag));
+    }
+
+    /// A job that found no match.
+    pub fn lag_failed(&mut self, i: usize) {
+        self.job_done(i, None);
+    }
+
+    fn job_done(&mut self, i: usize, lag: Option<Lag>) {
+        let emitted = self.emitted;
+        let Some(m) = self.members.get_mut(i) else {
+            return;
+        };
+        m.job_out = false;
+        match lag {
+            Some(l) if l.usable() => {
+                m.lag = Some(l.frames);
+                m.lag_at = emitted;
+                m.want_lag = false;
+            }
+            _ => m.cal_from = m.cal_from.max(m.buf.end() - SUM_CAL_FRAMES as i64 / 2),
+        }
+    }
+
+    /// Writes timeline frames `emitted..upto` into `out` (cleared first): the sum of every
+    /// member at its own lag, silence where none holds sound. Never fewer frames than
+    /// asked; positions already taken are never taken again.
+    pub fn take(&mut self, upto: i64, out: &mut Vec<i16>) {
+        out.clear();
+        if upto <= self.emitted {
+            return;
+        }
+        let n = (upto - self.emitted) as usize;
+        out.resize(n * 2, 0);
+        for m in &self.members {
+            let lag = m.lag.map_or(SUM_DEFAULT_LAG_FRAMES, |l| l.round() as i64);
+            for f in 0..n {
+                let (l, r) = m.buf.frame(self.emitted + f as i64 + lag);
+                sum_into(&mut out[2 * f..2 * f + 2], &[l, r]);
+            }
+        }
+        self.emitted = upto;
+        let search = SUM_LAG_SEARCH_FRAMES as i64;
+        for m in &mut self.members {
+            let lag = m.lag.map_or(SUM_DEFAULT_LAG_FRAMES, |l| l.round() as i64);
+            if m.lag.is_some() && !m.want_lag && self.emitted - m.lag_at > SUM_RECHECK_FRAMES {
+                m.want_lag = true;
+                m.cal_from = m.cal_from.max(m.buf.end());
+            }
+            m.buf.trim_before(self.emitted + lag - search);
+            m.cal_from = m.cal_from.max(m.buf.from);
+        }
+        self.ref_buf
+            .trim_before(self.emitted - 2 * search - SUM_CAL_FRAMES as i64);
+    }
 }
 
 #[cfg(test)]
@@ -1824,5 +2179,225 @@ mod tests {
         assert!(lag_needs_recheck(-late));
         assert!(!lag_needs_recheck(stamp_step(10.0, 480, 10.0104)));
         assert!(!lag_needs_recheck(stamp_step(10.0, 480, f64::NAN)));
+    }
+
+    // P7: the calibrated sum (spike S1 second pass, D-P2 conditions).
+
+    /// A mono noise-like signal (an LCG), stereo out, `n` frames, silent where `quiet`.
+    fn sum_noise(seed: u32, n: usize, quiet: impl Fn(usize) -> bool) -> Vec<i16> {
+        let mut x = seed;
+        let mut out = Vec::with_capacity(n * 2);
+        for f in 0..n {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = if quiet(f) { 0 } else { ((x >> 16) as i16) / 8 };
+            out.push(v);
+            out.push(v);
+        }
+        out
+    }
+
+    type Push<'a> = dyn FnMut(f64, u32, u32, Option<&[i16]>) + 'a;
+
+    /// Feeds `signal` (stereo, timeline frame 0 at position `at0`) as packets of
+    /// `packet` frames whose stamps say `at0 + lag` (in frames), with `jitter` added to
+    /// every other stamp.
+    fn feed(push: &mut Push, signal: &[i16], at0: i64, lag: f64, packet: usize, jitter: f64) {
+        let frames = signal.len() / 2;
+        let mut f = 0;
+        let mut k = 0;
+        while f < frames {
+            let n = packet.min(frames - f);
+            let j = if k % 2 == 1 { jitter } else { 0.0 };
+            push(
+                (at0 + f as i64) as f64 + lag + j,
+                n as u32,
+                0,
+                Some(&signal[2 * f..2 * (f + n)]),
+            );
+            f += n;
+            k += 1;
+        }
+    }
+
+    #[test]
+    fn stretch_clock_places_by_count_through_jitter() {
+        let mut c = StretchClock::default();
+        let p = c.place(1000.0, 480, 0).unwrap();
+        assert_eq!((p.pos, p.new_stretch, p.recheck), (1000, true, true));
+        // 0.7 ms of jitter: placed by count, no new stretch, no recheck.
+        let p = c.place(1480.0 + 33.6, 480, 0).unwrap();
+        assert_eq!((p.pos, p.new_stretch, p.recheck), (1480, false, false));
+        // No stamp: follows on.
+        let p = c.place(f64::NAN, 480, 0).unwrap();
+        assert_eq!(p.pos, 1960);
+        // A step of 1.5 ms: still by count, but the lag is measured again.
+        let p = c.place(2440.0 + 72.0, 480, 0).unwrap();
+        assert_eq!((p.pos, p.new_stretch, p.recheck), (2440, false, true));
+        // A step of 2 ms or more starts a new stretch at its own stamp.
+        let p = c.place(2920.0 + 200.0, 480, 0).unwrap();
+        assert_eq!((p.pos, p.new_stretch, p.recheck), (3120, true, true));
+        // A discontinuity too, even with a stamp on the count.
+        let p = c.place(3600.0, 480, DATA_DISCONTINUITY).unwrap();
+        assert!(p.new_stretch && p.recheck);
+        // Nothing places a first packet without a stamp.
+        assert!(StretchClock::default().place(f64::NAN, 480, 0).is_none());
+    }
+
+    #[test]
+    fn sum_assembler_calibrates_members_onto_the_reference() {
+        let n = RATE as usize * 3;
+        // Two members, each starting its sound at its own time (an onset to calibrate on).
+        let a = sum_noise(1, n, |f| f < 9_600);
+        let b = sum_noise(2, n, |f| f < 30_000);
+        let mut reference = a.clone();
+        sum_into(&mut reference, &b);
+        let mut s = SumAssembler::new(2);
+        // The endpoint reference stamps with 0.7 ms of jitter; the members run 30.2 and
+        // 22.6 ms late with stamps that follow their count.
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &reference,
+            0,
+            0.0,
+            480,
+            33.6,
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a,
+            0,
+            1449.6,
+            480,
+            0.0,
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_member(1, at, fr, fl, d),
+            &b,
+            0,
+            1084.8,
+            480,
+            0.0,
+        );
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 2, "one job per member");
+        for job in jobs {
+            let lag = job.run().expect("a lag on the onset");
+            assert!(lag.usable(), "{lag:?}");
+            s.set_lag(job.member, lag);
+        }
+        let lags = s.lags();
+        assert!((lags[0].unwrap() - 1449.6).abs() < 0.5, "{lags:?}");
+        assert!((lags[1].unwrap() - 1084.8).abs() < 0.5, "{lags:?}");
+        let mut out = Vec::new();
+        s.take(n as i64 - 2_000, &mut out);
+        assert_eq!(out.len(), (n - 2_000) * 2);
+        let wrong = out
+            .iter()
+            .zip(&reference)
+            .filter(|(o, r)| (**o as i32 - **r as i32).abs() > 0)
+            .count();
+        assert!(wrong <= 4, "{wrong} samples differ from the reference");
+        assert_eq!(s.emitted(), n as i64 - 2_000);
+    }
+
+    #[test]
+    fn sum_assembler_dead_member_never_shortens_the_track() {
+        let mut s = SumAssembler::new(2);
+        let a = sum_noise(3, 4_800, |_| false);
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        // Member 1 never delivers and nothing is calibrated: the frames still come out.
+        let mut out = Vec::new();
+        s.take(48_000, &mut out);
+        assert_eq!(out.len(), 96_000);
+        assert_eq!(s.emitted(), 48_000);
+        // Positions already taken are never taken again.
+        s.take(10, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn sum_assembler_uncalibrated_member_uses_the_default_lag() {
+        let mut s = SumAssembler::new(1);
+        let a = sum_noise(4, 9_600, |_| false);
+        let lag = SUM_DEFAULT_LAG_FRAMES as f64;
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a,
+            1_000,
+            lag,
+            480,
+            0.0,
+        );
+        let mut out = Vec::new();
+        s.take(1_000 + 9_600, &mut out);
+        assert_eq!(&out[2_000..], &a[..], "placed back by the default lag");
+        assert_eq!(s.lags(), [None]);
+    }
+
+    #[test]
+    fn sum_assembler_stamp_step_asks_for_a_new_lag_and_join_adds_a_member() {
+        let mut s = SumAssembler::new(1);
+        let a = sum_noise(5, 4_800, |_| false);
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        s.set_lag(
+            0,
+            Lag {
+                frames: 10.0,
+                score: 1.0,
+            },
+        );
+        assert!(!s.wants_lag(0));
+        // The member's stamps step by 1.5 ms: its lag is measured again.
+        s.push_member(0, 4_800.0 + 72.0, 480, 0, Some(&a[..960]));
+        assert!(s.wants_lag(0));
+        // A reference discontinuity asks every member for a new lag.
+        s.set_lag(
+            0,
+            Lag {
+                frames: 10.0,
+                score: 1.0,
+            },
+        );
+        s.push_reference(0.0, 480, 0, Some(&a[..960]));
+        s.push_reference(480.0, 480, DATA_DISCONTINUITY, Some(&a[..960]));
+        assert!(s.wants_lag(0));
+        // An unusable match is not taken: the old lag stays until a usable one comes.
+        s.set_lag(
+            0,
+            Lag {
+                frames: 99.0,
+                score: 0.1,
+            },
+        );
+        assert_eq!(s.lags(), [Some(10.0)]);
+        assert!(s.wants_lag(0));
+        // A join mid-segment.
+        assert_eq!(s.add_member(), 1);
+        assert_eq!(s.lags().len(), 2);
+        // The timer: a lag older than SUM_RECHECK_FRAMES of emitted audio is measured again.
+        s.set_lag(
+            1,
+            Lag {
+                frames: 5.0,
+                score: 1.0,
+            },
+        );
+        let mut out = Vec::new();
+        s.take(SUM_RECHECK_FRAMES + 1, &mut out);
+        assert!(s.wants_lag(1));
     }
 }
