@@ -1048,6 +1048,19 @@ pub fn child_silent_stream(ms: u32, wait_ms: u32) -> std::result::Result<ChildPr
     ])
 }
 
+/// A child whose session plays a `hz` sine (`TONE_PEAK_DUAL`, WASAPI, default output)
+/// for `on_ms`, closes its stream for `gap_ms`, then plays `on_ms` again: one session
+/// that goes active, inactive and active. Returns once the first stream runs.
+pub fn child_blip(hz: f64, on_ms: u32, gap_ms: u32) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&[
+        "apps".to_string(),
+        "blip".to_string(),
+        hz.to_string(),
+        on_ms.to_string(),
+        gap_ms.to_string(),
+    ])
+}
+
 /// A silent child that stays alive for `ms` (at most 60 000). Returns once it printed
 /// `ready`.
 pub fn child_idle(ms: u32) -> std::result::Result<ChildProc, String> {

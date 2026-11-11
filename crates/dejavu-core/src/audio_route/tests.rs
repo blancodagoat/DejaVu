@@ -1053,3 +1053,28 @@ mod coalescer {
         assert!(!c.on_tick(later + REBUILD_EVERY * 2), "nothing pending");
     }
 }
+
+#[test]
+fn mixers_are_the_names_s7_measured() {
+    // S7 (spike doc C.2): Sonar's mixer process and the GG launcher chain above it.
+    for name in ["SteelSeriesSonar", "SteelSeriesGG", "SteelSeriesGGEZ"] {
+        let k = apps::app_key(name).unwrap();
+        assert!(
+            VIRTUAL_MIXERS
+                .iter()
+                .any(|n| apps::app_key(n).as_deref() == Some(k.as_str())),
+            "{name}"
+        );
+    }
+    // The GG launcher above an app's session splits that app like a mixer does.
+    let rows = rows(&[
+        (90, 100, "SteelSeriesGGEZ"),
+        (91, 90, "SteelSeriesSonar"),
+        (40, 100, "game"),
+    ]);
+    let sessions = [sess(91, "steelseriessonar"), sess(40, "game")];
+    let s = snap(&rows, &sessions);
+    let k = keep_out(&map(), &cfg(&[]), &s, None);
+    let (members, _) = sum_members(&k, &s);
+    assert_eq!(members, [40]);
+}

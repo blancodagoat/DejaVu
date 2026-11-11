@@ -34,6 +34,7 @@ use dejavu_core::audio_math::{
     self as am, AUDCLNT_BUFFERFLAGS_SILENT, BITS_PER_SAMPLE, BLOCK_ALIGN, BYTES_PER_SEC, CHANNELS,
     JITTER_FRAMES, MicRing, PaceAction, RATE, TrackClock,
 };
+use dejavu_core::audio_route::SessionRow;
 use dejavu_core::drift_mixer::DriftMixer;
 use dejavu_core::tracks::{self, Track, TrackKind, TrackSet};
 use dejavu_core::{log, naming};
@@ -2063,6 +2064,7 @@ fn activate_default(flow: EDataFlow) -> Result<IAudioClient> {
 }
 
 fn activate_device(device: &IMMDevice) -> Result<IAudioClient> {
+    crate::sessions::note_activation();
     unsafe { device.Activate(CLSCTX_ALL, None) }
 }
 
@@ -2113,6 +2115,7 @@ fn activate_async() -> Result<ActivateAsync> {
 /// Activates the process-loopback virtual device for `pid`, waiting at most
 /// `min(wait, ACTIVATION_WAIT)`; a timed-out activation leaks its parameters (see below).
 fn activate_process_loopback(pid: u32, include: bool, wait: Duration) -> Result<IAudioClient> {
+    crate::sessions::note_activation();
     let activate = activate_async()?;
 
     // AUDIOCLIENT_ACTIVATION_PARAMS and the PROPVARIANT pointing at it live on the
@@ -2191,7 +2194,7 @@ fn session_pids(device: &IMMDevice) -> Result<Vec<(u32, bool)>> {
     let Ok(sessions) = (unsafe { manager.GetSessionEnumerator() }) else {
         return Ok(Vec::new());
     };
-    list_sessions(&sessions, false)
+    Ok(pid_states(list_sessions(&sessions, false, "", false)?))
 }
 
 /// `(pid, playing)` for every session in `manager`'s table right now. Any failure,
@@ -2199,29 +2202,77 @@ fn session_pids(device: &IMMDevice) -> Result<Vec<(u32, bool)>> {
 /// on it.
 fn sessions_of(manager: &IAudioSessionManager2) -> Result<Vec<(u32, bool)>> {
     let sessions = unsafe { manager.GetSessionEnumerator()? };
-    list_sessions(&sessions, true)
+    Ok(pid_states(list_sessions(&sessions, true, "", false)?))
+}
+
+fn pid_states(rows: Vec<SessionRow>) -> Vec<(u32, bool)> {
+    rows.into_iter().map(|r| (r.pid, r.active)).collect()
+}
+
+/// `AUDCLNT_S_NO_SINGLE_PROCESS`: a success code from `GetProcessId` for a session that
+/// spans processes. The system sounds session reports it too, with pid 0.
+pub(crate) const NO_SINGLE_PROCESS: HRESULT = HRESULT(0x0889_000D);
+
+/// `GetProcessId` read through the raw vtable, so `AUDCLNT_S_NO_SINGLE_PROCESS` is
+/// seen instead of folded into `Ok`: `(pid, spans processes)`.
+pub(crate) fn session_pid(details: &IAudioSessionControl2) -> Result<(u32, bool)> {
+    let mut pid = 0u32;
+    // SAFETY: the vtable slot is GetProcessId(this, *mut u32), called on a live
+    // interface with a valid out pointer.
+    let hr =
+        unsafe { (Interface::vtable(details).GetProcessId)(Interface::as_raw(details), &mut pid) };
+    if hr == NO_SINGLE_PROCESS {
+        return Ok((pid, true));
+    }
+    hr.ok()?;
+    Ok((pid, false))
+}
+
+/// One session as a route row, `key` left empty (the session watcher names it from the
+/// process rows). The system sounds flag comes from `IsSystemSoundsSession`, never from
+/// the pid or the `NO_SINGLE_PROCESS` code: an app's active session reports that code
+/// too (spike S7, Photos).
+pub(crate) fn session_row(
+    details: &IAudioSessionControl2,
+    device: &str,
+    on_default: bool,
+) -> Result<SessionRow> {
+    let (pid, spans) = session_pid(details)?;
+    let system_sounds = unsafe { details.IsSystemSoundsSession() } == HRESULT(0);
+    let active = unsafe { details.GetState() }.is_ok_and(|st| st == AudioSessionStateActive);
+    Ok(SessionRow {
+        pid,
+        key: String::new(),
+        active,
+        system_sounds,
+        multi_process: spans && !system_sounds,
+        device: device.to_string(),
+        on_default,
+    })
 }
 
 /// A failed count is always an error (as 1.4's `Mf.Check`); a session that cannot be
-/// read is skipped, or with `strict` an error.
-fn list_sessions(sessions: &IAudioSessionEnumerator, strict: bool) -> Result<Vec<(u32, bool)>> {
+/// read is skipped, or with `strict` an error. Rows carry `device` and `on_default`.
+fn list_sessions(
+    sessions: &IAudioSessionEnumerator,
+    strict: bool,
+    device: &str,
+    on_default: bool,
+) -> Result<Vec<SessionRow>> {
     let count = unsafe { sessions.GetCount()? };
-    let mut pids = Vec::new();
+    let mut rows = Vec::new();
     for i in 0..count {
-        let owner = unsafe { sessions.GetSession(i) }.and_then(|session| {
+        let row = unsafe { sessions.GetSession(i) }.and_then(|session| {
             let details = session.cast::<IAudioSessionControl2>()?;
-            let owner = unsafe { details.GetProcessId() }?;
-            let active =
-                unsafe { session.GetState() }.is_ok_and(|st| st == AudioSessionStateActive);
-            Ok((owner, active))
+            session_row(&details, device, on_default)
         });
-        match owner {
-            Ok(o) => pids.push(o),
+        match row {
+            Ok(r) => rows.push(r),
             Err(e) if strict => return Err(e),
             Err(_) => {}
         }
     }
-    Ok(pids)
+    Ok(rows)
 }
 
 /// The active render device where `pid` plays, and whether it is the default device;
