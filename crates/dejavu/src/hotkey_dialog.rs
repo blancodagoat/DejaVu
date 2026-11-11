@@ -194,6 +194,8 @@ fn create(host: Rc<dyn Host>, owner: Option<HWND>) -> windows::core::Result<()> 
             Some(instance),
             None,
         )?;
+        // Before it is first shown: the dialog never reaches a clip or a share (owner, 2026-11-11).
+        crate::window::keep_out_of_clips(hwnd);
         dark_title_bar(hwnd);
 
         // The window may have landed at another DPI than the monitor reported.
@@ -838,6 +840,13 @@ mod tests {
         let alive = || unsafe { IsWindow(Some(dialog)) }.as_bool();
         assert_eq!(state(), Some((false, "Alt+F10".into())));
         assert_eq!(send(field, WM_GETDLGCODE, 0), 0);
+        // Kept out of clips, like the main window and the indicator.
+        let mut affinity = 0u32;
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowDisplayAffinity(dialog, &mut affinity)
+        }
+        .unwrap();
+        assert_eq!(affinity, 0x11 /* WDA_EXCLUDEFROMCAPTURE */);
 
         // A click arms it and releases the hotkey.
         send(field, WM_LBUTTONDOWN, 0);

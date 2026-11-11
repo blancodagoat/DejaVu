@@ -1026,7 +1026,8 @@ fn display_affinity(test_hooks: bool, test_env: Option<&str>) -> u32 {
 
 /// Sets the affinity as soon as the native window exists, before the chrome and the
 /// foreground switch. A failure (Windows before 10 2004) is logged once; the window still works.
-fn keep_out_of_clips(hwnd: HWND) {
+/// The hotkey dialog uses it too (the indicator sets its own in `indicator.rs`).
+pub(crate) fn keep_out_of_clips(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY,
     };
