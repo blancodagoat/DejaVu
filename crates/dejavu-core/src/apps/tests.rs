@@ -347,6 +347,20 @@ fn broken_file_is_renamed_aside_and_safe() {
         }
     ));
     assert_eq!(broken_files(&d).len(), 2);
+    // The next start without a save points at the newest of them.
+    let Loaded::Broken {
+        moved_to: newest, ..
+    } = load_logged(&d, &c, &mut |_| {}).1
+    else {
+        panic!("not broken");
+    };
+    let Loaded::Broken {
+        moved_to: second, ..
+    } = how
+    else {
+        unreachable!()
+    };
+    assert_eq!(newest, second);
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -580,4 +594,174 @@ fn set_pinned_keeps_the_state() {
     assert!(m.apps["chrome"].pinned, "a state change keeps the pin");
     set_pinned(&mut m, "chrome", false);
     assert!(!m.apps["chrome"].pinned);
+}
+
+#[test]
+fn backup_survives_a_start_without_a_save() {
+    let d = dir("no-save");
+    let c = cfg(&[], true);
+    let first = sample();
+    save(&first, &d, true).unwrap();
+    save(&first, &d, true).unwrap();
+    fs::write(d.join(APPS_FILE), b"garbage").unwrap();
+    let (m, how) = load_logged(&d, &c, &mut |_| {});
+    let Loaded::FromBackup {
+        moved_to: Some(moved),
+        ..
+    } = &how
+    else {
+        panic!("{how:?}");
+    };
+    assert_eq!(m, first);
+    // Nothing is toggled, so nothing is saved: the next start still reads the backup.
+    let mut lines = Vec::new();
+    let (m2, how2) = load_logged(&d, &c, &mut |l| lines.push(l.to_string()));
+    assert_eq!(m2, first);
+    assert_eq!(state_of(&m2, &c, "chrome", false), AppState::Off);
+    let Loaded::FromBackup {
+        moved_to: Some(moved2),
+        ..
+    } = &how2
+    else {
+        panic!("{how2:?}");
+    };
+    assert_eq!(moved2, moved, "points at the file moved aside before");
+    assert!(
+        lines.iter().any(|l| l.contains("apps.json.bak")),
+        "{lines:?}"
+    );
+    assert_eq!(broken_files(&d).len(), 1, "nothing more is moved");
+    assert!(!d.join(APPS_FILE).exists(), "load still writes nothing");
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn broken_stays_broken_on_a_start_without_a_save() {
+    let d = dir("broken-no-save");
+    let c = cfg(&["Discord"], true);
+    fs::write(d.join(APPS_FILE), b"garbage").unwrap();
+    let (_, how) = load_logged(&d, &c, &mut |_| {});
+    assert!(matches!(how, Loaded::Broken { .. }), "{how:?}");
+    // No save in between: discordTrack true must not bring Discord back.
+    let (m, how) = load_logged(&d, &c, &mut |_| {});
+    assert!(
+        matches!(
+            how,
+            Loaded::Broken {
+                moved_to: Some(_),
+                ..
+            }
+        ),
+        "{how:?}"
+    );
+    assert_eq!(m.discord, DiscordState::Off);
+    for k in DISCORD_KEYS {
+        assert_eq!(state_of(&m, &c, k, false), AppState::Off, "{k}");
+    }
+    // A backup that does not parse and no main file: Broken too, never Missing.
+    let d2 = dir("broken-bak-only");
+    fs::write(d2.join(APPS_BACKUP), b"broken").unwrap();
+    let (m, how) = load_logged(&d2, &c, &mut |_| {});
+    assert!(matches!(how, Loaded::Broken { .. }), "{how:?}");
+    assert_eq!(m.discord, DiscordState::Off);
+    assert_eq!(files(&d2), vec![APPS_BACKUP.to_string()], "nothing written");
+    let _ = fs::remove_dir_all(&d);
+    let _ = fs::remove_dir_all(&d2);
+}
+
+#[test]
+fn read_retry_rides_out_a_transient_error() {
+    let p = Path::new("unused");
+    let mut n = 0;
+    let got = read_retry(p, &mut |_| {
+        n += 1;
+        if n < READ_TRIES {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            Ok(b"ok".to_vec())
+        }
+    });
+    assert_eq!(got.unwrap(), b"ok");
+    assert_eq!(n, READ_TRIES);
+    // NotFound is final at once.
+    let mut n = 0;
+    let got = read_retry(p, &mut |_| {
+        n += 1;
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    });
+    assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(n, 1);
+    // A lasting error gives up after READ_TRIES.
+    let mut n = 0;
+    assert!(
+        read_retry(p, &mut |_| {
+            n += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        })
+        .is_err()
+    );
+    assert_eq!(n, READ_TRIES);
+}
+
+#[test]
+fn unreadable_main_is_left_in_place_when_the_backup_reads() {
+    let d = dir("unreadable");
+    let c = cfg(&[], false);
+    let first = sample();
+    save(&first, &d, true).unwrap();
+    save(&first, &d, true).unwrap();
+    // A directory named apps.json gives a read error that is not NotFound.
+    fs::remove_file(d.join(APPS_FILE)).unwrap();
+    fs::create_dir(d.join(APPS_FILE)).unwrap();
+    let mut lines = Vec::new();
+    let (m, how) = load_logged(&d, &c, &mut |l| lines.push(l.to_string()));
+    assert!(
+        matches!(how, Loaded::FromBackup { moved_to: None, .. }),
+        "{how:?}"
+    );
+    assert_eq!(m, first);
+    assert!(
+        d.join(APPS_FILE).exists(),
+        "not proven broken: left in place"
+    );
+    assert!(broken_files(&d).is_empty());
+    assert!(lines[0].contains("left in place"), "{lines:?}");
+    // No readable backup either: moved aside, since the Broken save would replace it.
+    fs::remove_file(d.join(APPS_BACKUP)).unwrap();
+    let (m, how) = load_logged(&d, &c, &mut |_| {});
+    assert!(
+        matches!(
+            how,
+            Loaded::Broken {
+                moved_to: Some(_),
+                ..
+            }
+        ),
+        "{how:?}"
+    );
+    assert_eq!(m.discord, DiscordState::Off);
+    assert!(!d.join(APPS_FILE).exists());
+    assert_eq!(broken_files(&d).len(), 1);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn route_state_needs_the_sum_route_for_windows_sounds_off() {
+    let c = cfg(&[], false);
+    // A hand-edited file may hold Off for Windows sounds while the sum route is unverified.
+    let m = parse(
+        r##"{"version":1,"default":"mix","discord":"off","apps":{"#windows-sounds":{"state":"off"},"chrome":{"state":"off"}}}"##,
+    )
+    .unwrap();
+    assert_eq!(state_of(&m, &c, SYSTEM_SOUNDS_KEY, false), AppState::Off);
+    assert_eq!(
+        route_state(&m, &c, SYSTEM_SOUNDS_KEY, false, false),
+        AppState::Mix
+    );
+    assert_eq!(
+        route_state(&m, &c, SYSTEM_SOUNDS_KEY, false, true),
+        AppState::Off
+    );
+    assert_eq!(route_state(&m, &c, "chrome", false, false), AppState::Off);
+    assert_eq!(route_state(&m, &c, "discord", false, false), AppState::Off);
 }

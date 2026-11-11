@@ -29,6 +29,10 @@ pub const SYSTEM_SOUNDS_KEY: &str = "#windows-sounds";
 const TEMP_FILE: &str = "apps.json.tmp";
 const BROKEN_PREFIX: &str = "apps.json.broken-";
 const BROKEN_STAMP: &str = "%Y%m%d_%H%M%S";
+/// Reads of `apps.json` and the backup that fail with anything but NotFound (a sharing
+/// violation from a scanner, say) are tried this often, `READ_PAUSE` apart.
+const READ_TRIES: u32 = 3;
+const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppState {
@@ -66,12 +70,15 @@ pub enum Loaded {
     /// No `apps.json`: the map is derived from config and nothing is written.
     Missing,
     Read,
-    /// `apps.json` could not be read; `moved_to` is where it went (None if the rename failed).
+    /// `apps.json` could not be used and the backup stands in. `moved_to` is the file
+    /// moved aside, this start or an earlier one; None when the rename failed or the
+    /// file is left in place (a read error, not a parse error).
     FromBackup {
         moved_to: Option<PathBuf>,
         reason: String,
     },
-    /// Neither `apps.json` nor the backup could be read. Save with `keep_backup: false`.
+    /// Neither `apps.json` nor the backup could be read, including a later start that
+    /// finds only the files a broken start left. Save with `keep_backup: false`.
     Broken {
         moved_to: Option<PathBuf>,
         reason: String,
@@ -251,26 +258,47 @@ pub fn to_json(m: &AppMap) -> String {
     out
 }
 
-/// Reads the map from `dir`. A missing file is derived from config and not written. A
-/// file that cannot be read is renamed aside and logged, then the backup is tried; if
-/// that fails too, the map is the first-start one with Discord forced Off.
+/// Reads the map from `dir`. A missing file is derived from config and not written,
+/// unless an earlier start left a backup or a broken file: then the backup is used, or
+/// the safe map below, so a start without a save loses nothing and stays safe. A file
+/// that does not parse is renamed aside and logged, then the backup is tried; if that
+/// fails too, the map is the first-start one with Discord forced Off. A file that cannot
+/// be read at all is not proven broken: it stays in place while the backup stands in.
 pub fn load(dir: &Path, c: &Config) -> (AppMap, Loaded) {
     load_logged(dir, c, &mut |m| crate::log::write(m))
 }
 
 fn load_logged(dir: &Path, c: &Config, log: &mut dyn FnMut(&str)) -> (AppMap, Loaded) {
     let main = dir.join(APPS_FILE);
-    let reason = match fs::read(&main) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (initial(c), Loaded::Missing),
-        Err(e) => e.to_string(),
+    let backup = dir.join(APPS_BACKUP);
+    let (reason, parse_error) = match read_retry(&main, &mut |p| fs::read(p)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return load_missing(dir, c, log),
+        Err(e) => (e.to_string(), false),
         Ok(bytes) => match String::from_utf8(bytes)
             .map_err(|e| e.to_string())
             .and_then(|t| parse(&t))
         {
             Ok(m) => return (m, Loaded::Read),
-            Err(e) => e,
+            Err(e) => (e, true),
         },
     };
+    if !parse_error && let Some(m) = read_map(&backup) {
+        // Left in place: the first save with `keep_backup` copies it to the backup
+        // once it reads again, so its choices are not lost.
+        log(&format!(
+            "apps: apps.json could not be read ({reason}); kept as apps.json, left in place"
+        ));
+        log("apps: using apps.json.bak");
+        return (
+            m,
+            Loaded::FromBackup {
+                moved_to: None,
+                reason,
+            },
+        );
+    }
+    // A parse error, or a read error with no backup: the Broken save would replace the
+    // file, so it is moved aside first.
     let moved_to = move_aside(dir, &main);
     let kept = match &moved_to {
         Some(p) => p
@@ -282,19 +310,88 @@ fn load_logged(dir: &Path, c: &Config, log: &mut dyn FnMut(&str)) -> (AppMap, Lo
     log(&format!(
         "apps: apps.json could not be read ({reason}); kept as {kept}"
     ));
-    if let Some(m) = read_map(&dir.join(APPS_BACKUP)) {
+    if parse_error && let Some(m) = read_map(&backup) {
         log("apps: using apps.json.bak");
         return (m, Loaded::FromBackup { moved_to, reason });
     }
     log("apps: no readable apps.json.bak; Discord stays out of clips");
+    (safe_map(c), Loaded::Broken { moved_to, reason })
+}
+
+/// No `apps.json`. A first start has neither a backup nor a broken file; a start after a
+/// broken one, with no save in between, has one of them.
+fn load_missing(dir: &Path, c: &Config, log: &mut dyn FnMut(&str)) -> (AppMap, Loaded) {
+    let backup = dir.join(APPS_BACKUP);
+    let moved_to = newest_broken(dir);
+    if let Some(m) = read_map(&backup) {
+        log("apps: apps.json is missing; using apps.json.bak");
+        return (
+            m,
+            Loaded::FromBackup {
+                moved_to,
+                reason: "apps.json is missing".into(),
+            },
+        );
+    }
+    if moved_to.is_none() && !backup.exists() {
+        return (initial(c), Loaded::Missing);
+    }
+    log("apps: apps.json is missing after a broken file; Discord stays out of clips");
+    (
+        safe_map(c),
+        Loaded::Broken {
+            moved_to,
+            reason: "apps.json is missing and apps.json.bak cannot be read".into(),
+        },
+    )
+}
+
+/// The map while broken: the first-start one with Discord forced Off and no overrides.
+fn safe_map(c: &Config) -> AppMap {
     let mut m = initial(c);
     m.discord = DiscordState::Off;
     m.apps.clear();
-    (m, Loaded::Broken { moved_to, reason })
+    m
+}
+
+/// The newest `apps.json.broken-<stamp>[-n]` in `dir`: the latest stamp, then the
+/// highest `n` (none counts as 1).
+fn newest_broken(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rest = name.strip_prefix(BROKEN_PREFIX)?;
+            let (stamp, n) = match rest.split_once('-') {
+                Some((s, n)) => (s.to_string(), n.parse::<u32>().unwrap_or(0)),
+                None => (rest.to_string(), 1),
+            };
+            Some(((stamp, n), name))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, name)| dir.join(name))
+}
+
+/// `read`, tried again `READ_PAUSE` apart on any error but NotFound.
+fn read_retry(
+    path: &Path,
+    read: &mut dyn FnMut(&Path) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<Vec<u8>> {
+    let mut tries = 1;
+    loop {
+        match read(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < READ_TRIES => {
+                tries += 1;
+                std::thread::sleep(READ_PAUSE);
+            }
+            r => return r,
+        }
+    }
 }
 
 fn read_map(path: &Path) -> Option<AppMap> {
-    let text = String::from_utf8(fs::read(path).ok()?).ok()?;
+    let text = String::from_utf8(read_retry(path, &mut |p| fs::read(p)).ok()?).ok()?;
     parse(&text).ok()
 }
 
@@ -386,6 +483,18 @@ pub fn state_of(m: &AppMap, c: &Config, key: &str, is_game: bool) -> AppState {
         return AppState::Own;
     }
     m.default
+}
+
+/// `state_of` for route planning (P4, P9): Off for Windows sounds needs the sum route
+/// (`audio_route::SUM_ROUTE_VERIFIED`), so a hand-edited Off without it is Mix, the only
+/// state the picker offers then.
+pub fn route_state(m: &AppMap, c: &Config, key: &str, is_game: bool, sum_route: bool) -> AppState {
+    let s = state_of(m, c, key, is_game);
+    if !sum_route && s == AppState::Off && app_key(key).as_deref() == Some(SYSTEM_SOUNDS_KEY) {
+        AppState::Mix
+    } else {
+        s
+    }
 }
 
 /// The states the picker offers for `key`. `sum_route` is
