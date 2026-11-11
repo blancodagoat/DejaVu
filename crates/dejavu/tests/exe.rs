@@ -391,7 +391,7 @@ fn decodes(path: &Path) -> u64 {
 
 /// Every `TestHome` name (a trailing `-<n>` dropped), in a fixed order: the index picks the
 /// home's save hotkey.
-const HOMES: [&str; 26] = [
+const HOMES: [&str; 30] = [
     "caught-panic",
     "chrome",
     "endsession",
@@ -418,6 +418,10 @@ const HOMES: [&str; 26] = [
     "shrink-tray-exit",
     "soak",
     "stall",
+    "affinity-wgc",
+    "affinity-wgc-control",
+    "affinity-dup",
+    "affinity-dup-control",
 ];
 
 /// A save hotkey of the home's own, so tests side by side never fight over one (the loser
@@ -3612,4 +3616,325 @@ fn tray_exit_with_a_shrink_running() {
     let in_bin: Vec<_> = std::fs::read_dir(&bin).unwrap().flatten().collect();
     assert_eq!(in_bin.len(), 1, "{in_bin:?}");
     assert_eq!(std::fs::read(in_bin[0].path()).unwrap(), original);
+}
+
+// ---------------------------------------------------------------------------------
+// Stage 4 (plan Task 27, owner answer C4): the window never shows up in a clip.
+
+mod affinity {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Foundation::{COLORREF, LRESULT, RECT};
+    use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
+        GetWindowDisplayAffinity, GetWindowRect, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
+        RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowPos, ShowWindow, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn probe_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    /// The probe region on the primary display (physical pixels): x, y, width, height.
+    pub const PROBE: (i32, i32, i32, i32) = (200, 200, 640, 400);
+    const MAGENTA: [u8; 3] = [255, 0, 255];
+
+    /// A window thread that makes its own windows with per-monitor DPI coordinates, so
+    /// every rect here is in physical pixels like DejaVu's.
+    fn window_thread(
+        stop: Arc<AtomicBool>,
+        make: impl FnOnce() -> HWND + Send + 'static,
+        each: impl Fn(HWND, u32) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hwnd = make();
+            let mut i = 0;
+            while !stop.load(Ordering::SeqCst) {
+                i += 1;
+                each(hwnd, i);
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = DestroyWindow(hwnd);
+        })
+    }
+
+    /// The solid magenta probe window and a small moving one along the top edge (a
+    /// capture only delivers frames while the screen changes), both closed on drop.
+    pub struct Probes(Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
+
+    impl Probes {
+        pub fn show() -> Probes {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (x, y, w, h) = PROBE;
+            let probe = window_thread(
+                stop.clone(),
+                move || unsafe {
+                    let class = w!("DejaVu.TestProbe");
+                    let wc = WNDCLASSW {
+                        lpfnWndProc: Some(probe_proc),
+                        lpszClassName: class,
+                        hbrBackground: CreateSolidBrush(COLORREF(0x00FF_00FF)),
+                        ..Default::default()
+                    };
+                    RegisterClassW(&wc);
+                    let hwnd = CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        class,
+                        w!("dejavu test probe"),
+                        WS_POPUP,
+                        x,
+                        y,
+                        w,
+                        h,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("the probe window");
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    hwnd
+                },
+                |_, _| {},
+            );
+            let activity = window_thread(
+                stop.clone(),
+                || unsafe {
+                    CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        w!("STATIC"),
+                        w!("dejavu test activity"),
+                        WS_POPUP | WS_VISIBLE,
+                        0,
+                        0,
+                        64,
+                        64,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .expect("the activity window")
+                },
+                |hwnd, i| unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        ((i * 4) % 400) as i32,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                    );
+                },
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            Probes(stop, vec![probe, activity])
+        }
+    }
+
+    impl Drop for Probes {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            for t in self.1.drain(..) {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// The frame's colour at screen pixel `(x, y)` as RGB (BT.709, limited range: the
+    /// recorder's tags), the frame scaled to the screen.
+    fn rgb_at(f: &dejavu_win::frames::Frame, screen: (i32, i32), x: i32, y: i32) -> [u8; 3] {
+        let fx = (x as i64 * f.width as i64 / screen.0 as i64) as usize;
+        let fy = (y as i64 * f.height as i64 / screen.1 as i64) as usize;
+        let cw = (f.width as usize).div_ceil(2);
+        let luma = f.y[fy * f.width as usize + fx] as f32;
+        let ci = (fy / 2) * cw + fx / 2;
+        let (u, v) = (f.u[ci] as f32 - 128.0, f.v[ci] as f32 - 128.0);
+        let y = 1.164 * (luma - 16.0);
+        let c = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        [
+            c(y + 1.793 * v),
+            c(y - 0.213 * u - 0.533 * v),
+            c(y + 2.112 * u),
+        ]
+    }
+
+    /// The interior grid of the probe region, in screen pixels.
+    fn grid() -> Vec<(i32, i32)> {
+        let (x, y, w, h) = PROBE;
+        let mut out = Vec::new();
+        for gy in 1..6 {
+            for gx in 1..8 {
+                out.push((x + w * gx / 8, y + h * gy / 6));
+            }
+        }
+        out
+    }
+
+    pub struct Passed {
+        pub affinity: u32,
+        /// Samples within 6 per channel of magenta.
+        pub near: usize,
+        /// Samples more than 40 from magenta in some channel.
+        pub far: usize,
+        pub total: usize,
+        pub sample: [u8; 3],
+    }
+
+    fn measure(clip: &Path, screen: (i32, i32)) -> (usize, usize, usize, [u8; 3]) {
+        let _com = dejavu_win::com::ComGuard::mta();
+        let spec = dejavu_win::frames::FrameSpec {
+            scale_to: None,
+            max_fps: None,
+        };
+        let mut src = dejavu_win::frames::FrameSource::open(clip, spec).expect("decode the clip");
+        let mut frames = Vec::new();
+        while let Ok(Some(f)) = src.next() {
+            frames.push(f);
+        }
+        assert!(frames.len() >= 5, "only {} decoded frames", frames.len());
+        let (mut near, mut far, mut total) = (0, 0, 0);
+        let mut sample = [0; 3];
+        // The last frames: the window has been over the probe for seconds by then.
+        for f in frames.iter().rev().take(5) {
+            for (x, y) in grid() {
+                let p = rgb_at(f, screen, x, y);
+                sample = p;
+                total += 1;
+                let worst = (0..3)
+                    .map(|i| (p[i] as i32 - MAGENTA[i] as i32).abs())
+                    .max()
+                    .unwrap();
+                if worst <= 6 {
+                    near += 1;
+                }
+                if worst > 40 {
+                    far += 1;
+                }
+            }
+        }
+        (near, far, total, sample)
+    }
+
+    /// One pass: DejaVu (the `backend` setting, `affinity_env` for the test hook) opens
+    /// over the probe, plays a muted clip, and a saved clip is read back.
+    pub fn pass(name: &str, backend: &str, affinity_env: Option<&str>) -> Option<Passed> {
+        let mut home =
+            TestHome::with_config(name, serde_json::json!({ "captureBackend": backend }));
+        let clip = player_fixture(&home);
+        let open = clip.to_string_lossy().to_string();
+        let mut env = vec![("DEJAVU_TEST_OPEN", open.as_str())];
+        if let Some(a) = affinity_env {
+            env.push(("DEJAVU_TEST_AFFINITY", a));
+        }
+        let probes = Probes::show();
+        let pid = start(&mut home, &env)?;
+        let app = wait_app_window(pid, secs(8))
+            .unwrap_or_else(|| panic!("no window:\n{}", home.log()))
+            .hwnd;
+        let h = HWND(app as *mut _);
+        let (x, y, w, hgt) = PROBE;
+        let screen;
+        let affinity;
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            // Over the probe with a margin, above everything (topmost, never activated).
+            SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                x - 40,
+                y - 40,
+                w + 80,
+                hgt + 80,
+                SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let mut r = RECT::default();
+            GetWindowRect(h, &mut r).unwrap();
+            assert!(
+                r.left <= x && r.top <= y && r.right >= x + w && r.bottom >= y + hgt,
+                "the DejaVu window {r:?} does not cover the probe {PROBE:?}"
+            );
+            let mut a = 0u32;
+            GetWindowDisplayAffinity(h, &mut a).unwrap();
+            affinity = a;
+        }
+        // Playing for a while, then a save of the last seconds.
+        std::thread::sleep(secs(4));
+        let hotkey = hotkey_window(pid).expect("the hotkey window");
+        unsafe { PostMessageW(Some(hotkey), WM_HOTKEY, WPARAM(1), LPARAM(0)) }.unwrap();
+        assert!(
+            home.wait_log("saved ", secs(20)),
+            "no clip within 20 s:\n{}",
+            home.log()
+        );
+        let saved: Vec<_> = home
+            .clips()
+            .into_iter()
+            .filter(|p| !p.to_string_lossy().contains("testgame"))
+            .collect();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        let (near, far, total, sample) = measure(&saved[0], screen);
+        drop(probes);
+        quit_and_wait(&mut home);
+        home.assert_run_value_unchanged();
+        Some(Passed {
+            affinity,
+            near,
+            far,
+            total,
+            sample,
+        })
+    }
+}
+
+/// With the test hook `DEJAVU_TEST_AFFINITY=none` the window is capturable: the probe
+/// region of the clip is not magenta (the control, so the real pass cannot pass vacuously).
+/// Then with the real affinity the region is the probe's magenta.
+fn window_is_not_in_clips_with(backend: &str, home: &str) {
+    const WDA_NONE: u32 = 0;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+    let Some(control) = affinity::pass(&format!("{home}-control"), backend, Some("none")) else {
+        return;
+    };
+    assert_eq!(control.affinity, WDA_NONE, "the hook did not apply");
+    assert!(
+        control.far * 2 > control.total,
+        "control ({backend}): the window should be in the clip; magenta in {} and far from it in {} of {} samples, last {:?}",
+        control.near,
+        control.far,
+        control.total,
+        control.sample
+    );
+    let Some(real) = affinity::pass(home, backend, None) else {
+        return;
+    };
+    assert_eq!(real.affinity, WDA_EXCLUDEFROMCAPTURE);
+    assert_eq!(
+        real.near, real.total,
+        "real ({backend}): the window is in the clip; magenta in {} of {} samples, last {:?}",
+        real.near, real.total, real.sample
+    );
+    assert!(!real_dejavu_running(), "a DejaVu is still running");
+}
+
+#[test]
+#[ignore = "desktop"]
+fn window_is_not_in_clips() {
+    window_is_not_in_clips_with("wgc", "affinity-wgc");
+    window_is_not_in_clips_with("duplication", "affinity-dup");
 }

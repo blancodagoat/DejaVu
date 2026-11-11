@@ -469,6 +469,7 @@ fn after_shown(window: AppWindow, no_activate: bool, attempt: u32) {
     match hwnd_of(&window) {
         Some(hwnd) => {
             if CHROME_HWND.with(|c| c.replace(hwnd.0 as isize)) == 0 {
+                keep_out_of_clips(hwnd);
                 let rects = caption_rects();
                 update_caption(&window);
                 chrome::install(hwnd.0 as isize, rects);
@@ -1009,6 +1010,38 @@ fn hwnd_of(window: &AppWindow) -> Option<HWND> {
     }
 }
 
+/// What the window's display affinity is: `WDA_EXCLUDEFROMCAPTURE`, so neither the window
+/// nor the player's child surface (part of the same top-level window) reaches a clip or a
+/// screen share (owner answer C4). Only a test build reads `DEJAVU_TEST_AFFINITY=none`, which
+/// leaves the window capturable so the exe test has a control pass.
+fn display_affinity(test_hooks: bool, test_env: Option<&str>) -> u32 {
+    const WDA_NONE: u32 = 0;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
+    if test_hooks && test_env == Some("none") {
+        WDA_NONE
+    } else {
+        WDA_EXCLUDEFROMCAPTURE
+    }
+}
+
+/// Sets the affinity as soon as the native window exists, before the chrome and the
+/// foreground switch. A failure (Windows before 10 2004) is logged once; the window still works.
+fn keep_out_of_clips(hwnd: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY,
+    };
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    let env = std::env::var("DEJAVU_TEST_AFFINITY").ok();
+    let affinity = display_affinity(crate::ui::test_hooks_enabled(), env.as_deref());
+    if let Err(e) = unsafe { SetWindowDisplayAffinity(hwnd, WINDOW_DISPLAY_AFFINITY(affinity)) }
+        && !LOGGED.swap(true, Ordering::SeqCst)
+    {
+        log::write(&format!(
+            "window: could not keep the window out of clips: {e}"
+        ));
+    }
+}
+
 fn bring_forward(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, SetForegroundWindow};
     unsafe {
@@ -1150,6 +1183,19 @@ mod tests {
         assert_eq!(gate.route(OpenTarget::Home), None);
         assert_eq!(gate.run(), None, "no backend never turns into running");
         assert!(!gate.available() && gate.dead());
+    }
+
+    #[test]
+    fn window_is_excluded_from_capture() {
+        assert_eq!(display_affinity(false, None), 0x11);
+        assert_eq!(display_affinity(true, None), 0x11);
+        assert_eq!(display_affinity(true, Some("other")), 0x11);
+    }
+
+    #[test]
+    fn only_a_test_build_can_lift_the_affinity() {
+        assert_eq!(display_affinity(true, Some("none")), 0);
+        assert_eq!(display_affinity(false, Some("none")), 0x11);
     }
 
     #[test]

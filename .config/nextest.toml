@@ -69,7 +69,7 @@ filter = '''
     (binary_id(dejavu-win::idle) & test(/^(cpu_excludes_our_pids|windowed_game_detected|sample_is_cheap)$/))
   | (binary_id(dejavu-win::encode) & test(/^(pool_exhaustion_is_silent|av1_self_test_answers_within_its_timeout)$/))
   | (binary_id(dejavu-win::duplication) & test(=static_desktop_still_sends))
-  | (binary_id(dejavu::exe) & test(/^(idle_cpu_with_the_window_hidden|player_live_capture|second_launch_opens_the_window)$/))
+  | (binary_id(dejavu::exe) & test(/^(idle_cpu_with_the_window_hidden|player_live_capture|second_launch_opens_the_window|window_is_not_in_clips)$/))
   | (binary_id(dejavu::bin/DejaVu) & test(/^(window::home::tests::apply_is_fast|library::tests::five_thousand_clips_scan)$/))
 '''
 threads-required = "num-test-threads"
@@ -101,7 +101,7 @@ priority = 50
 
 [[profile.gated.overrides]]
 filter = '''
-    (binary_id(dejavu::exe) & test(/^(second_launch_opens_the_window|player_live_capture|idle_cpu_with_the_window_hidden|shrink_pauses_for_a_fullscreen_game|shrink_on_idle_end_to_end|soak)$/))
+    (binary_id(dejavu::exe) & test(/^(second_launch_opens_the_window|player_live_capture|idle_cpu_with_the_window_hidden|shrink_pauses_for_a_fullscreen_game|shrink_on_idle_end_to_end|soak|window_is_not_in_clips)$/))
   | binary_id(dejavu-win::player)
   | binary_id(dejavu-win::gameinfo)
   | binary_id(dejavu-win::idle)
