@@ -1470,10 +1470,7 @@ fn check_for_updates() {
             Ok(Some((version, url))) => announce_update(version, &url),
             Ok(None) => show_balloon(
                 "Up to date",
-                &format!(
-                    "You're on the newest release (v{}).",
-                    env!("CARGO_PKG_VERSION")
-                ),
+                &up_to_date_text(env!("CARGO_PKG_VERSION")),
                 Icon::None,
             ),
             // Proxies, TLS inspection, rate limits and plain blocks all land here; the
@@ -2713,8 +2710,21 @@ fn allow_dark_menus() {
     }
 }
 
+/// Body of the "Up to date" balloon for the running version.
+fn up_to_date_text(version: &str) -> String {
+    format!("You're on the newest release (v{version}).")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn up_to_date_text_names_the_final_version() {
+        assert_eq!(
+            super::up_to_date_text("2.0.0"),
+            "You're on the newest release (v2.0.0)."
+        );
+    }
+
     use super::*;
     use std::sync::Mutex as StdMutex;
     use windows::Win32::UI::WindowsAndMessaging::{
