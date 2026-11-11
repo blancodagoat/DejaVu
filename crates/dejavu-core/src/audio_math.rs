@@ -465,6 +465,28 @@ fn trees_union(roots: &[u32], rows: &[(u32, u32, String)]) -> Vec<u32> {
     out
 }
 
+/// The part of the excluded tree of `root` that the OS exclude keeps out: its whole
+/// tree, except a Discord tree inside it when `root` is not a process of that same
+/// Discord key. The parent link to such a tree may be a stale pid reused by the root's
+/// app, which the OS does not treat as Discord's parent (the planner's `top_level`
+/// never folds it either), so it is not kept.
+fn excluded_kept(root: u32, rows: &[(u32, u32, String)]) -> Vec<u32> {
+    let tree = trees_union(&[root], rows);
+    let own = row_key(rows, root);
+    let mut foreign_discord: Vec<u32> = Vec::new();
+    for key in guard_keys(&[]).into_iter().filter(|k| is_discord_key(k)) {
+        if own.as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        for (_, pids) in crate::procs::trees_of(std::slice::from_ref(&key), rows) {
+            foreign_discord.extend(pids);
+        }
+    }
+    tree.into_iter()
+        .filter(|p| !foreign_discord.contains(p))
+        .collect()
+}
+
 /// With `UNLISTED_OFF`, whether an include of `roots` takes in a process of another key
 /// than its root's: that app may have no entry, so it may be Off. A root that is not in
 /// `rows` captures nothing.
@@ -486,7 +508,9 @@ fn foreign_in_include(rows: &[(u32, u32, String)], roots: &[u32]) -> bool {
 /// `apps::app_key`, and every Discord client counts whatever `k_keys` says.
 ///
 /// - Endpoint: any kept-out process is a hit.
-/// - Exclude: one outside the excluded tree is a hit.
+/// - Exclude: one outside the excluded tree is a hit. A Discord tree under a root of
+///   another key counts as outside (its parent link may be a reused pid, as in the
+///   planner's `top_level`).
 /// - Sum and AppOnly: one inside an included tree is a hit; outside, it is not heard.
 /// - FailClosed: one outside the excluded and the held trees is a hit (the next segment
 ///   re-plans); else one in a held tree holds; `root: 0` always holds.
@@ -532,9 +556,9 @@ pub fn guard_route_check(
     };
     match *route {
         GuardRoute::Endpoint => mix_route(&[], &[]),
-        GuardRoute::Exclude { root } => mix_route(&trees_union(&[root], rows), &[]),
+        GuardRoute::Exclude { root } => mix_route(&excluded_kept(root, rows), &[]),
         GuardRoute::FailClosed { root, held_roots } => {
-            mix_route(&trees_union(&[root], rows), &trees_union(held_roots, rows))
+            mix_route(&excluded_kept(root, rows), &trees_union(held_roots, rows))
         }
         GuardRoute::Sum { members } => include_route(members),
         GuardRoute::AppOnly { pid } => include_route(&[pid]),
@@ -1208,6 +1232,48 @@ mod tests {
         let mut with_discord = spotify.clone();
         with_discord.push((70, 1, "DiscordCanary".into()));
         assert_eq!(check(&with_discord, &k, &route), GuardCheck::Hit);
+    }
+
+    #[test]
+    fn exclude_discord_under_a_root_of_another_key_is_a_hit() {
+        // Discord's updater (70) exited and Spotify reused its pid: the parent link of
+        // Discord (60) points into Spotify's tree, but the OS exclude of 40 does not
+        // keep Discord out.
+        let k = keys(&["spotify"]);
+        let r = rows(&[
+            (40, 1, "Spotify"),
+            (70, 40, "Spotify"),
+            (60, 70, "Discord"),
+            (30, 1, "game"),
+        ]);
+        assert_eq!(
+            check(&r, &k, &GuardRoute::Exclude { root: 40 }),
+            GuardCheck::Hit
+        );
+        assert_eq!(
+            check(
+                &r,
+                &k,
+                &GuardRoute::FailClosed {
+                    root: 40,
+                    held_roots: &[]
+                }
+            ),
+            GuardCheck::Hit
+        );
+        // A Discord child of Discord's own excluded root is kept out.
+        let k = keys(&["discord"]);
+        let own = rows(&[(10, 1, "Discord"), (11, 10, "Discord"), (30, 1, "game")]);
+        assert_eq!(
+            check(&own, &k, &GuardRoute::Exclude { root: 10 }),
+            GuardCheck::Clear
+        );
+        // Another Discord client under Discord's root is not.
+        let other = rows(&[(10, 1, "Discord"), (12, 10, "Vesktop"), (30, 1, "game")]);
+        assert_eq!(
+            check(&other, &k, &GuardRoute::Exclude { root: 10 }),
+            GuardCheck::Hit
+        );
     }
 
     #[test]
