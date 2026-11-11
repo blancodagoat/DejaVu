@@ -220,6 +220,45 @@ fn count_activation(kind: TrackKind) {
     ACTIVATIONS[kind as usize].fetch_add(1, Ordering::SeqCst);
 }
 
+/// Timed-out process-loopback activations the process may leave outstanding (each
+/// leaks its params and handler, since the service may still read them). At the cap no
+/// new activation starts: the source records silence and track 1 fails closed, logged
+/// once (design 2.13).
+pub const MAX_LEAKED_ACTIVATIONS: u32 = 8;
+
+/// Activations that timed out and were leaked, process-wide.
+static LEAKED_ACTIVATIONS: AtomicU32 = AtomicU32::new(0);
+static CAP_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Timed-out activations still outstanding in this process; logged at shutdown.
+pub fn activation_leaks() -> u32 {
+    LEAKED_ACTIVATIONS.load(Ordering::SeqCst)
+}
+
+/// Sets the leak counter, for the tests of the cap.
+#[doc(hidden)]
+pub fn set_activation_leaks_for_test(n: u32) {
+    LEAKED_ACTIVATIONS.store(n, Ordering::SeqCst);
+    CAP_LOGGED.store(false, Ordering::SeqCst);
+}
+
+/// The live channel between app toggles and the running capture (stage 4b): one per
+/// buffer, a clone in every plan. Every lock inside is a leaf: each is taken alone,
+/// read or written, and dropped before any other lock, snapshot, activation or callback.
+#[derive(Debug, Default)]
+pub struct LiveApps {
+    /// `audio_route::kept_out_keys`, read by the guard on every check.
+    pub k_keys: std::sync::RwLock<Vec<String>>,
+    /// The sum route's member roots, updated before a joined capture reaches the pump.
+    pub members: std::sync::RwLock<Vec<u32>>,
+    /// Keys whose own track writes silence.
+    pub muted: std::sync::RwLock<std::collections::BTreeSet<String>>,
+    /// A toggle asks the timer loop for an early rotation.
+    pub rotate_wanted: AtomicBool,
+    /// The running pump's join channel.
+    pub join_tx: Mutex<Option<mpsc::Sender<u32>>>,
+}
+
 /// Writes `aud_<ts>.tracks` through `aud_<ts>.tracks.part` and a rename, so a
 /// multi-track `aud_` file never exists without the titles of its streams.
 fn write_sidecar(aud: &Path, set: &TrackSet) -> std::io::Result<PathBuf> {
@@ -462,6 +501,7 @@ struct GuardFlags {
     /// (fail closed, as the extras' keep-out is).
     blind: AtomicBool,
     blind_logged: AtomicBool,
+    held_logged: AtomicBool,
 }
 
 impl GuardFlags {
@@ -487,10 +527,16 @@ impl GuardFlags {
                 }
                 false
             }
-            // The legacy check never holds. `Held` mutes as `Blind` does and never ends
-            // the checking; P7 gives it its own log line.
+            // A K tree the route cannot separate runs: muted as `Blind`, never a hit,
+            // so no early rotation (no cycle spin). Logged once per segment.
             am::GuardCheck::Held => {
-                self.blind.store(true, Ordering::SeqCst);
+                if !self.blind.swap(true, Ordering::SeqCst)
+                    && !self.held_logged.swap(true, Ordering::SeqCst)
+                {
+                    log::write(
+                        "audio: an app kept out of track 1 runs and this route cannot leave it out; track 1 holds the microphone only while it runs",
+                    );
+                }
                 false
             }
             am::GuardCheck::Clear => {
@@ -676,6 +722,12 @@ impl AudioLoopback {
     /// sets it, and neither does a check that could not run. Never true without a guard.
     pub fn wants_new_segment(&self) -> bool {
         self.guard_flags.hit()
+    }
+
+    /// Track 1's system part is held right now: the last guard check was `Held` (fail
+    /// closed) or `Blind`. A hit is not counted; it ends the segment instead.
+    pub fn track_one_held(&self) -> bool {
+        self.guard_flags.blind.load(Ordering::SeqCst)
     }
 
     /// The extra devices this capture opened, by name, for the log and the tests.
@@ -2233,6 +2285,17 @@ fn activate_async() -> Result<ActivateAsync> {
 /// Activates the process-loopback virtual device for `pid`, waiting at most
 /// `min(wait, ACTIVATION_WAIT)`; a timed-out activation leaks its parameters (see below).
 fn activate_process_loopback(pid: u32, include: bool, wait: Duration) -> Result<IAudioClient> {
+    if activation_leaks() >= MAX_LEAKED_ACTIVATIONS {
+        if !CAP_LOGGED.swap(true, Ordering::SeqCst) {
+            log::write(&format!(
+                "audio: {MAX_LEAKED_ACTIVATIONS} activations timed out; no new app capture starts this session"
+            ));
+        }
+        return Err(Error::new(
+            TIMEOUT_HR,
+            "Audio interface activation cap reached.",
+        ));
+    }
     crate::sessions::note_activation();
     let activate = activate_async()?;
 
@@ -2277,6 +2340,7 @@ fn activate_process_loopback(pid: u32, include: bool, wait: Duration) -> Result<
         Box::leak(params);
         Box::leak(variant);
         std::mem::forget(handler);
+        LEAKED_ACTIVATIONS.fetch_add(1, Ordering::SeqCst);
         return Err(Error::new(
             TIMEOUT_HR,
             "Audio interface activation timed out.",
@@ -2781,6 +2845,36 @@ pub fn dump_audio_sessions() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_flags_hold_mutes_without_a_hit_and_clears() {
+        let f = GuardFlags::default();
+        assert!(
+            !f.record(am::GuardCheck::Held),
+            "a hold never ends the checking"
+        );
+        assert!(f.muted() && !f.hit());
+        assert!(!f.record(am::GuardCheck::Held));
+        assert!(!f.record(am::GuardCheck::Clear));
+        assert!(!f.muted() && !f.hit());
+    }
+
+    #[test]
+    fn activation_cap_refuses_before_any_activation() {
+        set_activation_leaks_for_test(MAX_LEAKED_ACTIVATIONS);
+        let r = activate_process_loopback(4, true, Duration::from_millis(10));
+        assert_eq!(
+            activation_leaks(),
+            MAX_LEAKED_ACTIVATIONS,
+            "the refusal leaks nothing"
+        );
+        set_activation_leaks_for_test(0);
+        let Err(e) = r else {
+            panic!("not refused at the cap");
+        };
+        assert_eq!(e.code(), TIMEOUT_HR);
+        assert!(e.message().contains("cap reached"), "{}", e.message());
+    }
 
     #[test]
     fn guard_flags_mute_while_blind_and_stay_hit() {
