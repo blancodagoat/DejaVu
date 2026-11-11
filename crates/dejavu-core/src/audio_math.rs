@@ -1223,7 +1223,9 @@ impl SumAssembler {
             return;
         };
         match lag {
-            Some(l) if l.usable() && l.frames.is_finite() => {
+            // A lag is a place inside the search; anything else (not finite, or further
+            // off than a measurement can find) is no match.
+            Some(l) if l.usable() && l.frames.abs() <= SUM_LAG_SEARCH_FRAMES as f64 => {
                 e.lag = Some(l.frames);
                 e.lag_at = emitted;
                 e.want = false;
@@ -2728,30 +2730,118 @@ mod tests {
     }
 
     #[test]
-    fn sum_assembler_take_is_bounded_and_bad_stamps_are_no_stamps() {
-        // A caller that hands in a raw clock value instead of a segment position gets
-        // the newest 10 s, never an allocation the size of the jump.
+    fn sum_assembler_first_take_far_ahead_is_bounded_and_the_gap_is_silence() {
+        // A caller that hands in a raw clock value instead of a segment position: the
+        // first take reaches a hundred billion frames past what was emitted.
+        let far = 100_000_000_000i64;
         let mut s = SumAssembler::new(1);
+        let a = sum_noise(7, 4_800, |_| false);
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a,
+            far - 4_800,
+            0.0,
+            480,
+            0.0,
+        );
+        s.set_lag(
+            0,
+            Lag {
+                frames: 0.0,
+                score: 1.0,
+            },
+        );
         let mut out = Vec::new();
-        s.take(100_000_000_000, &mut out);
+        s.take(far, &mut out);
+        // The newest 10 s, never an allocation the size of the jump.
         assert_eq!(out.len() as i64, 2 * SUM_MAX_GAP_FRAMES);
-        assert_eq!(s.emitted(), 100_000_000_000);
+        assert_eq!(s.emitted(), far);
+        // The gap is silence and the member's frames sit where they belong, at the end.
+        let tail = out.len() - a.len();
+        assert!(
+            out[..tail].iter().all(|v| *v == 0),
+            "the gap is not silence"
+        );
+        assert_eq!(&out[tail..], &a[..]);
+        // What the member holds is trimmed as after any take.
+        assert!(s.members[0].buf.data.len() <= 2 * SUM_LAG_SEARCH_FRAMES);
+        // The largest jump there is: still bounded, and silence.
         s.take(i64::MAX, &mut out);
         assert_eq!(out.len() as i64, 2 * SUM_MAX_GAP_FRAMES);
-        // An infinite or absurd stamp is a packet with no stamp: no first place from it,
-        // and after a first packet it follows on by count.
-        let mut c = StretchClock::default();
-        assert!(c.place(f64::INFINITY, 480, 0).is_none());
-        assert!(c.place(-1e300, 480, 0).is_none());
-        assert_eq!(c.place(960.0, 480, 0).unwrap().pos, 960);
-        let p = c.place(f64::INFINITY, 480, 0).unwrap();
-        assert_eq!((p.pos, p.new_stretch, p.recheck), (1_440, false, false));
-        let p = c.place(1e300, 480, 0).unwrap();
-        assert_eq!((p.pos, p.new_stretch), (1_920, false));
-        // The same through the assembler: nothing is buffered far away.
-        s.push_member(0, f64::INFINITY, 480, 0, None);
-        s.push_reference(f64::NEG_INFINITY, 480, 0, None);
-        assert_eq!(s.lags(), [None]);
+        assert!(out.iter().all(|v| *v == 0));
+        assert_eq!(s.emitted(), i64::MAX);
+        // Nothing is left to take, and the bookkeeping after it does not overflow.
+        s.take(i64::MAX, &mut out);
+        assert!(out.is_empty());
+        s.take(i64::MIN, &mut out);
+        assert!(out.is_empty());
+        assert!(s.calibration_jobs().is_empty());
+        // A first take that goes backwards hands out nothing.
+        let mut s = SumAssembler::new(1);
+        s.take(-100_000_000_000, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(s.emitted(), 0);
+    }
+
+    #[test]
+    fn a_stamp_that_is_not_a_position_never_places_a_packet() {
+        let pcm = sum_noise(8, 480, |_| false);
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e300,
+            -1e300,
+            2.0 * STAMP_MAX_FRAMES,
+        ] {
+            // No first place from it, with or without a discontinuity.
+            let mut c = StretchClock::default();
+            assert!(c.place(bad, 480, 0).is_none(), "{bad}");
+            assert!(c.place(bad, 480, DATA_DISCONTINUITY).is_none(), "{bad}");
+            // After a first packet it follows on by count: no step is computed from it.
+            assert_eq!(c.place(960.0, 480, 0).unwrap().pos, 960);
+            let p = c.place(bad, 480, 0).unwrap();
+            assert_eq!((p.pos, p.new_stretch, p.recheck), (1_440, false, false));
+            let p = c.place(bad, 480, DATA_DISCONTINUITY).unwrap();
+            assert_eq!((p.pos, p.new_stretch, p.recheck), (1_920, false, false));
+            // The stamp after it is read against the count, as if nothing happened.
+            let p = c.place(2_400.0, 480, 0).unwrap();
+            assert_eq!((p.pos, p.new_stretch, p.recheck), (2_400, false, false));
+
+            // The same through the assembler: nothing is buffered from a first packet,
+            // and a later one lands right behind the frames before it.
+            let mut s = SumAssembler::new(1);
+            s.push_member(0, bad, 480, 0, Some(&pcm));
+            s.push_reference(bad, 480, 0, Some(&pcm));
+            assert!(s.members[0].buf.data.is_empty() && s.members[0].epochs.is_empty());
+            assert!(s.ref_buf.data.is_empty());
+            s.push_member(0, 0.0, 480, 0, Some(&pcm));
+            s.push_member(0, bad, 480, 0, Some(&pcm));
+            assert_eq!((s.members[0].buf.from, s.members[0].buf.end()), (0, 960));
+            assert_eq!(s.members[0].epochs.len(), 1);
+            s.push_reference(0.0, 480, 0, Some(&pcm));
+            s.push_reference(bad, 480, 0, Some(&pcm));
+            assert_eq!((s.ref_buf.from, s.ref_buf.end()), (0, 960));
+            // A lag that is not a place inside the search is no lag either.
+            s.set_lag(
+                0,
+                Lag {
+                    frames: bad,
+                    score: 1.0,
+                },
+            );
+            assert_eq!(s.lags(), [None], "{bad}");
+            let mut out = Vec::new();
+            s.take(960, &mut out);
+            assert_eq!(out.len(), 1_920);
+            assert!(out.iter().all(|v| *v == 0));
+        }
+        // A position past the buffer's reach empties it instead of padding up to it.
+        let mut b = PosBuf::default();
+        b.write(0, 480, Some(&pcm));
+        b.write(5_000_000_000_000, 480, Some(&pcm));
+        assert_eq!(b.data.len(), 960);
+        assert_eq!(b.from, 5_000_000_000_000);
     }
 
     #[test]
