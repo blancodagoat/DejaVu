@@ -1,5 +1,6 @@
 //! tools/release/release.ps1 rehearsed offline with -DryRun -ReleasesJson (no network, no writes
-//! to any remote), plus the Forgejo workflow file.
+//! to any remote), its real-run target checks against a stub on 127.0.0.1 (never a real server),
+//! plus the Forgejo workflow file.
 #![cfg(windows)]
 
 use serde_json::{Value, json};
@@ -475,20 +476,479 @@ version = \"2.0.0-beta.9\"
     assert!(r.text.contains("DRYRUN: WARNING"), "10 newer: {}", r.text);
 }
 
+/// One `- name:` step of a workflow job: its whole text and the text of its `run:` script.
+struct Step {
+    text: String,
+    run: String,
+}
+
+/// Splits the steps of a workflow file by their `      - ` lines (six spaces, the job's
+/// `steps:` indent) and collects each step's `run:` text, block or single line.
+fn steps(y: &str) -> Vec<Step> {
+    let mut out: Vec<Step> = Vec::new();
+    let mut in_steps = false;
+    for line in y.lines() {
+        if line.trim_end() == "    steps:" {
+            in_steps = true;
+            continue;
+        }
+        if !in_steps {
+            continue;
+        }
+        if line.starts_with("      - ") {
+            out.push(Step {
+                text: String::new(),
+                run: String::new(),
+            });
+        }
+        if let Some(s) = out.last_mut() {
+            s.text.push_str(line);
+            s.text.push('\n');
+        }
+    }
+    for s in &mut out {
+        let mut run_indent: Option<usize> = None;
+        for line in s.text.lines() {
+            let indent = line.len() - line.trim_start().len();
+            let body = line.trim_start().trim_start_matches("- ");
+            if let Some(ri) = run_indent {
+                if line.trim().is_empty() || indent > ri {
+                    s.run.push_str(line);
+                    s.run.push('\n');
+                    continue;
+                }
+                run_indent = None;
+            }
+            if let Some(rest) = body.strip_prefix("run:") {
+                let rest = rest.trim();
+                if rest == "|" || rest == ">" {
+                    run_indent = Some(indent);
+                } else {
+                    s.run.push_str(rest);
+                    s.run.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
 #[test]
 fn workflow_file() {
     let path = repo_root().join(".forgejo/workflows/release.yml");
     let y = fs::read_to_string(&path).unwrap();
     assert!(y.contains("tags: ['v2*']"), "{y}");
     assert!(!y.contains("branches"), "triggers on tags only");
-    assert!(y.contains("runs-on: dejavu-win-host"));
+    // The runner label build.yml uses; plain git, no Node-based checkout action.
+    let has_line = |want: &str| y.lines().any(|l| l.trim_end() == want);
+    assert!(has_line("    runs-on: windows"), "{y}");
+    assert!(!y.contains("actions/checkout"), "{y}");
+    assert!(!y.contains("dejavu-win-host"), "{y}");
+    assert!(
+        y.contains(r"VCVARS: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"),
+        "{y}"
+    );
+    assert!(
+        y.contains("git submodule update --init --depth 1 third_party/SVT-AV1"),
+        "{y}"
+    );
     assert!(y.contains("tools/installer/build.ps1"));
     assert!(y.contains("tools/release/release.ps1"));
     assert!(y.contains("FORGEJO_TOKEN: ${{ secrets.RELEASE_TOKEN }}"));
-    assert!(y.contains("-Tag ${{ github.ref_name }}"));
+
+    // Repository guard: a job-level if, and a first step that stops on its own too.
+    assert!(
+        has_line("    if: github.repository == 'blancodagoat/DejaVu'"),
+        "{y}"
+    );
+    let st = steps(&y);
+    assert!(st.len() >= 5, "{y}");
+    assert!(
+        st[0]
+            .run
+            .contains("$env:GITHUB_REPOSITORY -ne 'blancodagoat/DejaVu'"),
+        "the guard is the first step: {}",
+        st[0].text
+    );
+    assert!(st[0].run.contains("exit 1"), "{}", st[0].text);
+    assert!(st[0].text.contains("shell: pwsh"), "{}", st[0].text);
+
+    // Inputs reach scripts only through env, never pasted into run text.
+    assert!(y.contains("TAG: ${{ github.ref_name }}"), "{y}");
+    assert!(y.contains("TARGET: ${{ github.sha }}"), "{y}");
+    for s in &st {
+        assert!(
+            !s.run.contains("${{"),
+            "an expression inside run text: {}",
+            s.text
+        );
+        if s.run.contains("cargo ") {
+            assert!(s.text.contains("shell: cmd"), "{}", s.text);
+            let call = s.run.find("call \"%VCVARS%\"").expect("vcvars first");
+            assert!(call < s.run.find("cargo ").unwrap(), "{}", s.text);
+        }
+    }
+    let publish = st
+        .iter()
+        .find(|s| s.run.contains("tools/release/release.ps1"))
+        .expect("a publish step");
+    assert!(publish.text.contains("shell: pwsh"), "{}", publish.text);
+    assert!(publish.text.contains("TAG: ${{ github.ref_name }}"));
+    assert!(
+        publish
+            .run
+            .contains(r"$env:TAG -cnotmatch '^v2\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?\z'"),
+        "{}",
+        publish.text
+    );
+    assert!(
+        publish
+            .run
+            .contains("tools/release/release.ps1 -Tag $env:TAG -Target $env:TARGET"),
+        "{}",
+        publish.text
+    );
+    let check = publish.run.find("-cnotmatch").unwrap();
+    assert!(
+        check < publish.run.find("release.ps1").unwrap(),
+        "{}",
+        publish.text
+    );
+    // The guard comes before the checkout, so nothing is fetched outside the public repo.
+    let checkout = st
+        .iter()
+        .position(|s| s.run.contains("git init"))
+        .expect("a checkout step");
+    assert!(checkout > 0);
+
     let last = y.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
     assert_eq!(last.trim(), "exit $LASTEXITCODE", "{y}");
     assert!(!y.to_lowercase().contains("github.com"));
+}
+
+#[test]
+fn steps_parser_sees_run_blocks() {
+    // Proves the parser on a known input, so the workflow_file checks are not vacuous.
+    let y = "jobs:\n  a:\n    steps:\n      - name: one\n        shell: cmd\n        run: |\n          call \"%VCVARS%\"\n          cargo x ${{ bad }}\n        env:\n          K: ${{ ok }}\n      - run: echo hi\n";
+    let st = steps(y);
+    assert_eq!(st.len(), 2);
+    assert!(st[0].run.contains("${{ bad }}"));
+    assert!(!st[0].run.contains("${{ ok }}"));
+    assert_eq!(st[1].run, "echo hi\n");
+}
+
+// ---------------------------------------------------------------- real runs against a local stub
+
+/// A tiny HTTP server on 127.0.0.1 that answers the Forgejo calls the script makes and logs
+/// each request as "METHOD path auth=<bool>". Nothing it answers can reach a real server.
+struct Stub {
+    api: String,
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    port: u16,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Stub {
+    fn new(commit_status: u16) -> Stub {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (log2, stop2) = (log.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut conn) = conn else { continue };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    continue;
+                }
+                let mut auth = false;
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if lower.starts_with("authorization:") {
+                        auth = true;
+                    }
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                log2.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(format!("{method} {path} auth={auth}"));
+                let (status, text) = if method == "GET" && path.contains("/git/commits/") {
+                    (commit_status, "{\"sha\":\"x\"}".to_string())
+                } else if method == "GET" && path.contains("/releases/tags/") {
+                    (404, "{}".to_string())
+                } else if method == "GET" {
+                    (200, "[]".to_string())
+                } else {
+                    (201, "{\"id\":1}".to_string())
+                };
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        Stub {
+            api: format!("http://127.0.0.1:{port}/api/v1"),
+            log,
+            stop,
+            port,
+            thread: Some(thread),
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.log.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+const FAKE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn head_sha() -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(repo_root())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    assert_eq!(s.len(), 40, "{s}");
+    s
+}
+
+impl Sandbox {
+    /// A real run (no -DryRun, no -ReleasesJson) from inside the repo, with a dummy token and
+    /// GITHUB_SHA unset, against `api`.
+    fn real_command(&self, api: &str) -> Command {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script())
+            .args(["-Tag", "v2.0.0", "-Setup"])
+            .arg(&self.setup)
+            .arg("-NotesDir")
+            .arg(&self.notes)
+            .arg("-Notices")
+            .arg(&self.notices)
+            .arg("-CargoToml")
+            .arg(&self.cargo)
+            .arg("-OutDir")
+            .arg(&self.out)
+            .args(["-Api", api])
+            .current_dir(repo_root())
+            .env("FORGEJO_TOKEN", "dummy-not-a-token")
+            .env_remove("GITHUB_SHA");
+        c
+    }
+}
+
+#[test]
+fn real_run_needs_target() {
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    // Inside the repo the old HEAD fallback would have resolved; port 9 refuses any call.
+    let r = Run::of(s.real_command("http://127.0.0.1:9"));
+    assert_eq!(r.code, 10, "{}", r.text);
+    assert!(
+        r.text
+            .contains("pass -Target <sha of the e1-public commit>"),
+        "{}",
+        r.text
+    );
+    assert!(s.out_names().is_empty());
+}
+
+#[test]
+fn dry_run_still_resolves_head() {
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    let mut c = Command::new("powershell.exe");
+    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script())
+        .args(["-Tag", "v2.0.0", "-Setup"])
+        .arg(&s.setup)
+        .arg("-NotesDir")
+        .arg(&s.notes)
+        .arg("-Notices")
+        .arg(&s.notices)
+        .arg("-CargoToml")
+        .arg(&s.cargo)
+        .arg("-ReleasesJson")
+        .arg(&s.releases)
+        .arg("-OutDir")
+        .arg(&s.out)
+        .arg("-DryRun")
+        .current_dir(repo_root())
+        .env_remove("FORGEJO_TOKEN")
+        .env_remove("GITHUB_SHA");
+    let r = Run::of(c);
+    assert_eq!(r.code, 0, "{}", r.text);
+    let head = head_sha();
+    assert!(
+        r.text.contains(&format!("DRYRUN: target {head}")),
+        "{head}\n{}",
+        r.text
+    );
+}
+
+#[test]
+fn real_run_refuses_unknown_target() {
+    let stub = Stub::new(404);
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    let mut c = s.real_command(&stub.api);
+    c.args(["-Target", FAKE_SHA]);
+    let r = Run::of(c);
+    assert_eq!(r.code, 11, "{}", r.text);
+    assert!(
+        r.text.contains(&format!(
+            "target {FAKE_SHA} is not on blancodagoat/DejaVu; push e1-public first"
+        )),
+        "{}",
+        r.text
+    );
+    let reqs = stub.requests();
+    assert_eq!(
+        reqs,
+        [format!(
+            "GET /api/v1/repos/blancodagoat/DejaVu/git/commits/{FAKE_SHA} auth=false"
+        )],
+        "{}",
+        r.text
+    );
+    assert!(s.out_names().is_empty());
+}
+
+#[test]
+fn real_run_refuses_non_public_branch_target() {
+    // -PublicBranch HEAD: a ref that always exists here and is not FAKE_SHA. No ref is made.
+    let stub = Stub::new(200);
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    let mut c = s.real_command(&stub.api);
+    c.args(["-Target", FAKE_SHA, "-PublicBranch", "HEAD"]);
+    let r = Run::of(c);
+    assert_eq!(r.code, 12, "{}", r.text);
+    let head = head_sha();
+    assert!(
+        r.text.contains(&format!(
+            "target {FAKE_SHA} is not the tip of HEAD ({head})"
+        )),
+        "{}",
+        r.text
+    );
+    let reqs = stub.requests();
+    assert!(
+        reqs.iter()
+            .all(|q| !q.starts_with("POST") && !q.starts_with("PATCH")),
+        "{reqs:?}"
+    );
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+}
+
+#[test]
+fn real_run_accepts_public_branch_tip() {
+    // The target check passes; the next check (a setup with no version resource) stops it,
+    // still before any write.
+    let stub = Stub::new(200);
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    let head = head_sha();
+    let mut c = s.real_command(&stub.api);
+    c.args(["-Target", &head, "-PublicBranch", "HEAD"]);
+    let r = Run::of(c);
+    assert_eq!(r.code, 5, "{}", r.text);
+    assert!(
+        r.text.contains("setup has no version resource"),
+        "{}",
+        r.text
+    );
+    assert!(
+        r.text
+            .contains(&format!("target {head} is on blancodagoat/DejaVu")),
+        "{}",
+        r.text
+    );
+    let reqs = stub.requests();
+    assert!(
+        reqs.iter()
+            .all(|q| !q.starts_with("POST") && !q.starts_with("PATCH")),
+        "{reqs:?}"
+    );
+}
+
+#[test]
+fn real_run_skips_branch_check_without_the_ref() {
+    let stub = Stub::new(200);
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    let mut c = s.real_command(&stub.api);
+    c.args([
+        "-Target",
+        FAKE_SHA,
+        "-PublicBranch",
+        "s5r-no-such-branch-anywhere",
+    ]);
+    let r = Run::of(c);
+    assert_eq!(r.code, 5, "{}", r.text);
+    assert!(
+        r.text
+            .contains("no local ref s5r-no-such-branch-anywhere; skipped the public branch check"),
+        "{}",
+        r.text
+    );
+}
+
+#[test]
+fn real_run_refuses_a_target_that_is_not_a_sha() {
+    for t in [
+        "HEAD",
+        "e1-public",
+        "abc",
+        "0123456789ABCDEF0123456789ABCDEF01234567",
+    ] {
+        let s = Sandbox::new();
+        s.notes("v2.0.0", NOTES);
+        let mut c = s.real_command("http://127.0.0.1:9");
+        c.args(["-Target", t]);
+        let r = Run::of(c);
+        assert_eq!(r.code, 11, "{t}\n{}", r.text);
+        assert!(
+            r.text.contains("is not a full commit sha"),
+            "{t}\n{}",
+            r.text
+        );
+    }
 }
 
 #[test]

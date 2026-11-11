@@ -9,9 +9,17 @@
   GETs (or reads -ReleasesJson, with no network at all), never reads FORGEJO_TOKEN and prints
   each write it would make as "DRYRUN: <METHOD> <path> <body>".
 
+  The target is a commit on the public branch (e1-public, the PUBLIC=1 rewrite), never a v2-rust
+  commit: v2-rust commits do not exist on the public repo and their tree holds private files.
+  A real run takes -Target, or GITHUB_SHA (set by Forgejo for tag runs), and refuses to guess.
+  Before the draft is created it checks, with an anonymous GET, that the commit is on -Repo, and,
+  when a local ref named by -PublicBranch exists, that -Target is its tip. A dry run falls back to
+  the local HEAD and only prints the checks a real run would make.
+
   Exit codes: 0 ok; 2 bad tag or unsupported prerelease; 3 final without notes; 4 setup missing;
   5 version mismatch; 6 notices missing; 7 asset over 100 MB; 8 tag already published;
-  9 no FORGEJO_TOKEN (real run); 10 an API call failed.
+  9 no FORGEJO_TOKEN (real run); 10 an API call failed, or no -Target in a real run;
+  11 the target is not a full commit sha or not on -Repo; 12 the target is not the -PublicBranch tip.
 #>
 [CmdletBinding()]
 param(
@@ -23,6 +31,7 @@ param(
     [string]$Api = 'https://git.blancodagoat.dev/api/v1',
     [string]$Repo = 'blancodagoat/DejaVu',
     [string]$Target = '',
+    [string]$PublicBranch = 'e1-public',
     [string]$OutDir = '',
     [string]$ReleasesJson = '',
     [switch]$DryRun
@@ -75,7 +84,7 @@ function Short([string]$s) {
 
 # ---------------------------------------------------------------- checks (no writes)
 
-if ($Tag -cnotmatch '^v2\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?$') {
+if ($Tag -cnotmatch '^v2\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.]*)?\z') {
     Stop-With 2 "bad tag: $Tag (expected v2.X.Y or v2.0.0-<pre>)"
 }
 $Version = $Tag.Substring(1)
@@ -86,6 +95,125 @@ if ($IsPre -and -not $Tag.StartsWith('v2.0.0-')) {
 
 if ($ReleasesJson -ne '' -and -not $DryRun) {
     Stop-With 2 '-ReleasesJson is an offline fixture and needs -DryRun'
+}
+
+$Token = ''
+if (-not $DryRun) {
+    $Token = [string]$env:FORGEJO_TOKEN
+    if ($Token -eq '') { Stop-With 9 'FORGEJO_TOKEN is not set' }
+}
+
+# Returns the commit sha a rev names in the repo this script lives in, or '' when it names none.
+function Resolve-Rev([string]$rev) {
+    if ($rev -eq '' -or $rev.StartsWith('-')) { return '' }
+    $sha = ''
+    try {
+        $o = & git -C $RepoRoot rev-parse --verify --quiet "$rev^{commit}" 2>$null
+        if ($LASTEXITCODE -eq 0) { $sha = ([string]$o).Trim() }
+    }
+    catch { $sha = '' }
+    if ($sha -cnotmatch '^[0-9a-f]{40}\z') { return '' }
+    return $sha
+}
+
+$TargetFrom = '-Target'
+if ($Target -eq '' -and [string]$env:GITHUB_SHA -ne '') {
+    $Target = [string]$env:GITHUB_SHA
+    $TargetFrom = 'GITHUB_SHA'
+}
+if ($Target -eq '') {
+    if (-not $DryRun) {
+        Stop-With 10 'no target commit: pass -Target <sha of the e1-public commit>'
+    }
+    # Only a rehearsal may guess the target from the local checkout.
+    $Target = Resolve-Rev 'HEAD'
+    $TargetFrom = 'HEAD; a real run needs -Target'
+    if ($Target -eq '') { $Target = 'HEAD' }
+}
+if ($DryRun) { Say "DRYRUN: target $Target (from $TargetFrom)" }
+
+$RepoPath = "/repos/$Repo"
+
+# ---------------------------------------------------------------- HTTP (curl.exe, token in a temp config)
+
+$TempDir = Join-Path ([IO.Path]::GetTempPath()) ('dejavu-release-' + [guid]::NewGuid().ToString('N'))
+
+function Quote-Curl([string]$s) {
+    return '"' + $s.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+# Returns @{ Status; Body }. Never prints the token; the config file holds it.
+function Invoke-Curl([string]$method, [string]$path, [string]$jsonBody, [string]$attachName, [string]$attachPath, [bool]$auth) {
+    if (-not (Test-Path -LiteralPath $TempDir)) { [void](New-Item -ItemType Directory -Force -Path $TempDir) }
+    $id = [guid]::NewGuid().ToString('N')
+    $cfg = Join-Path $TempDir "$id.cfg"
+    $out = Join-Path $TempDir "$id.out"
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add('url = ' + (Quote-Curl ($Api.TrimEnd('/') + $path)))
+    $lines.Add('request = ' + (Quote-Curl $method))
+    $lines.Add('output = ' + (Quote-Curl $out))
+    $lines.Add('write-out = "%{http_code}"')
+    $lines.Add('silent')
+    $lines.Add('show-error')
+    $lines.Add('max-time = 600')
+    $lines.Add('header = "Accept: application/json"')
+    if ($auth) { $lines.Add('header = ' + (Quote-Curl "Authorization: token $Token")) }
+    if ($jsonBody -ne '') {
+        $bodyFile = Join-Path $TempDir "$id.json"
+        [IO.File]::WriteAllText($bodyFile, $jsonBody, $Utf8)
+        $lines.Add('header = "Content-Type: application/json"')
+        $lines.Add('data-binary = ' + (Quote-Curl ('@' + $bodyFile)))
+    }
+    if ($attachName -ne '') {
+        $lines.Add('form = ' + (Quote-Curl ('attachment=@' + $attachPath + ';filename=' + $attachName)))
+    }
+    [IO.File]::WriteAllText($cfg, ($lines -join "`n") + "`n", $Utf8)
+    $status = ''
+    try {
+        $status = ([string](& curl.exe --config $cfg)).Trim()
+    }
+    finally {
+        Remove-Item -LiteralPath $cfg -Force -ErrorAction SilentlyContinue
+    }
+    $text = ''
+    if (Test-Path -LiteralPath $out) { $text = [IO.File]::ReadAllText($out) }
+    return @{ Status = $status; Body = $text }
+}
+
+function Fail-Write([string]$what, $r) {
+    $b = [string]$r.Body
+    if ($b.Length -gt 500) { $b = $b.Substring(0, 500) + '...' }
+    Say "API write failed: $what -> HTTP $($r.Status) $b"
+    exit 10
+}
+
+# ---------------------------------------------------------------- target check (real run, before any write)
+
+$CommitPath = "$RepoPath/git/commits/$Target"
+if ($DryRun) {
+    Say "DRYRUN: a real run checks GET $Api$CommitPath (anonymous) and that -Target is the tip of $PublicBranch, when that ref exists"
+}
+else {
+    if ($Target -cnotmatch '^[0-9a-f]{40}\z') {
+        Stop-With 11 "target $Target is not a full commit sha; pass -Target <sha of the e1-public commit>"
+    }
+    try { $r = Invoke-Curl 'GET' $CommitPath '' '' '' $false }
+    finally {
+        if (Test-Path -LiteralPath $TempDir) { Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if ($r.Status -ne '200') {
+        Stop-With 11 "target $Target is not on $Repo; push e1-public first (GET $CommitPath -> HTTP $($r.Status))"
+    }
+    $BranchSha = Resolve-Rev $PublicBranch
+    if ($BranchSha -eq '') {
+        Say "target $Target is on $Repo; no local ref $PublicBranch; skipped the public branch check"
+    }
+    elseif ($BranchSha -cne $Target) {
+        Stop-With 12 "target $Target is not the tip of $PublicBranch ($BranchSha); tag and release the e1-public tip"
+    }
+    else {
+        Say "target $Target is on $Repo and is the tip of $PublicBranch"
+    }
 }
 
 if ($Setup -eq '') { $Setup = Join-Path $RepoRoot "target\installer\DejaVu-Setup-$Version.exe" }
@@ -153,27 +281,6 @@ foreach ($pair in @(@($SetupName, $Setup), @($NoticesName, $Notices))) {
     }
 }
 
-$Token = ''
-if (-not $DryRun) {
-    $Token = [string]$env:FORGEJO_TOKEN
-    if ($Token -eq '') { Stop-With 9 'FORGEJO_TOKEN is not set' }
-}
-
-if ($Target -eq '') {
-    $Target = [string]$env:GITHUB_SHA
-}
-if ($Target -eq '') {
-    try {
-        Push-Location $RepoRoot
-        try { $Target = ([string](& git rev-parse HEAD 2>&1)).Trim() } finally { Pop-Location }
-        if ($Target -notmatch '^[0-9a-f]{40}$') { $Target = '' }
-    }
-    catch { $Target = '' }
-}
-if ($Target -eq '') {
-    if ($DryRun) { $Target = 'HEAD' } else { Stop-With 10 'cannot resolve -Target (pass the commit sha)' }
-}
-
 # ---------------------------------------------------------------- assets
 
 if ($OutDir -eq '') {
@@ -221,61 +328,6 @@ $CreateJson = '{"draft":true,"prerelease":' + (Get-BoolText $IsPre) +
     ',"target_commitish":' + (ConvertTo-JsonText $Target) +
     ',"body":' + (ConvertTo-JsonText $Body) + '}'
 $PublishJson = '{"draft":false}'
-
-$RepoPath = "/repos/$Repo"
-
-# ---------------------------------------------------------------- HTTP (curl.exe, token in a temp config)
-
-$TempDir = Join-Path ([IO.Path]::GetTempPath()) ('dejavu-release-' + [guid]::NewGuid().ToString('N'))
-
-function Quote-Curl([string]$s) {
-    return '"' + $s.Replace('\', '\\').Replace('"', '\"') + '"'
-}
-
-# Returns @{ Status; Body }. Never prints the token; the config file holds it.
-function Invoke-Curl([string]$method, [string]$path, [string]$jsonBody, [string]$attachName, [string]$attachPath, [bool]$auth) {
-    if (-not (Test-Path -LiteralPath $TempDir)) { [void](New-Item -ItemType Directory -Force -Path $TempDir) }
-    $id = [guid]::NewGuid().ToString('N')
-    $cfg = Join-Path $TempDir "$id.cfg"
-    $out = Join-Path $TempDir "$id.out"
-    $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('url = ' + (Quote-Curl ($Api.TrimEnd('/') + $path)))
-    $lines.Add('request = ' + (Quote-Curl $method))
-    $lines.Add('output = ' + (Quote-Curl $out))
-    $lines.Add('write-out = "%{http_code}"')
-    $lines.Add('silent')
-    $lines.Add('show-error')
-    $lines.Add('max-time = 600')
-    $lines.Add('header = "Accept: application/json"')
-    if ($auth) { $lines.Add('header = ' + (Quote-Curl "Authorization: token $Token")) }
-    if ($jsonBody -ne '') {
-        $bodyFile = Join-Path $TempDir "$id.json"
-        [IO.File]::WriteAllText($bodyFile, $jsonBody, $Utf8)
-        $lines.Add('header = "Content-Type: application/json"')
-        $lines.Add('data-binary = ' + (Quote-Curl ('@' + $bodyFile)))
-    }
-    if ($attachName -ne '') {
-        $lines.Add('form = ' + (Quote-Curl ('attachment=@' + $attachPath + ';filename=' + $attachName)))
-    }
-    [IO.File]::WriteAllText($cfg, ($lines -join "`n") + "`n", $Utf8)
-    $status = ''
-    try {
-        $status = ([string](& curl.exe --config $cfg)).Trim()
-    }
-    finally {
-        Remove-Item -LiteralPath $cfg -Force -ErrorAction SilentlyContinue
-    }
-    $text = ''
-    if (Test-Path -LiteralPath $out) { $text = [IO.File]::ReadAllText($out) }
-    return @{ Status = $status; Body = $text }
-}
-
-function Fail-Write([string]$what, $r) {
-    $b = [string]$r.Body
-    if ($b.Length -gt 500) { $b = $b.Substring(0, 500) + '...' }
-    Say "API write failed: $what -> HTTP $($r.Status) $b"
-    exit 10
-}
 
 function Read-Releases([string]$text) {
     if ($text.Trim() -eq '') { return @() }

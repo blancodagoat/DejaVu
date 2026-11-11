@@ -1,5 +1,14 @@
-# Publishes a release when a v2* tag is pushed. Nothing here is enabled until the Forgejo
-# Actions runner exists (task D-1) and Actions is switched on for the repository.
+# Publishes a release when a v2* tag is pushed.
+#
+# Runs only in the repository the tag is pushed to, and only in blancodagoat/DejaVu (the public
+# repo): the job-level if and the first step both stop it anywhere else, so a v2* tag on the
+# private dejavu-dev builds nothing and publishes nothing. On the public repo it runs only once
+# the owner registers a runner there and adds the RELEASE_TOKEN secret. Until then, releases are
+# made by hand with tools/release/release.ps1 from an e1-public checkout.
+#
+# Trust: the windows runner is host mode and runs as the owner's own Windows account, like
+# build.yml. Inputs (the tag, the sha, the token) reach the scripts only through env, never
+# pasted into run text, so a crafted tag name cannot run as code.
 name: release
 
 on:
@@ -8,29 +17,58 @@ on:
 
 jobs:
   release:
-    # The label task D-1 registers the Forgejo runner on this PC with.
-    runs-on: dejavu-win-host
+    if: github.repository == 'blancodagoat/DejaVu'
+    runs-on: windows
+    timeout-minutes: 120
+    env:
+      VCVARS: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat
     steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      # A runner that ignores the job-level if still stops here, before anything is fetched.
+      - name: Repository guard
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REPOSITORY -ne 'blancodagoat/DejaVu') { Write-Host "release.yml runs only in blancodagoat/DejaVu, not in '$env:GITHUB_REPOSITORY'"; exit 1 }
+
+      # Plain git with the job token, as in build.yml: no checkout action, no Node needed.
+      # SVT-AV1 is a pinned submodule that svt-av1-sys builds from source.
+      - name: Checkout
+        shell: cmd
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          SHA: ${{ github.sha }}
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          git init -q . || exit /b 1
+          git remote add origin "%REPO_URL%" || exit /b 1
+          git -c http.extraheader="Authorization: token %JOB_TOKEN%" fetch -q --depth 1 origin %SHA% || exit /b 1
+          git checkout -q FETCH_HEAD || exit /b 1
+          git submodule update --init --depth 1 third_party/SVT-AV1
 
       - name: Test
-        shell: pwsh
-        run: cargo test --workspace --locked
+        shell: cmd
+        run: |
+          call "%VCVARS%" >nul 2>&1
+          cargo test --workspace --locked
 
       - name: Build the app
-        shell: pwsh
-        run: cargo build --release --locked -p dejavu
+        shell: cmd
+        run: |
+          call "%VCVARS%" >nul 2>&1
+          cargo build --release --locked -p dejavu
 
       - name: Build the installer
         shell: pwsh
-        run: tools/installer/build.ps1 -Exe target/release/DejaVu.exe
+        run: |
+          tools/installer/build.ps1 -Exe target/release/DejaVu.exe
+          exit $LASTEXITCODE
 
       - name: Publish the release
         shell: pwsh
         env:
           FORGEJO_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ github.sha }}
         run: |
-          tools/release/release.ps1 -Tag ${{ github.ref_name }} -Target ${{ github.sha }}
+          if ($env:TAG -cnotmatch '^v2\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?\z') { Write-Host 'refusing the tag: not v2.X.Y or v2.X.Y-beta.N'; exit 2 }
+          tools/release/release.ps1 -Tag $env:TAG -Target $env:TARGET
           exit $LASTEXITCODE
