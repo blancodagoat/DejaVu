@@ -655,8 +655,15 @@ pub fn read_track_names(path: &Path) -> Result<Vec<Option<String>>, String> {
 
 /// The tracks a file's audio names describe. An unnamed first track is the mix; a later
 /// unnamed one is a device track `Output N` (N its 1-based position), never a known
-/// role. A title already taken gets ` (N)`, so every title is distinct.
+/// role. A title already taken gets ` (N)`, so every title is distinct. The Mix copy is
+/// the last track only: a `Mix (copy)` anywhere else is a device.
 pub fn audio_tracks(names: &[Option<String>]) -> Vec<Track> {
+    audio_tracks_flagged(names, None)
+}
+
+/// `audio_tracks`, and with the audio `tkhd` flags a last `Mix (copy)` track must also
+/// carry flags 2 (enabled, not in the first group slot) to be the Mix copy.
+pub fn audio_tracks_flagged(names: &[Option<String>], flags: Option<&[u32]>) -> Vec<Track> {
     let mut out: Vec<Track> = Vec::with_capacity(names.len());
     for (i, name) in names.iter().enumerate() {
         let pos = i + 1;
@@ -665,6 +672,13 @@ pub fn audio_tracks(names: &[Option<String>]) -> Vec<Track> {
             None if i == 0 => Track::mix(),
             None => Track::device(&format!("Output {pos}")),
         };
+        if t.kind == TrackKind::MixCopy {
+            let last = i + 1 == names.len();
+            let flagged = flags.is_none_or(|f| f.get(i) == Some(&2));
+            if !(last && flagged) {
+                t.kind = TrackKind::Device;
+            }
+        }
         if out.iter().any(|o| o.title == t.title) {
             let base = t.title.clone();
             let mut n = pos;
@@ -678,11 +692,30 @@ pub fn audio_tracks(names: &[Option<String>]) -> Vec<Track> {
             t = Track {
                 kind: TrackKind::Device,
                 title,
+                app: None,
             };
         }
         out.push(t);
     }
     out
+}
+
+/// The audio tracks of a non-fragmented file as `audio_tracks_flagged` reads them from
+/// the `hdlr` names and `tkhd` flags. A fragmented file gives an empty list.
+pub fn read_audio_tracks(path: &Path) -> Result<Vec<Track>, String> {
+    match mp4::read_tracks_path(path) {
+        Err(Mp4Error::Fragmented) => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+        Ok(t) => {
+            let soun: Vec<_> = t.iter().filter(|t| &t.handler == b"soun").collect();
+            let names: Vec<Option<String>> = soun
+                .iter()
+                .map(|t| meaningful(&t.name).map(str::to_string))
+                .collect();
+            let flags: Vec<u32> = soun.iter().map(|t| t.tkhd_flags).collect();
+            Ok(audio_tracks_flagged(&names, Some(&flags)))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1367,6 +1400,49 @@ mod tests {
         let t = audio_tracks(&[Some("Game".into()), Some("Game".into())]);
         assert_eq!(t[1].title, "Game (2)");
         assert_ne!(t[1].kind, TrackKind::Game);
+    }
+
+    #[test]
+    fn mp4_last_flag2_mix_copy_is_mix_copy() {
+        let src = build(&Spec {
+            names: vec!["SoundHandler", "SoundHandler", "SoundHandler"],
+            ..Spec::default()
+        });
+        let p = file_with("mix_copy", &src);
+        let patch = TrackPatch {
+            names: vec![
+                Some("Mix".into()),
+                Some("Speakers".into()),
+                Some("Mix (copy)".into()),
+            ],
+            group_audio: true,
+            colr: None,
+        };
+        patch_file(&p, &patch).unwrap();
+        let t = read_audio_tracks(&p).unwrap();
+        let kinds: Vec<_> = t.iter().map(|t| (t.kind, t.title.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [
+                (TrackKind::Mix, "Mix"),
+                (TrackKind::Device, "Speakers"),
+                (TrackKind::MixCopy, "Mix (copy)")
+            ]
+        );
+        // Names alone (a layout from file names) also read the last one as the copy.
+        let names: Vec<Option<String>> = ["Mix", "Speakers", "Mix (copy)"]
+            .iter()
+            .map(|n| Some(n.to_string()))
+            .collect();
+        assert_eq!(audio_tracks(&names)[2].kind, TrackKind::MixCopy);
+        // Not last, or the wrong flags: a device, never a second role.
+        let mid: Vec<Option<String>> = ["Mix", "Mix (copy)", "Speakers"]
+            .iter()
+            .map(|n| Some(n.to_string()))
+            .collect();
+        assert_eq!(audio_tracks(&mid)[1].kind, TrackKind::Device);
+        let wrong = audio_tracks_flagged(&names, Some(&[3, 2, 3]));
+        assert_eq!(wrong[2].kind, TrackKind::Device);
     }
 
     #[test]

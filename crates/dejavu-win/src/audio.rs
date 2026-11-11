@@ -208,7 +208,7 @@ impl AudioPlan {
 /// capture counts as `Mix`, the microphone (opened for the mix, whether or not a `Mic`
 /// track tees it) as `Mic`, the game and Discord captures as theirs. Tees and silence
 /// are not activations.
-static ACTIVATIONS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+static ACTIVATIONS: [AtomicU32; TrackKind::COUNT] = [const { AtomicU32::new(0) }; TrackKind::COUNT];
 
 #[doc(hidden)]
 pub fn activations(kind: TrackKind) -> u32 {
@@ -227,7 +227,7 @@ fn write_sidecar(aud: &Path, set: &TrackSet) -> std::io::Result<PathBuf> {
     let part = aud.with_extension(&naming::TRACKS_PART_SUFFIX[1..]);
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&part)?;
-        f.write_all(tracks::sidecar_text(set).as_bytes())?;
+        f.write_all(tracks::sidecar_text(set, None).as_bytes())?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&part, &done)
@@ -822,7 +822,7 @@ impl AudioLoopback {
                 TrackKind::Mic if ring.is_some() => (Source::MicTee, t.title.clone()),
                 TrackKind::Mic => (Source::Silence, format!("{} (unavailable)", t.title)),
                 // Device tracks get their own capture in a later stage 4 task.
-                TrackKind::Mix | TrackKind::Device => {
+                TrackKind::Mix | TrackKind::Device | TrackKind::App | TrackKind::MixCopy => {
                     (Source::Silence, format!("{} (silent)", t.title))
                 }
             };

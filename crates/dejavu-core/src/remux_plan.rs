@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::tracks::{Track, TrackSet};
+use crate::tracks::{MAX_AUDIO_TRACKS, Track, TrackKind, TrackSet};
 
 /// What a source reader holds, as `WriteAll` probes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +38,50 @@ pub struct ConcatPlan {
     pub layout: TrackSet,
     /// The first included reader holding each layout track.
     pub declare_from: Vec<(Track, usize)>,
+    /// Titles the six-track cap left out of the layout (App tracks, whose audio is
+    /// also in track 1); for one log line.
+    pub dropped_tracks: Vec<String>,
+}
+
+/// The union of the layouts, cut to `MAX_AUDIO_TRACKS`. Each layout comes with the
+/// number of segments that have it. Mix, Game, Mic, Discord and the Mix copy are always
+/// kept (Discord's audio is not in track 1), then devices in union order, then App
+/// tracks by how many segments hold them (most first, ties by title). The dropped
+/// titles come back in union order.
+pub fn capped_union(layouts: &[(TrackSet, usize)]) -> (TrackSet, Vec<String>) {
+    let mut all = TrackSet::default();
+    for (l, _) in layouts {
+        all = all.union(l);
+    }
+    let held = |t: &Track| -> usize {
+        layouts
+            .iter()
+            .filter(|(l, _)| l.iter().any(|x| x.title == t.title))
+            .map(|(_, n)| *n)
+            .sum()
+    };
+    let fixed = |t: &Track| !matches!(t.kind, TrackKind::App | TrackKind::Device);
+    let mut room = MAX_AUDIO_TRACKS.saturating_sub(all.iter().filter(|t| fixed(t)).count());
+    let mut keep: Vec<&Track> = Vec::new();
+    for t in all.iter().filter(|t| t.kind == TrackKind::Device) {
+        if room > 0 {
+            keep.push(t);
+            room -= 1;
+        }
+    }
+    let mut apps: Vec<&Track> = all.iter().filter(|t| t.kind == TrackKind::App).collect();
+    apps.sort_by(|a, b| held(b).cmp(&held(a)).then(a.title.cmp(&b.title)));
+    keep.extend(apps.into_iter().take(room));
+    let mut out = TrackSet::default();
+    let mut dropped = Vec::new();
+    for t in all.iter() {
+        if fixed(t) || keep.contains(&t) {
+            out.insert(t.clone());
+        } else {
+            dropped.push(t.title.clone());
+        }
+    }
+    (out, dropped)
 }
 
 pub fn plan_concat(r: &[StreamInfo]) -> ConcatPlan {
@@ -51,15 +95,18 @@ pub fn plan_concat(r: &[StreamInfo]) -> ConcatPlan {
         })
         .collect();
     let dropped = include.iter().filter(|&&i| !i).count();
-    let mut layout = TrackSet::default();
-    for (m, _) in r.iter().zip(&include).filter(|(_, i)| **i) {
-        layout = layout.union(&m.audio);
-    }
+    let layouts: Vec<(TrackSet, usize)> = r
+        .iter()
+        .zip(&include)
+        .filter(|(_, i)| **i)
+        .map(|(m, _)| (m.audio.clone(), 1))
+        .collect();
+    let (layout, dropped_tracks) = capped_union(&layouts);
     let declare_from: Vec<(Track, usize)> = layout
         .iter()
         .map(|t| {
             let from = (0..r.len())
-                .find(|&i| include[i] && r[i].audio.index_of(t).is_some())
+                .find(|&i| include[i] && has_title(&r[i].audio, t))
                 .unwrap_or(0);
             (t.clone(), from)
         })
@@ -70,7 +117,15 @@ pub fn plan_concat(r: &[StreamInfo]) -> ConcatPlan {
         dropped,
         layout,
         declare_from,
+        dropped_tracks,
     }
+}
+
+/// Whether the set holds a track with this title. Titles are unique in a set, and a
+/// reader whose layout came from file names holds an App as a Device, so kind and key
+/// do not take part.
+fn has_title(set: &TrackSet, t: &Track) -> bool {
+    set.iter().any(|x| x.title == t.title)
 }
 
 /// Per reader, the layout tracks it lacks (empty for excluded readers).
@@ -83,7 +138,7 @@ pub fn fills(r: &[StreamInfo], include: &[bool], layout: &TrackSet) -> Vec<Vec<T
             }
             layout
                 .iter()
-                .filter(|t| m.audio.index_of(t).is_none())
+                .filter(|t| !has_title(&m.audio, t))
                 .cloned()
                 .collect()
         })
@@ -505,5 +560,84 @@ mod tests {
         assert_eq!(mux_pick(&[Some(3), Some(3)]), Some(0));
         assert_eq!(mux_pick(&[None, None]), None);
         assert_eq!(mux_pick(&[]), None);
+    }
+
+    fn titles_of(s: &TrackSet) -> Vec<&str> {
+        s.iter().map(|t| t.title.as_str()).collect()
+    }
+
+    #[test]
+    fn union_caps_at_six_never_drops_mix_or_discord() {
+        // Eight distinct tracks over three layouts.
+        let l1 = set(&[
+            Track::mix(),
+            Track::discord(),
+            Track::mic(),
+            Track::app("a", "AppA"),
+            Track::app("b", "AppB"),
+        ]);
+        let l2 = set(&[
+            Track::mix(),
+            Track::discord(),
+            Track::mic(),
+            Track::app("a", "AppA"),
+            Track::app("c", "AppC"),
+        ]);
+        let l3 = set(&[
+            Track::mix(),
+            Track::discord(),
+            Track::mic(),
+            Track::app("d", "AppD"),
+            Track::app("e", "AppE"),
+        ]);
+        let (u, dropped) = capped_union(&[(l1, 2), (l2, 3), (l3, 1)]);
+        assert_eq!(u.len(), 6);
+        assert_eq!(
+            titles_of(&u),
+            ["Mix", "AppA", "AppB", "AppC", "Microphone", "Discord"]
+        );
+        // Held: A 5, B 2, C 3, D 1, E 1; D and E go, in union order.
+        assert_eq!(dropped, ["AppD", "AppE"]);
+        // Few tracks: nothing is cut.
+        let (u, dropped) = capped_union(&[(set(&[Track::mix(), Track::app("a", "A")]), 1)]);
+        assert_eq!(u.len(), 2);
+        assert!(dropped.is_empty());
+        let (u, _) = capped_union(&[]);
+        assert!(u.is_empty());
+    }
+
+    #[test]
+    fn capped_union_keeps_the_copy_and_prefers_devices_to_apps() {
+        let l1 = set(&[
+            Track::mix(),
+            Track::game(),
+            Track::mic(),
+            Track::discord(),
+            Track::mix_copy(),
+            Track::device("Spk"),
+            Track::app("a", "A"),
+        ]);
+        let (u, dropped) = capped_union(&[(l1, 1)]);
+        assert_eq!(
+            titles_of(&u),
+            ["Mix", "Game", "Microphone", "Discord", "Spk", "Mix (copy)"]
+        );
+        assert_eq!(dropped, ["A"]);
+    }
+
+    #[test]
+    fn plan_concat_caps_and_matches_titles_across_kinds() {
+        let mut a = v(A, false);
+        a.audio = set(&[Track::mix(), Track::app("sp", "Spotify")]);
+        let mut b = v(A, false);
+        // The same stream read back from file names is a device.
+        b.audio = set(&[Track::mix(), Track::device("Spotify")]);
+        let r = [a, b];
+        let p = plan_concat(&r);
+        assert_eq!(titles_of(&p.layout), ["Mix", "Spotify"]);
+        assert_eq!(p.layout.iter().nth(1).unwrap().kind, TrackKind::App);
+        assert!(p.dropped_tracks.is_empty());
+        let f = fills(&r, &p.include, &p.layout);
+        assert!(f.iter().all(Vec::is_empty));
     }
 }

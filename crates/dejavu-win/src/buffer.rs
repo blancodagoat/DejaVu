@@ -808,6 +808,8 @@ impl ReplayBuffer {
             app_only_window: app_window,
             discord_track: c.discord_track,
             device_tracks: &[],
+            apps: &[],
+            mix_copy: false,
         });
         let mut plan = AudioPlan {
             tracks,

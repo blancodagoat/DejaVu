@@ -299,7 +299,7 @@ fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<Scan> {
 /// The sidecar next to `media`, when it parses.
 fn read_sidecar(media: &Path) -> Option<TrackSet> {
     let text = std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(media)).ok()?;
-    parse_sidecar(&text)
+    parse_sidecar(&text).map(|s| s.tracks)
 }
 
 /// The titles of a file's `count` audio streams, in `trak` order: (1) the `hdlr` names
