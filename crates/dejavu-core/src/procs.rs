@@ -6,6 +6,11 @@ use crate::apps::app_key;
 /// process, and within it the earliest-started one (the root of the tree, which
 /// covers the children that actually render voice audio). `procs` is
 /// `(pid, name without .exe, start time)`. 0 when nothing matches.
+///
+/// 1.x parity only (`native::find_exclude_pid` and the `config.rs` tests of the
+/// exclude order). 2.0 plans track 1 from `trees_of` through
+/// `audio_route::plan_track_one`; nothing that records may call this.
+#[doc(hidden)]
 pub fn pick_exclude_pid(names: &[String], procs: &[(u32, String, Option<u64>)]) -> u32 {
     for name in names {
         // (pid, start) of the oldest so far. As in 1.4, the first candidate is taken

@@ -582,6 +582,14 @@ impl WriterQueue {
         self.latest.take()
     }
 
+    /// Puts back a map whose write failed, with its generation, so it is taken again.
+    /// A newer push since it was taken wins: the older map is dropped.
+    pub fn put_back(&mut self, generation: u64, m: AppMap) {
+        if self.latest.is_none() && generation == self.generation {
+            self.latest = Some((generation, m));
+        }
+    }
+
     /// Records that `generation` reached the disk.
     pub fn written(&mut self, generation: u64) {
         self.written = self.written.max(generation);

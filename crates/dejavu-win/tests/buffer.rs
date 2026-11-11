@@ -2242,16 +2242,190 @@ fn audio_fail_closed_status_names_the_app() {
     b.shutdown();
 }
 
+/// The live keys of `b` (the buffer's one `LiveApps`, shared by every plan).
+fn live_of(b: &ReplayBuffer) -> Arc<dejavu_win::audio::LiveApps> {
+    b.audio_plan_for_test().live
+}
+
+fn live_has_key(live: &dejavu_win::audio::LiveApps, key: &str) -> bool {
+    live.k_keys.read().unwrap().iter().any(|k| k == key)
+}
+
+fn live_muted(live: &dejavu_win::audio::LiveApps, key: &str) -> bool {
+    live.muted.read().unwrap().contains(key)
+}
+
+#[test]
+fn audio_toggles_publish_keys_and_mutes() {
+    // The toggle path with no capture running: the keys kept out, the mutes and the
+    // ask for a rotation follow each toggle at once. No sound, no engine.
+    const APP: &str = "dejavu-keysapp";
+    let d = dir("apps-keys");
+    let (b, _, _, _) = apps_buffer(&d, 20, &[], |c| c.system_audio = false);
+    let live = live_of(&b);
+    assert!(!live_has_key(&live, APP) && !live_muted(&live, APP));
+    assert!(live_has_key(&live, "discord"), "Discord is always kept out");
+
+    assert!(b.set_app_state(APP, AppState::Off));
+    assert!(live_has_key(&live, APP) && live_muted(&live, APP));
+    assert!(
+        !live.rotate_wanted.load(Ordering::SeqCst),
+        "Off asks for nothing: the guard's hit rotates"
+    );
+
+    assert!(b.set_app_state(APP, AppState::Mix));
+    assert!(!live_has_key(&live, APP) && !live_muted(&live, APP));
+    assert!(
+        live.rotate_wanted.load(Ordering::SeqCst),
+        "Mix off the sum route is in the next segment"
+    );
+
+    b.set_discord(DiscordState::Own);
+    assert!(live_has_key(&live, "discord"), "Own keeps Discord in K");
+    assert!(!live_muted(&live, "discord"), "its own track sounds");
+    b.set_discord(DiscordState::Off);
+    assert!(live_has_key(&live, "discord") && live_muted(&live, "discord"));
+
+    // A state the app is not offered changes nothing.
+    assert!(!b.set_app_state("discord", AppState::Mix));
+    assert!(live_has_key(&live, "discord") && live_muted(&live, "discord"));
+    b.shutdown();
+}
+
+#[test]
+fn audio_a_toggle_before_a_plan_rotates_nothing_later() {
+    // A toggle while the buffer is paused or stopped: the next segment's plan holds
+    // it, so its ask for an early rotation is dropped there, not kept for the first
+    // tick after the start.
+    const APP: &str = "dejavu-pausedapp";
+    let d = dir("apps-ask");
+    let (b, _, _, _) = apps_buffer(&d, 20, &[], |c| c.system_audio = false);
+    let live = live_of(&b);
+    assert!(b.set_app_state(APP, AppState::Own));
+    assert!(live.rotate_wanted.load(Ordering::SeqCst));
+    let _plan = b.audio_plan_for_test();
+    assert!(
+        !live.rotate_wanted.load(Ordering::SeqCst),
+        "the plan answers every ask from before it"
+    );
+    // One that lands after the plan still asks.
+    assert!(b.set_app_state(APP, AppState::Mix));
+    assert!(live.rotate_wanted.load(Ordering::SeqCst));
+    b.shutdown();
+}
+
+#[test]
+fn audio_toggle_during_a_plans_publish_keeps_its_keys() {
+    // A plan reads the map, works for a while and publishes the live keys. A toggle
+    // that lands in between must not be overwritten by that plan's older map. The
+    // first toggle lands during the first plan (which is then built again), the
+    // second during that second plan, after its map was read: no third plan follows.
+    const A: &str = "dejavu-race-a";
+    const B: &str = "dejavu-race-b";
+    let d = dir("apps-publish-race");
+    let (b, _, _, _) = apps_buffer(&d, 20, &[], |c| c.system_audio = false);
+    let live = live_of(&b);
+    b.pause_before_publish_for_test(ms(600));
+    let planner = {
+        let b = b.clone();
+        thread::spawn(move || b.audio_plan_for_test())
+    };
+    thread::sleep(ms(200));
+    assert!(b.set_app_state(A, AppState::Off));
+    thread::sleep(ms(700));
+    assert!(b.set_app_state(B, AppState::Off));
+    assert!(live_has_key(&live, B), "the toggle publishes at once");
+    let _plan = planner.join().expect("plan");
+    b.pause_before_publish_for_test(ms(0));
+    for key in [A, B] {
+        assert!(
+            live_has_key(&live, key),
+            "{key} stays kept out after the plan published"
+        );
+        assert!(live_muted(&live, key), "{key} stays muted");
+    }
+    b.shutdown();
+}
+
+#[test]
+fn audio_concurrent_toggles_write_the_last_map() {
+    // Toggles from several threads: the map written to disk and the live keys are the
+    // last map's, never an older one that was pushed or published late.
+    const APP: &str = "dejavu-orderapp";
+    let d = dir("apps-order");
+    let (b, _, _, _) = apps_buffer(&d, 20, &[], |c| c.system_audio = false);
+    let live = live_of(&b);
+    let workers: Vec<_> = (0..8usize)
+        .map(|t| {
+            let b = b.clone();
+            thread::spawn(move || {
+                for i in 0..200usize {
+                    let to = [AppState::Off, AppState::Mix, AppState::Own][(i + t) % 3];
+                    assert!(b.set_app_state(APP, to));
+                    b.set_app_pinned(APP, i % 2 == 0);
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().expect("toggles");
+    }
+    let last = b.app_map();
+    let off = last.apps[APP].state == AppState::Off;
+    assert_eq!(
+        live_has_key(&live, APP),
+        off,
+        "the live keys are the last map's"
+    );
+    assert_eq!(live_muted(&live, APP), off);
+    b.shutdown();
+    let text = std::fs::read_to_string(d.join("data").join(dejavu_core::apps::APPS_FILE))
+        .expect("apps.json written");
+    let written = dejavu_core::apps::parse(&text).expect("parses");
+    assert_eq!(
+        written.apps[APP], last.apps[APP],
+        "the last toggle is on disk"
+    );
+}
+
 #[test]
 #[ignore = "desktop"]
 fn audio_device_track_recorded() {
+    // Plans only: no capture starts, nothing is played or recorded.
+    let _com = ComGuard::mta();
     let devices = dejavu_win::audio::output_devices();
-    if devices.len() < 2 {
+    let (Some(extra), Some(default)) = (
+        devices.iter().find(|x| !x.is_default),
+        devices.iter().find(|x| x.is_default),
+    ) else {
         println!("SKIP: one output device");
         return;
-    }
-    // Device tracks are Task 16' (P9 leaves `device_tracks` empty).
-    println!("SKIP: device tracks are recorded from Task 16' on");
+    };
+    let d = dir("apps-device-track");
+    // Another spelling of the id, a device that is not connected, and the default
+    // device, which is the mix and never a track of its own.
+    let ids = vec![
+        extra.id.to_uppercase(),
+        "{dejavu-no-such-device}".to_string(),
+        default.id.clone(),
+    ];
+    let (b, _, _, _) = apps_buffer(&d, 20, &[], move |c| c.extra_audio_tracks = ids);
+    let plan = b.audio_plan_for_test();
+    let titles: Vec<String> = plan
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Device)
+        .map(|t| t.title.clone())
+        .collect();
+    assert_eq!(
+        titles,
+        [dejavu_core::tracks::Track::device(&extra.name).title],
+        "one Device track, titled by the device's friendly name"
+    );
+    println!(
+        "NOTE: the track is planned and titled; it holds silence until the device capture is built (Task 16')"
+    );
+    b.shutdown();
 }
 
 #[test]

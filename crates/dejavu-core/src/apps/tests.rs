@@ -778,6 +778,30 @@ mod writer_queue {
     }
 
     #[test]
+    fn a_failed_write_is_put_back_unless_a_newer_map_came() {
+        // Put back: taken again under its own generation, and still dirty until written.
+        let mut q = WriterQueue::new();
+        let a = q.push(m(AppState::Off));
+        let (ga, map) = q.take().unwrap();
+        q.put_back(ga, map);
+        assert!(q.dirty());
+        let (again, map) = q.take().unwrap();
+        assert_eq!((again, map.default), (a, AppState::Off));
+        q.written(again);
+        assert!(!q.dirty());
+
+        // A newer push while the write was failing wins; the older map is dropped.
+        let mut q = WriterQueue::new();
+        q.push(m(AppState::Off));
+        let (ga, old) = q.take().unwrap();
+        let b = q.push(m(AppState::Mix));
+        q.put_back(ga, old);
+        let (gb, map) = q.take().unwrap();
+        assert_eq!((gb, map.default), (b, AppState::Mix));
+        assert!(q.take().is_none());
+    }
+
+    #[test]
     fn writer_never_reorders() {
         let mut q = WriterQueue::new();
         let a = q.push(m(AppState::Off));

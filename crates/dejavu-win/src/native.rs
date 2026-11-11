@@ -212,6 +212,12 @@ pub fn resolve_audio_pid(window: isize) -> u32 {
 }
 
 /// Oldest process of the first configured name that is running; 0 if none.
+///
+/// 1.x's single exclude pid. No 2.0 route calls it: track 1 leaves out a set of trees
+/// planned by `audio_route::plan_track_one`, and one pid picked here would ignore the
+/// sum route and every second client. It stays only for its parity test in
+/// `tests/native.rs` and goes with that test.
+#[doc(hidden)]
 pub fn find_exclude_pid(names: &[String]) -> u32 {
     pick_exclude_pid(names, &process_list())
 }

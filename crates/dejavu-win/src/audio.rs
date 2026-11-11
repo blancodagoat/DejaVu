@@ -44,9 +44,8 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow,
     IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
-    IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
-    eRender,
+    IAudioSessionControl2, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator,
+    WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateSinkWriterFromURL,
@@ -531,6 +530,7 @@ fn open_side(
     began: Instant,
     mix_vad: bool,
     keep_out: &[String],
+    sessions: SnapshotReader,
 ) -> (Source, String) {
     let title = track.title.as_str();
     let keep_out = if keep_out.is_empty() {
@@ -538,7 +538,8 @@ fn open_side(
     } else {
         keep_out.to_vec()
     };
-    match open_capture(track, pid, system, began, &keep_out, &[pid], &Feed::Direct) {
+    let feed = Feed::Direct(sessions);
+    match open_capture(track, pid, system, began, &keep_out, &[pid], &feed) {
         Ok(OpenedCapture {
             client,
             capture,
@@ -614,15 +615,16 @@ impl OpenFail {
     }
 }
 
-/// Where a `SideGuard` reads the sessions of the device it watches.
+/// Where a `SideGuard` reads the sessions of the device it watches. Always a session
+/// watcher's snapshot, so a check never calls `GetSessionEnumerator` (each call keeps
+/// about 4 KB that is never freed).
 #[derive(Clone)]
 enum Feed {
-    /// Its own session manager, enumerated each check: the legacy Game track only.
-    Direct,
-    /// The P6 session watcher's snapshot (`LiveApps::sessions`), so a check never calls
-    /// `GetSessionEnumerator` (each call keeps about 4 KB that is never freed). The
-    /// keep-out follows `LiveApps::k_keys` at each check. No reader: the routed device
-    /// cannot be watched and the capture does not open (fail closed).
+    /// The legacy Game track only: the keep-out names are fixed for the segment.
+    Direct(SnapshotReader),
+    /// A planned route, read from `LiveApps::sessions`. The keep-out follows
+    /// `LiveApps::k_keys` at each check. No reader: the routed device cannot be
+    /// watched and the capture does not open (fail closed).
     Watched(Option<SnapshotReader>, Arc<LiveApps>),
 }
 
@@ -630,20 +632,74 @@ enum Feed {
 /// publishes every `REFRESH_EVERY` (500 ms), so this is a stopped or wedged watcher.
 const WATCH_STALE: Duration = Duration::from_secs(3);
 
+/// How long a capture's start waits for a watcher's first snapshot (a capture started
+/// right after its watcher). Only the audio-start thread waits, and only until that
+/// first snapshot exists.
+const FIRST_SNAPSHOT_WAIT: Duration = Duration::from_millis(500);
+
+/// The session watcher of captures started with no buffer behind them (the tests and
+/// the probe): one per process, started at its first use and never stopped. The app
+/// never starts it: its buffer sets `LiveApps::sessions`.
+static OWN_WATCHER: OnceLock<Mutex<crate::sessions::SessionWatcher>> = OnceLock::new();
+
+/// Where a capture reads the audio sessions: the buffer's watcher, else the process's
+/// own. Every session read of a capture goes through one of these snapshots.
+fn session_reader(live: &LiveApps) -> SnapshotReader {
+    if let Some(r) = read(&live.sessions).clone() {
+        return r;
+    }
+    let own = OWN_WATCHER.get_or_init(|| Mutex::new(crate::sessions::SessionWatcher::start()));
+    com::lock(own).reader()
+}
+
+/// The reader's snapshot when it says something about now; `None` (fail closed) before
+/// the watcher's first one, after the watcher is gone, or older than `WATCH_STALE`.
+fn fresh_snapshot(reader: &SnapshotReader) -> Option<Arc<AppsSnapshot>> {
+    reader
+        .snapshot()
+        .filter(|s| s.taken.elapsed() <= WATCH_STALE)
+}
+
 /// The sessions on `device` in the watcher's snapshot, as `(pid, playing)`. `None`
-/// (fail closed): no snapshot, or one older than `WATCH_STALE`.
+/// (fail closed): no snapshot, one older than `WATCH_STALE`, or a device whose session
+/// list the watcher does not hold whole (`AppsSnapshot::watched`).
 fn watched_table(snap: Option<&AppsSnapshot>, device: &str) -> Option<Vec<(u32, bool)>> {
     let snap = snap?;
-    if snap.taken.elapsed() > WATCH_STALE {
+    if snap.taken.elapsed() > WATCH_STALE || !snap.watched.iter().any(|w| ad::same_id(w, device)) {
         return None;
     }
     Some(
         snap.sessions
             .iter()
-            .filter(|s| s.device == device)
+            .filter(|s| ad::same_id(&s.device, device))
             .map(|s| (s.pid, s.active))
             .collect(),
     )
+}
+
+/// The devices where `pid` has a session in `rows`, by id, and what the session search
+/// sees on each (`audio_devices::pick_session_device` picks among them).
+fn session_devices(
+    rows: &[SessionRow],
+    pid: u32,
+    default_id: Option<&str>,
+) -> (Vec<String>, Vec<SessionSeen>) {
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: Vec<SessionSeen> = Vec::new();
+    for r in rows.iter().filter(|r| r.pid == pid && !r.system_sounds) {
+        match ids.iter().position(|d| ad::same_id(d, &r.device)) {
+            Some(i) => seen[i].active |= r.active,
+            None => {
+                ids.push(r.device.clone());
+                seen.push(SessionSeen {
+                    has: true,
+                    active: r.active,
+                    is_default: default_id.is_some_and(|d| ad::same_id(d, &r.device)),
+                });
+            }
+        }
+    }
+    (ids, seen)
 }
 
 /// The names a routed device recorded whole is checked for: every Discord client and
@@ -685,15 +741,21 @@ fn open_capture(
     };
     count_activation(track.kind);
     let guarded = match feed {
-        Feed::Direct => matches!(track.kind, TrackKind::Game | TrackKind::App),
+        Feed::Direct(_) => matches!(track.kind, TrackKind::Game | TrackKind::App),
         Feed::Watched(..) => matches!(
             track.kind,
             TrackKind::Game | TrackKind::App | TrackKind::Discord
         ),
     };
     let mut fail = None;
+    // The search for the app's device always has a reader, so a routed app is known
+    // as routed even when its device cannot be watched (it then stays silent below).
+    let search = match feed {
+        Feed::Direct(r) => r.clone(),
+        Feed::Watched(r, live) => r.clone().unwrap_or_else(|| session_reader(live)),
+    };
     let opened = (|| -> Result<OpenedCapture> {
-        let session = find_session_device(pid).unwrap_or(None);
+        let session = find_session_device(pid, &search).unwrap_or(None);
         let chosen = am::choose_route(pid, true, true, session.as_ref().map(|s| s.1));
         let mut guard = None;
         let (client, vad) = match chosen.path {
@@ -740,29 +802,26 @@ fn open_capture(
 /// are not kept out of it. A kept-out process inside a root's tree is the guard
 /// thread's side hit instead. Pump thread only after construction.
 struct SideGuard {
-    /// `Feed::Direct`: the device's own session manager.
-    sessions: Option<IAudioSessionManager2>,
-    /// `Feed::Watched`: the watcher's snapshot, the device's id in it and the live
-    /// keep-out.
-    watched: Option<(SnapshotReader, Option<String>, Arc<LiveApps>)>,
+    /// The watcher's snapshots; `None`: the device cannot be watched (fails closed).
+    reader: Option<SnapshotReader>,
+    /// The device's id in those snapshots.
+    device: Option<String>,
+    /// `Feed::Watched`: the live keep-out, read at each check.
+    live: Option<Arc<LiveApps>>,
     tree: ExtraGuard,
     roots: Vec<u32>,
 }
 
 impl SideGuard {
     fn new(device: &IMMDevice, roots: &[u32], keep_out: &[String], feed: &Feed) -> Self {
-        let (sessions, watched) = match feed {
-            Feed::Direct => (session_manager(device).ok(), None),
-            Feed::Watched(reader, live) => (
-                None,
-                reader
-                    .clone()
-                    .map(|r| (r, device_id(device), Arc::clone(live))),
-            ),
+        let (reader, live) = match feed {
+            Feed::Direct(reader) => (Some(reader.clone()), None),
+            Feed::Watched(reader, live) => (reader.clone(), Some(Arc::clone(live))),
         };
         SideGuard {
-            sessions,
-            watched,
+            reader,
+            device: device_id(device),
+            live,
             tree: ExtraGuard {
                 keep_out: keep_out.to_vec(),
                 excluded: None,
@@ -775,19 +834,14 @@ impl SideGuard {
 
     /// The device's sessions right now; `None` when they cannot be read.
     fn table(&self) -> Option<Vec<(u32, bool)>> {
-        match &self.watched {
-            Some((reader, device, _)) => {
-                let device = device.as_deref()?;
-                watched_table(reader.snapshot().as_deref(), device)
-            }
-            None => self.sessions.as_ref().and_then(|m| sessions_of(m).ok()),
-        }
+        let device = self.device.as_deref()?;
+        watched_table(self.reader.as_ref()?.snapshot().as_deref(), device)
     }
 
     /// Whether the endpoint holds nothing kept out right now.
     fn keep(&mut self) -> bool {
         self.tree.checked = Instant::now();
-        if let Some((_, _, live)) = &self.watched {
+        if let Some(live) = &self.live {
             // Leaf lock, cloned out and dropped at once.
             let names = routed_keep_out(&read(&live.k_keys));
             if names != self.tree.keep_out {
@@ -862,6 +916,11 @@ impl MixGuard {
         } else {
             crate::native::process_rows()
         };
+        self.check_rows(rows.as_deref())
+    }
+
+    /// `check` over `rows` (`None`: the list could not be read).
+    fn check_rows(&self, rows: Option<&[(u32, u32, String)]>) -> am::GuardCheck {
         let Some(route) = &self.route else {
             // An unplanned route watches `names` on its single capture, with no
             // baseline exemption (owner Q3): a second client is a hit.
@@ -869,15 +928,15 @@ impl MixGuard {
                 0 => am::GuardRoute::Endpoint,
                 root => am::GuardRoute::Exclude { root },
             };
-            return am::guard_route_check(rows.as_deref(), &self.names, &route);
+            return am::guard_route_check(rows, &self.names, &route);
         };
         // Leaf locks: each cloned out and dropped before the check.
         let k_keys = read(&self.live.k_keys).clone();
         let members = read(&self.live.members).clone();
-        for (flag, hit) in
-            self.side_hits
-                .iter()
-                .zip(side_hits(rows.as_deref(), &k_keys, &self.side_roots))
+        for (flag, hit) in self
+            .side_hits
+            .iter()
+            .zip(side_hits(rows, &k_keys, &self.side_roots))
         {
             flag.store(hit, Ordering::SeqCst);
         }
@@ -894,7 +953,7 @@ impl MixGuard {
             },
             TrackOne::AppOnly { pid } => am::GuardRoute::AppOnly { pid: *pid },
         };
-        am::guard_route_check(rows.as_deref(), &k_keys, &route)
+        am::guard_route_check(rows, &k_keys, &route)
     }
 }
 
@@ -1750,6 +1809,11 @@ impl AudioLoopback {
         // The side tracks follow the setting, whatever track 1's route does.
         let side_system = plan.system;
         let wanted = &plan.extras;
+        // Every session read of this segment comes from the watcher's snapshots.
+        let sessions = session_reader(&plan.live);
+        if plan.system {
+            let _ = sessions.first_snapshot(FIRST_SNAPSHOT_WAIT);
+        }
 
         // Device first, writer last: activation is the step that fails on machines with
         // no working endpoint, and creating the sink writer before it leaked one writer
@@ -1769,7 +1833,7 @@ impl AudioLoopback {
             // truth: on routed setups its mix IS the app, and only when the app shares
             // the default device is the include-tree VAD both correct and necessary.
             let session = if pid > 0 && include_only {
-                find_session_device(pid)?
+                find_session_device(pid, &sessions)?
             } else {
                 None
             };
@@ -1833,8 +1897,13 @@ impl AudioLoopback {
             // An extra device is recorded whole and would carry the apps kept out into
             // the sum, and nothing is mixed into a track 1 that failed closed.
             if sum_members.is_none() && !failed_closed {
-                let (opened, suffix, watching) =
-                    open_extras(wanted, main_device_id.as_deref(), main_hears, pid);
+                let (opened, suffix, watching) = open_extras(
+                    wanted,
+                    main_device_id.as_deref(),
+                    main_hears,
+                    pid,
+                    &sessions,
+                );
                 extras = opened;
                 guard = watching;
                 route.push_str(&suffix);
@@ -1916,7 +1985,7 @@ impl AudioLoopback {
                         TrackKind::Game => wanted.keep_out.clone(),
                         _ => Vec::new(),
                     };
-                    let t = t.clone();
+                    let (t, sessions) = (t.clone(), sessions.clone());
                     jobs.push(Box::new(move || {
                         Opened::Side(open_side(
                             &t,
@@ -1925,6 +1994,7 @@ impl AudioLoopback {
                             began,
                             mix_vad,
                             &keep_out,
+                            sessions,
                         ))
                     }));
                     SideJob::Legacy(jobs.len() - 1)
@@ -2271,6 +2341,7 @@ impl AudioLoopback {
             main_hears,
             watch,
             guard,
+            sessions,
             sides,
             tee: Vec::new(),
             mic_copy: Vec::new(),
@@ -2472,6 +2543,8 @@ struct Pump {
     main_hears: MainHears,
     watch: Option<DefaultWatch>,
     guard: Option<ExtraGuard>,
+    /// The session watcher's snapshots, for the extras' keep-out check.
+    sessions: SnapshotReader,
     /// The tracks after the mix, in stream order.
     sides: Vec<Side>,
     /// The system frames of the last mix write, before the mic and extras.
@@ -2557,8 +2630,6 @@ struct Extra {
     /// Unplugged or restarted mid-segment: its calls only fail from here on, and the
     /// next segment looks for it afresh.
     dead: bool,
-    /// Its session table, for `ExtraGuard`; `None` when no guard runs.
-    sessions: Option<IAudioSessionManager2>,
 }
 
 /// Polls the default output device while an extra could end up doubled.
@@ -2944,13 +3015,12 @@ impl Pump {
             return;
         }
         g.checked = Instant::now();
+        // One snapshot read for every device: no session is enumerated here.
+        let snap = fresh_snapshot(&self.sessions);
         let tables: Vec<Option<Option<Sessions>>> = self
             .extras
             .iter()
-            .map(|e| {
-                (!e.dead && !e.mixer.muted())
-                    .then(|| e.sessions.as_ref().and_then(|m| sessions_of(m).ok()))
-            })
+            .map(|e| (!e.dead && !e.mixer.muted()).then(|| watched_table(snap.as_deref(), &e.id)))
             .collect();
         let mut pids: Vec<u32> = tables
             .iter()
@@ -3958,31 +4028,6 @@ fn device_id(device: &IMMDevice) -> Option<String> {
     }
 }
 
-/// Every session owner pid on `device`, and whether that session is playing now. An
-/// activation or enumerator failure is an empty list; a failed count is an error (as
-/// 1.4's `Mf.Check`).
-fn session_pids(device: &IMMDevice) -> Result<Vec<(u32, bool)>> {
-    let Ok(manager) = session_manager(device) else {
-        return Ok(Vec::new());
-    };
-    let Ok(sessions) = (unsafe { manager.GetSessionEnumerator() }) else {
-        return Ok(Vec::new());
-    };
-    Ok(pid_states(list_sessions(&sessions, false, "", false)?))
-}
-
-/// `(pid, playing)` for every session in `manager`'s table right now. Any failure,
-/// down to one unreadable session, is an error: the extra-device keep-out fails closed
-/// on it.
-fn sessions_of(manager: &IAudioSessionManager2) -> Result<Vec<(u32, bool)>> {
-    let sessions = unsafe { manager.GetSessionEnumerator()? };
-    Ok(pid_states(list_sessions(&sessions, true, "", false)?))
-}
-
-fn pid_states(rows: Vec<SessionRow>) -> Vec<(u32, bool)> {
-    rows.into_iter().map(|r| (r.pid, r.active)).collect()
-}
-
 /// `AUDCLNT_S_NO_SINGLE_PROCESS`: a success code from `GetProcessId` for a session that
 /// spans processes. The system sounds session reports it too, with pid 0.
 pub(crate) const NO_SINGLE_PROCESS: HRESULT = HRESULT(0x0889_000D);
@@ -4025,74 +4070,40 @@ pub(crate) fn session_row(
     })
 }
 
-/// A failed count is always an error (as 1.4's `Mf.Check`); a session that cannot be
-/// read is skipped, or with `strict` an error. Rows carry `device` and `on_default`.
-fn list_sessions(
-    sessions: &IAudioSessionEnumerator,
-    strict: bool,
-    device: &str,
-    on_default: bool,
-) -> Result<Vec<SessionRow>> {
-    let count = unsafe { sessions.GetCount()? };
-    let mut rows = Vec::new();
-    for i in 0..count {
-        let row = unsafe { sessions.GetSession(i) }.and_then(|session| {
-            let details = session.cast::<IAudioSessionControl2>()?;
-            session_row(&details, device, on_default)
-        });
-        match row {
-            Ok(r) => rows.push(r),
-            Err(e) if strict => return Err(e),
-            Err(_) => {}
-        }
-    }
-    Ok(rows)
-}
-
 /// The active render device where `pid` plays, and whether it is the default device;
 /// `None` when it has no session anywhere or enumeration fails. Virtual mixers assign
 /// apps their own endpoints; the session table is the only place that routing is
 /// visible. A device where the app's session is playing wins over one where it sits
 /// idle (1.5 `41e5f04`, `audio_devices::pick_session_device`). Only a failure to create
-/// the device enumerator is an error, as in 1.4. Every device looked at and not picked
-/// is released as the loop moves on (1.5 `3de6f3c`; here by `Drop`).
-fn find_session_device(pid: u32) -> Result<Option<(IMMDevice, bool)>> {
+/// the device enumerator is an error, as in 1.4. The sessions are read from the
+/// watcher's snapshot and only the picked device is opened, so none is left to release
+/// (1.5 `3de6f3c`).
+fn find_session_device(pid: u32, sessions: &SnapshotReader) -> Result<Option<(IMMDevice, bool)>> {
     let enumerator = enumerator()?;
-    let search = || -> Result<Option<(IMMDevice, bool)>> {
-        let default_id = default_id_of(&enumerator);
-        let Ok(devices) = (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
-        else {
-            return Ok(None);
-        };
-        let count = unsafe { devices.GetCount()? };
-        let mut seen = Vec::new();
-        let mut held = Vec::new();
-        for i in 0..count {
-            let Ok(device) = (unsafe { devices.Item(i) }) else {
-                continue;
-            };
-            let sessions: Vec<bool> = session_pids(&device)?
-                .into_iter()
-                .filter(|s| s.0 == pid)
-                .map(|s| s.1)
-                .collect();
-            if sessions.is_empty() {
-                continue;
-            }
-            seen.push(SessionSeen {
-                has: true,
-                active: sessions.contains(&true),
-                is_default: device_id(&device) == default_id,
-            });
-            held.push(device);
+    // Without a fresh snapshot the caller falls back to process loopback, which
+    // hears nothing of an app routed to its own device: say so, once per outage.
+    static NO_LIST: AtomicBool = AtomicBool::new(false);
+    let Some(snap) = fresh_snapshot(sessions) else {
+        if !NO_LIST.swap(true, Ordering::SeqCst) {
+            log::write(
+                "audio: the session list is not available; an app routed to its own device is recorded as if it played on the default device until it is",
+            );
         }
-        Ok(ad::pick_session_device(&seen).map(|i| {
-            let is_default = seen[i].is_default;
-            (held.swap_remove(i), is_default)
-        }))
+        return Ok(None);
     };
-    // Enumeration is best-effort; the caller falls back to process loopback.
-    Ok(search().unwrap_or(None))
+    NO_LIST.store(false, Ordering::SeqCst);
+    let default_id = default_id_of(&enumerator);
+    let (ids, seen) = session_devices(&snap.sessions, pid, default_id.as_deref());
+    let Some(i) = ad::pick_session_device(&seen) else {
+        return Ok(None);
+    };
+    let wide = HSTRING::from(ids[i].as_str());
+    // Best-effort, as the search always was: a device gone since the snapshot is no
+    // session device.
+    let device = unsafe { enumerator.GetDevice(&wide) }
+        .ok()
+        .filter(|d| unsafe { d.GetState() }.is_ok_and(|st| st == DEVICE_STATE_ACTIVE));
+    Ok(device.map(|d| (d, seen[i].is_default)))
 }
 
 /// The default render device's endpoint ID.
@@ -4149,9 +4160,13 @@ pub fn output_devices() -> Vec<OutputDevice> {
 /// A session table: `(owner pid, playing)` per session.
 type Sessions = Vec<(u32, bool)>;
 
-/// Every active output device's ID and session table (`sessions_of`; `None` where that
-/// device's table could not be read); `None` when the devices cannot be listed.
-fn session_tables(enumerator: &IMMDeviceEnumerator) -> Option<Vec<(String, Option<Sessions>)>> {
+/// Every active output device's ID and session table (`watched_table` of the watcher's
+/// snapshot; `None` where that device's table could not be read); `None` when the
+/// devices cannot be listed.
+fn session_tables(
+    enumerator: &IMMDeviceEnumerator,
+    snap: Option<&AppsSnapshot>,
+) -> Option<Vec<(String, Option<Sessions>)>> {
     let run = || -> Result<Vec<(String, Option<Sessions>)>> {
         let devices = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)? };
         let count = unsafe { devices.GetCount()? };
@@ -4160,16 +4175,12 @@ fn session_tables(enumerator: &IMMDeviceEnumerator) -> Option<Vec<(String, Optio
             let device = unsafe { devices.Item(i)? };
             // An endpoint with no readable ID could be a ticked one: fail the search.
             let id = device_id(&device).ok_or_else(|| windows::core::Error::from(E_POINTER))?;
-            let table = session_manager(&device).and_then(|m| sessions_of(&m)).ok();
+            let table = watched_table(snap, &id);
             out.push((id, table));
         }
         Ok(out)
     };
     run().ok()
-}
-
-fn session_manager(device: &IMMDevice) -> Result<IAudioSessionManager2> {
-    unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
 }
 
 /// Extra device IDs already reported as skipped, so a ticked device that stays
@@ -4240,6 +4251,7 @@ fn open_extras(
     main_device_id: Option<&str>,
     main: MainHears,
     app_pid: u32,
+    sessions: &SnapshotReader,
 ) -> (Vec<Extra>, String, Option<ExtraGuard>) {
     let mut out = Vec::new();
     if wanted.devices.is_empty() {
@@ -4270,7 +4282,7 @@ fn open_extras(
         }
     });
     let tables = (watch || app_tree.is_some())
-        .then(|| session_tables(&enumerator))
+        .then(|| session_tables(&enumerator, fresh_snapshot(sessions).as_deref()))
         .flatten();
     // Fails closed: a failed process snapshot or device listing keeps every ticked
     // device out, and a device whose sessions cannot be read is kept out.
@@ -4351,19 +4363,8 @@ fn open_extras(
             continue;
         }
         let name = friendly_name(&device).unwrap_or_else(|| id.clone());
-        // Watched devices need their session table each second; one that cannot give
-        // it would only be muted at the first check.
-        let sessions = if watch {
-            match session_manager(&device) {
-                Ok(m) => Some(m),
-                Err(e) => {
-                    report_missing(id, &error_text(e));
-                    continue;
-                }
-            }
-        } else {
-            None
-        };
+        // A watched device's table was read from the snapshot above (one that gave
+        // none is kept out by the plan), and is read from it again each second.
         let flags = am::AUDCLNT_STREAMFLAGS_LOOPBACK
             | am::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | am::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -4379,7 +4380,6 @@ fn open_extras(
                     capture,
                     mixer: DriftMixer::new(CHANNELS as usize, RATE),
                     dead: false,
-                    sessions,
                 });
             }
             Err(e) => report_missing(id, &error_text(e)),
@@ -4412,6 +4412,9 @@ fn open_extras(
 pub fn dump_audio_sessions() -> String {
     let run = || -> Result<String> {
         let enumerator = enumerator()?;
+        // The sessions as the process's own watcher holds them (a device it does not
+        // hold whole lists none).
+        let snap = session_reader(&LiveApps::default()).first_snapshot(Duration::from_secs(1));
         let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
             .ok()
             .and_then(|d| device_id(&d));
@@ -4423,7 +4426,10 @@ pub fn dump_audio_sessions() -> String {
                 continue;
             };
             let id = device_id(&device);
-            let pids: Vec<(u32, Option<String>)> = session_pids(&device)?
+            let pids: Vec<(u32, Option<String>)> = id
+                .as_deref()
+                .and_then(|id| watched_table(snap.as_deref(), id))
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(pid, _)| (pid, crate::native::process_name(pid)))
                 .collect();
@@ -4771,9 +4777,46 @@ mod tests {
         blind_guard_checks_for_test(2);
         assert_eq!(g.check(), am::GuardCheck::Blind);
         assert_eq!(g.check(), am::GuardCheck::Blind);
-        // The real list is read: clear, or a hit when a real Discord client runs (it is
-        // always kept out, whatever `names` holds).
+        // The forced checks are used up and the real list is read: never blind. What
+        // it holds is this PC's (a real Discord client is a hit, whatever `names`
+        // holds), so the states are asserted on lists of the test's own.
         assert_ne!(g.check(), am::GuardCheck::Blind);
+        let rows = |names: &[&str]| -> Vec<(u32, u32, String)> {
+            let mut out = vec![(4, 0, "System".to_string())];
+            for (i, n) in names.iter().enumerate() {
+                out.push((100 + i as u32, 4, n.to_string()));
+            }
+            out
+        };
+        assert_eq!(g.check_rows(None), am::GuardCheck::Blind);
+        assert_eq!(
+            g.check_rows(Some(&rows(&["explorer", "game"]))),
+            am::GuardCheck::Clear
+        );
+        assert_eq!(
+            g.check_rows(Some(&rows(&["explorer", "dejavu-no-such-client"]))),
+            am::GuardCheck::Hit,
+            "a kept-out name on the endpoint route"
+        );
+        assert_eq!(
+            g.check_rows(Some(&rows(&["explorer", "Discord"]))),
+            am::GuardCheck::Hit,
+            "a Discord client is kept out whatever the names hold"
+        );
+        // The exclude route keeps the tree of its root out, and no second client.
+        let exclude = MixGuard {
+            root: 100,
+            ..g.clone()
+        };
+        assert_eq!(
+            exclude.check_rows(Some(&rows(&["Discord", "game"]))),
+            am::GuardCheck::Clear
+        );
+        assert_eq!(
+            exclude.check_rows(Some(&rows(&["Discord", "game", "Vesktop"]))),
+            am::GuardCheck::Hit,
+            "a second client the route cannot keep out (dd4f0dd reversed)"
+        );
         // A planned route reads the keys kept out and the members at every check: an
         // app turned off mid-segment is a hit at the next one.
         let me = std::env::current_exe().unwrap();
@@ -5116,14 +5159,22 @@ mod tests {
                 row(10, "chat", true),
                 row(20, "game", true),
                 row(30, "chat", false),
+                row(40, "torn", true),
             ],
+            watched: vec!["chat".into(), "game".into(), "idle".into()],
             ..AppsSnapshot::default()
         };
         assert_eq!(
             watched_table(Some(&snap), "chat"),
             Some(vec![(10, true), (30, false)])
         );
-        assert_eq!(watched_table(Some(&snap), "other"), Some(Vec::new()));
+        // Endpoint ids are compared as the config compares them.
+        assert_eq!(watched_table(Some(&snap), "GAME"), Some(vec![(20, true)]));
+        assert_eq!(watched_table(Some(&snap), "idle"), Some(Vec::new()));
+        // A device the watcher does not hold whole (not opened, a session it could not
+        // hold or name) has no table: fail closed, whatever rows it has.
+        assert_eq!(watched_table(Some(&snap), "other"), None);
+        assert_eq!(watched_table(Some(&snap), "torn"), None);
         // No watcher, or one that stopped publishing: fail closed.
         assert_eq!(watched_table(None, "chat"), None);
         let Some(old) = Instant::now().checked_sub(WATCH_STALE + Duration::from_secs(1)) else {
@@ -5131,6 +5182,58 @@ mod tests {
         };
         let stale = AppsSnapshot { taken: old, ..snap };
         assert_eq!(watched_table(Some(&stale), "chat"), None);
+    }
+
+    #[test]
+    fn the_session_search_reads_the_snapshot_rows() {
+        let row = |pid: u32, device: &str, active: bool, system_sounds: bool| SessionRow {
+            pid,
+            key: String::new(),
+            active,
+            system_sounds,
+            multi_process: false,
+            device: device.to_string(),
+            on_default: false,
+        };
+        let rows = vec![
+            row(7, "{speakers}", false, false),
+            row(7, "{game}", false, false),
+            row(7, "{GAME}", true, false),
+            row(9, "{chat}", true, false),
+            row(0, "{speakers}", true, true),
+        ];
+        let (ids, seen) = session_devices(&rows, 7, Some("{SPEAKERS}"));
+        assert_eq!(ids, ["{speakers}", "{game}"]);
+        assert_eq!(
+            seen,
+            [
+                SessionSeen {
+                    has: true,
+                    active: false,
+                    is_default: true
+                },
+                SessionSeen {
+                    has: true,
+                    active: true,
+                    is_default: false
+                },
+            ]
+        );
+        // 1.5 `41e5f04`: the device where it plays wins over one where it sits idle.
+        assert_eq!(ad::pick_session_device(&seen), Some(1));
+        // No session anywhere, and the system sounds session is nobody's.
+        assert!(session_devices(&rows, 8, None).0.is_empty());
+        assert!(session_devices(&rows, 0, None).0.is_empty());
+    }
+
+    #[test]
+    fn a_reader_fails_closed_until_the_first_snapshot_and_when_stale() {
+        // A watcher that is gone: no snapshot, so every table read fails closed.
+        let w = crate::sessions::SessionWatcher::start();
+        let reader = w.reader();
+        drop(w);
+        assert!(fresh_snapshot(&reader).is_none());
+        assert!(reader.first_snapshot(Duration::from_millis(50)).is_none());
     }
 
     #[test]

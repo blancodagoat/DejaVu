@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{Local, NaiveDateTime};
 use dejavu_core::apps::{self, AppMap, AppState, DiscordState, Loaded};
+use dejavu_core::audio_devices::{OutputDevice, same_id};
 use dejavu_core::audio_route::{self, Snapshot, TrackOne};
 use dejavu_core::buffer_logic::{FailureState, buffered_secs, parse_test_fill, status_window_secs};
 use dejavu_core::capture_math::{
@@ -348,6 +349,12 @@ pub(crate) struct Inner {
     // `pause_after_plan_for_test`: the audio start sleeps this long between its plan
     // and its start.
     plan_pause_ms: AtomicU64,
+    // One `publish_keys` at a time. Held only across leaf reads and writes, and never
+    // taken with a leaf lock held.
+    publish: Mutex<()>,
+    // `pause_before_publish_for_test`: each plan sleeps this long before it publishes
+    // the live keys.
+    publish_pause_ms: AtomicU64,
 }
 
 thread_local! {
@@ -391,6 +398,9 @@ impl Drop for Inner {
 /// violation (an editor or a scanner holding `apps.json`), and how far apart.
 const APPS_WRITE_TRIES: u32 = 3;
 const APPS_WRITE_RETRY: Duration = Duration::from_millis(100);
+/// How long the apps writer waits before it tries a map again whose write failed (a
+/// newer map, a flush or the exit wakes it sooner).
+const APPS_WRITE_AGAIN: Duration = Duration::from_secs(1);
 /// The longest `shutdown` waits for the apps writer to put the newest map on disk.
 const APPS_FLUSH: Duration = Duration::from_secs(1);
 
@@ -414,10 +424,12 @@ impl AppsWriter {
         self.wake.notify_all();
     }
 
-    /// Waits until the newest map is on disk, at most `limit`. True when it is.
+    /// Waits until the newest map is on disk, at most `limit`. True when it is. A map
+    /// whose write failed is tried again now, not at the writer's next wake-up.
     fn flush(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         let mut q = lock(&self.queue);
+        self.wake.notify_all();
         while q.dirty() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -437,8 +449,13 @@ impl AppsWriter {
         self.wake.notify_all();
     }
 
-    /// The worker body: one write per wake, the newest map only.
+    /// The worker body: one write per wake, the newest map only. A map whose write
+    /// failed goes back into the queue and is tried again every `APPS_WRITE_AGAIN`
+    /// until it is written or a newer one replaces it, so a toggle is never dropped
+    /// while the process lives; at exit it gets one last try.
     fn run(&self, dir: &RwLock<PathBuf>) {
+        // The generation whose failure was logged: one line per map, not per retry.
+        let mut logged = 0u64;
         loop {
             let job = {
                 let mut q = lock(&self.queue);
@@ -474,7 +491,27 @@ impl AppsWriter {
             let mut q = lock(&self.queue);
             match result {
                 Ok(()) => q.written(generation),
-                Err(e) => log::write(&format!("apps: could not write apps.json: {e}")),
+                Err(e) => {
+                    if logged != generation {
+                        logged = generation;
+                        log::write(&format!(
+                            "apps: could not write apps.json: {e}; trying again"
+                        ));
+                    }
+                    q.put_back(generation, map);
+                    if self.quit.load(Ordering::SeqCst) {
+                        // That was the last try.
+                        drop(q);
+                        self.done.notify_all();
+                        return;
+                    }
+                    self.done.notify_all();
+                    q = self
+                        .wake
+                        .wait_timeout(q, APPS_WRITE_AGAIN)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
             }
             drop(q);
             self.done.notify_all();
@@ -510,21 +547,62 @@ fn toggle_ask(to: AppState, on_sum: bool) -> ToggleAsk {
     }
 }
 
-/// `live.muted` after a toggle of `keys` to `to`: Off silences their own tracks at the
-/// next tick, Mix and Own let them sound again.
-fn muted_after(
-    mut muted: std::collections::BTreeSet<String>,
-    keys: &[String],
-    to: AppState,
-) -> std::collections::BTreeSet<String> {
-    for k in keys {
-        if to == AppState::Off {
-            muted.insert(k.clone());
-        } else {
-            muted.remove(k);
+/// Whether the Discord client `key` records its own track: its state in the user's map,
+/// or for a test's stand-in (not a Discord name to the core) the Discord state.
+fn discord_own(map: &AppMap, c: &Config, key: &str) -> bool {
+    if discord_keys().iter().any(|d| d == key) {
+        apps::state_of(map, c, key, false) == AppState::Own
+    } else {
+        map.discord == DiscordState::Own
+    }
+}
+
+/// `live.k_keys` and `live.muted` for `map`, the user's map (`route_map` is it with a
+/// test's Discord stand-ins Off): K's keys for the guard and for joins, and the keys
+/// whose own track writes silence. Those are the Off ones; a Discord client is always
+/// in K and is muted unless it is set to Own. A function of the map alone, so
+/// whichever map is published last decides both.
+fn live_keys(
+    map: &AppMap,
+    route_map: &AppMap,
+    c: &Config,
+    game: Option<&str>,
+    discord_like: &[String],
+) -> (Vec<String>, std::collections::BTreeSet<String>) {
+    let k_keys = audio_route::kept_out_keys(route_map, c, game);
+    let muted = k_keys
+        .iter()
+        .filter(|k| {
+            if discord_like.contains(k) {
+                return !discord_own(map, c, k);
+            }
+            apps::route_state(
+                route_map,
+                c,
+                k,
+                game == Some(k.as_str()),
+                audio_route::SUM_ROUTE_VERIFIED,
+            ) == AppState::Off
+        })
+        .cloned()
+        .collect();
+    (k_keys, muted)
+}
+
+/// The friendly names of the output devices set to their own track
+/// (`extra_audio_tracks`), in the config's order: connected outputs only, never the
+/// default device (it is the mix), each name once.
+fn device_track_names(ids: &[String], outputs: &[OutputDevice]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        let Some(d) = outputs.iter().find(|o| same_id(&o.id, id)) else {
+            continue;
+        };
+        if !d.is_default && !out.contains(&d.name) {
+            out.push(d.name.clone());
         }
     }
-    muted
+    out
 }
 
 /// A clone of the running pump's join sender, the lock dropped at once.
@@ -711,10 +789,14 @@ impl ReplayBuffer {
             watcher: Mutex::new(None),
             writer,
             plan_pause_ms: AtomicU64::new(0),
+            publish: Mutex::new(()),
+            publish_pause_ms: AtomicU64::new(0),
         });
         // A new session on the sum route joins it at once (`spawn_join` admits it or
         // not). Runs on the watcher's worker with no lock held; Weak, so the watcher
-        // never keeps a dropped buffer alive.
+        // never keeps a dropped buffer alive. When the buffer's last handle goes
+        // while this runs, the watcher is dropped here, on its own worker: its stop
+        // then returns at once instead of waiting for the thread it runs on.
         let weak = Arc::downgrade(&inner);
         watcher.on_change(Arc::new(move || {
             if let Some(inner) = weak.upgrade() {
@@ -731,7 +813,7 @@ impl ReplayBuffer {
         let me = ReplayBuffer {
             inner: Arc::clone(&inner),
         };
-        me.publish_keys(&read(&inner.apps));
+        me.publish_keys();
 
         // Weak: the timer must not keep a dropped buffer alive. Ticks run on this one
         // thread and never overlap, so `cycle` never blocks on anything unbounded.
@@ -813,7 +895,7 @@ impl ReplayBuffer {
     #[doc(hidden)]
     pub fn set_discord_names_for_test(&self, names: Vec<String>) {
         write(&self.inner.discord_override, Some(names));
-        self.publish_keys(&self.app_map());
+        self.publish_keys();
     }
 
     /// Takes `engine_op` and registers a save, as a save in flight does, until the
@@ -1100,10 +1182,16 @@ impl ReplayBuffer {
     /// out of it (`audio_route::plan_track_one`), the Own app tracks, the Discord track
     /// and the Mix copy. The app map and the watcher's snapshot are cloned out of their
     /// leaf locks and a fresh process list is read; no lock is held across them. The
-    /// plan writes `live.k_keys` and `live.muted`, then reads the map again: a toggle
-    /// that landed in between rebuilds the plan once, so it is never missed.
+    /// plan publishes `live.k_keys` and `live.muted` (always from the map as it is
+    /// then, `publish_keys`), then reads the map again: a toggle that landed in between
+    /// rebuilds the plan once. One that lands during that second plan is not planned
+    /// for, and is not missed either: the live keys hold it, so the guard hits at its
+    /// first check (Off) or the toggle's own ask rotates (Mix, Own).
     fn audio_plan(&self, window: isize) -> AudioPlan {
         lock(&self.inner.joins_posted).clear();
+        // An ask from before this plan is answered by it (a toggle while paused, or
+        // one a save's restart overtook); one that lands from here on stays set.
+        self.inner.live.rotate_wanted.store(false, Ordering::SeqCst);
         let map = self.app_map();
         let plan = self.plan_audio(&map, window);
         let now = self.app_map();
@@ -1147,42 +1235,19 @@ impl ReplayBuffer {
         out
     }
 
-    /// Whether the Discord client `key` records its own track: its state in the user's
-    /// map, or for a test's stand-in (not a Discord name to the core) the Discord state.
-    fn discord_own(&self, map: &AppMap, c: &Config, key: &str) -> bool {
-        if discord_keys().iter().any(|d| d == key) {
-            apps::state_of(map, c, key, false) == AppState::Own
-        } else {
-            map.discord == DiscordState::Own
-        }
-    }
-
-    /// Writes `live.k_keys` and `live.muted` from `map` (the toggle's and the plan's
-    /// one place): K's keys for the guard and for joins, and the Off keys whose own
-    /// track is silent (a Discord client set to Own keeps its track). Leaf locks, each
-    /// taken alone.
-    fn publish_keys(&self, map: &AppMap) {
+    /// Publishes `live.k_keys` and `live.muted` (`live_keys`) from the app map as it is
+    /// now, read here and never handed in: the plan and every toggle call this, one at
+    /// a time, so whichever comes last publishes the newest map and an older map's
+    /// keys can never land over a newer one's. Leaf locks under `publish`, each taken
+    /// alone.
+    fn publish_keys(&self) {
         let c = self.config().clone();
-        let game = read(&self.inner.game_key);
-        let route_map = self.route_map(map);
-        let k_keys = audio_route::kept_out_keys(&route_map, &c, game.as_deref());
         let discord = self.discord_like_keys();
-        let muted: std::collections::BTreeSet<String> = k_keys
-            .iter()
-            .filter(|k| {
-                if discord.contains(k) {
-                    return !self.discord_own(map, &c, k);
-                }
-                apps::route_state(
-                    &route_map,
-                    &c,
-                    k,
-                    game.as_deref() == Some(k.as_str()),
-                    audio_route::SUM_ROUTE_VERIFIED,
-                ) == AppState::Off
-            })
-            .cloned()
-            .collect();
+        let _one = lock(&self.inner.publish);
+        let map = self.app_map();
+        let route_map = self.route_map(&map);
+        let game = read(&self.inner.game_key);
+        let (k_keys, muted) = live_keys(&map, &route_map, &c, game.as_deref(), &discord);
         write(&self.inner.live.k_keys, k_keys);
         write(&self.inner.live.muted, muted);
     }
@@ -1231,7 +1296,11 @@ impl ReplayBuffer {
         for n in &rp.notes {
             self.note_once(n.clone());
         }
-        self.publish_keys(map);
+        let pause = self.inner.publish_pause_ms.load(Ordering::SeqCst);
+        if pause > 0 {
+            thread::sleep(Duration::from_millis(pause));
+        }
+        self.publish_keys();
         let k_keys = read(&self.inner.live.k_keys);
 
         // The apps that want a track: every Own app with a session, and the Discord
@@ -1251,7 +1320,7 @@ impl ReplayBuffer {
         let mut discord_keys_own: Vec<String> = Vec::new();
         let discord_like = self.discord_like_keys();
         for dk in &discord_like {
-            if !self.discord_own(map, &c, dk) {
+            if !discord_own(map, &c, dk) {
                 continue;
             }
             for (root, _) in dejavu_core::procs::trees_of(std::slice::from_ref(dk), &rows) {
@@ -1321,12 +1390,19 @@ impl ReplayBuffer {
         }
 
         let app_only = matches!(rp.track_one, TrackOne::AppOnly { .. });
+        // The devices set to their own track, by friendly name (listing the outputs
+        // needs COM, which the audio-start thread has; without it there are none).
+        let device_tracks = if system && !c.extra_audio_tracks.is_empty() {
+            device_track_names(&c.extra_audio_tracks, &crate::audio::output_devices())
+        } else {
+            Vec::new()
+        };
         let tracks = plan_tracks(&TrackInputs {
             system,
             mic: c.microphone,
             app_only_window: app_only,
             discord_track: false,
-            device_tracks: &[],
+            device_tracks: &device_tracks,
             apps: &wants,
             mix_copy: crate::audio::MIX_COPY_LAST,
         });
@@ -1355,6 +1431,12 @@ impl ReplayBuffer {
         }
         for t in tracks.iter() {
             match t.kind {
+                // Planned and titled here; the capture that fills it is not built
+                // yet, so the stream holds silence.
+                TrackKind::Device => self.note_once(format!(
+                    "audio: {} has its own track, which stays silent: recording a device on its own track is not built yet",
+                    t.title
+                )),
                 TrackKind::Discord => {
                     plan.apps
                         .push((t.clone(), discord_roots.clone(), discord_keys_own.clone()))
@@ -1468,71 +1550,55 @@ impl ReplayBuffer {
         let Some(k) = apps::app_key(key) else {
             return false;
         };
-        let map = {
-            let mut m = self
-                .inner
-                .apps
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !apps::set_state(&mut m, &k, to, audio_route::SUM_ROUTE_VERIFIED) {
-                return false;
-            }
-            m.clone()
-        };
-        self.after_toggle(&map, &[k], to);
+        if !self.change_map(|m| apps::set_state(m, &k, to, audio_route::SUM_ROUTE_VERIFIED)) {
+            return false;
+        }
+        self.after_toggle(&[k], to);
         true
     }
 
     /// Sets every Discord client's state (Off or Own), as `set_app_state` does.
     pub fn set_discord(&self, to: DiscordState) {
-        let map = {
-            let mut m = self
-                .inner
-                .apps
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            apps::set_discord(&mut m, to);
-            m.clone()
-        };
-        let state = match to {
-            DiscordState::Off => AppState::Off,
-            // Discord is never in track 1: Own asks for its track, never a join.
-            DiscordState::Own => AppState::Own,
-        };
-        self.publish_keys(&map);
-        write(
-            &self.inner.live.muted,
-            muted_after(read(&self.inner.live.muted), &discord_keys(), state),
-        );
-        self.inner.writer.push(map);
-        if state == AppState::Own {
+        self.change_map(|m| {
+            apps::set_discord(m, to);
+            true
+        });
+        self.publish_keys();
+        // Discord is never in track 1: Own asks for its track, never a join.
+        if to == DiscordState::Own {
             self.inner.live.rotate_wanted.store(true, Ordering::SeqCst);
         }
     }
 
     /// Pins or unpins an app (slot priority from the next segment on).
     pub fn set_app_pinned(&self, key: &str, pinned: bool) {
-        let map = {
-            let mut m = self
-                .inner
-                .apps
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            apps::set_pinned(&mut m, key, pinned);
-            m.clone()
-        };
-        self.inner.writer.push(map);
+        self.change_map(|m| {
+            apps::set_pinned(m, key, pinned);
+            true
+        });
     }
 
-    /// A toggle's effects after the map changed: K keys and mutes, the file write, and
-    /// a join or an early rotation.
-    fn after_toggle(&self, map: &AppMap, keys: &[String], to: AppState) {
-        self.publish_keys(map);
-        write(
-            &self.inner.live.muted,
-            muted_after(read(&self.inner.live.muted), keys, to),
-        );
-        self.inner.writer.push(map.clone());
+    /// One change of the app map, queued for the apps writer when `change` made it.
+    /// The map is pushed while its lock is still held (the writer's queue is a leaf
+    /// below it, taken nowhere else with a lock held), so the writer's generations
+    /// follow the order of the changes and the last change is the one written.
+    fn change_map(&self, change: impl FnOnce(&mut AppMap) -> bool) -> bool {
+        let mut m = self
+            .inner
+            .apps
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !change(&mut m) {
+            return false;
+        }
+        self.inner.writer.push(m.clone());
+        true
+    }
+
+    /// A toggle's effects after the map changed: K keys and mutes (from the map as it
+    /// is now), and a join or an early rotation.
+    fn after_toggle(&self, keys: &[String], to: AppState) {
+        self.publish_keys();
         let tx = com_lock_clone(&self.inner.live.join_tx);
         match toggle_ask(to, tx.is_some()) {
             ToggleAsk::Nothing => {}
@@ -1587,8 +1653,16 @@ impl ReplayBuffer {
             .store(matches!(loaded, Loaded::Broken { .. }), Ordering::SeqCst);
         write(&self.inner.apps_dir, dir);
         write(&self.inner.apps_loaded, loaded);
-        write(&self.inner.apps, map.clone());
-        self.publish_keys(&map);
+        write(&self.inner.apps, map);
+        self.publish_keys();
+    }
+
+    /// Makes each audio plan sleep d before it publishes the live keys (zero: off).
+    #[doc(hidden)]
+    pub fn pause_before_publish_for_test(&self, d: Duration) {
+        self.inner
+            .publish_pause_ms
+            .store(d.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// Makes each audio start sleep d between its plan and its start (zero: off).
@@ -2639,7 +2713,8 @@ fn timer_loop(rx: mpsc::Receiver<TimerCmd>, inner: Weak<Inner>, period: Duration
                 let guard_hit = !timed && gap_ok && b.audio_wants_new_segment();
                 // A toggle's ask, under the same gap; one that falls inside the gap
                 // waits for it, so ten toggles in a row give one rotation. A timed
-                // rotation carries it.
+                // rotation carries it, and every audio plan drops the asks from before
+                // it (`audio_plan`), so a toggle while paused rotates nothing later.
                 let toggled = !timed
                     && !guard_hit
                     && gap_ok
@@ -3024,12 +3099,118 @@ mod tests {
     }
 
     #[test]
-    fn off_mutes_and_mix_or_own_unmutes() {
-        let keys = vec!["spotify".to_string()];
-        let m = muted_after(Default::default(), &keys, AppState::Off);
-        assert!(m.contains("spotify"));
-        assert!(!muted_after(m.clone(), &keys, AppState::Mix).contains("spotify"));
-        assert!(!muted_after(m, &keys, AppState::Own).contains("spotify"));
+    fn the_live_keys_and_mutes_follow_the_map() {
+        let c = Config::defaults(PathBuf::from("clips"));
+        let discord = discord_keys();
+        let keys = |m: &AppMap, game: Option<&str>| live_keys(m, m, &c, game, &discord);
+        let mut m = apps::initial(&c);
+        // Off: kept out of track 1 and its own track silent.
+        assert!(apps::set_state(&mut m, "spotify", AppState::Off, true));
+        let (k, muted) = keys(&m, None);
+        assert!(k.contains(&"spotify".to_string()), "{k:?}");
+        assert!(muted.contains("spotify"));
+        // Mix and Own: in neither.
+        for to in [AppState::Mix, AppState::Own] {
+            assert!(apps::set_state(&mut m, "spotify", to, true));
+            let (k, muted) = keys(&m, None);
+            assert!(!k.contains(&"spotify".to_string()), "{to:?}: {k:?}");
+            assert!(!muted.contains("spotify"), "{to:?}");
+        }
+        // A Discord client is in K whatever its state; only Off mutes its track.
+        for (to, silent) in [(DiscordState::Off, true), (DiscordState::Own, false)] {
+            apps::set_discord(&mut m, to);
+            let (k, muted) = keys(&m, None);
+            for d in &discord {
+                assert!(k.contains(d), "{to:?}: {d} in K");
+                assert_eq!(muted.contains(d), silent, "{to:?}: {d}");
+            }
+        }
+        // The game set to Off is kept out and muted like any app.
+        assert!(apps::set_state(&mut m, "game", AppState::Off, true));
+        let (k, muted) = keys(&m, Some("game"));
+        assert!(k.contains(&"game".to_string()) && muted.contains("game"));
+        // A test's Discord stand-in (Off in the route map only) follows the Discord
+        // state, as a client does.
+        let mut route = m.clone();
+        route.apps.insert(
+            "standin".into(),
+            apps::AppEntry {
+                state: AppState::Off,
+                pinned: false,
+                title: None,
+            },
+        );
+        let like = [discord.clone(), vec!["standin".to_string()]].concat();
+        let (k, muted) = live_keys(&m, &route, &c, None, &like);
+        assert!(k.contains(&"standin".to_string()) && !muted.contains("standin"));
+        apps::set_discord(&mut m, DiscordState::Off);
+        assert!(live_keys(&m, &route, &c, None, &like).1.contains("standin"));
+    }
+
+    #[test]
+    fn device_tracks_are_the_connected_non_default_devices_by_name() {
+        let out = |id: &str, name: &str, is_default: bool| OutputDevice {
+            id: id.into(),
+            name: name.into(),
+            is_default,
+        };
+        let outputs = [
+            out("{spk}", "Speakers", true),
+            out("{chat}", "Sonar Chat", false),
+            out("{media}", "Sonar Media", false),
+            out("{twin}", "Sonar Chat", false),
+        ];
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The config's order and spelling; a device that is not connected has no track.
+        assert_eq!(
+            device_track_names(&ids(&["{MEDIA}", "{gone}", "{chat}"]), &outputs),
+            ["Sonar Media", "Sonar Chat"]
+        );
+        // The default device is the mix, never a track of its own; a name comes once.
+        assert_eq!(
+            device_track_names(&ids(&["{spk}", "{chat}", "{twin}"]), &outputs),
+            ["Sonar Chat"]
+        );
+        assert!(device_track_names(&[], &outputs).is_empty());
+    }
+
+    #[test]
+    fn the_apps_writer_tries_a_failed_write_again() {
+        let dir = std::env::temp_dir().join(format!("dejavu-p9-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A file where the data directory should be: every write fails.
+        let blocked = dir.join("blocked");
+        fs::write(&blocked, b"x").unwrap();
+        let w = Arc::new(AppsWriter::default());
+        let d = Arc::new(RwLock::new(blocked));
+        let worker = {
+            let (w, d) = (Arc::clone(&w), Arc::clone(&d));
+            thread::spawn(move || w.run(&d))
+        };
+        let mut m = apps::initial(&Config::defaults(PathBuf::from("clips")));
+        apps::set_state(&mut m, "spotify", AppState::Own, true);
+        w.push(m.clone());
+        assert!(
+            !w.flush(Duration::from_millis(300)),
+            "nothing is written yet"
+        );
+        assert!(lock(&w.queue).dirty(), "the toggle is still owed");
+        // The directory works again: the same map is written at the next try, with
+        // no new toggle.
+        let good = dir.join("data");
+        write(&d, good.clone());
+        assert!(w.flush(Duration::from_secs(5)), "written on a retry");
+        let text = fs::read_to_string(good.join(apps::APPS_FILE)).unwrap();
+        assert_eq!(apps::parse(&text).unwrap(), m);
+        // At exit a map that still cannot be written gets one last try, and the
+        // worker ends.
+        write(&d, dir.join("blocked"));
+        apps::set_state(&mut m, "spotify", AppState::Off, true);
+        w.push(m);
+        w.stop();
+        worker.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

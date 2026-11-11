@@ -155,6 +155,10 @@ fn manager_is_dead(code: HRESULT) -> bool {
 pub struct AppsSnapshot {
     pub taken: Instant,
     pub sessions: Vec<SessionRow>,
+    /// The endpoints whose session list is whole here: opened, no session waiting to be
+    /// held again, and every held session's owner known. A device that is not listed
+    /// has no table a keep-out check may trust (it fails closed).
+    pub watched: Vec<String>,
     pub peaks: BTreeMap<String, f32>,
     pub titles: BTreeMap<String, String>,
 }
@@ -164,6 +168,7 @@ impl Default for AppsSnapshot {
         AppsSnapshot {
             taken: Instant::now(),
             sessions: Vec::new(),
+            watched: Vec::new(),
             peaks: BTreeMap::new(),
             titles: BTreeMap::new(),
         }
@@ -233,6 +238,8 @@ impl Roots {
 /// State shared between the watcher handle and its worker. Every lock here is a leaf.
 struct Shared {
     snap: RwLock<Arc<AppsSnapshot>>,
+    /// Set by the worker's first publish: until then `snap` is the empty placeholder.
+    published: AtomicBool,
     listeners: Mutex<Vec<Listener>>,
     roots: Mutex<Roots>,
 }
@@ -516,6 +523,7 @@ impl SessionWatcher {
     pub fn start() -> SessionWatcher {
         let shared = Arc::new(Shared {
             snap: RwLock::new(Arc::new(AppsSnapshot::default())),
+            published: AtomicBool::new(false),
             listeners: Mutex::new(Vec::new()),
             roots: Mutex::new(Roots::default()),
         });
@@ -603,6 +611,12 @@ impl SessionWatcher {
             msg: Msg::Stop,
             thread: 0,
         });
+        if h.thread().id() == std::thread::current().id() {
+            // Dropped on its own worker (a listener held the last owner of what holds
+            // the watcher): the loop ends at that message, and a thread cannot join
+            // itself.
+            return;
+        }
         let deadline = Instant::now() + STOP_JOIN;
         while !h.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -621,17 +635,35 @@ impl Drop for SessionWatcher {
     }
 }
 
-/// `SessionWatcher::reader`: the watcher's last snapshot, or `None` once the watcher is
-/// gone. A clone of an `Arc` per read, never a wait on the worker and never a
-/// `GetSessionEnumerator` call.
+/// `SessionWatcher::reader`: the watcher's last snapshot, or `None` before its first one
+/// and once the watcher is gone (a reader fails closed on `None`). A clone of an `Arc`
+/// per read, never a wait on the worker and never a `GetSessionEnumerator` call.
 #[derive(Clone)]
 pub struct SnapshotReader(std::sync::Weak<Shared>);
 
 impl SnapshotReader {
     pub fn snapshot(&self) -> Option<Arc<AppsSnapshot>> {
         let shared = self.0.upgrade()?;
+        if !shared.published.load(Ordering::SeqCst) {
+            return None;
+        }
         let g = shared.snap.read().unwrap_or_else(PoisonError::into_inner);
         Some(Arc::clone(&g))
+    }
+
+    /// `snapshot`, waiting up to `limit` for the watcher's first one (a capture that
+    /// starts right after the watcher). Never called on the hotkey, UI or save path.
+    pub fn first_snapshot(&self, limit: Duration) -> Option<Arc<AppsSnapshot>> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(s) = self.snapshot() {
+                return Some(s);
+            }
+            if self.0.strong_count() == 0 || Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -1141,8 +1173,12 @@ impl Worker {
     fn publish(&mut self) {
         let mut sessions = Vec::new();
         let mut peaks: BTreeMap<String, f32> = BTreeMap::new();
+        let mut watched = Vec::new();
         for ep in &self.endpoints {
             let on_default = self.default_id.as_deref() == Some(ep.id());
+            if ep.resync.at.is_none() && ep.sessions.values().all(|h| h.owner.is_some()) {
+                watched.push(ep.id().to_string());
+            }
             for h in ep.sessions.values() {
                 let Some(n) = &h.owner else {
                     continue;
@@ -1168,6 +1204,8 @@ impl Worker {
         sessions.sort_by(|a, b| (&a.key, a.pid, &a.device).cmp(&(&b.key, b.pid, &b.device)));
         sessions.dedup();
         let titles = snapshot_titles(&sessions, &self.descriptions);
+        watched.sort();
+        watched.dedup();
         let changed = {
             let old = self
                 .shared
@@ -1179,6 +1217,7 @@ impl Worker {
         let next = Arc::new(AppsSnapshot {
             taken: Instant::now(),
             sessions,
+            watched,
             peaks,
             titles,
         });
@@ -1191,6 +1230,7 @@ impl Worker {
                 .unwrap_or_else(PoisonError::into_inner);
             *g = next;
         }
+        self.shared.published.store(true, Ordering::SeqCst);
         if changed {
             let listeners = com::lock(&self.shared.listeners).clone();
             for f in listeners {
