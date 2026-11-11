@@ -3181,6 +3181,32 @@ fn audio_player_audio_never_in_the_mix() {
         "the player is in track 1 at {at} ms ({worst:.5} against {top:.5}, 20 dB)"
     );
     assert!(game > DUAL_MEASURABLE, "the game is missing from its track");
+    // While the player played, track 1 holds the Game track's frames: the child's tone
+    // is there window for window, though the endpoint's own frames are not written.
+    let child = |k: usize| {
+        dejavu_win::mf::stream_tone_windows(&gated.path, k, CHILD_HZ, 100).expect("tone windows")
+    };
+    let (in_mix, in_game) = (child(0), child(1));
+    let mut compared = 0;
+    for i in 10..((paused - 300) / 100).max(10) as usize {
+        let (Some(m), Some(g)) = (in_mix.get(i), in_game.get(i)) else {
+            continue;
+        };
+        if *g < DUAL_MEASURABLE {
+            continue;
+        }
+        compared += 1;
+        assert!(
+            *m > *g / 2.0,
+            "track 1 lost the game at {} ms while the player played ({m:.5} against {g:.5} in the Game track)",
+            i * 100
+        );
+    }
+    println!("player audio: the game is in track 1 in {compared} windows of 100 ms");
+    assert!(
+        compared > 0,
+        "the game's tone was not measurable in its track while the player played"
+    );
     let latency = latency.expect("the tone ends in the ungated capture");
     assert!(
         2 * latency < PLAYER_AUDIO_TAIL.as_millis() as i64,

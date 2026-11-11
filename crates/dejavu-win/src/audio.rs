@@ -24,7 +24,9 @@
 //! every capture that can hear it records silence for the packets it reads then (track
 //! 1's system part off the sum and off an include of another app, every extra device,
 //! every device track and every routed device an Own track records whole). Include
-//! captures and the sum's members never take DejaVu in, so they are left as they are.
+//! captures and the sum's members never take DejaVu in, so they are left as they are,
+//! and track 1 holds the Game track's frames for that time (`GameFill`), so the game's
+//! sound stays in the clip.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -1708,6 +1710,148 @@ impl MixHold {
     }
 }
 
+/// How long track 1's held frames wait past `GUARD_HOLD` for the Game track's frames
+/// (`held_ready`) before they are written without them. The Game track is written to
+/// the same position in the same tick, so the wait is one tick unless that write
+/// stalls; the bound keeps the hold from growing in an always-on process.
+const GAME_FILL_WAIT_FRAMES: i64 = RATE as i64 / 2;
+
+/// Task 17': what track 1 holds in place of the system frames the player gate took
+/// out. The gate leaves silence in the hold (`MixHold::sys`) for every frame read while
+/// the player may be heard. The Game track's include captures never hear DejaVu, so
+/// its frames for the same mix positions (each member at its lag, after the track's
+/// live mute) are put there when the held frames are written: the game's sound stays
+/// in track 1 and in the Mix copy. Without a Game track with a capture nothing is fed
+/// and those frames stay silent. Pump thread only.
+#[derive(Debug, Default)]
+struct GameFill {
+    /// Mix position ranges `[from, to)` still in the hold whose system part the gate
+    /// replaced with silence, oldest first.
+    gated: VecDeque<(i64, i64)>,
+    /// The Game track's frames (interleaved) from mix position `feed_from` on, kept
+    /// only from the first gated position.
+    feed: VecDeque<i16>,
+    feed_from: i64,
+    /// Mix position the Game track is written up to.
+    fed_to: i64,
+}
+
+impl GameFill {
+    /// The gate replaced the system part of the `frames` held from mix position `from`.
+    fn gate(&mut self, from: i64, frames: i64) {
+        if frames <= 0 {
+            return;
+        }
+        match self.gated.back_mut() {
+            Some(last) if last.1 == from => last.1 = from + frames,
+            _ => self.gated.push_back((from, from + frames)),
+        }
+    }
+
+    /// The Game track wrote `frames` (interleaved, after its mute) at mix position
+    /// `at`; what it skipped before them is silence.
+    fn feed(&mut self, at: i64, frames: &[i16]) {
+        let ch = CHANNELS as usize;
+        let n = (frames.len() / ch) as i64;
+        self.fed_to = self.fed_to.max(at + n);
+        let Some(&(first, _)) = self.gated.front() else {
+            self.feed.clear();
+            return;
+        };
+        if at + n <= first {
+            return;
+        }
+        if self.feed.is_empty() {
+            self.feed_from = at.max(first);
+        }
+        let mut have = self.feed_from + (self.feed.len() / ch) as i64;
+        if at > have {
+            self.feed
+                .extend(std::iter::repeat_n(0, (at - have) as usize * ch));
+            have = at;
+        }
+        let skip = (have - at) as usize;
+        if skip < n as usize {
+            self.feed.extend(&frames[skip * ch..n as usize * ch]);
+        }
+    }
+
+    /// How many of the `n` held frames from mix position `from` can be written now:
+    /// all of them, or those before the first gated frame the Game track is not yet
+    /// written to.
+    fn ready(&self, from: i64, n: i64) -> i64 {
+        let unfed = self
+            .gated
+            .iter()
+            .find(|r| r.1 > self.fed_to)
+            .map(|r| r.0.max(self.fed_to));
+        match unfed {
+            Some(p) if p < from + n => (p - from).max(0),
+            _ => n,
+        }
+    }
+
+    /// Adds the Game track's frames to the gated ones among the `n` held frames from
+    /// mix position `from` (`sys` starts there), as they are written, and forgets what
+    /// those frames needed.
+    fn fill(&mut self, from: i64, n: i64, sys: &mut VecDeque<i16>) {
+        let ch = CHANNELS as usize;
+        let end = from + n;
+        let fed = self.feed_from + (self.feed.len() / ch) as i64;
+        while let Some(&(a, b)) = self.gated.front() {
+            if a >= end {
+                break;
+            }
+            let lo = a.max(from).max(self.feed_from);
+            let hi = b.min(end).min(fed);
+            for p in lo..hi {
+                for c in 0..ch {
+                    let v = self.feed[(p - self.feed_from) as usize * ch + c];
+                    if let Some(d) = sys.get_mut((p - from) as usize * ch + c) {
+                        *d = d.saturating_add(v);
+                    }
+                }
+            }
+            if b > end {
+                self.gated[0].0 = end;
+                break;
+            }
+            self.gated.pop_front();
+        }
+        match self.gated.front() {
+            None => self.feed.clear(),
+            Some(&(a, _)) => {
+                let cut = ((a - self.feed_from).max(0) as usize * ch).min(self.feed.len());
+                self.feed.drain(..cut);
+                self.feed_from += (cut / ch) as i64;
+            }
+        }
+    }
+}
+
+/// `flush_hold` before its write: how many of the held frames beyond the newest `keep`
+/// go out now, with the Game track's frames put into the gated ones (`fill`: there is a
+/// Game track to feed them). Gated frames wait for that track, at most
+/// `GAME_FILL_WAIT_FRAMES`; the segment's end (`keep` 0) writes everything.
+fn held_ready(h: &mut MixHold, fill: Option<&mut GameFill>, keep: i64) -> i64 {
+    let all = (h.sys.len() / CHANNELS as usize) as i64 - keep;
+    if all <= 0 {
+        return 0;
+    }
+    let Some(fill) = fill else {
+        return all;
+    };
+    let n = if keep > 0 {
+        fill.ready(h.from, all).max(all - GAME_FILL_WAIT_FRAMES)
+    } else {
+        all
+    };
+    if n > 0 {
+        fill.fill(h.from, n, &mut h.sys);
+    }
+    n
+}
+
 /// The QPC clock now, in seconds (the unit of `stamp`).
 fn qpc_now() -> f64 {
     let (mut v, mut f) = (0i64, 0i64);
@@ -2235,10 +2379,68 @@ fn own_hears_player(device: bool, routed: bool, audible: bool) -> bool {
     audible && (device || routed)
 }
 
-/// Logged once per change while a pump has a capture the player could reach.
-const PLAYER_ON_NOTE: &str =
-    "audio: the player is playing; the captures that could hear it record silence";
-const PLAYER_OFF_NOTE: &str = "audio: the player stopped; every capture records again";
+/// Logged once per change while track 1's system capture could hear the player.
+const PLAYER_ON_NOTE: &str = "audio: the player is playing; track 1 holds the game only";
+const PLAYER_OFF_NOTE: &str = "audio: the player stopped; track 1 is the full mix again";
+/// The same when track 1 cannot hear it (the sum, an include of another app) and only
+/// an extra device or a track that records a device could.
+const PLAYER_ON_DEVICES_NOTE: &str =
+    "audio: the player is playing; the devices that could hear it record silence";
+const PLAYER_OFF_DEVICES_NOTE: &str = "audio: the player stopped; every device records again";
+
+/// The line for a change of the player flag: `track_one` is `Pump::player_gate`,
+/// `devices` whether an extra device or a track that records a device is there.
+fn player_note(on: bool, track_one: bool, devices: bool) -> Option<&'static str> {
+    match (track_one, devices, on) {
+        (true, _, true) => Some(PLAYER_ON_NOTE),
+        (true, _, false) => Some(PLAYER_OFF_NOTE),
+        (false, true, true) => Some(PLAYER_ON_DEVICES_NOTE),
+        (false, true, false) => Some(PLAYER_OFF_DEVICES_NOTE),
+        (false, false, _) => None,
+    }
+}
+
+/// One main packet's system frames as `write_frames` uses them (Task 17').
+struct SystemFrames<'a> {
+    /// For the Own tracks' timing reference, which is never written: always the
+    /// frames as captured.
+    reference: Option<&'a [u8]>,
+    /// For track 1, its hold and the game tee: silence while the player gate holds.
+    written: Option<&'a [u8]>,
+    /// The gate took real frames out (`GameFill::gate`).
+    replaced: bool,
+}
+
+/// `gated`: track 1's capture can hear the player and the player may be heard now.
+fn split_system(bytes: Option<&[u8]>, gated: bool) -> SystemFrames<'_> {
+    SystemFrames {
+        reference: bytes,
+        written: if gated { None } else { bytes },
+        replaced: gated && bytes.is_some(),
+    }
+}
+
+/// Whether a packet of an extra device is queued as silence: the packet says so, or
+/// the player may be heard (an extra is an endpoint recorded whole, Task 17').
+fn extra_packet_silent(player: bool, flags: u32, null: bool) -> bool {
+    player || flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || null
+}
+
+/// The side that feeds track 1 while the player gate holds (`GameFill`): the planned
+/// Game track with captures of its own. `gate`: `Pump::player_gate`; `include`: track 1
+/// is an include capture (the app-only window, which holds that app alone); `held`:
+/// track 1 is written out of the guard's hold, where the fill happens.
+fn game_feeder(
+    gate: bool,
+    include: bool,
+    held: bool,
+    mut sides: impl Iterator<Item = (TrackKind, bool)>,
+) -> Option<usize> {
+    if !gate || include || !held {
+        return None;
+    }
+    sides.position(|(kind, own)| kind == TrackKind::Game && own)
+}
 
 /// What track 1's system part is captured from (`main_source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3104,6 +3306,17 @@ impl AudioLoopback {
         let copy_side = sides
             .iter()
             .position(|s| matches!(s.source, Source::MixTee));
+        // Task 17': the Game track feeds track 1 while the player gate holds.
+        let game_side = game_feeder(
+            player_gate,
+            include_only,
+            hold.is_some(),
+            tracks
+                .iter()
+                .skip(1)
+                .zip(&sides)
+                .map(|(t, s)| (t.kind, matches!(&s.source, Source::Own(o) if !o.device))),
+        );
         let state = Arc::new(Mutex::new(MtaSend(Pump {
             writer,
             stream,
@@ -3139,6 +3352,8 @@ impl AudioLoopback {
             own_disc: false,
             player_gate,
             player_on: false,
+            game_side,
+            fill: GameFill::default(),
         })));
         let stopping = Arc::new(AtomicBool::new(false));
         let pump = {
@@ -3371,6 +3586,10 @@ struct Pump {
     /// that saw it. While it holds, track 1's system part (when `player_gate`), every
     /// extra device and every track that records an endpoint get silence.
     player_on: bool,
+    /// The side whose frames track 1 holds while the gate is on (`game_feeder`).
+    game_side: Option<usize>,
+    /// The gated frames in the hold and the Game track's frames for them.
+    fill: GameFill,
 }
 
 /// One track after the mix.
@@ -3545,14 +3764,13 @@ impl Pump {
             return;
         }
         self.player_on = on;
-        let reaches = self.player_gate
-            || !self.extras.is_empty()
+        let devices = !self.extras.is_empty()
             || self
                 .sides
                 .iter()
                 .any(|s| matches!(&s.source, Source::Own(o) if o.device || o.routed));
-        if reaches {
-            log::write(if on { PLAYER_ON_NOTE } else { PLAYER_OFF_NOTE });
+        if let Some(note) = player_note(on, self.player_gate, devices) {
+            log::write(note);
         }
     }
 
@@ -3929,7 +4147,7 @@ impl Pump {
             }
             let time = stamp(qpc, flags);
             let player = player || crate::player::audible();
-            if player || flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null() {
+            if extra_packet_silent(player, flags, data.is_null()) {
                 e.mixer.queue_silence(frames as usize, time);
             } else {
                 // SAFETY: WASAPI hands over `frames` frames of our 16-bit stereo format,
@@ -4060,15 +4278,17 @@ impl Pump {
             self.main_next_time += frames as f64 / RATE as f64;
         }
         let samples = frames as usize * CHANNELS as usize;
-        // The Own tracks' timing reference is never written, so it keeps the frames.
-        self.push_own_reference(bytes, frames);
         // Task 17': frames read while the player may be heard are silence from here on,
-        // in the hold too, so they stay silent whenever they are written.
-        let bytes = if self.player_gate && self.player_now() {
-            None
-        } else {
-            bytes
-        };
+        // in the hold too, so they stay silent whenever they are written. The Own
+        // tracks' timing reference is never written, so it keeps the frames.
+        let system = split_system(bytes, self.player_gate && self.player_now());
+        self.push_own_reference(system.reference, frames);
+        let bytes = system.written;
+        if system.replaced && self.game_side.is_some() && self.hold.is_some() {
+            // The Game track's frames for these positions take their place when the
+            // hold is written.
+            self.fill.gate(self.written, frames);
+        }
         let lockstep = self.sides.iter().any(|s| {
             matches!(
                 s.source,
@@ -4239,7 +4459,7 @@ impl Pump {
             return Ok(());
         };
         let ch = CHANNELS as usize;
-        let n = (h.sys.len() / ch) as i64 - keep;
+        let n = held_ready(h, self.game_side.map(|_| &mut self.fill), keep);
         if n <= 0 {
             return Ok(());
         }
@@ -4344,6 +4564,10 @@ impl Pump {
                 self.emit_own(i, self.written - GUARD_HOLD_FRAMES)?;
             }
         }
+        if self.game_side.is_some() {
+            // Held frames of track 1 that waited for the Game track's (`held_ready`).
+            self.flush_hold(GUARD_HOLD_FRAMES)?;
+        }
         Ok(())
     }
 
@@ -4407,6 +4631,11 @@ impl Pump {
         let gap = (upto - from - frames).max(0);
         o.mute.apply(upto - frames, &mut o.out);
         let out = std::mem::take(&mut o.out);
+        if self.game_side == Some(i) {
+            // After the mute: a game turned Off, or one a kept-out app joined, feeds
+            // silence.
+            self.fill.feed(upto - frames, &out);
+        }
         let r = self
             .side_silence(i, gap)
             .and_then(|()| self.emit_side(i, Some(&out), frames));
@@ -6784,5 +7013,340 @@ mod tests {
         const {
             assert!(SIDE_MUTE_TAIL_FRAMES > VAD_STAMP_LAG_FRAMES + JITTER_FRAMES);
         }
+    }
+
+    /// Track 1's path through the pump for the player gate, on the pump's own pieces:
+    /// `split_system` and `GameFill::gate` as `write_frames` runs them, the hold as
+    /// `write_held` fills it, the Game track's write as `emit_own` feeds it and
+    /// `held_ready` plus `MixHold::take` as `flush_hold` writes. The mic is 1 on every
+    /// frame; the Game track's frame at mix position `p` is `game(p)`.
+    struct HoldRig {
+        h: MixHold,
+        fill: GameFill,
+        feeder: bool,
+        keep: i64,
+        written: i64,
+        game_to: i64,
+        /// What the Own tracks' reference got, and what track 1 wrote.
+        reference: Vec<i16>,
+        out: Vec<i16>,
+    }
+
+    fn game(p: i64) -> i16 {
+        1000 + p as i16
+    }
+
+    impl HoldRig {
+        fn new(feeder: bool, keep: i64) -> HoldRig {
+            HoldRig {
+                h: MixHold {
+                    from: 0,
+                    sys: VecDeque::new(),
+                    mic: VecDeque::new(),
+                    flags: Arc::default(),
+                    closed_to: 0,
+                    out: Vec::new(),
+                },
+                fill: GameFill::default(),
+                feeder,
+                keep,
+                written: 0,
+                game_to: 0,
+                reference: Vec::new(),
+                out: Vec::new(),
+            }
+        }
+
+        /// One main packet of `frames` frames of value `v`, read while the player gate
+        /// holds (`gated`) or not.
+        fn packet(&mut self, v: i16, frames: i64, gated: bool) {
+            let samples = frames as usize * CHANNELS as usize;
+            let raw: Vec<u8> = std::iter::repeat_n(v.to_le_bytes(), samples)
+                .flatten()
+                .collect();
+            let system = split_system(Some(&raw), gated);
+            self.reference.extend(
+                system
+                    .reference
+                    .expect("the reference keeps the frames")
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c)),
+            );
+            if system.replaced && self.feeder {
+                self.fill.gate(self.written, frames);
+            }
+            match system.written {
+                None => self.h.sys.extend(std::iter::repeat_n(0, samples)),
+                Some(b) => self
+                    .h
+                    .sys
+                    .extend(b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c))),
+            }
+            self.h.mic.extend(std::iter::repeat_n(1, samples));
+            self.written += frames;
+            self.flush(self.keep);
+        }
+
+        /// `tick_own`, or `level_sides` with `upto` at the mix's end: the Game track
+        /// writes up to `upto`, then track 1's hold is written again.
+        fn game_tick(&mut self, upto: i64, keep: i64) {
+            if upto > self.game_to {
+                let frames: Vec<i16> = (self.game_to..upto)
+                    .flat_map(|p| [game(p), game(p)])
+                    .collect();
+                self.fill.feed(self.game_to, &frames);
+                self.game_to = upto;
+            }
+            self.flush(keep);
+        }
+
+        fn flush(&mut self, keep: i64) {
+            let fill = self.feeder.then_some(&mut self.fill);
+            let n = held_ready(&mut self.h, fill, keep);
+            if n <= 0 {
+                return;
+            }
+            let closed = self.h.closed(self.h.from, n);
+            self.h.from += n;
+            self.out.extend_from_slice(self.h.take(n as usize, closed));
+        }
+
+        /// Track 1's value at frame `p` (both channels alike).
+        fn at(&self, p: i64) -> i16 {
+            let i = p as usize * CHANNELS as usize;
+            assert_eq!(self.out[i], self.out[i + 1]);
+            self.out[i]
+        }
+    }
+
+    #[test]
+    fn track_one_holds_the_game_only_while_the_player_is_audible() {
+        // Packets of 2 frames, the hold keeps 6. Frames 4..10 are read while the player
+        // may be heard: the endpoint's frames there (20, with the player in them) are
+        // never written, the Game track's are.
+        let mut r = HoldRig::new(true, 6);
+        for i in 0..12i64 {
+            let gated = (2..5).contains(&i);
+            r.packet(if gated { 20 } else { 10 }, 2, gated);
+            r.game_tick(r.written - r.keep, r.keep);
+        }
+        assert_eq!(r.out.len(), 2 * (24 - 6), "written up to the hold");
+        for p in 0..18 {
+            let want = if (4..10).contains(&p) {
+                game(p) + 1
+            } else {
+                10 + 1
+            };
+            assert_eq!(r.at(p), want, "frame {p}");
+        }
+        // The Own tracks' timing reference kept every frame, the gated ones too.
+        assert_eq!(&r.reference[2 * 4..2 * 6], [20, 20, 20, 20]);
+        assert!(r.fill.gated.is_empty() && r.fill.feed.is_empty());
+    }
+
+    #[test]
+    fn gated_frames_wait_for_the_game_track_and_no_others_do() {
+        let mut r = HoldRig::new(true, 4);
+        // Not gated: written as the hold lets them go, before the Game track is.
+        for _ in 0..4 {
+            r.packet(10, 2, false);
+        }
+        assert_eq!(r.out.len(), 2 * 4);
+        // Gated frames 8..12 leave the hold only once the Game track is written there.
+        r.packet(20, 2, true);
+        r.packet(20, 2, true);
+        r.packet(10, 2, false);
+        r.packet(10, 2, false);
+        assert_eq!(r.out.len(), 2 * 8, "the frames before the gated ones");
+        r.packet(10, 2, false);
+        assert_eq!(r.out.len(), 2 * 8, "frame 8 waits for the Game track");
+        r.game_tick(r.written - r.keep, r.keep);
+        assert_eq!(r.out.len(), 2 * 14);
+        assert_eq!(
+            (8..14).map(|p| r.at(p)).collect::<Vec<_>>(),
+            [game(8) + 1, game(9) + 1, game(10) + 1, game(11) + 1, 11, 11]
+        );
+    }
+
+    #[test]
+    fn gated_frames_stay_silent_without_a_game_track_also_after_the_player_stopped() {
+        let mut r = HoldRig::new(false, 6);
+        r.packet(10, 2, false);
+        r.packet(20, 2, true);
+        r.packet(20, 2, true);
+        // The player stopped; the gated frames are still in the hold.
+        assert_eq!(r.out.len(), 0);
+        for _ in 0..3 {
+            r.packet(10, 2, false);
+        }
+        r.flush(0);
+        assert_eq!(
+            (0..12).map(|p| r.at(p)).collect::<Vec<_>>(),
+            [11, 11, 1, 1, 1, 1, 11, 11, 11, 11, 11, 11],
+            "the mic alone where the player could be heard"
+        );
+    }
+
+    #[test]
+    fn the_segments_end_fills_the_held_tail_from_the_game_track() {
+        let mut r = HoldRig::new(true, 6);
+        r.packet(10, 2, false);
+        r.packet(20, 2, true);
+        r.packet(20, 2, true);
+        assert!(r.out.is_empty());
+        // `level_sides` writes the Game track to the mix's end, then `flush_hold(0)`.
+        r.game_tick(r.written, 0);
+        assert_eq!(
+            (0..6).map(|p| r.at(p)).collect::<Vec<_>>(),
+            [11, 11, game(2) + 1, game(3) + 1, game(4) + 1, game(5) + 1]
+        );
+        assert!(r.h.sys.is_empty() && r.fill.gated.is_empty() && r.fill.feed.is_empty());
+    }
+
+    #[test]
+    fn a_game_track_that_stalls_never_grows_the_hold_or_opens_the_gate() {
+        let keep = 6;
+        let mut r = HoldRig::new(true, keep);
+        // The Game track is never written: gated frames go out as the mic alone once
+        // they waited `GAME_FILL_WAIT_FRAMES`, and the hold stays bounded.
+        let packets = (keep + GAME_FILL_WAIT_FRAMES) / 100 + 20;
+        for _ in 0..packets {
+            r.packet(20, 100, true);
+            let held = (r.h.sys.len() / CHANNELS as usize) as i64;
+            assert!(
+                held <= keep + GAME_FILL_WAIT_FRAMES,
+                "the hold grew to {held}"
+            );
+        }
+        assert!(r.out.len() >= 2 * 1000);
+        assert!(r.out.iter().all(|v| *v == 1), "silence plus the mic");
+        // A wait that is far shorter than the hold: the frames behind it never queue up
+        // past the guard's own bound.
+        const {
+            assert!(GAME_FILL_WAIT_FRAMES < GUARD_HOLD_FRAMES);
+        }
+    }
+
+    #[test]
+    fn frames_the_guard_closed_stay_the_mic_alone_whatever_the_game_track_feeds() {
+        let mut r = HoldRig::new(true, 2);
+        // A kept-out app ran while frames 0..4 were captured.
+        r.h.closed_to = 4;
+        for _ in 0..4 {
+            r.packet(20, 2, true);
+            r.game_tick(r.written - r.keep, r.keep);
+        }
+        assert_eq!(
+            (0..6).map(|p| r.at(p)).collect::<Vec<_>>(),
+            [1, 1, 1, 1, game(4) + 1, game(5) + 1]
+        );
+    }
+
+    #[test]
+    fn the_game_fill_places_each_fed_frame_at_its_own_position() {
+        let mut f = GameFill::default();
+        // Nothing gated: nothing is kept, only the position.
+        f.feed(0, &[5, 5, 5, 5]);
+        assert!(f.feed.is_empty());
+        assert_eq!(f.fed_to, 2);
+        // Ranges that touch are one; a later one is its own.
+        f.gate(10, 2);
+        f.gate(12, 2);
+        f.gate(20, 1);
+        f.gate(21, 0);
+        assert_eq!(f.gated, [(10, 14), (20, 21)]);
+        // Frames before the first gated one are dropped, a skipped stretch is silence.
+        f.feed(8, &[1, 1, 2, 2, 3, 3]);
+        assert_eq!((f.feed_from, f.feed.len()), (10, 2));
+        f.feed(12, &[7, 7]);
+        assert_eq!(f.feed, [3, 3, 0, 0, 7, 7]);
+        assert_eq!(f.fed_to, 13);
+        // Held frames 9..15: 13 is gated and not fed yet, so 9..13 can go.
+        assert_eq!(f.ready(9, 6), 4);
+        let mut sys: VecDeque<i16> = VecDeque::from(vec![9, 9, 0, 0, 0, 0, 0, 0]);
+        f.fill(9, 4, &mut sys);
+        assert_eq!(sys, [9, 9, 3, 3, 0, 0, 7, 7]);
+        assert_eq!(f.gated, [(13, 14), (20, 21)]);
+        assert_eq!((f.feed_from, f.feed.len()), (13, 0));
+        // Fed past the range: everything up to the next gated frame goes.
+        f.feed(13, &[4, 4, 6, 6]);
+        assert_eq!(f.ready(13, 5), 5);
+        assert_eq!(f.ready(13, 8), 7, "frame 20 is gated and not fed");
+        // A sum that would overflow saturates.
+        let mut sys: VecDeque<i16> = VecDeque::from(vec![i16::MAX, i16::MIN, 1, 1]);
+        f.fill(13, 2, &mut sys);
+        assert_eq!(sys, [i16::MAX, i16::MIN + 4, 1, 1]);
+        assert_eq!(f.gated, [(20, 21)]);
+    }
+
+    #[test]
+    fn the_game_track_feeds_track_one_only_where_the_gate_and_the_hold_are() {
+        let sides = || {
+            [
+                (TrackKind::Mic, false),
+                (TrackKind::App, true),
+                (TrackKind::Game, true),
+                (TrackKind::Device, false),
+            ]
+            .into_iter()
+        };
+        assert_eq!(game_feeder(true, false, true, sides()), Some(2));
+        assert_eq!(game_feeder(false, false, true, sides()), None, "no gate");
+        // The app-only window holds that app alone, DejaVu's own window too.
+        assert_eq!(game_feeder(true, true, true, sides()), None);
+        assert_eq!(game_feeder(true, false, false, sides()), None, "no hold");
+        // A Game track that is a tee of track 1, silent or without a capture.
+        let tee = [(TrackKind::Game, false), (TrackKind::App, true)].into_iter();
+        assert_eq!(game_feeder(true, false, true, tee), None);
+    }
+
+    #[test]
+    fn an_extra_devices_packets_are_silence_while_the_player_is_audible() {
+        assert!(extra_packet_silent(true, 0, false));
+        assert!(extra_packet_silent(
+            false,
+            AUDCLNT_BUFFERFLAGS_SILENT,
+            false
+        ));
+        assert!(extra_packet_silent(false, 0, true));
+        assert!(!extra_packet_silent(false, 0, false));
+        assert!(!extra_packet_silent(false, am::DATA_DISCONTINUITY, false));
+    }
+
+    #[test]
+    fn the_player_note_names_track_one_only_when_track_one_is_gated() {
+        assert_eq!(
+            player_note(true, true, false),
+            Some("audio: the player is playing; track 1 holds the game only")
+        );
+        assert_eq!(
+            player_note(false, true, true),
+            Some("audio: the player stopped; track 1 is the full mix again")
+        );
+        assert_eq!(player_note(true, false, true), Some(PLAYER_ON_DEVICES_NOTE));
+        assert_eq!(
+            player_note(false, false, true),
+            Some(PLAYER_OFF_DEVICES_NOTE)
+        );
+        assert_eq!(player_note(true, false, false), None);
+        assert_eq!(player_note(false, false, false), None);
+    }
+
+    #[test]
+    fn the_gate_takes_the_frames_from_track_one_and_leaves_the_reference() {
+        let raw = [1u8, 0, 2, 0];
+        let open = split_system(Some(&raw), false);
+        assert_eq!(open.written, Some(&raw[..]));
+        assert_eq!(open.reference, Some(&raw[..]));
+        assert!(!open.replaced);
+        let shut = split_system(Some(&raw), true);
+        assert_eq!(shut.written, None, "silence in track 1 and its hold");
+        assert_eq!(shut.reference, Some(&raw[..]), "the Own tracks' timing");
+        assert!(shut.replaced);
+        // Silence in: nothing was taken out, so nothing is filled in.
+        let quiet = split_system(None, true);
+        assert!(quiet.written.is_none() && quiet.reference.is_none() && !quiet.replaced);
     }
 }

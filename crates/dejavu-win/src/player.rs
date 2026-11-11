@@ -489,7 +489,8 @@ pub(crate) fn engine_audible(intent: bool, ended: bool, muted: bool, volume: f64
 /// One player's part in `AudibleSet`, shared by its handle and its video thread. The
 /// handle turns it on before it posts a command that may make sound, from its own copy
 /// of the mute and the volume; only the video thread turns it off, from the engine's
-/// state after the command.
+/// state after the command. Once the video thread has ended (`retire`) nothing could
+/// turn it off again, so the handle no longer turns it on.
 #[derive(Debug, Default)]
 pub(crate) struct PlayerSound {
     slot: AtomicBool,
@@ -497,6 +498,9 @@ pub(crate) struct PlayerSound {
     silent: AtomicBool,
     /// Play was asked and no pause, step, open or close since (handle side).
     wants: AtomicBool,
+    /// The video thread ended (device lost, a contained panic, quit): no engine is
+    /// left to make sound and nobody is left to turn the slot off.
+    dead: AtomicBool,
 }
 
 impl PlayerSound {
@@ -509,11 +513,24 @@ impl PlayerSound {
     }
 
     fn arm(&self, set: &AudibleSet, now: u64) {
+        if self.dead.load(Ordering::SeqCst) {
+            return;
+        }
         if self.wants.load(Ordering::SeqCst)
             && !self.muted.load(Ordering::SeqCst)
             && !self.silent.load(Ordering::SeqCst)
         {
-            set.turn(&self.slot, true, now);
+            self.turn_on(set, now);
+        }
+    }
+
+    /// `arm`'s turn. The video thread may have ended between `arm`'s check and here.
+    /// `retire` stores `dead` before it turns the slot off, so either its turn comes
+    /// after this one, or `dead` is seen here and this turn is undone.
+    fn turn_on(&self, set: &AudibleSet, now: u64) {
+        set.turn(&self.slot, true, now);
+        if self.dead.load(Ordering::SeqCst) {
+            set.turn(&self.slot, false, now);
         }
     }
 
@@ -549,14 +566,21 @@ impl PlayerSound {
     pub(crate) fn ended(&self) {
         self.wants.store(false, Ordering::SeqCst);
     }
+
+    /// The video thread's end: off for good. `dead` is stored first, so a handle that
+    /// arms at the same moment either is turned off here or undoes its own turn.
+    pub(crate) fn retire(&self, set: &AudibleSet, now: u64) {
+        self.dead.store(true, Ordering::SeqCst);
+        set.turn(&self.slot, false, now);
+    }
 }
 
-/// Turns a player off when its video thread ends, also by a panic.
+/// Turns a player off for good when its video thread ends, also by a panic.
 struct SoundOff(Arc<PlayerSound>);
 
 impl Drop for SoundOff {
     fn drop(&mut self) {
-        self.0.engine(false, &PLAYERS, now_ms());
+        self.0.retire(&PLAYERS, now_ms());
     }
 }
 
@@ -885,7 +909,9 @@ struct Clip {
     want_audio: usize,
     /// The player muted the engine: the clip may hold another audio track than the Mix
     /// and the player could not select the Mix, so the engine's default (the last
-    /// `trak`) would play.
+    /// `trak`) would play. Set once per clip and never cleared (`SelectAudio` leaves the
+    /// mute alone), so nothing unmutes the engine behind `sync_sound`; a change that
+    /// clears it must call `sync_sound` before its `SetMuted`, as `Muted` does.
     audio_muted: bool,
     /// The selection changed while playing; the next pause reprimes the frame.
     prime: bool,
@@ -2069,6 +2095,66 @@ mod tests {
         s.set_muted(true, &set, 7_000);
         s.set_muted(false, &set, 7_000);
         assert!(!set.audible(7_000 + TAIL_MS), "unmuted after the end");
+    }
+
+    #[test]
+    fn a_player_whose_video_thread_ended_never_turns_audible_again() {
+        let set = AudibleSet::new();
+        let s = Arc::new(PlayerSound::new(opts(false, 1.0)));
+        s.play(&set, 0);
+        assert!(set.audible(0));
+        // The video thread ends (device lost, a contained panic): its guard runs.
+        drop(SoundOff(Arc::clone(&s)));
+        assert!(!s.slot.load(Ordering::SeqCst));
+        assert!(s.dead.load(Ordering::SeqCst));
+        // The handle lives on and the app keeps using it: open, play, unmute, volume.
+        let set = AudibleSet::new();
+        s.retire(&set, 1_000);
+        s.stop_wanting();
+        s.play(&set, 2_000);
+        s.set_muted(true, &set, 2_001);
+        s.set_muted(false, &set, 2_002);
+        s.set_volume(0.0, &set, 2_003);
+        s.set_volume(1.0, &set, 2_004);
+        assert_eq!(
+            set.on.load(Ordering::SeqCst),
+            0,
+            "nothing left to turn it off"
+        );
+        assert!(
+            !set.audible(2_004 + TAIL_MS),
+            "false once the tail has passed"
+        );
+        assert!(!set.audible(1_000_000));
+    }
+
+    #[test]
+    fn an_arm_that_races_the_video_threads_end_undoes_itself() {
+        // The interleaving where `retire` runs whole between `arm`'s check and its
+        // turn: the slot is turned on after the last off, and only the re-check of
+        // `dead` undoes it.
+        let set = AudibleSet::new();
+        let s = PlayerSound::new(opts(false, 1.0));
+        s.retire(&set, 10);
+        s.turn_on(&set, 20);
+        assert_eq!(set.on.load(Ordering::SeqCst), 0);
+        assert!(!s.slot.load(Ordering::SeqCst));
+        assert!(!set.audible(20 + TAIL_MS));
+        // And many real races: the count never stays up.
+        for _ in 0..200 {
+            let set = Arc::new(AudibleSet::new());
+            let s = Arc::new(PlayerSound::new(opts(false, 1.0)));
+            let (set2, s2) = (Arc::clone(&set), Arc::clone(&s));
+            let t = std::thread::spawn(move || s2.retire(&set2, 5));
+            for i in 0..50 {
+                s.play(&set, i);
+                s.set_muted(false, &set, i);
+            }
+            t.join().unwrap();
+            s.play(&set, 100);
+            assert_eq!(set.on.load(Ordering::SeqCst), 0, "left on after the end");
+            assert!(!set.audible(100 + TAIL_MS));
+        }
     }
 
     #[test]
