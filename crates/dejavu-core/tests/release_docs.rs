@@ -141,7 +141,13 @@ fn windows_resolve() -> BTreeSet<String> {
         .unwrap()
         .iter()
         .filter(|p| ids.contains(p["id"].as_str().unwrap()))
-        .map(|p| format!("{} {}", p["name"].as_str().unwrap(), p["version"].as_str().unwrap()))
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["name"].as_str().unwrap(),
+                p["version"].as_str().unwrap()
+            )
+        })
         .collect()
 }
 
@@ -174,7 +180,10 @@ fn notices_cover_every_locked_crate() {
         "not in THIRD-PARTY-NOTICES.txt: {missing:?}"
     );
     for h in &omitted {
-        assert!(!resolve.contains(*h), "{h} is built for Windows but left out");
+        assert!(
+            !resolve.contains(*h),
+            "{h} is built for Windows but left out"
+        );
     }
 }
 
@@ -195,8 +204,16 @@ fn contributing_lists_every_gated_suite() {
         .iter()
         .filter(|s| !text.contains(&format!("`{s}`")))
         .collect();
-    assert!(missing.is_empty(), "CONTRIBUTING.md lacks suites: {missing:?}");
-    for needle in ["--profile gated", "test tones", "-Sign", "release-flags.ps1"] {
+    assert!(
+        missing.is_empty(),
+        "CONTRIBUTING.md lacks suites: {missing:?}"
+    );
+    for needle in [
+        "--profile gated",
+        "test tones",
+        "-Sign",
+        "release-flags.ps1",
+    ] {
         assert!(text.contains(needle), "CONTRIBUTING.md lacks {needle}");
     }
 }
@@ -210,7 +227,10 @@ fn notices_have_the_slint_licence() {
     );
     assert!(txt.contains("Version 2.0"));
     let md = read("THIRD-PARTY-NOTICES.md");
-    assert!(md.contains("AboutSlint"), "the Slint section names the in-app credit");
+    assert!(
+        md.contains("AboutSlint"),
+        "the Slint section names the in-app credit"
+    );
 }
 
 #[test]
