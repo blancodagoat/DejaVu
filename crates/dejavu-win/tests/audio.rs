@@ -2483,3 +2483,188 @@ fn audio_mix_copy_is_last() {
     }
     assert!(c > 0.99, "the copy is not the Mix: {c}");
 }
+
+// ---- Task 15': track 1 behind a virtual mixer ----
+
+/// The non-default output whose name says Chat (SteelSeries Sonar's Chat endpoint).
+fn chat_output() -> Option<OutputDevice> {
+    output_devices()
+        .into_iter()
+        .find(|d| !d.is_default && d.name.to_lowercase().contains("chat"))
+}
+
+/// The plan for one running stand-in that is Off while the sum cannot start (the
+/// activation cap): the exclude route on its tree. `None` (after a SKIP line) when
+/// another app is kept out on this PC (a real Discord client), which makes the plan
+/// fail closed instead.
+fn exclude_plan(what: &str, child: &ChildProc, key: &str) -> Option<(AudioPlan, Vec<String>)> {
+    std::thread::sleep(Duration::from_millis(400));
+    let (p, keys) = planned(&[key], &[], std::process::id(), false);
+    if p.track_one != (TrackOne::Exclude { root: child.pid }) {
+        println!(
+            "SKIP {what}: another app is kept out on this PC (a Discord client?), the route is {:?}",
+            p.track_one
+        );
+        return None;
+    }
+    let names: Vec<String> = keys
+        .iter()
+        .filter(|k| {
+            k.as_str() != audio_route::UNLISTED_OFF && k.as_str() != apps::SYSTEM_SOUNDS_KEY
+        })
+        .cloned()
+        .collect();
+    Some((routed(&[Track::mix()], &p, keys), names))
+}
+
+/// An app kept out of track 1 plays on Sonar's Chat endpoint, which Sonar's mixer
+/// re-renders into the headset: the exclude route would hear that re-render, so the
+/// segment records the default device (Sonar Gaming) whole. The stand-in's 660 Hz is
+/// not in track 1 (20 dB under its level captured on its own device), our 440 Hz on the
+/// default device is. Also prints what today's exclude route of the same tree hears
+/// (Task 15 Step 1's measurement).
+#[test]
+#[ignore = "desktop"]
+fn audio_sonar_chat_off_app_not_in_mix() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sonar chat: no default render device");
+        return;
+    }
+    let Some(chat) = chat_output() else {
+        println!("SKIP sonar chat: no Chat endpoint (no SteelSeries Sonar)");
+        return;
+    };
+    let key = format!("dejavu-standin-chat-{}", std::process::id());
+    let child = child_named(&key, &["tone", "660", "3000", "dual", "device", &chat.id])
+        .expect("the stand-in plays on Chat");
+    let Some((p, _)) = exclude_plan("sonar chat", &child, &key) else {
+        return;
+    };
+    let (guarded_path, exclude_path, own_path) = (
+        tmp("sonar_whole.mp4"),
+        tmp("sonar_exclude.mp4"),
+        tmp("sonar_own.mp4"),
+    );
+    for f in [&guarded_path, &exclude_path, &own_path] {
+        let _ = std::fs::remove_file(f);
+    }
+    let guarded = AudioLoopback::try_start_plan(&guarded_path, &p).expect("guarded capture");
+    let exclude = AudioLoopback::try_start(&exclude_path, child.pid, false, true, false)
+        .expect("exclude capture");
+    let own = AudioLoopback::try_start(&own_path, child.pid, true, true, false)
+        .expect("the stand-in's own capture");
+    let route = guarded.route().to_string();
+    let ours = Tone::play_dual();
+    std::thread::sleep(Duration::from_millis(2000));
+    let (held, wants) = (guarded.track_one_held(), guarded.wants_new_segment());
+    drop(ours);
+    drop(guarded);
+    drop(exclude);
+    drop(own);
+    drop(child);
+    let level = |p: &PathBuf, hz: f64| measure_tone_level(p, hz).unwrap_or(0.0);
+    let (g660, e660, o660) = (
+        level(&guarded_path, CHILD_HZ),
+        level(&exclude_path, CHILD_HZ),
+        level(&own_path, CHILD_HZ),
+    );
+    let (g440, e440) = (level(&guarded_path, TONE_HZ), level(&exclude_path, TONE_HZ));
+    for f in [&guarded_path, &exclude_path, &own_path] {
+        let _ = std::fs::remove_file(f);
+    }
+    println!("sonar chat: {route}");
+    println!(
+        "sonar chat: 660 Hz whole {g660:.5}, exclude {e660:.5}, own device {o660:.5}; 440 Hz whole {g440:.5}, exclude {e440:.5}"
+    );
+    assert!(route.contains("default device whole"), "{route}");
+    assert!(route.contains(&chat.name), "{route}");
+    assert!(
+        !held && !wants,
+        "nothing kept out is heard on the default device"
+    );
+    if o660 < DUAL_MEASURABLE || e440 < DUAL_MEASURABLE {
+        println!("SKIP sonar chat: the tones are not measurable unguarded");
+        return;
+    }
+    assert!(
+        g660 < o660 / 10.0,
+        "the app on Chat reached track 1: {g660:.5}"
+    );
+    assert!(
+        g440 > e440 / 2.0,
+        "our tone on the default device is missing: {g440:.5}"
+    );
+}
+
+/// The whole-device segment opens a ticked third output and mixes it in once: our tone
+/// there reads within 1.5 dB of the same tone through an endpoint capture with that
+/// device ticked (mixed twice would read about +6 dB).
+#[test]
+#[ignore = "desktop"]
+fn audio_whole_endpoint_mixes_ticked_extra_once() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP whole extra: no default render device");
+        return;
+    }
+    let Some(chat) = chat_output() else {
+        println!("SKIP whole extra: no Chat endpoint (no SteelSeries Sonar)");
+        return;
+    };
+    let Some(third) = output_devices()
+        .into_iter()
+        .find(|d| !d.is_default && d.id != chat.id)
+    else {
+        println!("SKIP whole extra: no third output device");
+        return;
+    };
+    let key = format!("dejavu-standin-chat2-{}", std::process::id());
+    let child = child_named(&key, &["tone", "660", "3000", "dual", "device", &chat.id])
+        .expect("the stand-in plays on Chat");
+    let Some((mut p, keep_out)) = exclude_plan("whole extra", &child, &key) else {
+        return;
+    };
+    p.extras = Extras {
+        devices: vec![third.id.clone()],
+        keep_out,
+    };
+    let Some(tone) = DeviceTone::play(&third.id) else {
+        println!("SKIP whole extra: cannot render on {}", third.name);
+        return;
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let (guarded_path, reference_path) = (tmp("whole_extra.mp4"), tmp("whole_extra_ref.mp4"));
+    let _ = std::fs::remove_file(&guarded_path);
+    let _ = std::fs::remove_file(&reference_path);
+    let guarded = AudioLoopback::try_start_plan(&guarded_path, &p).expect("guarded capture");
+    let route = guarded.route().to_string();
+    let opened = guarded.extra_names();
+    std::thread::sleep(Duration::from_millis(1500));
+    drop(guarded);
+    let ticked = Extras {
+        devices: vec![third.id.clone()],
+        keep_out: Vec::new(),
+    };
+    let (once, reference_route, _) = capture_with("whole_extra_ref.mp4", &ticked);
+    drop(tone);
+    drop(child);
+    let level = measure_tone_level(&guarded_path, TONE_HZ).unwrap_or(0.0);
+    let _ = std::fs::remove_file(&guarded_path);
+    println!("whole extra: {route}; reference {reference_route}");
+    println!(
+        "whole extra: {} level {level:.5}, alone {once:.5}",
+        third.name
+    );
+    assert!(route.contains("default device whole"), "{route}");
+    assert_eq!(opened, std::slice::from_ref(&third.name), "{route}");
+    if once < 0.0005 {
+        println!(
+            "SKIP whole extra: the tone on {} is not measurable",
+            third.name
+        );
+        return;
+    }
+    let db = 20.0 * (level / once).log10();
+    assert!(db.abs() <= 1.5, "mixed in {db:+.2} dB from once");
+}

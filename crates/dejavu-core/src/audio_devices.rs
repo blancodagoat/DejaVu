@@ -30,6 +30,16 @@ impl MainHears {
     }
 }
 
+/// What track 1 hears on each `audio_math::MixRoute` (Task 15'). The default device
+/// whole hears that one endpoint, so a ticked extra device is opened and mixed in (with
+/// the keep-out rule) instead of counted as heard by the main stream.
+pub fn main_hears_of(route: crate::audio_math::MixRoute) -> MainHears {
+    match route {
+        crate::audio_math::MixRoute::ExcludeTree => MainHears::EveryDeviceMinusExcluded,
+        crate::audio_math::MixRoute::DefaultEndpointWhole => MainHears::Endpoint,
+    }
+}
+
 /// Which ticked devices a segment records, and why the others are not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtraPlan {
@@ -242,6 +252,28 @@ mod tests {
         );
         assert_eq!(p.open, v(&["{chat}", "{wave}"]));
         assert!(p.heard_by_main.is_empty() && p.kept_out.is_empty());
+    }
+
+    #[test]
+    fn whole_endpoint_route_opens_a_ticked_extra() {
+        use crate::audio_math::MixRoute;
+        assert_eq!(
+            main_hears_of(MixRoute::ExcludeTree),
+            MainHears::EveryDeviceMinusExcluded
+        );
+        let whole = main_hears_of(MixRoute::DefaultEndpointWhole);
+        assert_eq!(whole, MainHears::Endpoint);
+        // Discord plays on Chat; Media is ticked: it is opened, never counted as heard.
+        let p = plan_extras(
+            &v(&["{media}", "{chat}"]),
+            Some("{gaming}"),
+            Some("{gaming}"),
+            whole,
+            Some(&v(&["{chat}"])),
+        );
+        assert_eq!(p.open, v(&["{media}"]));
+        assert!(p.heard_by_main.is_empty());
+        assert_eq!(p.kept_out, v(&["{chat}"]));
     }
 
     #[test]

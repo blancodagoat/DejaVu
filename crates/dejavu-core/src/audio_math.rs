@@ -397,6 +397,15 @@ pub enum GuardRoute<'a> {
     FailClosed { root: u32, held_roots: &'a [u32] },
     /// The include capture of `pid`'s tree (`appAudioOnly`).
     AppOnly { pid: u32 },
+    /// The exclude route's segment recorded from the default device whole, because the
+    /// one tree kept out (`root`) plays only on other devices (Task 15',
+    /// `MixRoute::DefaultEndpointWhole`). `on_device` is every session owner on the
+    /// device the capture opened, from the session watcher's snapshot; `None`: that
+    /// list cannot be trusted now.
+    DefaultWhole {
+        root: u32,
+        on_device: Option<&'a [u32]>,
+    },
 }
 
 /// The keys the guard checks: `k_keys` through `apps::app_key`, without the two markers
@@ -513,6 +522,9 @@ fn foreign_in_include(rows: &[(u32, u32, String)], roots: &[u32]) -> bool {
 /// - Exclude: one outside the excluded tree is a hit. A Discord tree under a root of
 ///   another key counts as outside (its parent link may be a reused pid, as in the
 ///   planner's `top_level`).
+/// - DefaultWhole: as Exclude, and also a hit when a kept-out process (the excluded
+///   tree's too) or a virtual mixer has a session on the captured device; a session
+///   list that cannot be trusted is `Blind`.
 /// - Sum and AppOnly: one inside an included tree is a hit; outside, it is not heard.
 /// - FailClosed: one outside the excluded and the held trees is a hit (the next segment
 ///   re-plans); else one in a held tree holds; `root: 0` always holds.
@@ -564,7 +576,153 @@ pub fn guard_route_check(
         }
         GuardRoute::Sum { members } => include_route(members),
         GuardRoute::AppOnly { pid } => include_route(&[pid]),
+        GuardRoute::DefaultWhole { root, on_device } => {
+            let Some(on) = on_device else {
+                return GuardCheck::Blind;
+            };
+            // A kept-out process (the excluded tree's too) or a virtual mixer with a
+            // session on the captured device can be heard there now.
+            let tree = trees_union(&[root], rows);
+            let mixers = mixer_pids(rows);
+            if on
+                .iter()
+                .any(|p| *p != 0 && (k.contains(p) || tree.contains(p) || mixers.contains(p)))
+            {
+                GuardCheck::Hit
+            } else {
+                mix_route(&excluded_kept(root, rows), &[])
+            }
+        }
     }
+}
+
+// ---- Task 15': track 1 behind a virtual mixer ----
+
+/// How track 1 records a segment whose route excludes one tree (Task 15'). The exclude
+/// route hears every process on every device but that tree, so it also hears a virtual
+/// mixer's re-render of another endpoint (SteelSeries Sonar plays Chat, the kept-out
+/// app with it, into the headset). The default device captured whole carries only what
+/// apps play on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixRoute {
+    /// The system mix minus the kept-out tree.
+    ExcludeTree,
+    /// The default device whole: the kept-out tree plays only on other devices.
+    DefaultEndpointWhole,
+}
+
+/// `DefaultEndpointWhole` when every device where the kept-out tree has a session is a
+/// non-default endpoint (it was routed away from the default); `ExcludeTree` when it has
+/// one on the default device, has none at all, or the search failed (`None`): fail
+/// closed toward exclusion.
+pub fn mix_route_for_kept_out(
+    kept_devices: Option<&[String]>,
+    default_id: Option<&str>,
+) -> MixRoute {
+    match (kept_devices, default_id) {
+        (Some(devices), Some(default))
+            if !devices.is_empty()
+                && !devices
+                    .iter()
+                    .any(|d| crate::audio_devices::same_id(d, default)) =>
+        {
+            MixRoute::DefaultEndpointWhole
+        }
+        _ => MixRoute::ExcludeTree,
+    }
+}
+
+/// The processes a whole-endpoint track 1 must not find on its device: `root`'s tree
+/// and every process of a guard key (each Discord client, whatever `k_keys` says) with
+/// its descendants. `None` when `k_keys` holds `UNLISTED_OFF` or Windows sounds: those
+/// name no process, so the device could hold one of them.
+pub fn kept_out_pids(
+    rows: &[(u32, u32, String)],
+    k_keys: &[String],
+    root: u32,
+) -> Option<Vec<u32>> {
+    if has_marker(k_keys, crate::audio_route::UNLISTED_OFF)
+        || has_marker(k_keys, crate::apps::SYSTEM_SOUNDS_KEY)
+    {
+        return None;
+    }
+    let mut out = trees_union(&[root], rows);
+    for p in k_pids(rows, &guard_keys(k_keys)) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Some(out)
+}
+
+/// Every process of a virtual mixer (`audio_route::VIRTUAL_MIXERS`) and its descendants.
+pub fn mixer_pids(rows: &[(u32, u32, String)]) -> Vec<u32> {
+    let keys: Vec<String> = crate::audio_route::VIRTUAL_MIXERS
+        .iter()
+        .filter_map(|m| crate::apps::app_key(m))
+        .collect();
+    k_pids(rows, &keys)
+}
+
+/// The devices where a process of `kept` has a session, idle ones too (an idle session
+/// can start playing mid-segment), each once. `None` (fail closed, so the exclude route
+/// stays): no default device, a default device whose session list the snapshot does not
+/// hold whole (`watched`), or a virtual mixer with a session on the default device,
+/// which may play a kept-out app's sound there.
+pub fn kept_out_devices(
+    sessions: &[crate::audio_route::SessionRow],
+    watched: &[String],
+    kept: &[u32],
+    mixers: &[u32],
+    default_id: Option<&str>,
+) -> Option<Vec<String>> {
+    use crate::audio_devices::same_id;
+    let default = default_id?;
+    if !watched.iter().any(|w| same_id(w, default)) {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for s in sessions.iter().filter(|s| s.pid != 0) {
+        let on_default = s.on_default || same_id(&s.device, default);
+        if on_default && mixers.contains(&s.pid) {
+            return None;
+        }
+        if kept.contains(&s.pid) {
+            let device = if on_default { default } else { &s.device };
+            if !out.iter().any(|d| same_id(d, device)) {
+                out.push(device.to_string());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The non-default devices that a whole-endpoint track 1 leaves out although an app
+/// plays there now: an active session of a process outside `skip` (the kept-out
+/// processes and the mixers), on a device that is neither the default nor ticked under
+/// "Also record these outputs" (`ticked`). Each once, in session order.
+pub fn unheard_devices(
+    sessions: &[crate::audio_route::SessionRow],
+    default_id: &str,
+    ticked: &[String],
+    skip: &[u32],
+) -> Vec<String> {
+    use crate::audio_devices::same_id;
+    let mut out: Vec<String> = Vec::new();
+    for s in sessions {
+        if !s.active || s.pid == 0 || s.system_sounds || skip.contains(&s.pid) {
+            continue;
+        }
+        if s.on_default
+            || same_id(&s.device, default_id)
+            || ticked.iter().any(|t| same_id(t, &s.device))
+            || out.iter().any(|d| same_id(d, &s.device))
+        {
+            continue;
+        }
+        out.push(s.device.clone());
+    }
+    out
 }
 
 /// Whether an Own, Game or Discord-track capture of `roots` takes in a kept-out
@@ -1670,6 +1828,208 @@ mod tests {
         let mut with_discord = spotify.clone();
         with_discord.push((70, 1, "DiscordCanary".into()));
         assert_eq!(check(&with_discord, &k, &route), GuardCheck::Hit);
+    }
+
+    // Task 15': the exclude route's segment from the default device whole.
+
+    fn session(
+        pid: u32,
+        device: &str,
+        default: &str,
+        active: bool,
+    ) -> crate::audio_route::SessionRow {
+        crate::audio_route::SessionRow {
+            pid,
+            key: String::new(),
+            active,
+            system_sounds: false,
+            multi_process: false,
+            device: device.to_string(),
+            on_default: crate::audio_devices::same_id(device, default),
+        }
+    }
+
+    #[test]
+    fn mix_route_for_kept_out_truth_table() {
+        let d = |l: &[&str]| keys(l);
+        let gaming = Some("{gaming}");
+        use MixRoute::*;
+        assert_eq!(
+            mix_route_for_kept_out(Some(&d(&["{chat}"])), gaming),
+            DefaultEndpointWhole
+        );
+        assert_eq!(
+            mix_route_for_kept_out(Some(&d(&["{chat}", "{aux}"])), gaming),
+            DefaultEndpointWhole
+        );
+        assert_eq!(
+            mix_route_for_kept_out(Some(&d(&["{gaming}"])), gaming),
+            ExcludeTree
+        );
+        assert_eq!(
+            mix_route_for_kept_out(Some(&d(&["{GAMING}"])), gaming),
+            ExcludeTree
+        );
+        assert_eq!(
+            mix_route_for_kept_out(Some(&d(&["{gaming}", "{chat}"])), gaming),
+            ExcludeTree
+        );
+        assert_eq!(
+            mix_route_for_kept_out(Some(&d(&["{chat}", "{gaming}"])), gaming),
+            ExcludeTree
+        );
+        assert_eq!(mix_route_for_kept_out(None, gaming), ExcludeTree);
+        assert_eq!(mix_route_for_kept_out(Some(&[]), gaming), ExcludeTree);
+        assert_eq!(
+            mix_route_for_kept_out(Some(&d(&["{chat}"])), None),
+            ExcludeTree
+        );
+    }
+
+    #[test]
+    fn kept_out_pids_take_the_tree_and_every_discord() {
+        let r = rows(&[
+            (40, 1, "Spotify"),
+            (41, 40, "renderer"),
+            (50, 1, "Vesktop"),
+            (51, 50, "helper"),
+            (30, 1, "game"),
+        ]);
+        let mut got = kept_out_pids(&r, &keys(&["spotify"]), 40).unwrap();
+        got.sort_unstable();
+        assert_eq!(got, vec![40, 41, 50, 51]);
+        // The markers name no process: no whole-endpoint route can trust the device.
+        assert_eq!(
+            kept_out_pids(
+                &r,
+                &keys(&["spotify", crate::audio_route::UNLISTED_OFF]),
+                40
+            ),
+            None
+        );
+        assert_eq!(
+            kept_out_pids(&r, &keys(&[crate::apps::SYSTEM_SOUNDS_KEY]), 40),
+            None
+        );
+    }
+
+    #[test]
+    fn kept_out_devices_fail_closed() {
+        let g = "{gaming}";
+        let watched = keys(&["{gaming}", "{chat}"]);
+        let kept = [10, 11];
+        let mixers = [90];
+        // Discord's child plays on Chat; the game on Gaming; Sonar's mixer on the headset.
+        let s = vec![
+            session(11, "{chat}", g, true),
+            session(10, "{CHAT}", g, false),
+            session(30, g, g, true),
+            session(90, "{headset}", g, false),
+        ];
+        assert_eq!(
+            kept_out_devices(&s, &watched, &kept, &mixers, Some(g)),
+            Some(keys(&["{chat}"]))
+        );
+        // An idle session on the default device counts.
+        let mut idle = s.clone();
+        idle.push(session(10, g, g, false));
+        let devs = kept_out_devices(&idle, &watched, &kept, &mixers, Some(g)).unwrap();
+        assert_eq!(
+            mix_route_for_kept_out(Some(&devs), Some(g)),
+            MixRoute::ExcludeTree
+        );
+        // A mixer on the default device may replay Chat there.
+        let mut mixer = s.clone();
+        mixer.push(session(90, g, g, false));
+        assert_eq!(
+            kept_out_devices(&mixer, &watched, &kept, &mixers, Some(g)),
+            None
+        );
+        // The default device's list is not whole, or there is no default.
+        assert_eq!(
+            kept_out_devices(&s, &keys(&["{chat}"]), &kept, &mixers, Some(g)),
+            None
+        );
+        assert_eq!(kept_out_devices(&s, &watched, &kept, &mixers, None), None);
+        // No session at all: nothing says where it plays.
+        assert_eq!(
+            kept_out_devices(&s[2..], &watched, &kept, &mixers, Some(g)),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn mixer_pids_take_sonar_and_its_children() {
+        let r = rows(&[
+            (80, 1, "SteelSeriesGGEZ"),
+            (90, 80, "SteelSeriesSonar"),
+            (30, 1, "game"),
+        ]);
+        let mut got = mixer_pids(&r);
+        got.sort_unstable();
+        assert_eq!(got, vec![80, 90]);
+    }
+
+    #[test]
+    fn unheard_devices_name_what_track_one_leaves_out() {
+        let g = "{gaming}";
+        let s = vec![
+            session(11, "{chat}", g, true),
+            session(30, g, g, true),
+            session(31, "{media}", g, true),
+            session(32, "{aux}", g, false),
+            session(33, "{wave}", g, true),
+            session(34, "{MEDIA}", g, true),
+            session(90, "{headset}", g, true),
+        ];
+        // Discord (11) and the mixer (90) are skipped, idle Aux is not playing, Wave is
+        // ticked, Media once.
+        assert_eq!(
+            unheard_devices(&s, g, &keys(&["{WAVE}"]), &[11, 90]),
+            keys(&["{media}"])
+        );
+    }
+
+    #[test]
+    fn default_whole_guard_watches_the_device() {
+        let k = keys(&["discord"]);
+        let r = rows(&[
+            (10, 1, "Discord"),
+            (11, 10, "Discord"),
+            (30, 1, "game"),
+            (90, 1, "SteelSeriesSonar"),
+        ]);
+        let whole = |on: Option<&'static [u32]>| GuardRoute::DefaultWhole {
+            root: 10,
+            on_device: on,
+        };
+        assert_eq!(check(&r, &k, &whole(Some(&[30]))), GuardCheck::Clear);
+        assert_eq!(check(&r, &k, &whole(Some(&[]))), GuardCheck::Clear);
+        // Discord moved its output to the default device (its child's session).
+        assert_eq!(check(&r, &k, &whole(Some(&[30, 11]))), GuardCheck::Hit);
+        // The mixer started rendering on the captured device.
+        assert_eq!(check(&r, &k, &whole(Some(&[90]))), GuardCheck::Hit);
+        // The device's list cannot be trusted, or the process list cannot be read.
+        assert_eq!(check(&r, &k, &whole(None)), GuardCheck::Blind);
+        assert_eq!(
+            guard_route_check(None, &k, &whole(Some(&[30]))),
+            GuardCheck::Blind
+        );
+        // As on the exclude route: a second Discord tree is a hit wherever it plays.
+        let mut second = r.clone();
+        second.push((60, 1, "DiscordPTB".into()));
+        assert_eq!(check(&second, &k, &whole(Some(&[30]))), GuardCheck::Hit);
+        // An Off app excluded as the one tree: its own session on the device hits.
+        let k = keys(&["spotify"]);
+        let r = rows(&[(40, 1, "Spotify"), (41, 40, "renderer"), (30, 1, "game")]);
+        let spotify = |on: Option<&'static [u32]>| GuardRoute::DefaultWhole {
+            root: 40,
+            on_device: on,
+        };
+        assert_eq!(check(&r, &k, &spotify(Some(&[30]))), GuardCheck::Clear);
+        assert_eq!(check(&r, &k, &spotify(Some(&[41]))), GuardCheck::Hit);
+        // Pid 0 (a system session) is nobody's.
+        assert_eq!(check(&r, &k, &spotify(Some(&[0]))), GuardCheck::Clear);
     }
 
     #[test]

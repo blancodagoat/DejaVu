@@ -664,8 +664,23 @@ fn fresh_snapshot(reader: &SnapshotReader) -> Option<Arc<AppsSnapshot>> {
 /// (fail closed): no snapshot, one older than `WATCH_STALE`, or a device whose session
 /// list the watcher does not hold whole (`AppsSnapshot::watched`).
 fn watched_table(snap: Option<&AppsSnapshot>, device: &str) -> Option<Vec<(u32, bool)>> {
+    watched_table_within(snap, device, WATCH_STALE)
+}
+
+/// A whole-device track 1 (Task 15') trusts a snapshot at most this old. A session is
+/// created before its first frame plays and the watcher rebuilds at once on that event,
+/// so a check every `DEFAULT_POLL` finds it inside `GUARD_HOLD`; an older snapshot means
+/// a wedged watcher, and the check is `Blind`.
+const WHOLE_STALE: Duration = Duration::from_secs(1);
+
+/// `watched_table` for a snapshot at most `max_age` old.
+fn watched_table_within(
+    snap: Option<&AppsSnapshot>,
+    device: &str,
+    max_age: Duration,
+) -> Option<Vec<(u32, bool)>> {
     let snap = snap?;
-    if snap.taken.elapsed() > WATCH_STALE || !snap.watched.iter().any(|w| ad::same_id(w, device)) {
+    if snap.taken.elapsed() > max_age || !snap.watched.iter().any(|w| ad::same_id(w, device)) {
         return None;
     }
     Some(
@@ -675,6 +690,97 @@ fn watched_table(snap: Option<&AppsSnapshot>, device: &str) -> Option<Vec<(u32, 
             .map(|s| (s.pid, s.active))
             .collect(),
     )
+}
+
+/// Every session owner on `device` (idle ones too), from a snapshot at most
+/// `WHOLE_STALE` old; `None` (fail closed) as `watched_table`.
+fn device_owners(reader: &SnapshotReader, device: &str) -> Option<Vec<u32>> {
+    let snap = reader.snapshot();
+    watched_table_within(snap.as_deref(), device, WHOLE_STALE)
+        .map(|t| t.into_iter().map(|s| s.0).collect())
+}
+
+/// Track 1 of an exclude-route segment recorded from the default device whole (Task
+/// 15', `audio_math::MixRoute::DefaultEndpointWhole`).
+struct WholeEndpoint {
+    device: IMMDevice,
+    id: String,
+    /// The route line: `default device whole (Discord plays on Chat)`.
+    label: String,
+}
+
+/// The last "not in track 1" line, so a steady setup logs it once, not every segment.
+static UNHEARD_NOTE: Mutex<String> = Mutex::new(String::new());
+
+/// The default device whole for a segment that excludes `root`'s tree, when every
+/// device where an app kept out of track 1 has a session is another device
+/// (`audio_math::kept_out_devices`, `mix_route_for_kept_out`). A virtual mixer
+/// re-renders other endpoints into a real one, and the exclude route hears that
+/// re-render, so it would carry the kept-out app back in. `None` (the exclude route
+/// stays): the process list, the session snapshot or the default device cannot be
+/// read, the keys name apps no process list can name, or the app plays on the default
+/// device. Logs, once per change, the devices with sound that track 1 then leaves out.
+fn whole_endpoint_for(
+    root: u32,
+    live: &LiveApps,
+    sessions: &SnapshotReader,
+    ticked: &[String],
+) -> Option<WholeEndpoint> {
+    let rows = crate::native::process_rows()?;
+    let k_keys = read(&live.k_keys).clone();
+    let kept = am::kept_out_pids(&rows, &k_keys, root)?;
+    let snap = sessions
+        .snapshot()
+        .filter(|s| s.taken.elapsed() <= WHOLE_STALE)?;
+    let enumerator = enumerator().ok()?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
+    let id = device_id(&device)?;
+    let mixers = am::mixer_pids(&rows);
+    let devices = am::kept_out_devices(&snap.sessions, &snap.watched, &kept, &mixers, Some(&id))?;
+    if am::mix_route_for_kept_out(Some(&devices), Some(&id)) != am::MixRoute::DefaultEndpointWhole {
+        return None;
+    }
+    let name_of = |d: &str| {
+        let wide = HSTRING::from(d);
+        unsafe { enumerator.GetDevice(&wide) }
+            .ok()
+            .and_then(|d| friendly_name(&d))
+            .unwrap_or_else(|| d.to_string())
+    };
+    let app = rows
+        .iter()
+        .find(|r| r.0 == root)
+        .map_or_else(|| format!("pid {root}"), |r| r.2.clone());
+    let on: Vec<String> = devices.iter().map(|d| name_of(d)).collect();
+    let on = on.join(", ");
+    let mut skip = kept;
+    skip.extend(mixers);
+    let unheard: Vec<String> = am::unheard_devices(&snap.sessions, &id, ticked, &skip)
+        .iter()
+        .map(|d| name_of(d))
+        .collect();
+    let note = if unheard.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "audio: {} {} not in track 1 while {app} plays on {on}; tick them under \"Also record these outputs\"",
+            unheard.join(", "),
+            if unheard.len() == 1 { "is" } else { "are" },
+        )
+    };
+    let mut last = com::lock(&UNHEARD_NOTE);
+    if *last != note {
+        *last = note.clone();
+        drop(last);
+        if !note.is_empty() {
+            log::write(&note);
+        }
+    }
+    Some(WholeEndpoint {
+        device,
+        id,
+        label: format!("default device whole ({app} plays on {on})"),
+    })
 }
 
 /// The devices where `pid` has a session in `rows`, by id, and what the session search
@@ -892,6 +998,9 @@ struct MixGuard {
     /// rows as the track 1 check, so no extra snapshot runs.
     side_roots: Vec<Vec<u32>>,
     side_hits: Arc<Vec<AtomicBool>>,
+    /// The exclude route's segment records this device whole (Task 15'): each check also
+    /// reads its session owners from the watcher's snapshot (`device_owners`).
+    whole: Option<String>,
 }
 
 /// Guard checks that report a failed process snapshot, for the tests.
@@ -916,11 +1025,26 @@ impl MixGuard {
         } else {
             crate::native::process_rows()
         };
-        self.check_rows(rows.as_deref())
+        let owners = self
+            .whole
+            .as_ref()
+            .map(|d| device_owners(&session_reader(&self.live), d));
+        self.check_with(rows.as_deref(), owners.as_ref().map(Option::as_deref))
     }
 
-    /// `check` over `rows` (`None`: the list could not be read).
+    /// `check` over `rows` (`None`: the list could not be read), without a device table.
+    #[cfg(test)]
     fn check_rows(&self, rows: Option<&[(u32, u32, String)]>) -> am::GuardCheck {
+        self.check_with(rows, self.whole.as_ref().map(|_| None))
+    }
+
+    /// `check` over `rows` and, for a whole-device segment (`whole`), the session owners
+    /// on that device (`Some(None)`: the list cannot be trusted now, so `Blind`).
+    fn check_with(
+        &self,
+        rows: Option<&[(u32, u32, String)]>,
+        owners: Option<Option<&[u32]>>,
+    ) -> am::GuardCheck {
         let Some(route) = &self.route else {
             // An unplanned route watches `names` on its single capture, with no
             // baseline exemption (owner Q3): a second client is a hit.
@@ -943,7 +1067,13 @@ impl MixGuard {
         let route = match route {
             TrackOne::MicOnly => return am::GuardCheck::Clear,
             TrackOne::Endpoint => am::GuardRoute::Endpoint,
-            TrackOne::Exclude { root } => am::GuardRoute::Exclude { root: *root },
+            TrackOne::Exclude { root } => match owners {
+                Some(on_device) => am::GuardRoute::DefaultWhole {
+                    root: *root,
+                    on_device,
+                },
+                None => am::GuardRoute::Exclude { root: *root },
+            },
             TrackOne::Sum { .. } => am::GuardRoute::Sum { members: &members },
             TrackOne::FailClosed {
                 root, held_roots, ..
@@ -1826,6 +1956,30 @@ impl AudioLoopback {
         let mut main_hears = MainHears::Endpoint;
         let mut mix_vad = false;
         let mut failed_closed = held_whole;
+        // Task 15': an exclude-route segment whose kept-out app plays only on other
+        // devices records the default device whole, which a virtual mixer's re-render
+        // of those devices never reaches.
+        let whole = match &plan.route {
+            Some(TrackOne::Exclude { root }) if system && !include_only && pid > 0 => {
+                whole_endpoint_for(*root, &plan.live, &sessions, &wanted.devices)
+            }
+            _ => None,
+        };
+        let whole_id = whole.as_ref().map(|w| w.id.clone());
+        let pid = if whole.is_some() { 0 } else { pid };
+        // The extras of a whole-device segment: a device a mixer plays on carries its
+        // re-render of the kept-out app, so it is kept out as that app is.
+        let whole_wanted;
+        let wanted = match &whole {
+            Some(_) => {
+                let mut w = wanted.clone();
+                w.keep_out
+                    .extend(audio_route::VIRTUAL_MIXERS.iter().map(|m| m.to_string()));
+                whole_wanted = w;
+                &whole_wanted
+            }
+            None => wanted,
+        };
         if system {
             // Per-app routing (SteelSeries Sonar/GG, Windows' per-app output devices)
             // moves the app's session to its own endpoint, where the process-loopback
@@ -1871,11 +2025,22 @@ impl AudioLoopback {
                         Err(e) => return Err(e),
                     }
                 }
-                Some(am::Path::DefaultEndpoint) | None => Some(activate_default(eRender)?),
+                Some(am::Path::DefaultEndpoint) | None => match &whole {
+                    // The device the choice was made for, so the guard watches the one
+                    // the capture hears.
+                    Some(w) => {
+                        main_device_id = Some(w.id.clone());
+                        main_hears = ad::main_hears_of(am::MixRoute::DefaultEndpointWhole);
+                        Some(activate_device(&w.device)?)
+                    }
+                    None => Some(activate_default(eRender)?),
+                },
             };
             drop(session);
             route = chosen.label;
-            if plan.route.is_some() && !plan.route_label.is_empty() {
+            if let Some(w) = &whole {
+                route = w.label.clone();
+            } else if plan.route.is_some() && !plan.route_label.is_empty() {
                 route = plan.route_label.clone();
             } else if let Some(m) = &sum_members {
                 route = format!(
@@ -2250,6 +2415,7 @@ impl AudioLoopback {
                     live: Arc::clone(&plan.live),
                     side_roots: Vec::new(),
                     side_hits: Arc::default(),
+                    whole: None,
                 },
             ),
             // A planned route is always watched: an app can be turned off mid-segment,
@@ -2263,6 +2429,7 @@ impl AudioLoopback {
                 live: Arc::clone(&plan.live),
                 side_roots: side_roots.clone(),
                 side_hits: Arc::clone(&side_hits),
+                whole: whole_id.clone(),
             }),
         };
         // A fail-closed segment is held from its first frame: the first check has not
@@ -4773,6 +4940,7 @@ mod tests {
             live: Arc::default(),
             side_roots: Vec::new(),
             side_hits: Arc::default(),
+            whole: None,
         };
         blind_guard_checks_for_test(2);
         assert_eq!(g.check(), am::GuardCheck::Blind);
@@ -4845,6 +5013,67 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_device_segment_is_guarded_on_its_device() {
+        // Task 15': an exclude-route segment recorded from the default device whole.
+        // Discord (10, its child 11) plays on Chat; the game (30) on the device.
+        let rows = |extra: &[(u32, u32, &str)]| -> Vec<(u32, u32, String)> {
+            let mut r = vec![
+                (10, 1, "Discord".to_string()),
+                (11, 10, "Discord".to_string()),
+                (30, 1, "game".to_string()),
+            ];
+            r.extend(extra.iter().map(|(p, q, n)| (*p, *q, n.to_string())));
+            r
+        };
+        let live = Arc::new(LiveApps::default());
+        *write(&live.k_keys) = vec!["discord".into()];
+        let g = MixGuard {
+            names: Vec::new(),
+            root: 0,
+            route: Some(TrackOne::Exclude { root: 10 }),
+            live,
+            side_roots: Vec::new(),
+            side_hits: Arc::default(),
+            whole: Some("{gaming}".into()),
+        };
+        let r = rows(&[]);
+        assert_eq!(
+            g.check_with(Some(&r), Some(Some(&[30]))),
+            am::GuardCheck::Clear
+        );
+        assert_eq!(
+            g.check_with(Some(&r), Some(Some(&[30, 11]))),
+            am::GuardCheck::Hit,
+            "Discord moved its output onto the captured device"
+        );
+        let sonar = rows(&[(90, 1, "SteelSeriesSonar")]);
+        assert_eq!(
+            g.check_with(Some(&sonar), Some(Some(&[90]))),
+            am::GuardCheck::Hit,
+            "a mixer started rendering on the captured device"
+        );
+        assert_eq!(
+            g.check_with(Some(&r), Some(None)),
+            am::GuardCheck::Blind,
+            "a session list that cannot be trusted fails closed"
+        );
+        assert_eq!(g.check_rows(Some(&r)), am::GuardCheck::Blind);
+        // The exclude route without a whole device is checked as before.
+        let exclude = MixGuard {
+            whole: None,
+            ..g.clone()
+        };
+        assert_eq!(exclude.check_rows(Some(&r)), am::GuardCheck::Clear);
+    }
+
+    #[test]
+    fn whole_stale_is_inside_the_hold() {
+        // A session seen at a check's snapshot age plus one poll is still in the hold.
+        const { assert!(WHOLE_STALE.as_millis() <= WATCH_STALE.as_millis()) };
+        const { assert!(DEFAULT_POLL.as_millis() < GUARD_HOLD.as_millis()) };
+    }
+
+    #[test]
     fn the_guard_sets_side_hits_from_the_rows_it_checks() {
         // One Own track whose capture is this process's tree; the test process is the
         // app, turned Off mid-segment.
@@ -4861,6 +5090,7 @@ mod tests {
             live: Arc::clone(&live),
             side_roots: vec![vec![std::process::id()]],
             side_hits: Arc::clone(&hits),
+            whole: None,
         };
         g.check();
         assert!(!hits[0].load(Ordering::SeqCst), "nothing kept out yet");
