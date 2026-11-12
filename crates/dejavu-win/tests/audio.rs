@@ -1663,19 +1663,25 @@ fn audio_mid_segment_join_refuses_discord() {
     // Without this the stand-in would be refused as a child of DejaVu's own process,
     // and its name would never be looked at.
     let _stranger = JoinAsStranger::on();
-    // The stand-in is silent for 2.5 s, then plays 660 Hz for 3 s.
+    // The member's sweep (1.5 s) and the start of its 1 kHz tone (3.6 s) are the sounds
+    // it is measured on, so nothing else plays then: under the stand-in's 660 Hz at the
+    // same level the match scores near the bar (0.69 measured, 0.5 needed), and a join
+    // that missed the sweep was then never written. The stand-in starts 1.1 s after the
+    // member, is silent for 3 s, then plays 660 Hz for 3 s (from about 4.1 s on the
+    // member's clock).
+    let member = child_member(0).expect("member child");
+    join.send(member.pid).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
     let discord = child_named(
         DISCORD_STAND_IN,
-        &["tone", "660", "3000", "dual", "wait", "2500"],
+        &["tone", "660", "3000", "dual", "wait", "3000"],
     )
     .expect("stand-in Discord");
     join.send(discord.pid).unwrap();
-    let member = child_member(0).expect("member child");
-    join.send(member.pid).unwrap();
-    std::thread::sleep(Duration::from_millis(3000));
+    std::thread::sleep(Duration::from_millis(3700));
     // Again while it plays, as the session watcher would post it.
     join.send(discord.pid).unwrap();
-    std::thread::sleep(Duration::from_millis(3300));
+    std::thread::sleep(Duration::from_millis(1500));
     let members = live.members.read().unwrap().clone();
     let wants = capture.wants_new_segment();
     let held = capture.track_one_held();
@@ -1700,10 +1706,12 @@ fn audio_mid_segment_join_refuses_discord() {
     println!(
         "join refusal: 660 Hz {s660:.6} in track 1, {e660:.6} on the endpoint; 1 kHz {s1k:.5} and {e1k:.5}"
     );
-    if e660 < DUAL_MEASURABLE / 4.0 || e1k < DUAL_MEASURABLE / 4.0 {
-        println!("SKIP join refusal: the tones are not measurable on the default device");
-        return;
-    }
+    // Both tones are played at `TONE_PEAK_DUAL`, so a quiet endpoint here is a failure,
+    // never a pass that checked nothing.
+    assert!(
+        e660 >= DUAL_MEASURABLE / 4.0 && e1k >= DUAL_MEASURABLE / 4.0,
+        "the tones are not on the default device: 660 Hz {e660:.6}, 1 kHz {e1k:.6}"
+    );
     assert!(
         s660 < e660 / 10.0,
         "the Discord client is heard in track 1 (20 dB)"
@@ -2928,10 +2936,16 @@ fn audio_discord_routed_device_is_not_two_tracks() {
 /// On the exclude route track 1 hears the device too, so the device track's lag is
 /// measured against it: a tone that starts there mid-segment, inside a stream that is
 /// already running, rises in both within the owner's 3 ms bar. A tone that opens its
-/// stream is held to `NEW_STREAM_MS`, the bound the owner accepted for a new stream
-/// (Task 13): the device capture's stamps step a few ms after the stream opens, which
-/// starts a new stretch with no start of a sound in it, so the track stays on its
-/// stamp rule until the next sound (measured here: 7 to 12 ms off in nine runs).
+/// stream is held to `DEVICE_NEW_STREAM_MS`: the device capture's stamps step a few ms
+/// after the stream opens, which starts a new stretch with no start of a sound in it,
+/// so the track stays on its stamp rule until the next sound (measured here: 7 to 12
+/// ms off in nine runs, 9 to 10 ms in four more).
+/// The device track's bound for a tone that opens its stream: the measured 12 ms plus
+/// one 1 ms window and a little margin. Tighter than `NEW_STREAM_MS` (the owner's
+/// bound for the alignment tests), so a new-stream device track that drifts further
+/// fails here.
+const DEVICE_NEW_STREAM_MS: i64 = 15;
+
 #[test]
 #[ignore = "desktop"]
 fn audio_device_track_lag_within_3_ms() {
@@ -2946,7 +2960,7 @@ fn audio_device_track_lag_within_3_ms() {
     };
     for (what, lead_ms, bar) in [
         ("a tone inside a running stream", 800u32, SUM_BAR_MS),
-        ("a tone that opens its stream", 0, NEW_STREAM_MS),
+        ("a tone that opens its stream", 0, DEVICE_NEW_STREAM_MS),
     ] {
         // An idle stand-in is the tree left out: nothing of it is heard anywhere.
         let key = format!("dejavu-standin-lag-{}", std::process::id());
