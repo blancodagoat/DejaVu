@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use dejavu_core::mp4::{FragmentKeys, fragment_keys_path};
 use dejavu_core::mp4_tracks::{self, TrackPatch};
 use dejavu_core::remux_plan::{
-    ConcatPlan, Retimer, RunSplit, StreamInfo, clip_keeps, filler_times, fills, mux_pick,
+    AudioEnds, ConcatPlan, Retimer, RunSplit, StreamInfo, filler_times, fills, mux_pick,
     plan_concat, route_audio_shift_100ns, runs_text, split_reason, split_runs,
 };
 use dejavu_core::tracks::{Sidecar, Track, TrackSet, parse_sidecar};
@@ -489,8 +489,8 @@ fn copy_all(
 ) -> Result<()> {
     unsafe { writer.BeginWriting()? };
     let mut retimer = Retimer::default();
-    // Where each audio output stream ends so far, for `clip_keeps`.
-    let mut ends: HashMap<u32, i64> = HashMap::new();
+    // Where each audio output stream's recorded sound ends so far.
+    let mut ends = AudioEnds::default();
     for (i, reader) in readers.iter().enumerate() {
         if !plan.include[i] {
             continue;
@@ -544,7 +544,7 @@ fn copy_all(
         let write_gaps = |upto: i64,
                           next: &mut usize,
                           retimer: &mut Retimer,
-                          ends: &mut HashMap<u32, i64>|
+                          ends: &mut AudioEnds|
          -> Result<()> {
             let Some(payload) = out.silence else {
                 return Ok(());
@@ -554,11 +554,9 @@ fn copy_all(
             {
                 *next += 1;
                 let at = retimer.sample_moved(time, 0, shift);
-                let end = ends.entry(o).or_insert(0);
-                if !clip_keeps(at, d, *end) {
+                if !ends.keeps(o, at, d, shift, true) {
                     continue;
                 }
-                *end = at + d;
                 let s = silent_sample(payload, at, d)?;
                 unsafe { writer.WriteSample(o, &s)? };
             }
@@ -578,14 +576,13 @@ fn copy_all(
                 sample.SetSampleTime(retimer.sample(time, duration))?;
                 return writer.WriteSample(o, sample);
             }
-            // Audio moves by the segment's route (spike S2); what would land before
-            // the clip, or over the previous segment's sound, is left out.
+            // Audio moves by the segment's route (spike S2); in a moved segment what
+            // would land before the clip, or over the previous segment's sound, is
+            // left out.
             let at = retimer.sample_moved(time, duration, shift);
-            let end = ends.entry(o).or_insert(0);
-            if !clip_keeps(at, duration, *end) {
+            if !ends.keeps(o, at, duration, shift, false) {
                 return Ok(());
             }
-            *end = at + duration;
             sample.SetSampleTime(at)?;
             writer.WriteSample(o, sample)
         })?;

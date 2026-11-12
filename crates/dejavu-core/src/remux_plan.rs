@@ -304,6 +304,40 @@ pub fn clip_keeps(out_time: i64, duration: i64, stream_end: i64) -> bool {
     out_time >= 0 && out_time + duration.max(0) / 2 >= stream_end
 }
 
+/// Where each audio output stream's recorded sound ends so far in a clip, and which
+/// audio samples the save writes. Only a segment whose audio moves (a non-zero
+/// `route_audio_shift_100ns`) has samples left out, by [`clip_keeps`]; a segment that
+/// does not move writes every sample, as 1.4 and 1.5 do. Only recorded samples set a
+/// stream's end: a silence filler's last frame may run past its segment's end, and the
+/// next segment's sound is never left out because of silence.
+#[derive(Debug, Default)]
+pub struct AudioEnds {
+    ends: std::collections::HashMap<u32, i64>,
+}
+
+impl AudioEnds {
+    /// Whether the sample at `out_time` (`duration` long) on output `stream`, from a
+    /// segment moved by `shift`, is written. `filler` marks a silence filler.
+    pub fn keeps(
+        &mut self,
+        stream: u32,
+        out_time: i64,
+        duration: i64,
+        shift: i64,
+        filler: bool,
+    ) -> bool {
+        let end = self.ends.get(&stream).copied().unwrap_or(0);
+        if shift != 0 && !clip_keeps(out_time, duration, end) {
+            return false;
+        }
+        if !filler {
+            self.ends
+                .insert(stream, end.max(out_time + duration.max(0)));
+        }
+        true
+    }
+}
+
 /// The stream whose next sample is earliest; ties go to the lowest index (video is 0).
 pub fn mux_pick(next: &[Option<i64>]) -> Option<usize> {
     let mut best: Option<(usize, i64)> = None;
@@ -792,6 +826,83 @@ mod tests {
         assert!(clip_keeps(951, 100, 1000));
         assert!(!clip_keeps(949, 100, 1000));
         assert!(clip_keeps(1000, 100, 1000));
+    }
+
+    #[test]
+    fn a_filler_never_costs_the_next_segment_its_sound() {
+        // Endpoint route, no move. Segment 1 has no app track, so its app output
+        // gets fillers over a duration 5 ms past a frame boundary: the last filler
+        // runs about 16 ms past the segment's end. Segment 2 has app sound from 0;
+        // its first frame lands at the segment end, more than half inside that
+        // filler, and is still written.
+        let frame = 10_240_000 / 48;
+        let duration = 20 * frame + 50_000;
+        let mut r = Retimer::default();
+        let mut ends = AudioEnds::default();
+        r.sample(0, duration);
+        let fillers = filler_times(duration);
+        let last = *fillers.last().unwrap();
+        assert!(
+            last.0 + last.1 - duration > frame / 2,
+            "the filler overruns"
+        );
+        for (t, d) in fillers {
+            let at = r.sample_moved(t, 0, 0);
+            assert!(ends.keeps(1, at, d, 0, true));
+        }
+        r.end_file();
+        r.sample(0, duration);
+        let mut kept = Vec::new();
+        let mut t = 0;
+        while t < duration {
+            let at = r.sample_moved(t, frame, 0);
+            if ends.keeps(1, at, frame, 0, false) {
+                kept.push(at);
+            }
+            t += frame;
+        }
+        assert_eq!(
+            kept.first(),
+            Some(&duration),
+            "the first real frame is kept"
+        );
+        assert_eq!(kept.len(), 21);
+
+        // The same with segment 2 moved (exclude route): its first frame lands
+        // before segment 1's end, inside the filler, and is kept because a filler
+        // sets no end.
+        let shift = route_audio_shift_100ns(Some(RouteKind::Exclude), None);
+        let mut r = Retimer::default();
+        let mut ends = AudioEnds::default();
+        r.sample(0, duration);
+        for (t, d) in filler_times(duration) {
+            ends.keeps(1, r.sample_moved(t, 0, 0), d, 0, true);
+        }
+        r.end_file();
+        r.sample(0, duration);
+        let at = r.sample_moved(0, frame, shift);
+        assert!(at < duration);
+        assert!(ends.keeps(1, at, frame, shift, false));
+    }
+
+    #[test]
+    fn a_segment_that_does_not_move_writes_every_sample() {
+        // Shift 0 keeps 1.4 and 1.5 behaviour: nothing is filtered, even a frame
+        // over the stream's end, and it still sets the end for a moved segment.
+        let mut ends = AudioEnds::default();
+        assert!(ends.keeps(1, 0, 100, 0, false));
+        assert!(ends.keeps(1, 10, 100, 0, false));
+        assert!(ends.keeps(1, -5, 100, 0, false));
+        // A moved frame more than half over that end is left out, less than half kept.
+        assert!(!ends.keeps(1, 50, 100, -10, false));
+        assert!(ends.keeps(1, 60, 100, -10, false));
+        // Ends are per stream.
+        assert!(ends.keeps(2, 0, 100, -10, false));
+        // A moved filler is checked like sound but sets no end.
+        let mut ends = AudioEnds::default();
+        assert!(ends.keeps(1, 0, 100, -10, true));
+        assert!(ends.keeps(1, 0, 100, -10, false));
+        assert!(!ends.keeps(1, -1, 100, -10, true));
     }
 
     #[test]

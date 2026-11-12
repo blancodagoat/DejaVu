@@ -524,15 +524,25 @@ pub struct LiveApps {
 /// Writes `aud_<ts>.tracks` through `aud_<ts>.tracks.part` and a rename, so a
 /// multi-track `aud_` file never exists without the titles of its streams. `route` is
 /// how track 1 was captured: remux moves a process-loopback segment's audio by it
-/// (spike S2).
-fn write_sidecar(aud: &Path, set: &TrackSet, route: Option<RouteKind>) -> std::io::Result<PathBuf> {
+/// (spike S2). `durable` flushes it to disk before the rename; a one-title sidecar
+/// that only carries the route skips that, so a segment rotation on the audio worker
+/// never waits on the disk: one lost or cut short by a power cut reads as no sidecar,
+/// a Mix-alone segment that keeps its capture timing.
+fn write_sidecar(
+    aud: &Path,
+    set: &TrackSet,
+    route: Option<RouteKind>,
+    durable: bool,
+) -> std::io::Result<PathBuf> {
     use std::io::Write;
     let done = naming::tracks_sidecar(aud);
     let part = aud.with_extension(&naming::TRACKS_PART_SUFFIX[1..]);
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&part)?;
         f.write_all(tracks::sidecar_text(set, route).as_bytes())?;
-        f.sync_all()?;
+        if durable {
+            f.sync_all()?;
+        }
         drop(f);
         std::fs::rename(&part, &done)
     };
@@ -2908,7 +2918,8 @@ impl AudioLoopback {
         let sidecar_route =
             RouteKind::of_capture(sum_members.is_some(), loopback, capture.is_some());
         if tracks.len() == 1 && tracks::sidecar_wanted(1, sidecar_route) {
-            if let Err(e) = write_sidecar(path, &tracks, sidecar_route).map(|p| sidecar.0 = Some(p))
+            if let Err(e) =
+                write_sidecar(path, &tracks, sidecar_route, false).map(|p| sidecar.0 = Some(p))
             {
                 // The mix is recorded either way; only the route's move in remux is lost.
                 log::write(&format!(
@@ -2916,7 +2927,7 @@ impl AudioLoopback {
                 ));
             }
         } else if tracks.len() > 1 {
-            match write_sidecar(path, &tracks, sidecar_route) {
+            match write_sidecar(path, &tracks, sidecar_route, true) {
                 Ok(p) => sidecar.0 = Some(p),
                 Err(e) => {
                     log::write(&format!(
