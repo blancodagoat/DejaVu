@@ -673,7 +673,9 @@ fn audio_tracks_stay_aligned() {
 /// 11 runs on the second PC (2026-11-12) read 4 to 6 ms, so 6 ms; a running stream read
 /// 0 ms in all 11. Before, when only a member's newest stretch got a value, 20 runs read
 /// 0 ms in 15 and 4 to 9 ms in 5.
-const PLANNED_NEW_STREAM_MS: i64 = 6;
+/// The owner's bar for a provisional stretch is 20 ms (2026-11-12: under the 20 to 45 ms
+/// people notice), so the bound is 19 ms, leaving margin over what was read.
+const PLANNED_NEW_STREAM_MS: i64 = 19;
 
 /// `audio_tracks_stay_aligned` on the stamp rule alone (no planned route): the mix and
 /// the game track hear the child from two different captures, a whole-endpoint mix,
@@ -716,7 +718,9 @@ const ENDPOINT_MIX_MS: i64 = 15;
 /// rule: the process-loopback device places a new stream's first packets only to about
 /// one packet. 10 runs on the second PC (2026-11-12) read 3 to 16 ms (six of them 14 to
 /// 16 ms), so 16 ms.
-const NEW_STREAM_MS: i64 = 16;
+/// The owner's bar for a provisional stretch is 20 ms (2026-11-12: under the 20 to 45 ms
+/// people notice), so the bound is 19 ms, leaving margin over what was read.
+const NEW_STREAM_MS: i64 = 19;
 
 /// The same against a process-loopback mix, whose stamps agree with the track's: 10 runs
 /// on the second PC (2026-11-12) read 1 to 3 ms. This mix does not ship (it is the
@@ -3157,7 +3161,9 @@ fn audio_discord_routed_device_is_not_two_tracks() {
 /// 11 runs on the second PC (2026-11-12, every unmeasured stretch written) read 0 to
 /// 11 ms off (11 ms in three, the device track late), so 11 ms. Before that change 10
 /// runs read -2 ms in seven, 3, -10 and 11 ms; with the 38 ms stamp rule, 7 to 14 ms.
-const DEVICE_NEW_STREAM_MS: i64 = 11;
+/// The owner's bar for a provisional stretch is 20 ms (2026-11-12: under the 20 to 45 ms
+/// people notice), so the bound is 19 ms, leaving margin over what was read.
+const DEVICE_NEW_STREAM_MS: i64 = 19;
 
 #[test]
 #[ignore = "desktop"]
