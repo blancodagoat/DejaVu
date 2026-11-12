@@ -2170,10 +2170,7 @@ impl OwnTrack {
             read_member(c, i, &mut self.asm, written, timeline);
         }
         while let Ok((i, lag)) = self.lags.try_recv() {
-            match lag {
-                Some(l) => self.asm.set_lag(i, l),
-                None => self.asm.lag_failed(i),
-            }
+            self.take_lag(title, i, lag);
         }
         if self.calibrate {
             for job in self.asm.calibration_jobs() {
@@ -2226,6 +2223,23 @@ impl OwnTrack {
         }
     }
 
+    /// A lag worker's result for member `i`. A measurement that replaces the stamp rule's
+    /// lag after part of the stretch was written at it moves the write position once,
+    /// so that stretch skips or repeats the step there: logged with its size.
+    fn take_lag(&mut self, title: &str, i: usize, lag: Option<am::Lag>) {
+        let Some(l) = lag else {
+            self.asm.lag_failed(i);
+            return;
+        };
+        if let Some(step) = self.asm.set_lag(i, l) {
+            let pid = self.caps.get(i).map_or(0, |c| c.pid);
+            log::write(&format!(
+                "{title} track: pid {pid} measured {:.1} ms from its stamp rule while it was being written (one skip or repeat there)",
+                step * 1000.0 / RATE as f64
+            ));
+        }
+    }
+
     /// Places every member with a fixed lag that has no lag yet by that lag. The
     /// stretch still asks for a measurement (`SumAssembler::place_fixed`): on a track
     /// that calibrates, the first sound the reference holds too replaces the fixed
@@ -2241,14 +2255,26 @@ impl OwnTrack {
 
     /// One reference packet at mix position `at`, as the sum's reference is pushed.
     fn push_reference(&mut self, at: i64, frames: i64, data: Option<&[i16]>, disc: bool) {
-        let mut flags = 0;
-        if data.is_none() {
-            self.ref_gap = true;
-        } else if std::mem::take(&mut self.ref_gap) | disc {
-            flags = am::DATA_DISCONTINUITY;
-        }
+        let mut disc = disc;
+        let flags = reference_flags(&mut self.ref_gap, &mut disc, data.is_some());
         self.asm
             .push_reference(at as f64, frames as u32, flags, data);
+    }
+}
+
+/// The flags of one reference packet of the sum or of an Own track. `gap`: the pacing
+/// wrote synthesized silence or the pump resynced since the last packet with data
+/// (set there, never here); `disc`: the device reported lost frames. Either starts a
+/// new stretch at the next packet with data, which asks every member for a new lag.
+/// A packet the device flags silent (`data` false) is captured audio on the same
+/// clock, not a gap: taken as one, every sound after a pause asked each member to
+/// measure again from its newest frame, past the onset it already held (gated join
+/// test: a member's only onsets were lost, so it was never written).
+fn reference_flags(gap: &mut bool, disc: &mut bool, data: bool) -> u32 {
+    if data && (std::mem::take(gap) | std::mem::take(disc)) {
+        am::DATA_DISCONTINUITY
+    } else {
+        0
     }
 }
 
@@ -3735,6 +3761,16 @@ impl Pump {
             }
             PaceAction::Write(n) => {
                 self.synth += n;
+                // Frames the device never handed over: the reference's clock may have
+                // moved under them, so its next packet starts a new stretch.
+                if let Some(s) = self.sum.as_mut() {
+                    s.ref_gap = true;
+                }
+                for side in &mut self.sides {
+                    if let Source::Own(o) = &mut side.source {
+                        o.ref_gap = true;
+                    }
+                }
                 self.write_frames(None, n)?;
             }
             PaceAction::None => {}
@@ -3817,7 +3853,9 @@ impl Pump {
         }
         while let Ok((i, lag)) = s.lags.try_recv() {
             match lag {
-                Some(l) => s.asm.set_lag(i, l),
+                Some(l) => {
+                    s.asm.set_lag(i, l);
+                }
                 None => s.asm.lag_failed(i),
             }
         }
@@ -3844,11 +3882,23 @@ impl Pump {
             read_member(c, i, &mut s.asm, written, timeline);
             let _ = unsafe { c.client.Stop() };
         }
+        // What the members hold now is all there is: a sound in the segment's last
+        // moment is measured on it (`final_calibration_jobs`) inside the same wait.
         let until = Instant::now() + SUM_LAG_WAIT;
-        while (0..s.caps.len()).any(|i| s.asm.job_out(i)) {
+        loop {
+            for job in s.asm.final_calibration_jobs() {
+                if let Err(e) = s.jobs.send(job) {
+                    s.asm.lag_failed(e.0.member);
+                }
+            }
+            if !(0..s.caps.len()).any(|i| s.asm.job_out(i)) {
+                break;
+            }
             let wait = until.saturating_duration_since(Instant::now());
             match s.lags.recv_timeout(wait) {
-                Ok((i, Some(l))) => s.asm.set_lag(i, l),
+                Ok((i, Some(l))) => {
+                    s.asm.set_lag(i, l);
+                }
                 Ok((i, None)) => s.asm.lag_failed(i),
                 Err(_) => break,
             }
@@ -4407,13 +4457,11 @@ impl Pump {
             // members their timing, and they are never written, since the default
             // device hears the apps kept out. The hold gets silence here and the sum of
             // the members when it is flushed.
-            let mut flags = 0;
-            if bytes.is_none() {
-                s.ref_gap = true;
-            } else if std::mem::take(&mut s.ref_gap) | std::mem::take(&mut self.main_discontinuity)
-            {
-                flags = am::DATA_DISCONTINUITY;
-            }
+            let flags = reference_flags(
+                &mut s.ref_gap,
+                &mut self.main_discontinuity,
+                bytes.is_some(),
+            );
             s.asm.push_reference(
                 self.written as f64,
                 frames as u32,
@@ -4669,11 +4717,20 @@ impl Pump {
                 read_member(c, i, &mut o.asm, written, timeline);
                 let _ = unsafe { c.client.Stop() };
             }
-            while (0..o.caps.len()).any(|i| o.asm.job_out(i)) {
+            loop {
+                if o.calibrate {
+                    for job in o.asm.final_calibration_jobs() {
+                        if let Err(e) = o.jobs.send(job) {
+                            o.asm.lag_failed(e.0.member);
+                        }
+                    }
+                }
+                if !(0..o.caps.len()).any(|i| o.asm.job_out(i)) {
+                    break;
+                }
                 let wait = until.saturating_duration_since(Instant::now());
                 match o.lags.recv_timeout(wait) {
-                    Ok((i, Some(l))) => o.asm.set_lag(i, l),
-                    Ok((i, None)) => o.asm.lag_failed(i),
+                    Ok((i, lag)) => o.take_lag(&side.title, i, lag),
                     Err(_) => break,
                 }
             }
@@ -5534,6 +5591,33 @@ pub fn dump_audio_sessions() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_packet_is_no_gap_in_the_reference() {
+        // Sound, a packet the device flags silent, sound again: one clock, no new
+        // stretch, so no member is asked to measure again from its newest frame.
+        let (mut gap, mut disc) = (false, false);
+        assert_eq!(reference_flags(&mut gap, &mut disc, true), 0);
+        assert_eq!(reference_flags(&mut gap, &mut disc, false), 0);
+        assert_eq!(reference_flags(&mut gap, &mut disc, true), 0);
+        // Synthesized silence or a resync (the pacing sets the gap): the next packet with
+        // data starts a new stretch, and only that one.
+        gap = true;
+        assert_eq!(reference_flags(&mut gap, &mut disc, false), 0);
+        assert_eq!(
+            reference_flags(&mut gap, &mut disc, true),
+            am::DATA_DISCONTINUITY
+        );
+        assert_eq!(reference_flags(&mut gap, &mut disc, true), 0);
+        // A device discontinuity waits for the next packet with data too.
+        disc = true;
+        assert_eq!(reference_flags(&mut gap, &mut disc, false), 0);
+        assert_eq!(
+            reference_flags(&mut gap, &mut disc, true),
+            am::DATA_DISCONTINUITY
+        );
+        assert!(!gap && !disc);
+    }
 
     #[test]
     fn guard_flags_hold_mutes_without_a_hit_and_clears() {

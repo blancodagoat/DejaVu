@@ -929,8 +929,9 @@ pub struct Placed {
     pub pos: i64,
     /// The packet starts a stretch (the first one, a discontinuity, or a real step).
     pub new_stretch: bool,
-    /// Its stamp stepped 1 ms or more (`lag_needs_recheck`), or a stretch starts here:
-    /// a lag measured before may no longer hold.
+    /// Its stamp moved 1 ms or more (`lag_needs_recheck`) from where it sat at the last
+    /// recheck (or the stretch's start), or a stretch starts here: a lag measured
+    /// before may no longer hold.
     pub recheck: bool,
 }
 
@@ -942,6 +943,12 @@ pub struct Placed {
 pub struct StretchClock {
     zero: Option<f64>,
     count: i64,
+    /// The step (stamp against count) the last recheck was asked at, 0 at a stretch's
+    /// start. A step is cumulative, so a stamp that moved and stays moved would
+    /// otherwise ask again on every packet, and each ask starts the measurement over at
+    /// the newest packet: a member whose stamps sit 1 to 2 ms off its count was never
+    /// measured (gated join test), so never written.
+    asked: f64,
 }
 
 impl StretchClock {
@@ -960,6 +967,7 @@ impl StretchClock {
             None => {
                 self.zero = Some(at);
                 self.count = 0;
+                self.asked = 0.0;
                 (true, true)
             }
             Some(_) if at.is_nan() => (false, false),
@@ -968,9 +976,13 @@ impl StretchClock {
                 if flags & DATA_DISCONTINUITY != 0 || step.abs() >= STRETCH_STEP_FRAMES {
                     self.zero = Some(at);
                     self.count = 0;
+                    self.asked = 0.0;
                     (true, true)
+                } else if lag_needs_recheck(step - self.asked) {
+                    self.asked = step;
+                    (false, true)
                 } else {
-                    (false, lag_needs_recheck(step))
+                    (false, false)
                 }
             }
         };
@@ -1089,6 +1101,11 @@ struct Epoch {
     /// Measurements in a row that found no usable match; each one waits twice as long
     /// for the next (up to 1.6 s), so a sound that never matches costs no steady work.
     fails: u32,
+    /// `lag` is a stamp rule's value (`place_fixed`), not a measurement.
+    fixed: bool,
+    /// A recheck asked while the stretch had no measured lag: it waits for the first
+    /// measurement (`SumMember::recheck`), then asks again from here.
+    again_from: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1109,11 +1126,20 @@ impl SumMember {
         self.epochs.back_mut()
     }
 
-    /// Asks for the newest stretch's lag again, on sound from `from` on.
+    /// Asks for the newest stretch's lag again, on sound from `from` on. A stretch not
+    /// measured yet keeps looking where it was: sound it already holds is still the
+    /// best first place, and a recheck that skipped it (the reference's first packet
+    /// after an idle stretch arrives once a member already handed over an onset) left
+    /// a member with only that onset never measured, so never written. The recheck
+    /// then follows the first measurement.
     fn recheck(&mut self, from: i64) {
         if let Some(e) = self.newest() {
             e.want = true;
-            e.cal_from = e.cal_from.max(from);
+            if e.lag.is_none() {
+                e.again_from = Some(e.again_from.map_or(from, |a| a.max(from)));
+            } else {
+                e.cal_from = e.cal_from.max(from);
+            }
         }
     }
 }
@@ -1228,6 +1254,8 @@ impl SumAssembler {
                     p.pos
                 },
                 fails: 0,
+                fixed: false,
+                again_from: None,
             });
         } else if p.recheck {
             m.recheck(p.pos);
@@ -1261,6 +1289,19 @@ impl SumAssembler {
     /// sound) is measured on what it holds, once the reference is `SUM_LATE_FRAMES` past
     /// the clip, so every frame of it has arrived.
     pub fn calibration_jobs(&mut self) -> Vec<LagJob> {
+        self.jobs(SUM_LATE_FRAMES)
+    }
+
+    /// `calibration_jobs` once the captures have stopped and been read out: what a
+    /// member holds is all it will ever hold, so a clip it does not hold whole is
+    /// measured without waiting `SUM_LATE_FRAMES` for the rest. Without it a stretch
+    /// whose first sound falls in a segment's last moment (a member that joined just
+    /// before the rotation) is never measured, so that sound is never written.
+    pub fn final_calibration_jobs(&mut self) -> Vec<LagJob> {
+        self.jobs(0)
+    }
+
+    fn jobs(&mut self, late: i64) -> Vec<LagJob> {
         let mut jobs = Vec::new();
         let n = SUM_CAL_FRAMES as i64;
         let search = SUM_LAG_SEARCH_FRAMES as i64;
@@ -1298,7 +1339,7 @@ impl SumAssembler {
                 let start = (sound - SUM_LEAD_FRAMES).max(from);
                 let (lo, hi) = (start - search, start + n + search);
                 let whole = (start + n).min(until) <= m.buf.end();
-                let wait = if whole { 0 } else { SUM_LATE_FRAMES };
+                let wait = if whole { 0 } else { late };
                 if self.ref_buf.data.is_empty()
                     || lo < self.ref_buf.from
                     || hi + wait > self.ref_buf.end()
@@ -1321,9 +1362,12 @@ impl SumAssembler {
     }
 
     /// A job's result (without a job out: for the newest stretch). A usable lag is taken;
-    /// anything else leaves what the stretch had and looks for a later sound.
-    pub fn set_lag(&mut self, i: usize, lag: Lag) {
-        self.job_done(i, Some(lag));
+    /// anything else leaves what the stretch had and looks for a later sound. When it
+    /// replaces a `place_fixed` value some of the stretch was already written at, the
+    /// write position steps there once (skips or repeats that many frames, spike A7: up
+    /// to about 14 ms): the step in frames is returned, for the caller to log.
+    pub fn set_lag(&mut self, i: usize, lag: Lag) -> Option<f64> {
+        self.job_done(i, Some(lag))
     }
 
     /// A job that found no match.
@@ -1343,36 +1387,54 @@ impl SumAssembler {
         {
             e.lag = Some(frames);
             e.lag_at = emitted;
+            e.fixed = true;
         }
     }
 
-    fn job_done(&mut self, i: usize, lag: Option<Lag>) {
+    fn job_done(&mut self, i: usize, lag: Option<Lag>) -> Option<f64> {
         let emitted = self.emitted;
-        let Some(m) = self.members.get_mut(i) else {
-            return;
-        };
+        let m = self.members.get_mut(i)?;
+        let held = m.buf.from;
         let job = m.job.take();
         let e = match job {
             Some((id, _)) => m.epochs.iter_mut().find(|e| e.id == id),
             None => m.epochs.back_mut(),
-        };
-        let Some(e) = e else {
-            return;
-        };
+        }?;
         match lag {
             // A lag is a place inside the search; anything else (not finite, or further
             // off than a measurement can find) is no match.
             Some(l) if l.usable() && l.frames.abs() <= SUM_LAG_SEARCH_FRAMES as f64 => {
+                // A rule's value some of this stretch was written at: the timeline
+                // position of its first frame held is behind what was handed out.
+                let step = match e.lag {
+                    Some(old) if e.fixed => {
+                        let first = e.from.max(held).saturating_sub(old.round() as i64);
+                        (first < emitted).then_some(l.frames - old)
+                    }
+                    _ => None,
+                };
                 e.lag = Some(l.frames);
                 e.lag_at = emitted;
-                e.want = false;
                 e.fails = 0;
+                e.fixed = false;
+                // A recheck asked meanwhile, for sound after this clip: measured again
+                // from there.
+                let start = job.map_or(i64::MIN, |(_, start)| start);
+                match e.again_from.take() {
+                    Some(from) if from > start => {
+                        e.want = true;
+                        e.cal_from = e.cal_from.max(from);
+                    }
+                    _ => e.want = false,
+                }
+                step
             }
             _ => {
                 let past = job.map_or(e.cal_from, |(_, start)| start);
                 let wait = (SUM_CAL_FRAMES as i64 / 2) << e.fails.min(5);
                 e.cal_from = e.cal_from.max(past + wait);
                 e.fails += 1;
+                None
             }
         }
     }
@@ -2631,6 +2693,160 @@ mod tests {
     }
 
     #[test]
+    fn stretch_clock_asks_once_for_a_stamp_that_stays_moved() {
+        let mut c = StretchClock::default();
+        c.place(0.0, 480, 0).unwrap();
+        // The stamps move 1.5 ms against the count and stay there: one recheck.
+        let p = c.place(480.0 + 72.0, 480, 0).unwrap();
+        assert_eq!((p.pos, p.new_stretch, p.recheck), (480, false, true));
+        for k in 2..40 {
+            let p = c.place((480 * k) as f64 + 72.0, 480, 0).unwrap();
+            assert_eq!(
+                (p.pos, p.new_stretch, p.recheck),
+                (480 * k, false, false),
+                "{k}"
+            );
+        }
+        // A move of 1 ms from there asks again, back to the count included.
+        let p = c.place(480.0 * 40.0, 480, 0).unwrap();
+        assert_eq!((p.pos, p.new_stretch, p.recheck), (480 * 40, false, true));
+        let p = c.place(480.0 * 41.0 + 20.0, 480, 0).unwrap();
+        assert!(!p.recheck);
+        // A new stretch measures its moves from its own first stamp.
+        let p = c.place(480.0 * 42.0 + 500.0, 480, 0).unwrap();
+        assert!(p.new_stretch && p.recheck);
+        let p = c.place(480.0 * 43.0 + 500.0 + 72.0, 480, 0).unwrap();
+        assert_eq!((p.new_stretch, p.recheck), (false, true));
+    }
+
+    #[test]
+    fn sum_assembler_measures_a_member_whose_stamps_sit_off_its_count() {
+        // Gated: a process-loopback member whose stamps moved 1 to 2 ms against its count
+        // asked for a recheck on every packet, so every measurement started at the newest
+        // packet and none ever held a whole clip: the member was never written.
+        let n = RATE as usize * 2;
+        let a = sum_noise(5, n, |f| f < 24_000);
+        let mut s = SumAssembler::new(1);
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &a,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        for (k, f) in (0..n).step_by(480).enumerate() {
+            let off = if k == 0 { 0.0 } else { 72.0 };
+            s.push_member(
+                0,
+                f as f64 + 1449.6 + off,
+                480,
+                0,
+                Some(&a[2 * f..2 * (f + 480)]),
+            );
+        }
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 1, "the onset at 0.5 s is measured");
+        let lag = jobs[0].run().expect("a lag on the onset");
+        assert!(lag.usable(), "{lag:?}");
+        assert!((lag.frames - 1449.6).abs() < 1.0, "{lag:?}");
+    }
+
+    #[test]
+    fn sum_assembler_measures_a_last_moment_sound_once_the_captures_stopped() {
+        // The reference ends 200 ms after a member's sound starts (just past the clip and
+        // the search), and the member holds only 40 ms of it: while the captures run, the
+        // rest may still arrive, so no measurement yet; once they stopped, it is measured
+        // on what it holds.
+        let n = RATE as usize * 2;
+        let a = sum_noise(9, n, |f| f < 40_000);
+        let mut s = SumAssembler::new(1);
+        let cut = 40_000 + 9_600;
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &a[..2 * cut],
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        let held = 40_000 + 1_920;
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a[..2 * held],
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        assert!(s.calibration_jobs().is_empty(), "the rest may still arrive");
+        let jobs = s.final_calibration_jobs();
+        assert_eq!(jobs.len(), 1, "measured on what it holds");
+        let lag = jobs[0].run().expect("a lag on the onset");
+        s.set_lag(0, lag);
+        assert!(s.lags()[0].is_some_and(|l| l.abs() < 1.0), "{:?}", s.lags());
+    }
+
+    #[test]
+    fn sum_assembler_keeps_an_unmeasured_onset_through_a_reference_gap() {
+        // The member hands over its onset; the reference's next packet starts a new
+        // stretch (it was idle and the pacing filled it) before the clip can be
+        // measured. The onset is still measured, and the recheck follows it.
+        let n = RATE as usize * 2;
+        let a = sum_noise(11, n, |f| !(24_000..27_000).contains(&f));
+        let mut s = SumAssembler::new(1);
+        let gap = 28_000;
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &a[..2 * gap],
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a[..2 * (gap + 480)],
+            0,
+            432.0,
+            480,
+            0.0,
+        );
+        assert!(
+            s.calibration_jobs().is_empty(),
+            "the reference does not cover it yet"
+        );
+        s.push_reference(
+            gap as f64,
+            480,
+            DATA_DISCONTINUITY,
+            Some(&a[2 * gap..2 * (gap + 480)]),
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &a[2 * (gap + 480)..],
+            gap as i64 + 480,
+            0.0,
+            480,
+            0.0,
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a[2 * (gap + 480)..],
+            gap as i64 + 480,
+            432.0,
+            480,
+            0.0,
+        );
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 1, "the onset held before the gap is measured");
+        let lag = jobs[0].run().expect("a lag on the onset");
+        s.set_lag(0, lag);
+        assert!((s.lags()[0].unwrap() - 432.0).abs() < 0.5, "{:?}", s.lags());
+        assert!(s.wants_lag(0), "the recheck follows the first measurement");
+    }
+
+    #[test]
     fn sum_assembler_calibrates_members_onto_the_reference() {
         let n = RATE as usize * 3;
         // Two members, each starting its sound at its own time (an onset to calibrate on).
@@ -2717,7 +2933,11 @@ mod tests {
         let jobs = s.calibration_jobs();
         assert_eq!(jobs.len(), 1, "the stretch still asks for a measurement");
         let lag = jobs[0].run().expect("a lag on the onset");
-        s.set_lag(0, lag);
+        assert_eq!(
+            s.set_lag(0, lag),
+            None,
+            "nothing was written at the rule's place"
+        );
         assert!((s.lags()[0].unwrap() - 432.0).abs() < 0.5, "{:?}", s.lags());
         // A measured lag is never overwritten by the rule.
         s.place_fixed(0, 0.0);
@@ -2743,6 +2963,18 @@ mod tests {
             },
         );
         assert!(old.calibration_jobs().is_empty());
+
+        // Written at the rule's place before the measurement lands: the step is handed
+        // back, so the caller can log the one skip or repeat it makes.
+        let mut late = SumAssembler::new(1);
+        feed_all(&mut late);
+        late.place_fixed(0, 0.0);
+        let jobs = late.calibration_jobs();
+        assert_eq!(jobs.len(), 1);
+        let mut out = Vec::new();
+        late.take(30_000, &mut out);
+        let step = late.set_lag(0, jobs[0].run().expect("a lag on the onset"));
+        assert!(step.is_some_and(|f| (f - 432.0).abs() < 0.5), "{step:?}");
     }
 
     #[test]
