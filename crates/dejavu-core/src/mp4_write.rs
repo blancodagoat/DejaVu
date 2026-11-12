@@ -711,15 +711,12 @@ mod tests {
         0x12, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x4a, 0xab, 0xbf, 0xc3, 0x71, 0x2b, 0xe4, 0x01,
     ];
 
-    fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
+    fn dir(name: &str) -> crate::testdir::TestDir {
+        crate::testdir::TestDir::at(std::env::temp_dir().join(format!(
             "dejavu-mp4w-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        )))
     }
 
     fn video() -> VideoTrack {

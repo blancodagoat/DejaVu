@@ -123,11 +123,10 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn tmp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("dejavu-core-log-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
+    fn tmp_dir(name: &str) -> crate::testdir::TestDir {
+        crate::testdir::TestDir::adopt(
+            std::env::temp_dir().join(format!("dejavu-core-log-{}-{name}", std::process::id())),
+        )
     }
 
     fn is_stamp(s: &str) -> bool {
@@ -145,7 +144,8 @@ mod tests {
 
     #[test]
     fn line_format() {
-        let path = tmp_dir("format").join("log.txt");
+        let guard = tmp_dir("format");
+        let path = guard.join("log.txt");
         write_to(&path, "hello");
         let text = fs::read_to_string(&path).unwrap();
         assert!(is_stamp(&text[..23]), "{text:?}");
@@ -154,7 +154,8 @@ mod tests {
 
     #[test]
     fn halves_past_256k() {
-        let path = tmp_dir("halves").join("log.txt");
+        let guard = tmp_dir("halves");
+        let path = guard.join("log.txt");
         let msg = "é".repeat(100);
         for _ in 0..3000 {
             write_to(&path, &msg);
@@ -169,7 +170,8 @@ mod tests {
 
     #[test]
     fn tail_missing_is_no_log() {
-        let missing = tmp_dir("missing").join("log.txt");
+        let guard = tmp_dir("missing");
+        let missing = guard.join("log.txt");
         assert_eq!(tail_of(&missing, 10), "(no log)");
     }
 

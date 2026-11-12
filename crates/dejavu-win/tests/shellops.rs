@@ -32,10 +32,10 @@ fn temp_file(tag: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let p = std::env::temp_dir().join(format!(
+    let p = dejavu_core::testdir::remove_at_exit(std::env::temp_dir().join(format!(
         "dejavu-test-{tag}-{}-{nanos}.tmp",
         std::process::id()
-    ));
+    )));
     fs::write(&p, b"x").unwrap();
     p
 }

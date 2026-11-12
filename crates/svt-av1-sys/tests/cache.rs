@@ -9,14 +9,44 @@ use build_cache::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn scratch(name: &str) -> PathBuf {
+/// A fresh folder, removed on drop (also on a panic) unless `DEJAVU_KEEP_TEST_DIRS` is set.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for Scratch {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::env::var_os("DEJAVU_KEEP_TEST_DIRS").is_none() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn scratch(name: &str) -> Scratch {
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let d = std::env::temp_dir().join(format!("svt-cache-test-{name}-{}-{n}", std::process::id()));
     fs::create_dir_all(&d).unwrap();
-    d
+    Scratch(d)
 }
 
 fn fake_install(dir: &Path, payload: &str) {
@@ -89,18 +119,21 @@ fn key_does_not_confuse_part_boundaries() {
 fn enabled_rules() {
     let local = scratch("local");
     // No cache dir and no opt-in: off, and nothing is created.
-    assert_eq!(cache_root(None, None, None, Some(local.clone())), None);
+    assert_eq!(
+        cache_root(None, None, None, Some(local.to_path_buf())),
+        None
+    );
     assert!(!local.join("DejaVu-build-cache").exists());
     // The dir exists: on.
     let want = local.join("DejaVu-build-cache").join("svt-av1");
     fs::create_dir_all(&want).unwrap();
     assert_eq!(
-        cache_root(None, None, None, Some(local.clone())),
+        cache_root(None, None, None, Some(local.to_path_buf())),
         Some(want.clone())
     );
     // The kill switch beats everything.
     assert_eq!(
-        cache_root(Some("1"), Some("1"), None, Some(local.clone())),
+        cache_root(Some("1"), Some("1"), None, Some(local.to_path_buf())),
         None
     );
     assert_eq!(
@@ -108,14 +141,14 @@ fn enabled_rules() {
             Some("1"),
             None,
             Some(local.as_os_str()),
-            Some(local.clone())
+            Some(local.to_path_buf())
         ),
         None
     );
     // Opt-in names the path even when it is absent (the caller creates it).
     let other = scratch("other");
     assert_eq!(
-        cache_root(None, Some("1"), None, Some(other.clone())),
+        cache_root(None, Some("1"), None, Some(other.to_path_buf())),
         Some(other.join("DejaVu-build-cache").join("svt-av1"))
     );
     // Opt-in with no LOCALAPPDATA at all: off.
@@ -129,11 +162,11 @@ fn enabled_rules() {
     // "0" opts in to nothing and kills nothing.
     let z = scratch("z");
     assert_eq!(
-        cache_root(Some("0"), Some("0"), None, Some(z.clone())),
+        cache_root(Some("0"), Some("0"), None, Some(z.to_path_buf())),
         None
     );
     assert_eq!(
-        cache_root(Some("0"), Some("1"), None, Some(z.clone())),
+        cache_root(Some("0"), Some("1"), None, Some(z.to_path_buf())),
         Some(z.join("DejaVu-build-cache").join("svt-av1"))
     );
 }
@@ -200,7 +233,7 @@ fn concurrent_stores_of_one_key_all_succeed_and_leave_a_complete_entry() {
     let root = scratch("race");
     let mut handles = Vec::new();
     for i in 0..12 {
-        let root = root.clone();
+        let root = root.to_path_buf();
         handles.push(std::thread::spawn(move || {
             let src = scratch(&format!("race-src{i}"));
             fake_install(&src, "same-bytes");
@@ -223,7 +256,7 @@ const SHA_A: &str = "e3d63405f9ba8219913a7276c2c47d10e5d022fe";
 const SHA_B: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// A fake submodule checkout whose `.git` is a `gitdir:` file, as in a real submodule.
-fn fake_checkout(name: &str, head: &str) -> (PathBuf, PathBuf) {
+fn fake_checkout(name: &str, head: &str) -> (Scratch, PathBuf) {
     let root = scratch(name);
     let git_dir = root.join("modules-git");
     fs::create_dir_all(git_dir.join("refs/heads")).unwrap();

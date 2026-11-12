@@ -3,7 +3,7 @@
 //!
 //! The fixtures are video-only; nothing here makes sound.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use dejavu_core::image_math::{POSTER, TILE, TILES};
@@ -14,11 +14,8 @@ use dejavu_win::thumbs::{ThumbPaths, generate};
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-thumbs-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-thumbs", test)
 }
 
 /// A video-only H.264 fixture with a luma ramp and a key every second.

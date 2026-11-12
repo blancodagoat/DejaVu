@@ -46,8 +46,9 @@ fn ms(n: u64) -> Duration {
 fn log_file() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let p =
-            std::env::temp_dir().join(format!("dejavu-recovery-log-{}.txt", std::process::id()));
+        let p = dejavu_core::testdir::remove_at_exit(
+            std::env::temp_dir().join(format!("dejavu-recovery-log-{}.txt", std::process::id())),
+        );
         let _ = std::fs::remove_file(&p);
         log::init(p.clone());
         p
@@ -59,10 +60,11 @@ fn log_text() -> String {
 }
 
 /// `<tmp>/dejavu-recovery-<pid>-<test>` with an empty `buffer` and `clips` inside.
-fn dirs(test: &str) -> (PathBuf, PathBuf, PathBuf) {
+fn dirs(test: &str) -> (dejavu_core::testdir::TestDir, PathBuf, PathBuf) {
     log_file();
-    let d = std::env::temp_dir().join(format!("dejavu-recovery-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
+    let d = dejavu_core::testdir::TestDir::adopt(
+        std::env::temp_dir().join(format!("dejavu-recovery-{}-{test}", std::process::id())),
+    );
     let (buffer, clips) = (d.join("buffer"), d.join("clips"));
     std::fs::create_dir_all(&buffer).unwrap();
     (d, buffer, clips)
@@ -128,7 +130,7 @@ const C: &str = "20260101_120200000";
 #[ignore = "media"]
 fn recovers_segments_and_inflight_pair() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("pair");
+    let (_guard, buffer, clips) = dirs("pair");
     let a = fixture(&buffer, A, &spec(30, false));
     let b = fixture(&buffer, B, &spec(30, false));
     let want = frames(&a) + frames(&b);
@@ -158,7 +160,7 @@ fn recovery_keeps_every_format_run() {
     // A crashed session that changed capture size mid-buffer: both runs come back, as
     // recovered_<stamp>_1 and _2, oldest first.
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("runs");
+    let (_guard, buffer, clips) = dirs("runs");
     fixture(&buffer, A, &spec(30, true));
     let big = FixtureSpec {
         width: 640,
@@ -188,7 +190,7 @@ fn recovery_keeps_every_format_run() {
 fn recovers_csharp_style_leftovers() {
     // Review Focus 3: a 1.4 crash leaves only the in-flight halves, H.264 + AAC FMPEG4.
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("csharp");
+    let (_guard, buffer, clips) = dirs("csharp");
     let stamp = "20261104_231559871";
     fixture(&buffer, &format!("vid_{stamp}.mp4"), &spec(60, false));
     fixture(&buffer, &format!("aud_{stamp}.mp4"), &spec(60, true));
@@ -227,7 +229,7 @@ fn truncated_newest_is_dropped() {
 #[ignore = "media"]
 fn drop_one_retry() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("drop1");
+    let (_guard, buffer, clips) = dirs("drop1");
     let a = fixture(&buffer, A, &spec(30, false));
     fixture(&buffer, B, &spec(45, false));
     let a_frames = frames(&a);
@@ -255,7 +257,7 @@ fn drop_one_retry() {
 #[ignore = "media"]
 fn rejected_twice_deletes_output_and_still_cleans() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("reject");
+    let (_guard, buffer, clips) = dirs("reject");
     fixture(&buffer, A, &spec(30, false));
     fixture(&buffer, B, &spec(30, false));
     let calls = RefCell::new(0);
@@ -273,7 +275,7 @@ fn rejected_twice_deletes_output_and_still_cleans() {
 #[ignore = "media"]
 fn single_leftover_is_tried_once() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("single");
+    let (_guard, buffer, clips) = dirs("single");
     fixture(&buffer, A, &spec(30, false));
     let calls = RefCell::new(0);
     let accept = |_: &Path| {
@@ -290,7 +292,7 @@ fn live_session_files_survive() {
     // Snapshot-scoped: a segment written after entry (a live session that started
     // while recovery ran) is neither stitched nor deleted.
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("live");
+    let (_guard, buffer, clips) = dirs("live");
     fixture(&buffer, A, &spec(30, false));
     let live = buffer.join("seg_20260101_130000000.mp4");
     let accept = |p: &Path| {
@@ -448,7 +450,7 @@ fn buffer_over(buffer_dir: &Path, clips: &Path) -> (ReplayBuffer, Failures) {
 
 #[test]
 fn old_quarantine_pruned() {
-    let (_, buffer, clips) = dirs("prune");
+    let (_guard, buffer, clips) = dirs("prune");
     let q = quarantine_dir_of(&buffer);
     std::fs::create_dir_all(&q).unwrap();
     let old = q.join("seg_old.mp4");
@@ -473,7 +475,7 @@ fn old_quarantine_pruned() {
 #[ignore = "media"]
 fn recover_with_timeout_uses_the_configured_save_root() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("method");
+    let (_guard, buffer, clips) = dirs("method");
     fixture(&buffer, A, &spec(30, false));
     let (b, failures) = buffer_over(&buffer, &clips);
     let (clip, timed_out) = b.recover_with_timeout(secs(60));
@@ -610,7 +612,7 @@ fn smoke_crash_and_recover() {
         return;
     }
     let _activity = Activity::start();
-    let (_, buffer, clips) = dirs("smoke");
+    let (_guard, buffer, clips) = dirs("smoke");
 
     // Phase 1: buffer for a while, then vanish without cleanup, a simulated crash.
     // stop() finalizes segments; only shutdown() clears the buffer directory.
@@ -842,7 +844,7 @@ fn soak() {
 
 #[test]
 fn startup_deletes_part_files_and_nothing_else() {
-    let (_, buffer, clips) = dirs("parts");
+    let (_guard, buffer, clips) = dirs("parts");
     std::fs::create_dir_all(&clips).unwrap();
     let keep = [
         "game_2026-11-06_230405_emergency.mp4",
@@ -878,7 +880,7 @@ fn startup_deletes_part_files_and_nothing_else() {
 
 #[test]
 fn mdat_tmp_swept_at_start() {
-    let (_, buffer, clips) = dirs("shrink-leftovers");
+    let (_guard, buffer, clips) = dirs("shrink-leftovers");
     std::fs::create_dir_all(&clips).unwrap();
     let set_age = |p: &Path, days: u64| {
         std::fs::File::options()
@@ -933,7 +935,7 @@ fn a_save_killed_mid_write_never_leaves_a_clip() {
     // written: what it leaves is either a whole clip or a part file, never a
     // half-written .mp4, and the next start removes the part file.
     let _com = ComGuard::mta();
-    let (_, buffer, clips) = dirs("killed-save");
+    let (_guard, buffer, clips) = dirs("killed-save");
     std::fs::create_dir_all(&clips).unwrap();
     let big = FixtureSpec {
         width: 1280,
@@ -1046,7 +1048,7 @@ fn recovered(buffer: &Path, clips: &Path) -> PathBuf {
 fn media_recovers_single_track_leftovers() {
     // 1.4 and stage 1 leftovers: one unnamed track everywhere; it becomes the Mix.
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("single-track");
+    let (_guard, buffer, clips) = dirs("single-track");
     fixture(&buffer, A, &spec(30, true));
     fixture(&buffer, &format!("vid_{C}.mp4"), &spec(30, false));
     fixture(&buffer, &format!("aud_{C}.mp4"), &spec(30, true));
@@ -1061,7 +1063,7 @@ fn media_recovers_single_track_leftovers() {
 #[ignore = "media"]
 fn media_recovers_multi_track_leftovers() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("multi-track");
+    let (_guard, buffer, clips) = dirs("multi-track");
     tracks_fixture(&buffer, A, 3, &ROLES, false);
     tracks_fixture(&buffer, B, 3, &ROLES, false);
     three_track_pair(&buffer, C);
@@ -1079,7 +1081,7 @@ fn media_recovers_multi_track_leftovers() {
 #[ignore = "media"]
 fn media_unpatched_seg_uses_sidecar() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("seg-sidecar");
+    let (_guard, buffer, clips) = dirs("seg-sidecar");
     let seg = tracks_fixture(&buffer, A, 3, &[], false);
     std::fs::write(tracks_sidecar(&seg), ROLES.join(",")).unwrap();
     let out = recovered(&buffer, &clips);
@@ -1091,7 +1093,7 @@ fn media_unpatched_seg_uses_sidecar() {
 #[ignore = "media"]
 fn media_unnamed_streams_are_all_kept() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("unnamed");
+    let (_guard, buffer, clips) = dirs("unnamed");
     tracks_fixture(&buffer, A, 3, &[], false);
     let out = recovered(&buffer, &clips);
     assert_eq!(audio_names(&out), ["Mix", "Output 2", "Output 3"]);
@@ -1127,7 +1129,7 @@ fn media_crash_between_join_steps_keeps_tracks() {
     let _g = ComGuard::mta();
     for fail_patch in [false, true] {
         for step in 1..=3u8 {
-            let (_, buffer, clips) = dirs(&format!("join-step-{step}-{fail_patch}"));
+            let (_guard, buffer, clips) = dirs(&format!("join-step-{step}-{fail_patch}"));
             let (vid, aud, seg) = three_track_pair(&buffer, C);
             join_segment_with(
                 &vid,
@@ -1154,7 +1156,7 @@ fn media_crash_between_join_steps_keeps_tracks() {
         }
     }
     // A join whose patch fails keeps the roles in seg_<ts>.tracks for good.
-    let (_, buffer, clips) = dirs("join-unnamed");
+    let (_guard, buffer, clips) = dirs("join-unnamed");
     let (vid, aud, seg) = three_track_pair(&buffer, C);
     join_segment_with(
         &vid,
@@ -1189,7 +1191,7 @@ fn halves() -> Vec<String> {
 fn media_join_rename_blocked_keeps_audio() {
     let _g = ComGuard::mta();
     // Another process holds the part open: every rename fails, the link places it.
-    let (_, buffer, clips) = dirs("join-locked");
+    let (_guard, buffer, clips) = dirs("join-locked");
     let (vid, aud, seg) = three_track_pair(&buffer, C);
     join_segment_with(
         &vid,
@@ -1215,7 +1217,7 @@ fn media_join_rename_blocked_keeps_audio() {
     assert_eq!(names(&buffer), Vec::<String>::new());
 
     // Linking fails too: the halves stay and a silent copy keeps the segment in saves.
-    let (_, buffer, clips) = dirs("join-locked-nolink");
+    let (_guard, buffer, clips) = dirs("join-locked-nolink");
     let (vid, aud, seg) = three_track_pair(&buffer, C);
     join_segment_with(
         &vid,
@@ -1245,7 +1247,7 @@ fn media_join_rename_blocked_keeps_audio() {
 fn media_join_unnamed_without_sidecar_keeps_halves() {
     let _g = ComGuard::mta();
     // Neither the names nor seg_<ts>.tracks could be written: the halves keep the roles.
-    let (_, buffer, clips) = dirs("join-nosidecar");
+    let (_guard, buffer, clips) = dirs("join-nosidecar");
     let (vid, aud, seg) = three_track_pair(&buffer, C);
     join_segment_with(
         &vid,
@@ -1267,7 +1269,7 @@ fn media_join_unnamed_without_sidecar_keeps_halves() {
     assert_eq!(audio_names(&recovered(&buffer, &clips)), ROLES);
 
     // No aud_ sidecar to keep: the unnamed segment is all there is.
-    let (_, buffer, _) = dirs("join-nosidecar-gone");
+    let (_guard, buffer, _) = dirs("join-nosidecar-gone");
     let (vid, aud, seg) = three_track_pair(&buffer, C);
     std::fs::remove_file(tracks_sidecar(&aud)).unwrap();
     join_segment_with(
@@ -1298,7 +1300,7 @@ fn append(p: &Path, tail: &[u8]) {
 #[ignore = "media"]
 fn media_torn_patch_tail_recovers() {
     let _g = ComGuard::mta();
-    let (_, buffer, clips) = dirs("torn-tail");
+    let (_guard, buffer, clips) = dirs("torn-tail");
     let a = tracks_fixture(&buffer, A, 3, &ROLES, false);
     let b = tracks_fixture(&buffer, B, 3, &ROLES, false);
     // A: a patch's new moov cut off half way (its header claims the whole box).
@@ -1323,7 +1325,7 @@ fn media_torn_patch_tail_recovers() {
 #[test]
 #[ignore = "media"]
 fn media_orphan_sidecar_is_swept() {
-    let (_, buffer, clips) = dirs("orphan-sidecar");
+    let (_guard, buffer, clips) = dirs("orphan-sidecar");
     let orphan = buffer.join("aud_20260101_110000000.tracks");
     let stale_part = buffer.join("seg_20260101_110100000.tracks.part");
     let aud = buffer.join("aud_20260101_110200000.mp4");

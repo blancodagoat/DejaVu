@@ -10,11 +10,8 @@ use dejavu_win::mf::{probe_video, scan_keyframes};
 use dejavu_win::remux::concat;
 use dejavu_win::testutil::{FixtureExtras, FixtureSpec, write_fixture_ex};
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-mp4-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-mp4", test)
 }
 
 fn spec(frames: u32, fragmented: bool) -> FixtureSpec {

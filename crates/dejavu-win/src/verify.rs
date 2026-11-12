@@ -424,9 +424,9 @@ mod tests {
 
     #[test]
     fn failed_size_check_is_a_verdict_not_a_panic() {
-        let d = std::env::temp_dir().join(format!("dejavu-verify-unit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let d = dejavu_core::testdir::TestDir::at(
+            std::env::temp_dir().join(format!("dejavu-verify-unit-{}", std::process::id())),
+        );
         let (src, out) = (d.join("src.mp4"), d.join("out.mp4"));
         std::fs::write(&src, vec![0u8; 1000]).unwrap();
         std::fs::write(&out, vec![0u8; 900]).unwrap();

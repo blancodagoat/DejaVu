@@ -1,10 +1,7 @@
 use super::*;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-bench-cache-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn temp_dir(tag: &str) -> crate::testdir::TestDir {
+    crate::testdir::TestDir::new("dejavu-bench-cache", tag)
 }
 
 /// FIPS 180-2 vectors, plus a million `a`s fed in uneven chunks across block boundaries.

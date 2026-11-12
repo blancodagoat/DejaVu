@@ -39,7 +39,9 @@ fn ms(n: u64) -> Duration {
 fn log_file() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("dejavu-policy-log-{}.txt", std::process::id()));
+        let p = dejavu_core::testdir::remove_at_exit(
+            std::env::temp_dir().join(format!("dejavu-policy-log-{}.txt", std::process::id())),
+        );
         let _ = std::fs::remove_file(&p);
         log::init(p.clone());
         p
@@ -55,11 +57,8 @@ fn log_since(mark: usize) -> String {
     log_text().get(mark..).unwrap_or_default().to_string()
 }
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-policy-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-policy", test)
 }
 
 /// A buffer over `<dir>/buffer` saving into `<dir>/clips`, 2 s segments, pinned to the

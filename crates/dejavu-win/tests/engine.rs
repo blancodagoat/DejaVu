@@ -20,11 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-engine-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-engine", test)
 }
 
 type Errors = Arc<Mutex<Vec<String>>>;
@@ -119,7 +116,9 @@ fn desktop_delivers_frames() {
     let Some((engine, errors)) = engine(30, 60) else {
         return;
     };
-    engine.start(&dir("frames").join("a.mp4")).unwrap();
+    engine
+        .start(&dir("frames").until_exit().join("a.mp4"))
+        .unwrap();
     thread::sleep(Duration::from_millis(2500));
     let frames = engine.frames_in_segment();
     engine.stop();
@@ -278,7 +277,9 @@ fn drop_releases_session() {
     let Some((engine, _)) = engine(30, 60) else {
         return;
     };
-    engine.start(&dir("drop").join("a.mp4")).unwrap();
+    engine
+        .start(&dir("drop").until_exit().join("a.mp4"))
+        .unwrap();
     thread::sleep(Duration::from_millis(500));
     let weak = engine.inner_weak();
     drop(engine);

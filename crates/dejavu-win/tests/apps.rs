@@ -26,7 +26,9 @@ fn apps_suite_links() {
 
 /// A fresh log file for this test process.
 fn test_log(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("dejavu-apps-{}-{name}.log", std::process::id()));
+    let p = dejavu_core::testdir::remove_at_exit(
+        std::env::temp_dir().join(format!("dejavu-apps-{}-{name}.log", std::process::id())),
+    );
     let _ = std::fs::remove_file(&p);
     log::init(p.clone());
     p
@@ -449,7 +451,9 @@ const HEARD: f64 = 0.0004;
 const FIXTURE_SECS: u32 = 40;
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dejavu-apps-{}", std::process::id()));
+    let dir = dejavu_core::testdir::remove_at_exit(
+        std::env::temp_dir().join(format!("dejavu-apps-{}", std::process::id())),
+    );
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }

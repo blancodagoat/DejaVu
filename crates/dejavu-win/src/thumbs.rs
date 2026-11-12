@@ -518,8 +518,9 @@ mod tests {
 
     #[test]
     fn write_puts_the_strip_first_and_cleans_up() {
-        let dir = std::env::temp_dir().join(format!("dejavu-thumbs-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = dejavu_core::testdir::TestDir::adopt(
+            std::env::temp_dir().join(format!("dejavu-thumbs-{}", std::process::id())),
+        );
         let out = ThumbPaths::in_dir(&dir.join("thumbs"), "abc");
         write(&out, b"strip", b"poster").unwrap();
         assert_eq!(fs::read(&out.strip).unwrap(), b"strip");

@@ -22,11 +22,8 @@ const SECS: u32 = 6;
 /// Generous: a 720p60 six-second shrink plus verify takes seconds in release.
 const JOB_TIMEOUT: Duration = Duration::from_secs(600);
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-worker-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-worker", test)
 }
 
 fn fixture(d: &Path) -> (PathBuf, PathBuf) {

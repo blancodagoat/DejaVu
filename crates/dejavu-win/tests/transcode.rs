@@ -28,11 +28,8 @@ const FRAME_60: i64 = 166_667;
 /// One AAC frame at 48 kHz, in 100 ns.
 const AAC_FRAME: i64 = 1024 * 10_000_000 / 48_000;
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-transcode-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-transcode", test)
 }
 
 fn threads() -> u32 {

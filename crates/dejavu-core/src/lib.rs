@@ -35,6 +35,7 @@ pub mod selftidy;
 pub mod shell;
 pub mod shrink_store;
 pub mod size_policy;
+pub mod testdir;
 pub mod text;
 pub mod tracks;
 pub mod trim_plan;

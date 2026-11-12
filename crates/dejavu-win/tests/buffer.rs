@@ -41,7 +41,9 @@ fn ms(n: u64) -> Duration {
 fn log_file() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("dejavu-buffer-log-{}.txt", std::process::id()));
+        let p = dejavu_core::testdir::remove_at_exit(
+            std::env::temp_dir().join(format!("dejavu-buffer-log-{}.txt", std::process::id())),
+        );
         let _ = std::fs::remove_file(&p);
         log::init(p.clone());
         p
@@ -52,11 +54,8 @@ fn log_text() -> String {
     std::fs::read_to_string(log_file()).unwrap_or_default()
 }
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-buffer-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-buffer", test)
 }
 
 type Failures = Arc<Mutex<Vec<String>>>;

@@ -41,11 +41,8 @@ use windows::core::w;
 
 const CLIP: &str = "game_2026-11-06_230405.mp4";
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-swap-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-swap", test)
 }
 
 /// A real clip and its marked shrink, written once per test process.

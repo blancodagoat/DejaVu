@@ -109,7 +109,7 @@ fn desk_av1_10bit_probe_is_cached() {
 
 // ------------------------------------------------------------------ Task 23: capture
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -122,11 +122,8 @@ use dejavu_win::native::primary_monitor;
 use dejavu_win::testutil::{FixtureCodec, FixtureExtras, FixtureSpec, write_fixture_ex};
 use windows::Win32::Media::MediaFoundation::{MFVideoFormat_ARGB32, MFVideoFormat_P010};
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-hdr-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-hdr", test)
 }
 
 type Errors = Arc<Mutex<Vec<String>>>;

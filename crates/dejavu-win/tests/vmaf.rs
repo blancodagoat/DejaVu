@@ -219,9 +219,9 @@ fn matches_libvmaf() {
         println!("SKIP: ffmpeg with libsvtav1 not on PATH");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("dejavu-vmaf-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dejavu_core::testdir::TestDir::at(
+        std::env::temp_dir().join(format!("dejavu-vmaf-{}", std::process::id())),
+    );
     let frames = FRAMES.to_string();
     let mut rows = Vec::new();
 

@@ -17,11 +17,8 @@ use dejavu_win::testutil::{FixtureExtras, FixtureSpec, write_fixture_ex};
 const SEC: i64 = 10_000_000;
 const FRAMES: u32 = 300;
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-trim-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-trim", test)
 }
 
 /// 1280x720, 30 fps, 300 frames, a key every 30 frames, a luma ramp and AAC audio.
@@ -172,7 +169,7 @@ fn failure_leaves_nothing() {
 #[ignore = "media"]
 fn non_ascii_and_spaces() {
     let _g = ComGuard::mta();
-    let d = dir("names").join("trim Ω é");
+    let d = dir("names").until_exit().join("trim Ω é");
     std::fs::create_dir_all(&d).unwrap();
     let src = fixture(&d, "clip é.mp4");
     let dst = d.join("clip é_trim.mp4");

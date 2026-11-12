@@ -13,7 +13,9 @@ use dejavu_win::mf::{audio_duration_100ns, measure_tone_level};
 use dejavu_win::testutil::{DeviceTone, TONE_HZ, Tone};
 
 fn tmp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dejavu-audio-{}", std::process::id()));
+    let dir = dejavu_core::testdir::remove_at_exit(
+        std::env::temp_dir().join(format!("dejavu-audio-{}", std::process::id())),
+    );
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }
@@ -1607,7 +1609,9 @@ const DISCORD_STAND_IN: &str = "DiscordPTB";
 fn log_file() -> &'static std::path::Path {
     static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("dejavu-audio-log-{}.txt", std::process::id()));
+        let p = dejavu_core::testdir::remove_at_exit(
+            std::env::temp_dir().join(format!("dejavu-audio-log-{}.txt", std::process::id())),
+        );
         let _ = std::fs::remove_file(&p);
         dejavu_core::log::init(p.clone());
         p

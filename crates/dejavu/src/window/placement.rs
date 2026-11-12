@@ -327,9 +327,9 @@ mod tests {
 
     #[test]
     fn write_file_replaces_and_leaves_no_temp() {
-        let dir = std::env::temp_dir().join(format!("dejavu-placement-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dejavu_core::testdir::TestDir::at(
+            std::env::temp_dir().join(format!("dejavu-placement-{}", std::process::id())),
+        );
         let path = dir.join("window.json");
         std::fs::write(&path, "old").unwrap();
         write_file(&path, "{ \"muted\": true }\n").unwrap();

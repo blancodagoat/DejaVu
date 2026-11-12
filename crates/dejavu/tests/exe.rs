@@ -2253,8 +2253,9 @@ fn exit_timing_with_jobs() {
         return;
     }
     // One 20 s 1080p60 source, long enough that the shrink is still running at the quit.
-    let fixture =
-        std::env::temp_dir().join(format!("dejavu-exit-timing-{}.mp4", std::process::id()));
+    let fixture = dejavu_core::testdir::TestFile::new(
+        std::env::temp_dir().join(format!("dejavu-exit-timing-{}.mp4", std::process::id())),
+    );
     {
         let _com = dejavu_win::com::ComGuard::mta();
         dejavu_win::testutil::write_detail_fixture(&fixture, 1920, 1080, 60, 20, 1)
