@@ -2671,6 +2671,21 @@ impl AudioLoopback {
             .unwrap_or_default()
     }
 
+    /// The measured lag of each member of each Own or device track's newest stretch, in
+    /// frames, with whether the track measures at all (`None`: not measured, so written
+    /// at its unmeasured lag). For the log and the tests.
+    pub fn own_lags(&self) -> Vec<(bool, Vec<Option<f64>>)> {
+        com::lock(&self.state)
+            .0
+            .sides
+            .iter()
+            .filter_map(|s| match &s.source {
+                Source::Own(o) => Some((o.calibrate, o.asm.lags())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The extra devices this capture opened, by name, for the log and the tests.
     pub fn extra_names(&self) -> Vec<String> {
         com::lock(&self.state)

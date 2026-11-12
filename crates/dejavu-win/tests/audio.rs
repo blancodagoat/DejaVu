@@ -3668,7 +3668,38 @@ fn s4_run(route: &str, i: usize) -> Option<(i64, i64)> {
         std::slice::from_ref(&key),
         &p,
     )];
-    let r = record_with(&format!("s4_{route}_{i}.mp4"), &a, 6200, 0, || {});
+    // Recorded here, not by `record_with`, to read each own track's lag state before
+    // the capture ends: measured (ms), or None for the unmeasured lag it was written at.
+    let path = tmp(&format!("s4_{route}_{i}.mp4"));
+    let _ = std::fs::remove_file(&path);
+    let capture = AudioLoopback::try_start_plan(&path, &a).expect("capture starts");
+    let route_taken = capture.route().to_string();
+    let tracks = capture.tracks();
+    // Sampled every 50 ms; only changes are kept: (ms in, calibrates, lag ms or None).
+    let began = std::time::Instant::now();
+    let mut lag_state: Vec<(u128, bool, Vec<Option<f64>>)> = Vec::new();
+    while began.elapsed() < Duration::from_millis(6200) {
+        for (cal, l) in capture.own_lags() {
+            let l: Vec<Option<f64>> = l
+                .into_iter()
+                .map(|f| f.map(|f| (f * 1000.0 / 48_000.0 * 10.0).round() / 10.0))
+                .collect();
+            if lag_state
+                .last()
+                .is_none_or(|(_, c, p)| (*c, p) != (cal, &l))
+            {
+                lag_state.push((began.elapsed().as_millis(), cal, l));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(capture);
+    let r = Recorded {
+        path,
+        route: route_taken,
+        tracks,
+    };
+    println!("S4 {route} run {i}: own track lag (calibrates, measured ms or None) {lag_state:?}");
     drop(app);
     drop(idle);
     let took = match route {
@@ -3722,8 +3753,17 @@ fn apps_s4_own_track_alignment_per_route() {
         return;
     }
     let mut fails = Vec::new();
+    // DEJAVU_S4_ROUTE=endpoint and DEJAVU_S4_RUNS=60 repeat one route (the flake hunt).
+    let only = std::env::var("DEJAVU_S4_ROUTE").ok();
+    let n: usize = std::env::var("DEJAVU_S4_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(S4_RUNS);
     for (route, bar) in S4_BARS_MS {
-        let runs: Vec<(i64, i64)> = (0..S4_RUNS).filter_map(|i| s4_run(route, i)).collect();
+        if only.as_deref().is_some_and(|o| o != route) {
+            continue;
+        }
+        let runs: Vec<(i64, i64)> = (0..n).filter_map(|i| s4_run(route, i)).collect();
         let sweep = runs.iter().map(|d| d.0.abs()).max().unwrap_or(0);
         let tone = runs.iter().map(|d| d.1.abs()).max().unwrap_or(0);
         println!(

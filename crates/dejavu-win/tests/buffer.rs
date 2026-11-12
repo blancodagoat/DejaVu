@@ -1998,6 +1998,71 @@ fn audio_two_discord_clients_stay_out() {
     );
 }
 
+/// Spike S6, the guard's half: a kept-out app that exits and starts again under a new
+/// pid while a segment records (the route excludes the first pid only) is caught by the
+/// guard, which starts the next segment within 2 s of the restart (design section 5).
+/// Twice in a row, so a second restart is no different from the first.
+#[test]
+#[ignore = "desktop"]
+fn audio_restarted_discord_hits_the_guard_within_2s() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        println!("SKIP audio_restarted_discord_hits_the_guard_within_2s: no audio or desktop");
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("s6-restart");
+    let (b, failures, buffer_dir, _) =
+        audio_buffer(&d, 30, &[DISCORD_CLIENT], |c| c.discord_track = false);
+    let first = dejavu_win::testutil::child_named(
+        DISCORD_CLIENT,
+        &["tone", "5000", "40000", "long", "dual"],
+    )
+    .expect("the Discord stand-in");
+    let ours = ours(true);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(2));
+    let mut old = first;
+    for round in 0..2 {
+        let old_pid = old.pid;
+        drop(old);
+        thread::sleep(ms(1200));
+        let from = log_text().len();
+        let at = chrono::Local::now().naive_local();
+        let new = dejavu_win::testutil::child_named(
+            DISCORD_CLIENT,
+            &["tone", "5000", "40000", "long", "dual"],
+        )
+        .expect("the restarted stand-in");
+        assert_ne!(new.pid, old_pid, "the restart has a new pid");
+        thread::sleep(ms(3500));
+        let after = segment_starts(&buffer_dir)
+            .into_iter()
+            .filter(|s| *s > at)
+            .map(|s| (s - at).num_milliseconds())
+            .min();
+        println!(
+            "S6 guard round {round}: pid {old_pid} then {}, first segment after the restart {after:?} ms",
+            new.pid
+        );
+        assert!(
+            after.is_some_and(|e| e <= 2000),
+            "round {round}: a new segment began within 2 s of the restart, got {after:?}"
+        );
+        assert!(
+            early_rotations(from) >= 1,
+            "round {round}: the guard's hit is logged as an early rotation"
+        );
+        old = new;
+        // Let the new segment's route settle (it now excludes the new pid).
+        thread::sleep(secs(2));
+    }
+    drop(old);
+    drop(ours);
+    b.shutdown();
+}
+
 #[test]
 #[ignore = "desktop"]
 fn audio_silent_discord_started_after_snapshot_is_in_k() {
@@ -2642,12 +2707,27 @@ fn audio_toggle_mid_buffer_saves_one_clip() {
 
 // ---- Stage 4 gate spike S9 (P13): rotation storm and saves ----
 
-/// How long each S9 phase runs: the design's bars are per minute.
-const S9_PHASE: Duration = Duration::from_secs(60);
+/// How long each S9 phase runs by default: 220 s, so a phase holds over 200 saves and
+/// the p99 (the third slowest save) is not just the slowest one. `DEJAVU_S9_SECS`
+/// overrides it; the design's bars are per minute and scale with the length.
+const S9_PHASE_SECS: u64 = 220;
 /// The design's bar: early rotations in a minute of the storm.
 const S9_EARLY_ROTATIONS_MAX: usize = 12;
 /// Kept-out app starts in the storm's minute (design section 5).
 const S9_K_STARTS: u32 = 20;
+
+fn s9_phase_len() -> Duration {
+    let secs = std::env::var("DEJAVU_S9_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(S9_PHASE_SECS);
+    Duration::from_secs(secs.max(60))
+}
+
+/// A per-minute count of the design over `phase`, rounded up.
+fn s9_per_phase(per_minute: u32, phase: Duration) -> u32 {
+    (per_minute as u64 * phase.as_secs()).div_ceil(60) as u32
+}
 /// Apps whose captures open and close during the storm.
 const S9_CHURN: usize = 8;
 
@@ -2664,6 +2744,8 @@ fn p99(v: &[Duration]) -> Duration {
 /// times, living 1.5 s each, while 8 silent apps open and close render streams, one
 /// replaced every 400 ms. The save latencies and the early rotations logged.
 fn s9_phase(name: &str, storm: bool) -> (Vec<Duration>, usize) {
+    let phase = s9_phase_len();
+    let k_starts = s9_per_phase(S9_K_STARTS, phase);
     let d = dir(name);
     let (b, failures, _, _) = apps_buffer(&d, 20, &[STAND_IN_A], |c| c.discord_track = false);
     b.start();
@@ -2678,9 +2760,9 @@ fn s9_phase(name: &str, storm: bool) -> (Vec<Duration>, usize) {
             let mut kept: Vec<dejavu_win::testutil::ChildProc> = Vec::new();
             let mut starts = 0u32;
             while !stop.load(Ordering::SeqCst) {
-                let due = (began.elapsed().as_millis() as u64 * S9_K_STARTS as u64
-                    / S9_PHASE.as_millis() as u64) as u32;
-                if starts <= due && starts < S9_K_STARTS {
+                let due = (began.elapsed().as_millis() as u64 * k_starts as u64
+                    / phase.as_millis() as u64) as u32;
+                if starts <= due && starts < k_starts {
                     if let Ok(k) = dejavu_win::testutil::child_idle_named(STAND_IN_A, 1500) {
                         kept.push(k);
                         starts += 1;
@@ -2703,7 +2785,7 @@ fn s9_phase(name: &str, storm: bool) -> (Vec<Duration>, usize) {
     let began = Instant::now();
     let mut latencies = Vec::new();
     let mut tick = 3u64;
-    while began.elapsed() < S9_PHASE {
+    while began.elapsed() < phase {
         if let Some(wait) = secs(tick).checked_sub(began.elapsed()) {
             thread::sleep(wait);
         }
@@ -2740,10 +2822,7 @@ fn s9_phase(name: &str, storm: bool) -> (Vec<Duration>, usize) {
         p99(&latencies)
     );
     if let Some(starts) = starts {
-        assert_eq!(
-            starts, S9_K_STARTS,
-            "S9: the storm started every kept-out app"
-        );
+        assert_eq!(starts, k_starts, "S9: the storm started every kept-out app");
     }
     (latencies, early)
 }
@@ -2753,10 +2832,11 @@ fn s9_phase(name: &str, storm: bool) -> (Vec<Duration>, usize) {
 /// and 8 apps open and close streams. Judged: at most 12 early rotations in the storm's
 /// minute; the storm's median save within a quarter plus 100 ms of the Mix alone;
 /// every save under `RESTART_BOUND`. The design's bar is the p99 equal to the Mix
-/// alone. With about 58 saves a phase the p99 is the slowest save, and the Mix alone
-/// read 632 ms in one run and 1862 ms in the next (the storm 1628 and 955 ms), so the
-/// two p99 values are printed with the five slowest saves of each phase and not
-/// compared: a p99 that can be judged needs phases of some 600 saves (spike doc C.7).
+/// alone. A phase runs 220 s (`DEJAVU_S9_SECS`), over 200 saves, so the p99 is the third
+/// slowest save; it is judged with the median's slack (a quarter plus 100 ms) only at
+/// 200 saves a phase or more. At 58 saves the p99 was the slowest save and the Mix alone
+/// read 632 ms in one run and 1862 ms in the next (spike doc C.7). The bars per minute
+/// (12 early rotations, 20 kept-out starts) scale with the phase.
 #[test]
 #[ignore = "desktop"]
 fn apps_s9_rotation_storm_and_saves() {
@@ -2775,13 +2855,27 @@ fn apps_s9_rotation_storm_and_saves() {
         v[v.len() / 2]
     };
     let (am, sm) = (median(&alone), median(&storm));
+    let max_early = s9_per_phase(S9_EARLY_ROTATIONS_MAX as u32, s9_phase_len()) as usize;
     println!(
-        "S9 verdict: early rotations {early} (bar {S9_EARLY_ROTATIONS_MAX}), save median alone {am:?}, storm {sm:?}, p99 alone {a:?}, storm {s:?} (p99 not compared)"
+        "S9 verdict: {} and {} saves, early rotations {early} (bar {max_early} for the phase), save median alone {am:?}, storm {sm:?}, p99 alone {a:?}, storm {s:?}",
+        alone.len(),
+        storm.len()
     );
     assert!(
-        early <= S9_EARLY_ROTATIONS_MAX,
-        "S9: {early} early rotations in the storm's minute"
+        early <= max_early,
+        "S9: {early} early rotations in the storm's phase (bar {max_early})"
     );
+    // The design's bar is the p99 equal to the Mix alone; the same quarter plus 100 ms
+    // of slack as the median, since two phases never tie. Only judged with 200 saves a
+    // phase, where the p99 is not just the slowest save.
+    if alone.len() >= 200 && storm.len() >= 200 {
+        assert!(
+            s <= a + a / 4 + ms(100),
+            "S9: the p99 save took {s:?} in the storm against {a:?} with the Mix alone"
+        );
+    } else {
+        println!("S9: p99 not judged, under 200 saves a phase");
+    }
     assert!(
         s < RESTART_BOUND && a < RESTART_BOUND,
         "S9: a save took {a:?} alone, {s:?} in the storm"
