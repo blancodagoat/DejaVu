@@ -344,8 +344,9 @@ fn public_tree_is_clean() {
     );
 }
 
-/// Files outside our ownership that may keep a reference to the private notes (1.x sources and
-/// tests are never edited on this branch). Each entry is a path prefix and why. Empty today.
+/// Files that may keep a reference to the private notes: ones outside our ownership (1.x
+/// sources and tests are never edited on this branch) and test-only code that works without
+/// the private folder. Each entry is a path prefix and why.
 const PRIVATE_REF_ALLOW_LIST: [(&str, &str); 0] = [];
 
 /// The public tree must stand alone: outside the private set no tracked text file names the
@@ -462,4 +463,554 @@ fn release_home_is_gitlab() {
     }
     assert!(!contributing.contains("Forgejo prerelease"));
     assert!(!contributing.contains("?limit=10"));
+}
+
+// ---- README (Task 6) ----
+
+/// winget and scoop wait until the owner decides the GitHub-hosted channels are back (C2), so
+/// the README names neither while this is true.
+const CHANNELS_PAUSED: bool = true;
+
+/// Every millisecond figure the README may print, each with where it was measured. A figure
+/// outside this list fails `readme_timing_is_measured`. Source for all of them: the stage 4
+/// spike report `docs/superpowers/specs/2026-11-06-dejavu-2-stage4-spikes.md` (section C.3.1,
+/// the sum route, 60 runs on this project's RTX 4070 SUPER PC) and the gated alignment suite
+/// `crates/dejavu-win/tests/audio.rs` (`audio_tracks_stay_aligned` and
+/// `audio_device_track_lag_within_3_ms`, 11 runs each on 2026-11-12). The stage 4 gate
+/// (P13) report is the same data: no separate P13 file exists in the repo.
+///   0.06  worst onset error of the calibrated sum route (track 1 with an app kept out)
+///   0     what a sound inside a running stream read in 11 runs
+///   3     the bar every sound inside a running stream is held to
+///   4, 6  a Game track when its sound opens a stream of its own: 4 to 6 ms in 11 runs
+///   11    a device track in the same case: 0 to 11 ms in 11 runs
+///   19    the bound the tests hold that case to (the owner's bar is under 20 ms)
+const MEASURED_MS: [&str; 7] = ["0", "0.06", "3", "4", "6", "11", "19"];
+
+/// Numbers written as `<n> <unit>` (or `<n><unit>`) in `text`, as the digit strings. A unit
+/// that runs on into a longer word (`ms-dos` is fine, `msec` and `MBps` are not) is skipped.
+fn unit_figures(text: &str, unit: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for (i, _) in text.match_indices(unit) {
+        let after = bytes.get(i + unit.len()).copied();
+        let word_end = !matches!(after, Some(c) if c.is_ascii_alphanumeric());
+        let mut j = i;
+        if j > 0 && bytes[j - 1] == b' ' {
+            j -= 1;
+        }
+        let end = j;
+        while j > 0 && (bytes[j - 1].is_ascii_digit() || bytes[j - 1] == b'.') {
+            j -= 1;
+        }
+        if word_end && j < end {
+            out.push(text[j..end].to_string());
+        }
+    }
+    out
+}
+
+/// Numbers written as `<n> ms` (or `<n>ms`) in `text`, as the digit strings.
+fn ms_figures(text: &str) -> Vec<String> {
+    unit_figures(text, "ms")
+}
+
+#[test]
+fn ms_figures_reads_numbers_before_ms() {
+    assert_eq!(
+        ms_figures("within 3 ms, 0.06 ms and 11ms."),
+        ["3", "0.06", "11"]
+    );
+    assert!(ms_figures("items, forms, ms-dos, arms").is_empty());
+    assert_eq!(
+        unit_figures("27.5 MB, 150MB, 3 MBps", "MB"),
+        ["27.5", "150"]
+    );
+    assert_eq!(unit_figures("6.2 % of one core, 50%.", "%"), ["6.2", "50"]);
+}
+
+#[test]
+fn readme_describes_2_0() {
+    // Brackets stripped, so a markdown link reads as plain text.
+    let text = read("README.md").replace(['[', ']'], "");
+    for needle in [
+        "per-app",
+        "Built with Slint",
+        "DejaVu-Setup-",
+        "Run anyway",
+        "Off, Mix or Own",
+        "idle desktop",
+        "separate tracks",
+        "Upgrading from 1.x",
+        "window.json",
+        "apps.json",
+        "New in 2.0",
+        "at most six",
+        "Per-game profiles",
+        "HDR for a game whose profile turns it on",
+        "never in a clip",
+        "Shrink for new clips only",
+        "What it cannot do",
+        "Windows sounds leave track 1",
+        "Discord in a browser tab is recorded with the browser",
+        "exclusive mode",
+    ] {
+        assert!(text.contains(needle), "README lacks {needle}");
+    }
+}
+
+#[test]
+fn readme_drops_1_4_only_text() {
+    let text = read("README.md").to_lowercase();
+    for banned in [
+        "clipcapgb",
+        "clip folder cap",
+        "there is no main window",
+        "dotnet ",
+        "~160 kb",
+        "160 mb",
+        "~8 mb",
+        "a third smaller",
+        "own player is sound on your pc",
+        "wiped on a clean exit",
+        "no third-party components",
+        "every setting lives in the tray menu",
+        "a few times a day",
+        "github.com",
+        "export for discord",
+        "self-contained",
+        "portable",
+        "one exe",
+        "scoop",
+        "winget",
+    ] {
+        assert!(!text.contains(banned), "README still has {banned}");
+    }
+}
+
+#[test]
+fn readme_keeps_required_sections() {
+    let text = read("README.md");
+    for needle in [
+        "python tools/make-icons.py",
+        "python tools/make-icons.py --out DIR",
+        "assets/brand/guidelines.md",
+        "cargo test --workspace --locked",
+        "Built with [Slint]",
+        "_emergency",
+        "Upgrading from 1.x",
+        "DejaVu-Setup-",
+        "idle desktop",
+        "Run anyway",
+        "https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest",
+    ] {
+        assert!(text.contains(needle), "README lacks {needle}");
+    }
+}
+
+#[test]
+fn readme_links_resolve() {
+    let text = read("README.md");
+    let mut targets = Vec::new();
+    for marker in ["](", "src=\""] {
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(marker) {
+            rest = &rest[at + marker.len()..];
+            let end = rest.find([')', '"']).unwrap_or(rest.len());
+            targets.push(rest[..end].to_string());
+        }
+    }
+    assert!(!targets.is_empty());
+    let mut private: Vec<String> = PRIVATE_HEX.iter().map(|h| unhex(h)).collect();
+    private.extend(PRIVATE_PREFIXES.iter().map(|s| s.to_string()));
+    for t in targets {
+        if t.starts_with("http") || t.starts_with('#') || t.starts_with("mailto:") {
+            continue;
+        }
+        let path = t.split('#').next().unwrap();
+        assert!(
+            exists(path),
+            "README links to {path}, which is not in the repo"
+        );
+        assert!(
+            !private
+                .iter()
+                .any(|p| path.starts_with(p.as_str()) || path == p),
+            "README links to a private path: {path}"
+        );
+    }
+}
+
+#[test]
+fn readme_has_no_paused_channels() {
+    assert!(
+        std::hint::black_box(CHANNELS_PAUSED),
+        "flip the README tests together with the channels"
+    );
+    let text = read("README.md").to_lowercase();
+    assert!(!text.contains("winget"));
+    assert!(!text.contains("scoop install"));
+}
+
+#[test]
+fn readme_timing_is_measured() {
+    let text = read("README.md");
+    let found = ms_figures(&text);
+    assert!(!found.is_empty(), "the README states no timing");
+    for f in found {
+        assert!(
+            MEASURED_MS.contains(&f.as_str()),
+            "README prints {f} ms, which no report measured (MEASURED_MS)"
+        );
+    }
+}
+
+#[test]
+fn readme_has_no_em_dash_and_no_assistant_names() {
+    let text = read("README.md");
+    assert!(!text.contains('\u{2014}'), "README has an em dash");
+    let lower = text.to_lowercase();
+    for hex in FORBIDDEN_HEX {
+        assert!(
+            !lower.contains(&unhex(hex)),
+            "README names the assistant or its vendor"
+        );
+    }
+}
+
+#[test]
+fn readme_tables_are_rectangular() {
+    let text = read("README.md");
+    let mut cols: Option<usize> = None;
+    let mut in_code = false;
+    for (n, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+        }
+        if in_code {
+            continue;
+        }
+        if line.trim_start().starts_with('|') {
+            let count = line.matches('|').count() - line.matches("\\|").count();
+            match cols {
+                None => cols = Some(count),
+                Some(c) => assert_eq!(
+                    c,
+                    count,
+                    "README line {} has {count} pipes, table has {c}",
+                    n + 1
+                ),
+            }
+        } else {
+            cols = None;
+        }
+    }
+}
+
+// ---- Release notes (Task 8) ----
+
+/// The final whose notes must exist. Bump it together with the next final's notes file.
+const PREPARING: &str = "2.0.0";
+
+fn notes_path() -> String {
+    format!("docs/release-notes/v{PREPARING}.md")
+}
+
+#[test]
+fn notes_exist_for_the_final_being_prepared() {
+    let rel = notes_path();
+    assert!(exists(&rel), "{rel} is missing");
+    let text = read(&rel);
+    assert_eq!(
+        text.lines().next().unwrap_or(""),
+        format!("# DejaVu {PREPARING}")
+    );
+    // The sections, in this order.
+    let mut at = 0;
+    for heading in [
+        "## Installing",
+        "## Upgrading from 1.x",
+        "## New in 2.0",
+        "## Changed from 1.x",
+        "## Numbers",
+        "## Known limits",
+    ] {
+        let line = format!("\n{heading}\n");
+        let found = text[at..]
+            .find(&line)
+            .unwrap_or_else(|| panic!("{rel} lacks {heading}, or has it out of order"));
+        at += found + line.len();
+    }
+    let setup = format!("DejaVu-Setup-{PREPARING}.exe");
+    let sha = format!("{setup}.sha256");
+    for needle in [
+        setup.as_str(),
+        sha.as_str(),
+        "THIRD-PARTY-NOTICES.txt",
+        "Get-FileHash",
+        "More info",
+        "Run anyway",
+        "not code-signed",
+        "Built with [Slint](https://slint.dev)",
+        "MIT",
+        "idle desktop",
+        // New in 2.0: the README's list.
+        "Off, Mix or Own",
+        "at most six",
+        "Per-game profiles",
+        "HDR",
+        "new clips only",
+        // Changed from 1.x.
+        "installer instead of a portable exe",
+        "_emergency",
+        "waits for a save",
+        "no folder cap",
+        "clipCapGB",
+        "going back to 1.x",
+        "every running Discord client",
+        "Windows sounds leave track 1",
+        "never in a clip",
+        "title bar",
+        "seek 5 seconds",
+        "second launch opens the window",
+        "named after the last game",
+        "keeps AV1",
+        "switches to H.264",
+    ] {
+        assert!(text.contains(needle), "{rel} lacks {needle}");
+    }
+    let lower = text.to_lowercase();
+    for banned in [
+        "beta",
+        "github.com",
+        "git.blancodagoat.dev",
+        "export for discord",
+        "self-contained",
+        "~160 kb",
+        "160 mb",
+        "~8 mb",
+        "a third smaller",
+        "own player is sound on your pc",
+    ] {
+        assert!(!lower.contains(banned), "{rel} has {banned}");
+    }
+    assert!(
+        std::hint::black_box(CHANNELS_PAUSED),
+        "flip the notes tests together with the channels"
+    );
+    assert!(!lower.contains("winget"), "{rel} names winget");
+    assert!(!lower.contains("scoop"), "{rel} names scoop");
+    assert!(!text.contains('\u{2014}'), "{rel} has an em dash");
+    for hex in FORBIDDEN_HEX {
+        assert!(
+            !lower.contains(&unhex(hex)),
+            "{rel} names the assistant or its vendor"
+        );
+    }
+}
+
+/// Every `ms`, `MB` and `%` figure in the notes is one the README prints with the same unit,
+/// or (for `ms`) one in `MEASURED_MS`. The notes state at least one `ms` and one `MB` figure.
+#[test]
+fn notes_match_readme_numbers() {
+    let rel = notes_path();
+    let notes = read(&rel);
+    let readme = read("README.md");
+    for unit in ["ms", "MB", "%"] {
+        let allowed = unit_figures(&readme, unit);
+        let found = unit_figures(&notes, unit);
+        if unit != "%" {
+            assert!(!found.is_empty(), "{rel} states no {unit} figure");
+        }
+        for f in found {
+            let measured = unit == "ms" && MEASURED_MS.contains(&f.as_str());
+            assert!(
+                measured || allowed.contains(&f),
+                "{rel} prints {f} {unit}, which the README does not"
+            );
+        }
+    }
+}
+
+#[test]
+fn notes_exist_for_a_final_pkg_version() {
+    let pkg = env!("CARGO_PKG_VERSION");
+    if !pkg.contains('-') {
+        let rel = format!("docs/release-notes/v{pkg}.md");
+        assert!(exists(&rel), "{rel} is missing for the final {pkg}");
+    }
+}
+
+/// The release script, rehearsed for the final being prepared with the real notes folder. A
+/// final without notes exits 3 (the control run, against an empty folder, shows it), so exit 0
+/// with the default folder means the script found this file. Offline (`-ReleasesJson`),
+/// `-DryRun`, no token.
+#[cfg(windows)]
+#[test]
+fn notes_dry_run_uses_the_file() {
+    let dir = std::env::temp_dir().join(format!("dejavu-notes-dry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = dir.join("out");
+    let empty = dir.join("no-notes");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let setup = dir.join("DejaVu-Setup-fake.exe");
+    let notices = dir.join("notices.txt");
+    let releases = dir.join("releases.json");
+    std::fs::write(&setup, b"abc").unwrap();
+    std::fs::write(&notices, "notices\n").unwrap();
+    std::fs::write(&releases, "[]").unwrap();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let run = |notes_dir: Option<&Path>| {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(manifest.join("../../tools/release/release.ps1"))
+            .args(["-Tag", &format!("v{PREPARING}"), "-Setup"])
+            .arg(&setup)
+            .arg("-Notices")
+            .arg(&notices)
+            .arg("-CargoToml")
+            .arg(manifest.join("tests/fixtures/final-Cargo.toml"))
+            .arg("-ReleasesJson")
+            .arg(&releases)
+            .arg("-OutDir")
+            .arg(&out)
+            .args([
+                "-Target",
+                "0123456789abcdef0123456789abcdef01234567",
+                "-DryRun",
+            ])
+            .env_remove("FORGEJO_TOKEN")
+            .env_remove("GITLAB_TOKEN");
+        if let Some(d) = notes_dir {
+            c.arg("-NotesDir").arg(d);
+        }
+        let o = c.output().expect("powershell.exe runs");
+        let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&o.stderr));
+        (o.status.code(), text)
+    };
+    let real = run(None);
+    let control = run(Some(&empty));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(real.0, Some(0), "{}", real.1);
+    assert!(!real.1.contains("no release notes"), "{}", real.1);
+    assert_eq!(control.0, Some(3), "{}", control.1);
+    assert!(control.1.contains("no release notes"), "{}", control.1);
+}
+
+/// The launch video's claim list, the caption strings its composition draws and the share copy.
+/// They live in the private working folder, which the public tree does not have.
+const VIDEO_CLAIMS: &str = ".superpowers/launch/claims.txt";
+const VIDEO_CAPTIONS: &str = ".superpowers/launch/composition/captions.js";
+const VIDEO_SHARE_COPY: &str = ".superpowers/launch/share-copy.txt";
+
+/// The double-quoted strings of a captions file: one caption per line, written as `"text",`.
+fn quoted_captions(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim().trim_end_matches(',');
+            let inner = l.strip_prefix('"')?.strip_suffix('"')?;
+            Some(inner.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn quoted_captions_reads_one_string_per_line() {
+    let text = "window.CAPTIONS = [
+  \"One key saves them.\",
+  \"DejaVu 2.0\"
+];
+";
+    assert_eq!(quoted_captions(text), ["One key saves them.", "DejaVu 2.0"]);
+}
+
+/// A caption is listed when it equals a claim, or when it is one line of a claim that the
+/// composition draws as two or more consecutive captions joined by a space.
+fn caption_is_listed(captions: &[String], index: usize, claims: &[&str]) -> bool {
+    claims.iter().any(|claim| {
+        if captions[index] == *claim {
+            return true;
+        }
+        (0..=index).any(|start| {
+            (index..captions.len()).any(|end| captions[start..=end].join(" ") == *claim)
+        })
+    })
+}
+
+#[test]
+fn captions_are_matched_whole_or_as_joined_lines() {
+    let captions: Vec<String> = ["A b c.", "D e.", "Per-app audio"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let claims = ["A b c. D e.", "Per-app audio. More words here."];
+    assert!(caption_is_listed(&captions, 0, &claims));
+    assert!(caption_is_listed(&captions, 1, &claims));
+    assert!(!caption_is_listed(&captions, 2, &claims));
+}
+
+/// Every sentence the launch video shows, and every line of its share copy, is in README or
+/// the release notes word for word. A later edit to either document that breaks a claim fails
+/// here, and the video has to be rendered again. The composition may only draw text that is
+/// part of a listed claim.
+#[test]
+fn video_claims_are_in_the_docs() {
+    if !exists(VIDEO_CLAIMS) {
+        assert!(
+            !exists("docs/superpowers/HANDOFF.md"),
+            "the private tree has no {VIDEO_CLAIMS}"
+        );
+        eprintln!("SKIP: no launch video in this tree");
+        return;
+    }
+    let readme = read("README.md");
+    let notes = read(&notes_path());
+    let claims_text = read(VIDEO_CLAIMS);
+    let claims: Vec<&str> = claims_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(claims.len() >= 5, "{VIDEO_CLAIMS} lists too few claims");
+    let forbidden: Vec<String> = FORBIDDEN_HEX.iter().map(|h| unhex(h)).collect();
+    for claim in &claims {
+        assert!(
+            readme.contains(claim) || notes.contains(claim),
+            "the video claims {claim:?}, which neither README nor the notes say"
+        );
+        assert!(!claim.contains('\u{2014}'), "em dash in claim {claim:?}");
+        let lower = claim.to_lowercase();
+        assert!(
+            !forbidden.iter().any(|f| lower.contains(f.as_str())),
+            "claim {claim:?} names the assistant or its vendor"
+        );
+    }
+    let captions = quoted_captions(&read(VIDEO_CAPTIONS));
+    assert!(
+        captions.len() >= 5,
+        "{VIDEO_CAPTIONS} holds too few captions"
+    );
+    for (i, caption) in captions.iter().enumerate() {
+        assert!(
+            caption_is_listed(&captions, i, &claims),
+            "the composition draws {caption:?}, which {VIDEO_CLAIMS} does not list"
+        );
+    }
+    let share = read(VIDEO_SHARE_COPY);
+    let lines: Vec<&str> = share
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(
+        (1..=4).contains(&lines.len()),
+        "{VIDEO_SHARE_COPY} is 1 to 3 sentences and the link"
+    );
+    for line in lines {
+        assert!(
+            claims.contains(&line),
+            "the share copy says {line:?}, which {VIDEO_CLAIMS} does not list"
+        );
+    }
 }

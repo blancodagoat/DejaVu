@@ -461,6 +461,8 @@ export component SettingsPage {
     out property <length> shrink-y: shrink-row.y;
     // Where the tray's App audio `More...` scrolls to: the Audio heading.
     out property <length> audio-y: audio-title.y;
+    // The Discord row, so the launch still can check it is in view.
+    out property <length> discord-y: discord-row.y;
 
     callback pick-capture(int);
     callback pick-buffer(int);
@@ -673,7 +675,7 @@ export component SettingsPage {
                             toggled => { root.toggle(1); }
                         }
                     }
-                    Row {
+                    discord-row := Row {
                         label: "Record Discord on its own track";
                         description: "Off: Discord is never recorded. On: Discord gets its own track and stays out of the main mix. Discord in a browser tab is recorded with the browser.";
                         if root.discord-clients.length > 0: Button {

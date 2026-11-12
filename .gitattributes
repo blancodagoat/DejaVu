@@ -1,0 +1,2 @@
+# Release notes are read line by line (release_docs.rs) and sent as the release body: LF on every checkout.
+docs/release-notes/*.md text eol=lf

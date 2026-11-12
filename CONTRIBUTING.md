@@ -45,7 +45,7 @@ The suites, named after the files in `crates/*/tests/`:
 
 | Crate | Suites |
 |---|---|
-| `dejavu-win` | `apps`, `audio`, `buffer`, `duplication`, `encode`, `engine`, `foundation`, `frames`, `gameinfo`, `hdr`, `idle`, `imaging`, `media`, `mp4`, `native`, `player`, `policy`, `recovery`, `remux`, `shellops`, `swap`, `thumbs`, `tracks`, `transcode`, `trim`, `verify`, `vmaf`, `worker` |
+| `dejavu-win` | `apps`, `audio`, `buffer`, `duplication`, `encode`, `engine`, `foundation`, `frames`, `gameinfo`, `hdr`, `idle`, `imaging`, `media`, `mp4`, `native`, `paths_env`, `player`, `policy`, `recovery`, `remux`, `shellops`, `swap`, `thumbs`, `tracks`, `transcode`, `trim`, `verify`, `vmaf`, `worker` |
 | `dejavu` | `exe` (plus the window tests inside the binary: `--bin DejaVu`) |
 | `svt-av1-sys` | `cache`, `svt` |
 | `dejavu-core` | `release_docs` (pure) |
@@ -62,6 +62,10 @@ through the default output, so run them only when sound is fine.
 
 A test that prints `SKIP:` did not exercise its path (no hardware AV1, no second GPU, no
 microphone). A SKIP did not exercise its path, so do not count it as covered.
+
+`paths_env` plays nothing and needs no desktop, but it sets process environment variables, so it
+is ignored by default and runs alone, in the release profile:
+`cargo test -p dejavu-win --release --locked --test paths_env -- --ignored --test-threads=1`.
 
 The app crate's whole-exe tests run the debug `DejaVu.exe` against temp data dirs with a
 pre-written config, so they never touch your real config or autostart:
