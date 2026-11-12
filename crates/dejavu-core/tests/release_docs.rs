@@ -535,6 +535,16 @@ fn readme_describes_2_0() {
         "Upgrading from 1.x",
         "window.json",
         "apps.json",
+        "New in 2.0",
+        "at most six",
+        "Per-game profiles",
+        "HDR for a game whose profile turns it on",
+        "never in a clip",
+        "Shrink for new clips only",
+        "What it cannot do",
+        "Windows sounds leave track 1",
+        "Discord in a browser tab is recorded with the browser",
+        "exclusive mode",
     ] {
         assert!(text.contains(needle), "README lacks {needle}");
     }

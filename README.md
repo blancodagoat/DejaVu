@@ -36,6 +36,26 @@ Run the 2.0 setup. It asks before it closes a running DejaVu, and it never kills
 
 ---
 
+## New in 2.0
+
+- Per-app audio. Every app is Off, Mix or Own, from the tray or from Settings.
+- Discord is off by default and never goes into the main mix. Its own track is a switch you turn on.
+- Separate tracks, at most six per clip.
+- Per-game profiles for frame rate and quality.
+- HDR for a game whose profile turns it on.
+- A clean picture. The window, the hotkey dialog and the corner indicator are never in a clip.
+- Shrink for new clips only. Clips you saved before are left as they are.
+
+---
+
+## What it cannot do
+
+- Windows sounds leave track 1 while any app is kept out of it.
+- Discord in a browser tab is recorded with the browser, because DejaVu tells apps apart by process.
+- Audio played in exclusive mode, or protected audio, is never heard by the recorder, so it is not in the clip.
+
+---
+
 ## Why it does not let you down
 
 | The usual pain | DejaVu |
