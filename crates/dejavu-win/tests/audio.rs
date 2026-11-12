@@ -579,9 +579,17 @@ fn onset(p: &[f64], from: usize, threshold: f64) -> Option<usize> {
 /// the tone begins inside it (a game's sound); else the child opens its stream with
 /// the tone. `mover`: a second child opens a silent stream that many ms after the
 /// first child starts, and closes it 300 ms later, so the mix's stamps move shortly
-/// before the onset. The onsets' difference in ms, or `None` (SKIP) when the tone does
-/// not stand out in the mix.
-fn alignment_ms(name: &str, mix_pid: u32, running: bool, mover: Option<u32>) -> Option<i64> {
+/// before the onset. `planned`: the endpoint route as the buffer plans it (`mix_pid`
+/// 0), whose Game track is measured against track 1; else the plan's own fields (the
+/// stamp rule). The onsets' difference in ms, or `None` (SKIP) when the tone does not
+/// stand out in the mix.
+fn alignment_ms(
+    name: &str,
+    mix_pid: u32,
+    running: bool,
+    mover: Option<u32>,
+    planned: bool,
+) -> Option<i64> {
     let child = if running {
         child_tone_lead(TONE_HZ, 3000, 1000)
     } else {
@@ -589,11 +597,16 @@ fn alignment_ms(name: &str, mix_pid: u32, running: bool, mover: Option<u32>) -> 
     }
     .expect("child tone");
     let mover = mover.map(|wait| child_silent_stream(300, wait).expect("silent stream child"));
-    let p = plan(&[Track::mix(), Track::game()], mix_pid, false, child.pid, 0);
+    let mut p = plan(&[Track::mix(), Track::game()], mix_pid, false, child.pid, 0);
+    if planned {
+        p.route = Some(TrackOne::Endpoint);
+        p.game_roots = vec![child.pid];
+    }
     let r = record(name, &p, 4000);
     drop(child);
     drop(mover);
-    const W: usize = 2;
+    // 1 ms windows: the bar is 3 ms, and 2 ms windows read a 14 ms offset as 16.
+    const W: usize = 1;
     let game = peaks(&r, 1, W as i64);
     let mix = peaks(&r, 0, W as i64);
     let gmax = game.iter().copied().fold(0.0, f64::max);
@@ -625,6 +638,11 @@ fn alignment_ms(name: &str, mix_pid: u32, running: bool, mover: Option<u32>) -> 
     Some((m as i64 - g as i64).abs() * W as i64)
 }
 
+/// The Game track against track 1 on the endpoint route, as the buffer plans it: the
+/// track is measured against track 1's capture, so a tone inside a running stream lands
+/// within the owner's 3 ms bar. A tone that opens its stream is held to
+/// `PLANNED_NEW_STREAM_MS`: when its first stretch is not measured in time it is written
+/// at the provisional lag (owner decision 2026-11-12).
 #[test]
 #[ignore = "desktop"]
 fn audio_tracks_stay_aligned() {
@@ -633,12 +651,44 @@ fn audio_tracks_stay_aligned() {
         println!("SKIP alignment: no default render device");
         return;
     }
-    // The mix and the game track both hear the child, from two different captures: a
-    // whole-endpoint mix, whose packets are stamped earlier than the game's
-    // process-loopback ones.
     // Both cases run before either is judged, so one failing never hides the other.
-    let running = alignment_ms("aligned.mp4", 0, true, None);
-    let new_stream = alignment_ms("aligned_new_stream.mp4", 0, false, None);
+    let running = alignment_ms("aligned.mp4", 0, true, None, true);
+    let new_stream = alignment_ms("aligned_new_stream.mp4", 0, false, None, true);
+    let mut fails = Vec::new();
+    for (what, diff, bar) in [
+        ("running stream", running, SUM_BAR_MS),
+        ("new stream", new_stream, PLANNED_NEW_STREAM_MS),
+    ] {
+        if let Some(diff) = diff
+            && diff > bar
+        {
+            fails.push(format!("{what}: onsets differ by {diff} ms (bar {bar} ms)"));
+        }
+    }
+    assert!(fails.is_empty(), "{}", fails.join("; "));
+}
+
+/// The Game track's bound for a tone that opens its stream on a planned route: 20 runs
+/// on the second PC (2026-11-12) read 0 ms in 15 (measured in time) and 4 to 9 ms in 5
+/// (the provisional lag), so 9 ms plus one 1 ms window. A running stream read 0 ms in
+/// all 20.
+const PLANNED_NEW_STREAM_MS: i64 = 10;
+
+/// `audio_tracks_stay_aligned` on the stamp rule alone (no planned route): the mix and
+/// the game track hear the child from two different captures, a whole-endpoint mix,
+/// whose packets are stamped earlier than the game's process-loopback ones. The rule
+/// is a fixed 38 ms against a lag of 24 to 38 ms (spike A7), so these bounds are loose;
+/// the buffer always plans a route, so this path is not what ships.
+#[test]
+#[ignore = "desktop"]
+fn audio_tracks_stay_aligned_stamp_rule() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP alignment: no default render device");
+        return;
+    }
+    let running = alignment_ms("aligned_rule.mp4", 0, true, None, false);
+    let new_stream = alignment_ms("aligned_rule_new_stream.mp4", 0, false, None, false);
     let mut fails = Vec::new();
     if let Some(diff) = running
         && diff > ENDPOINT_MIX_MS
@@ -679,8 +729,8 @@ fn audio_tracks_stay_aligned_vad_mix() {
         return;
     }
     let idle = child_idle(12000).expect("child");
-    let running = alignment_ms("aligned_vad.mp4", idle.pid, true, None);
-    let new_stream = alignment_ms("aligned_vad_new_stream.mp4", idle.pid, false, None);
+    let running = alignment_ms("aligned_vad.mp4", idle.pid, true, None, false);
+    let new_stream = alignment_ms("aligned_vad_new_stream.mp4", idle.pid, false, None, false);
     let mut fails = Vec::new();
     if let Some(diff) = running
         && diff > 10
@@ -714,7 +764,7 @@ fn audio_tracks_stay_aligned_through_a_stamp_move() {
     }
     let idle = child_idle(8000).expect("child");
     let before = restamps();
-    let diff = alignment_ms("aligned_move.mp4", idle.pid, true, Some(800));
+    let diff = alignment_ms("aligned_move.mp4", idle.pid, true, Some(800), false);
     let moved = restamps() - before;
     println!("alignment through a stamp move: {moved} moves followed");
     let Some(diff) = diff else {
@@ -2983,15 +3033,15 @@ fn audio_discord_routed_device_is_not_two_tracks() {
 /// On the exclude route track 1 hears the device too, so the device track's lag is
 /// measured against it: a tone that starts there mid-segment, inside a stream that is
 /// already running, rises in both within the owner's 3 ms bar. A tone that opens its
-/// stream is held to `DEVICE_NEW_STREAM_MS`: the device capture's stamps step a few ms
-/// after the stream opens, which starts a new stretch with no start of a sound in it,
-/// so the track stays on its stamp rule until the next sound (measured here: 7 to 12
-/// ms off in nine runs, 9 to 10 ms in four more).
-/// The device track's bound for a tone that opens its stream: the measured 12 ms plus
-/// one 1 ms window and a little margin. Tighter than `NEW_STREAM_MS` (the owner's
-/// bound for the alignment tests), so a new-stream device track that drifts further
-/// fails here.
-const DEVICE_NEW_STREAM_MS: i64 = 15;
+/// stream is held to `DEVICE_NEW_STREAM_MS`: the device capture's stamps step every 40
+/// to 60 ms for the first 400 ms or so of a stream, and no stretch of it matches track
+/// 1 (scores 0.26 to 0.42 against the 0.5 bar, by stamp and by count alike), so the
+/// onset stays at the provisional lag (owner decision 2026-11-12: written, never
+/// dropped) until a later sound is measured.
+/// The device track's bound for a tone that opens its stream, at the provisional lag:
+/// 10 runs on the second PC (2026-11-12) read -2 ms in seven, 3, -10 and 11 ms (with the
+/// 38 ms stamp rule before: 7 to 14 ms), so 11 ms plus one 1 ms window.
+const DEVICE_NEW_STREAM_MS: i64 = 12;
 
 #[test]
 #[ignore = "desktop"]

@@ -353,6 +353,21 @@ fn fixed_member_lag(vad: bool, mix_vad: bool) -> f64 {
     (VAD_STAMP_LAG_FRAMES * (vad as i64 - mix_vad as i64)) as f64
 }
 
+/// The lag (frames) a side track's capture is written at until its own is measured
+/// (owner decision 2026-11-12: sound is never dropped to keep the 3 ms bar). A capture
+/// that is measured (`calibrate`) starts at the measured default between the two
+/// kinds, `SUM_PROVISIONAL_LAG_FRAMES` either way: a device track's endpoint capture
+/// measured 26.1 to 31.1 ms ahead of a process-loopback track 1 on the second PC
+/// (2026-11-12), where the stamp rule's 38 ms left a tone that opens its stream 7 to 14
+/// ms off. One that is never measured keeps the stamp rule (`fixed_member_lag`).
+fn unmeasured_member_lag(calibrate: bool, vad: bool, mix_vad: bool) -> f64 {
+    if calibrate {
+        (SUM_PROVISIONAL_LAG_FRAMES * (vad as i64 - mix_vad as i64)) as f64
+    } else {
+        fixed_member_lag(vad, mix_vad)
+    }
+}
+
 /// Titles already logged as having no slot this session.
 static NO_SLOT_REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -2164,8 +2179,8 @@ struct OwnTrack {
     /// A member is recorded as a routed device whole: an endpoint, which can carry
     /// DejaVu's player (`own_hears_player`).
     routed: bool,
-    /// The lag each member is placed by when it is not measured (`fixed_member_lag`);
-    /// `None`: measured only, and not written before it is.
+    /// The lag each member is written at while it is not measured
+    /// (`unmeasured_member_lag`); `None`: not written before it is.
     fixed: Vec<Option<f64>>,
     /// The members are measured against the reference (`own_calibrates`).
     calibrate: bool,
@@ -3062,10 +3077,7 @@ impl AudioLoopback {
                     for (root, j) in roots.iter().copied().zip(at) {
                         match opened[j].take() {
                             Some(Opened::Own(Ok(c))) => {
-                                fixed.push(
-                                    (!calibrate || !c.vad)
-                                        .then(|| fixed_member_lag(c.vad, mix_vad)),
-                                );
+                                fixed.push(Some(unmeasured_member_lag(calibrate, c.vad, mix_vad)));
                                 guards.push(c.guard);
                                 caps.push(SumCap {
                                     pid: root,
@@ -3158,7 +3170,9 @@ impl AudioLoopback {
                                     }],
                                     guards: vec![c.guard],
                                     routed: false,
-                                    fixed: vec![Some(fixed_member_lag(false, mix_vad))],
+                                    fixed: vec![Some(unmeasured_member_lag(
+                                        calibrate, false, mix_vad,
+                                    ))],
                                     calibrate,
                                     keys: Vec::new(),
                                     hit: side_roots.len() - 1,
@@ -6672,6 +6686,23 @@ mod tests {
         assert_eq!(fixed_member_lag(false, true), -v);
         assert_eq!(fixed_member_lag(true, true), 0.0);
         assert_eq!(fixed_member_lag(false, false), 0.0);
+    }
+
+    #[test]
+    fn an_unmeasured_side_capture_is_written_at_the_measured_default() {
+        let p = SUM_PROVISIONAL_LAG_FRAMES as f64;
+        // Measured: written at once, at the default between the kinds.
+        assert_eq!(unmeasured_member_lag(true, true, false), p);
+        assert_eq!(unmeasured_member_lag(true, false, true), -p);
+        assert_eq!(unmeasured_member_lag(true, true, true), 0.0);
+        assert_eq!(unmeasured_member_lag(true, false, false), 0.0);
+        // Never measured: the stamp rule.
+        for (vad, mix) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                unmeasured_member_lag(false, vad, mix),
+                fixed_member_lag(vad, mix)
+            );
+        }
     }
 
     #[test]
