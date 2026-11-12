@@ -890,12 +890,21 @@ fn dev_s8_include_on_routed_endpoint() {
 }
 
 // ---- Stage 4 gate spikes (P13): S2, S5, S6, S10 ----
+//
+// Named `dev_s<n>_*`, not the plan's `apps_s<n>_*`: each plays on the default endpoint,
+// and nextest puts this suite's `dev_*` tests in the `audio` group, so they never run
+// beside another test that plays or captures there. S4 and S11 are in `tests/audio.rs`
+// and S9 in `tests/buffer.rs` (named `apps_s<n>_*`; those suites are grouped whole).
 
 use dejavu_win::audio::{RawCapture, RawPacket};
 use dejavu_win::com::ComGuard;
 
+/// The Goertzel window of `left_tone`: 100 ms.
+const TONE_WINDOW: usize = 4800;
+
 /// The loudest 100 ms window's amplitude of `hz` (sample units) in the left channel of
 /// `packets`, by Goertzel. A system sound is short and the rest of the capture quiet.
+/// A capture shorter than one window reads 0: it holds nothing that can be measured.
 fn left_tone(packets: &[RawPacket], hz: f64) -> f64 {
     let mut left: Vec<i16> = Vec::new();
     for p in packets {
@@ -906,7 +915,9 @@ fn left_tone(packets: &[RawPacket], hz: f64) -> f64 {
     }
     let k = std::f64::consts::TAU * hz / 48_000.0;
     let coef = 2.0 * k.cos();
-    left.chunks_exact(4800_usize.min(left.len().max(1)))
+    left.as_chunks::<TONE_WINDOW>()
+        .0
+        .iter()
         .map(|c| {
             let (mut s1, mut s2) = (0.0f64, 0.0f64);
             for v in c {
@@ -1011,14 +1022,21 @@ fn write_quiet_wav(path: &Path) {
     std::fs::write(path, w).unwrap();
 }
 
-/// Spike S5 (design section 5): a process plays a quiet sound as a Windows system
-/// sound (`PlaySound` with `SND_SYSTEM`, from a PowerShell child), and the session
-/// watcher, the endpoint capture, an include capture of that process and an exclude
-/// capture of it read it. Bar: either the sound can be captured alone by include of
-/// some process (enabling Own for Windows sounds), or the limit is confirmed (printed;
-/// the UI text stays as P3 wrote it). Prints `SKIP` when the endpoint itself did not
-/// hear the sound, and then measured nothing. Records only. Named `dev_*`: it
-/// plays a quiet sound on the default endpoint.
+/// Spike S5 (design section 5), the part that can run unattended: a helper process
+/// plays a quiet sound as a Windows system sound (`PlaySound` with `SND_SYSTEM`, from a
+/// PowerShell child), and the session watcher, the endpoint capture, an include and an
+/// exclude capture of the helper and an include capture of pid 0 (the pid the
+/// system-sounds session reports) read it. Asserted: process loopback follows the
+/// process that renders the sound, whatever session it is in (include of the helper
+/// hears it, exclude of the helper drops it). Printed: whether the system-sounds
+/// session went active with it, and what an include of pid 0 does.
+///
+/// S5's own question is NOT MEASURED here: whether a sound the shell plays itself can
+/// be captured alone. This test triggers no shell sound (it would play at the system
+/// volume, past the tone rules), so it says nothing about that, and Own stays off for
+/// Windows sounds (P3). The owner row is in the stage 4 gate's manual checks. Prints
+/// `SKIP` when the endpoint itself did not hear the helper. Named `dev_*`: it plays a
+/// quiet sound on the default endpoint.
 #[test]
 #[ignore = "desktop"]
 fn dev_s5_system_sounds_session() {
@@ -1056,7 +1074,8 @@ fn dev_s5_system_sounds_session() {
     let mut endpoint = RawCapture::endpoint().expect("endpoint capture");
     let mut include = RawCapture::process(pid, true);
     let mut exclude = RawCapture::process(pid, false);
-    let (mut e, mut i, mut x) = (Vec::new(), Vec::new(), Vec::new());
+    let mut zero = RawCapture::process(0, true);
+    let (mut e, mut i, mut x, mut z) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut system_rows = 0usize;
     let mut system_active = false;
     let mut system_pids = std::collections::BTreeSet::new();
@@ -1069,6 +1088,9 @@ fn dev_s5_system_sounds_session() {
         if let Ok(c) = exclude.as_mut() {
             let _ = c.read(&mut x);
         }
+        if let Ok(c) = zero.as_mut() {
+            let _ = c.read(&mut z);
+        }
         let snap = w.snapshot();
         for r in snap.sessions.iter().filter(|r| r.system_sounds) {
             system_rows += 1;
@@ -1080,33 +1102,47 @@ fn dev_s5_system_sounds_session() {
     let _ = child.kill();
     let _ = child.wait();
     w.stop();
-    let (le, li, lx) = (
+    let (le, li, lx, lz) = (
         left_tone(&e, 1000.0),
         left_tone(&i, 1000.0),
         left_tone(&x, 1000.0),
+        left_tone(&z, 1000.0),
     );
     println!(
         "S5: helper pid {pid}; system-sounds rows {system_rows} (pids {system_pids:?}, active seen {system_active}); \
-         1 kHz endpoint {le:.1}, include {li:.1} (opened: {}), exclude {lx:.1} (opened: {}); peaks {} {} {}",
+         1 kHz endpoint {le:.1}, include {li:.1} (opened: {}), exclude {lx:.1} (opened: {}), include of pid 0 {lz:.1} (opened: {}); peaks {} {} {} {}",
         include.is_ok(),
         exclude.is_ok(),
+        zero.is_ok(),
         peak_of(&e),
         peak_of(&i),
-        peak_of(&x)
+        peak_of(&x),
+        peak_of(&z)
     );
     if le < 20.0 {
         println!("SKIP dev_s5_system_sounds_session: the endpoint did not hear the sound");
         return;
     }
     println!(
-        "S5 result: include of the playing process captures it {}; exclude of it drops it {}",
+        "S5 helper result: include of the playing process captures it {}; exclude of it drops it {}; the system-sounds session was active {system_active}",
         li > le / 2.0,
         lx < le / 2.0
     );
-    // A sound the process plays itself lands in that process's own session, so an
-    // include capture of it hears it: that is not the shell's system sound, whose session
-    // belongs to no process we can name. The finding is printed, not asserted; Own stays
-    // off for Windows sounds (P3) until a shell-played sound is measured.
+    println!(
+        "S5 shell-played Windows sounds: NOT MEASURED (no shell sound is triggered here; owner row)"
+    );
+    assert!(
+        include.is_ok() && exclude.is_ok(),
+        "S5: a process capture of the helper did not open"
+    );
+    assert!(
+        li > le / 2.0,
+        "S5: include of the process that plays the system sound does not hear it: {li:.1} against {le:.1} on the endpoint"
+    );
+    assert!(
+        lx < le / 2.0,
+        "S5: exclude of the process that plays the system sound still holds it: {lx:.1} against {le:.1} on the endpoint"
+    );
 }
 
 // ---- Spike S6: a capture on an exited pid ----
@@ -1115,8 +1151,11 @@ fn dev_s5_system_sounds_session() {
 /// while it is captured keeps answering `read` at once (an error or nothing, never a
 /// hang), the first error comes within 1 s of the exit when there is one, and a capture
 /// asked for on the already exited pid fails or answers within the activation wait.
-/// The pump's own handling (a sum member marked dead, the guard's hit on a restart
-/// under a new pid) is `audio_s6_restart_under_a_new_pid_is_a_guard_hit` in `buffer.rs`.
+/// The pump's own handling is covered elsewhere: a dead sum member by
+/// `audio_sum_dead_member_does_not_shorten` (`tests/audio.rs`), a kept-out app that
+/// starts under a new pid by `audio_discord_started_mid_segment_stays_out` and
+/// `audio_silent_discord_started_after_snapshot_is_in_k` (`tests/buffer.rs`). The 2 s
+/// bound on that guard hit has no test of its own.
 #[test]
 #[ignore = "desktop"]
 fn dev_s6_capture_on_an_exited_pid() {

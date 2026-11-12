@@ -2639,3 +2639,155 @@ fn audio_toggle_mid_buffer_saves_one_clip() {
         "the Discord track is silent filler before the toggle: {discord:?}"
     );
 }
+
+// ---- Stage 4 gate spike S9 (P13): rotation storm and saves ----
+
+/// How long each S9 phase runs: the design's bars are per minute.
+const S9_PHASE: Duration = Duration::from_secs(60);
+/// The design's bar: early rotations in a minute of the storm.
+const S9_EARLY_ROTATIONS_MAX: usize = 12;
+/// Kept-out app starts in the storm's minute (design section 5).
+const S9_K_STARTS: u32 = 20;
+/// Apps whose captures open and close during the storm.
+const S9_CHURN: usize = 8;
+
+/// The nearest-rank 99th percentile.
+fn p99(v: &[Duration]) -> Duration {
+    let mut s = v.to_vec();
+    s.sort();
+    let rank = (s.len() * 99).div_ceil(100).max(1);
+    s.get(rank - 1).copied().unwrap_or_default()
+}
+
+/// One S9 minute on a fresh buffer: a save every second from 3 s in, each clip deleted
+/// once it is written. With `storm`, a kept-out app (a Discord stand-in) starts 20
+/// times, living 1.5 s each, while 8 silent apps open and close render streams, one
+/// replaced every 400 ms. The save latencies and the early rotations logged.
+fn s9_phase(name: &str, storm: bool) -> (Vec<Duration>, usize) {
+    let d = dir(name);
+    let (b, failures, _, _) = apps_buffer(&d, 20, &[STAND_IN_A], |c| c.discord_track = false);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    let from = log_text().len();
+    let stop = Arc::new(AtomicBool::new(false));
+    let churn = storm.then(|| {
+        let stop = stop.clone();
+        thread::spawn(move || {
+            let began = Instant::now();
+            let mut apps = std::collections::VecDeque::new();
+            let mut kept: Vec<dejavu_win::testutil::ChildProc> = Vec::new();
+            let mut starts = 0u32;
+            while !stop.load(Ordering::SeqCst) {
+                let due = (began.elapsed().as_millis() as u64 * S9_K_STARTS as u64
+                    / S9_PHASE.as_millis() as u64) as u32;
+                if starts <= due && starts < S9_K_STARTS {
+                    if let Ok(k) = dejavu_win::testutil::child_idle_named(STAND_IN_A, 1500) {
+                        kept.push(k);
+                        starts += 1;
+                    }
+                    if kept.len() > 2 {
+                        kept.remove(0);
+                    }
+                }
+                if let Ok(a) = dejavu_win::testutil::child_silent_stream(2500, 0) {
+                    apps.push_back(a);
+                }
+                if apps.len() > S9_CHURN {
+                    apps.pop_front();
+                }
+                thread::sleep(ms(400));
+            }
+            starts
+        })
+    });
+    let began = Instant::now();
+    let mut latencies = Vec::new();
+    let mut tick = 3u64;
+    while began.elapsed() < S9_PHASE {
+        if let Some(wait) = secs(tick).checked_sub(began.elapsed()) {
+            thread::sleep(wait);
+        }
+        tick = began.elapsed().as_secs() + 1;
+        let t = Instant::now();
+        let saved = b.save(&format!("{name}{}", latencies.len()));
+        latencies.push(t.elapsed());
+        match saved {
+            Ok(s) => {
+                for clip in s.clips() {
+                    let _ = std::fs::remove_file(clip);
+                }
+            }
+            Err(e) => panic!("S9 {name}: save {} failed: {e}", latencies.len()),
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let starts = churn.map(|c| c.join().expect("churn thread"));
+    let early = early_rotations(from);
+    b.shutdown();
+    let mut sorted = latencies.clone();
+    sorted.sort();
+    let slowest: Vec<u128> = sorted
+        .iter()
+        .rev()
+        .take(5)
+        .map(Duration::as_millis)
+        .collect();
+    println!(
+        "S9 {name}: {} saves in {:?}, latency p50 {:?} p99 {:?}, slowest five ms {slowest:?}, early rotations {early}, kept-out starts {starts:?}",
+        latencies.len(),
+        began.elapsed(),
+        sorted[sorted.len() / 2],
+        p99(&latencies)
+    );
+    if let Some(starts) = starts {
+        assert_eq!(
+            starts, S9_K_STARTS,
+            "S9: the storm started every kept-out app"
+        );
+    }
+    (latencies, early)
+}
+
+/// Spike S9 (design section 5; plan P13, Review Focus 4): a minute of saves at one per
+/// second with the Mix alone, then the same minute while a kept-out app starts 20 times
+/// and 8 apps open and close streams. Judged: at most 12 early rotations in the storm's
+/// minute; the storm's median save within a quarter plus 100 ms of the Mix alone;
+/// every save under `RESTART_BOUND`. The design's bar is the p99 equal to the Mix
+/// alone. With about 58 saves a phase the p99 is the slowest save, and the Mix alone
+/// read 632 ms in one run and 1862 ms in the next (the storm 1628 and 955 ms), so the
+/// two p99 values are printed with the five slowest saves of each phase and not
+/// compared: a p99 that can be judged needs phases of some 600 saves (spike doc C.7).
+#[test]
+#[ignore = "desktop"]
+fn apps_s9_rotation_storm_and_saves() {
+    let _com = ComGuard::mta();
+    if !audio_ready() {
+        println!("SKIP apps_s9_rotation_storm_and_saves: no default render device or desktop");
+        return;
+    }
+    let _activity = Activity::start();
+    let (alone, _) = s9_phase("s9alone", false);
+    let (storm, early) = s9_phase("s9storm", true);
+    let (a, s) = (p99(&alone), p99(&storm));
+    let median = |v: &[Duration]| {
+        let mut v = v.to_vec();
+        v.sort();
+        v[v.len() / 2]
+    };
+    let (am, sm) = (median(&alone), median(&storm));
+    println!(
+        "S9 verdict: early rotations {early} (bar {S9_EARLY_ROTATIONS_MAX}), save median alone {am:?}, storm {sm:?}, p99 alone {a:?}, storm {s:?} (p99 not compared)"
+    );
+    assert!(
+        early <= S9_EARLY_ROTATIONS_MAX,
+        "S9: {early} early rotations in the storm's minute"
+    );
+    assert!(
+        s < RESTART_BOUND && a < RESTART_BOUND,
+        "S9: a save took {a:?} alone, {s:?} in the storm"
+    );
+    assert!(
+        sm <= am + am / 4 + ms(100),
+        "S9: the median save took {sm:?} in the storm against {am:?} with the Mix alone"
+    );
+}
