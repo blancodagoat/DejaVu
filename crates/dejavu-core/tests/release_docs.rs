@@ -347,11 +347,7 @@ fn public_tree_is_clean() {
 /// Files that may keep a reference to the private notes: ones outside our ownership (1.x
 /// sources and tests are never edited on this branch) and test-only code that works without
 /// the private folder. Each entry is a path prefix and why.
-const PRIVATE_REF_ALLOW_LIST: [(&str, &str); 1] = [(
-    "crates/dejavu/src/window/demo.rs",
-    "test-only launch stills: they read the fictional footage in the private working folder \
-     and print SKIP when it is absent, as it is in the public tree",
-)];
+const PRIVATE_REF_ALLOW_LIST: [(&str, &str); 0] = [];
 
 /// The public tree must stand alone: outside the private set no tracked text file names the
 /// handoff notes, the plans folder or the private working folder. This file names the prefixes

@@ -10,7 +10,7 @@
 
 `any GPU` · `no account` · `no uploads` · `no telemetry`
 
-<img src="assets/screenshot.png" width="760" alt="The Replay recovered notification: a crashed session's buffer saved as a clip on the next launch">
+<img src="assets/screenshot.png" width="760" alt="The Clips home: a grid of saved clips with game names, lengths and thumbnails">
 
 </div>
 
