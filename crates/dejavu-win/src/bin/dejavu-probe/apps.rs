@@ -2577,6 +2577,17 @@ fn s8_verdict(runs: &[S8Run], want: usize) -> (bool, String) {
     (why.is_empty(), why.join("; "))
 }
 
+/// Clean runs whose default-lag onset (the figure the sweep calibration did not touch) is
+/// within `bar` ms. Counted beside the calibrated figures, not gated: the 38 ms default is
+/// only the lag used before one is measured.
+fn s8_default_within(runs: &[S8Run], bar: f64) -> usize {
+    runs.iter()
+        .filter(|r| r.disturbed.is_none())
+        .filter_map(|r| r.default_lag_ms)
+        .filter(|d| d.abs() <= bar)
+        .count()
+}
+
 /// The id and name of SteelSeries Sonar's Chat endpoint: the render endpoint that is not
 /// the default and whose name says Chat.
 fn chat_endpoint() -> Option<(String, String)> {
@@ -2746,8 +2757,9 @@ fn routed(args: &[String]) -> ExitCode {
         .filter_map(|r| r.calibrated_ms)
         .collect();
     let within = |bar: f64| reads.iter().filter(|d| d.abs() <= bar).count();
+    let default_within = s8_default_within(&all, S8_BAR_MS);
     println!(
-        "S8 verdict {name}: clean {} of {runs}; calibrated within {S8_BAR_MS} ms {}, {} ms {}, {} ms {}; on default endpoint {} runs; pass {pass}{}",
+        "S8 verdict {name}: clean {} of {runs}; calibrated within {S8_BAR_MS} ms {}, {} ms {}, {} ms {}; default-lag within {S8_BAR_MS} ms {default_within} (counted, not gated); on default endpoint {} runs; pass {pass}{}",
         clean(&all),
         within(S8_BAR_MS),
         S8_TIGHTER_MS[0],
@@ -2827,6 +2839,23 @@ mod tests {
             (false, "9 of 10 clean runs".into())
         );
         assert!(s8_verdict(&[], 10).1.contains("0 of 10 clean runs"));
+    }
+
+    #[test]
+    fn s8_default_within_counts_clean_runs_inside_the_bar() {
+        let run = |d: Option<f64>, dist: bool| S8Run {
+            default_lag_ms: d,
+            disturbed: dist.then(|| "x".into()),
+            ..S8Run::default()
+        };
+        let runs = [
+            run(Some(-12.0), false),
+            run(Some(-30.0), false),
+            run(None, false),
+            run(Some(1.0), true),
+            run(Some(15.0), false),
+        ];
+        assert_eq!(s8_default_within(&runs, 15.0), 2);
     }
 
     #[test]
