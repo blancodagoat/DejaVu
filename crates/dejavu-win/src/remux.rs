@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use dejavu_core::mp4::{FragmentKeys, fragment_keys_path};
+use dejavu_core::mp4::{Forward, FragmentFrame, FragmentKeys, FrameMap, fragment_keys_path};
 use dejavu_core::mp4_tracks::{self, TrackPatch};
 use dejavu_core::remux_plan::{
     AudioEnds, ConcatPlan, Retimer, RunSplit, StreamInfo, filler_times, fills, mux_pick,
@@ -445,7 +445,11 @@ fn write_all(
         audio: &audio_out,
         silence: silence.as_deref(),
     };
-    copy_all(readers, scans, keys, &plan, &fills, &writer, &out).map_err(hr_text)?;
+    let written = copy_all(readers, scans, keys, &plan, &fills, &writer, &out).map_err(hr_text)?;
+    drop(writer);
+    if video_out.is_some() {
+        check_written("save", output, written);
+    }
     let hdr = plan.newest.is_some_and(|n| meta[n].hdr);
     Ok((plan.layout, hdr))
 }
@@ -486,8 +490,9 @@ fn copy_all(
     fills: &[Vec<Track>],
     writer: &IMFSinkWriter,
     out: &Outputs,
-) -> Result<()> {
+) -> Result<u64> {
     unsafe { writer.BeginWriting()? };
+    let mut counts = Counts::new();
     let mut retimer = Retimer::default();
     // Where each audio output stream's recorded sound ends so far.
     let mut ends = AudioEnds::default();
@@ -544,7 +549,8 @@ fn copy_all(
         let write_gaps = |upto: i64,
                           next: &mut usize,
                           retimer: &mut Retimer,
-                          ends: &mut AudioEnds|
+                          ends: &mut AudioEnds,
+                          counts: &mut Counts|
          -> Result<()> {
             let Some(payload) = out.silence else {
                 return Ok(());
@@ -557,39 +563,253 @@ fn copy_all(
                 if !ends.keeps(o, at, d, shift, true) {
                     continue;
                 }
-                let s = silent_sample(payload, at, d)?;
+                let s = silent_sample(payload, counts.audio(o).time(at), d)?;
                 unsafe { writer.WriteSample(o, &s)? };
             }
             Ok(())
         };
 
+        // A fragmented input's video takes its times and keys from its trun boxes,
+        // sample by sample: the reader's own times can step back, and the sink writer
+        // drops what does not move forward.
+        let hook = copy_hook();
+        let mut map = keys
+            .as_ref()
+            .filter(|_| !hook.unguarded)
+            .map(|k| FrameMap::new(&k.frames));
+        // Forward only guards video in presentation order (no composition offsets).
+        let guard_video = !hook.unguarded && keys.as_ref().is_some_and(|k| in_order(&k.frames));
+        let mut fault = Mistime::new(hook, keys.as_ref());
         copy_file(reader, &stream_map, |o, sample| unsafe {
-            let time = sample.GetSampleTime()?;
-            write_gaps(time, &mut next_gap, &mut retimer, &mut ends)?;
+            let read_time = sample.GetSampleTime()?;
             // Duration is optional on compressed samples; absent counts as zero.
-            let duration = sample.GetSampleDuration().unwrap_or(0);
+            let read_duration = sample.GetSampleDuration().unwrap_or(0);
             if Some(o) == out.video {
-                if let Some(k) = keys {
-                    let said = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-                    sample.SetUINT32(&MFSampleExtension_CleanPoint, k.is_key(time, said) as u32)?;
-                }
-                sample.SetSampleTime(retimer.sample(time, duration))?;
+                let read_time = fault.apply(sample, read_time)?;
+                let said = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+                let size = sample.GetTotalLength().unwrap_or(0);
+                let next = map.as_mut().and_then(|m| m.next(read_time, size, said));
+                let (time, duration, key) = match next {
+                    Some(f) => {
+                        sample.SetSampleDuration(f.duration_100ns)?;
+                        (f.pts_100ns, f.duration_100ns, f.key)
+                    }
+                    None => (
+                        read_time,
+                        read_duration,
+                        keys.as_ref().map_or(said, |k| k.is_key(read_time, said)),
+                    ),
+                };
+                write_gaps(time, &mut next_gap, &mut retimer, &mut ends, &mut counts)?;
+                sample.SetUINT32(&MFSampleExtension_CleanPoint, key as u32)?;
+                let at = retimer.sample(time, duration);
+                let at = if guard_video {
+                    counts.video.time(at)
+                } else {
+                    counts.video.pass(at)
+                };
+                sample.SetSampleTime(at)?;
                 return writer.WriteSample(o, sample);
             }
+            write_gaps(
+                read_time,
+                &mut next_gap,
+                &mut retimer,
+                &mut ends,
+                &mut counts,
+            )?;
             // Audio moves by the segment's route (spike S2); in a moved segment what
             // would land before the clip, or over the previous segment's sound, is
             // left out.
-            let at = retimer.sample_moved(time, duration, shift);
-            if !ends.keeps(o, at, duration, shift, false) {
+            let at = retimer.sample_moved(read_time, read_duration, shift);
+            if !ends.keeps(o, at, read_duration, shift, false) {
                 return Ok(());
             }
+            let at = if hook.unguarded {
+                counts.audio(o).pass(at)
+            } else {
+                counts.audio(o).time(at)
+            };
             sample.SetSampleTime(at)?;
             writer.WriteSample(o, sample)
         })?;
-        write_gaps(i64::MAX, &mut next_gap, &mut retimer, &mut ends)?;
+        write_gaps(
+            i64::MAX,
+            &mut next_gap,
+            &mut retimer,
+            &mut ends,
+            &mut counts,
+        )?;
         retimer.end_file();
+        if let Some(why) = map.as_ref().and_then(FrameMap::mismatch) {
+            dejavu_core::log::write(&format!(
+                "save: segment {} of {}: {why}",
+                i + 1,
+                readers.len()
+            ));
+        }
     }
-    unsafe { writer.Finalize() }
+    unsafe { writer.Finalize()? };
+    counts.log("save");
+    Ok(counts.video.written)
+}
+
+/// Whether `frames` (decode order) are in presentation order: no composition offsets
+/// reorder them, so the sink writer's forward-only rule holds for every one.
+fn in_order(frames: &[FragmentFrame]) -> bool {
+    frames.windows(2).all(|w| w[1].pts_100ns > w[0].pts_100ns)
+}
+
+/// Test hooks for the video copy of a save and of the vid_/aud_ join, on the calling
+/// thread only (both copy on the thread that asks). Debug and `test-hooks` builds only;
+/// a release build ignores [`set_copy_hook`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyHook {
+    /// A fragmented input's video samples come back from the reader mis-timed the way
+    /// the frame-loss investigation saw: every sample of a fragment whose first key is
+    /// not its first sample is timed as if the fragment started at that key, so the
+    /// fragment runs ahead by the samples before its key and the next one steps back.
+    pub mistime: bool,
+    /// The copy trusts the reader's times as it did before the fix: no `FrameMap`, and
+    /// `Forward` only counts, so a test shows what the sink writer drops without them.
+    pub unguarded: bool,
+}
+
+thread_local! {
+    static COPY_HOOK: std::cell::Cell<CopyHook> = const {
+        std::cell::Cell::new(CopyHook {
+            mistime: false,
+            unguarded: false,
+        })
+    };
+}
+
+/// Sets the [`CopyHook`] of this thread's copies until the next call.
+#[doc(hidden)]
+pub fn set_copy_hook(hook: CopyHook) {
+    if cfg!(any(debug_assertions, feature = "test-hooks")) {
+        COPY_HOOK.with(|h| h.set(hook));
+    }
+}
+
+fn copy_hook() -> CopyHook {
+    if cfg!(any(debug_assertions, feature = "test-hooks")) {
+        COPY_HOOK.with(|h| h.get())
+    } else {
+        CopyHook::default()
+    }
+}
+
+/// What [`CopyHook::mistime`] adds to the reader time of each video sample (decode
+/// order) of a file with these `trun` samples: in a fragment whose first key is not
+/// its first sample, every sample moves by the time from the fragment's first sample
+/// to that key.
+fn mistime_steps(frames: &[FragmentFrame]) -> Vec<i64> {
+    let mut steps = vec![0; frames.len()];
+    let mut start = 0;
+    while start < frames.len() {
+        let fragment = frames[start].fragment;
+        let end = frames[start..]
+            .iter()
+            .position(|f| f.fragment != fragment)
+            .map_or(frames.len(), |n| start + n);
+        if let Some(k) = frames[start..end].iter().position(|f| f.key)
+            && k > 0
+        {
+            let step = frames[start + k].pts_100ns - frames[start].pts_100ns;
+            steps[start..end].fill(step);
+        }
+        start = end;
+    }
+    steps
+}
+
+/// Applies [`CopyHook::mistime`] to one file's video samples, in read order.
+struct Mistime {
+    steps: Vec<i64>,
+    read: usize,
+}
+
+impl Mistime {
+    fn new(hook: CopyHook, keys: Option<&FragmentKeys>) -> Mistime {
+        let steps = match keys {
+            Some(k) if hook.mistime => mistime_steps(&k.frames),
+            _ => Vec::new(),
+        };
+        Mistime { steps, read: 0 }
+    }
+
+    /// The reader time of the next video sample, `time` as read, set on `sample`.
+    fn apply(&mut self, sample: &IMFSample, time: i64) -> Result<i64> {
+        let step = self.steps.get(self.read).copied().unwrap_or(0);
+        self.read += 1;
+        if step == 0 {
+            return Ok(time);
+        }
+        unsafe { sample.SetSampleTime(time + step)? };
+        Ok(time + step)
+    }
+}
+
+/// The step a sample time that would not move forward is moved past the previous one
+/// by: 1 ms. The sink writer's clips measured a video timescale of 48 000 here, so a
+/// step of one 100 ns tick could round onto the previous sample and still be dropped;
+/// 1 ms is a tick at any timescale from 1 000 up, and under a frame at 240 fps.
+const FORWARD_STEP_100NS: i64 = 10_000;
+
+/// The forward guard of every output stream of one copy.
+struct Counts {
+    video: Forward,
+    audio: HashMap<u32, Forward>,
+}
+
+impl Counts {
+    fn new() -> Counts {
+        Counts {
+            video: Forward::new(FORWARD_STEP_100NS),
+            audio: HashMap::new(),
+        }
+    }
+
+    fn audio(&mut self, stream: u32) -> &mut Forward {
+        self.audio
+            .entry(stream)
+            .or_insert_with(|| Forward::new(FORWARD_STEP_100NS))
+    }
+
+    /// Logs the samples that had to move forward, if any.
+    fn log(&self, what: &str) {
+        let audio: u64 = self.audio.values().map(|f| f.nudged).sum();
+        if self.video.nudged > 0 || audio > 0 {
+            dejavu_core::log::write(&format!(
+                "{what}: {} video and {audio} audio sample time(s) did not move forward \
+                 (moved one tick past the previous, video only in presentation order)",
+                self.video.nudged
+            ));
+        }
+    }
+}
+
+/// Logs when the finished file `part` holds fewer (or more) video samples than were
+/// written to it: the sink writer drops samples without an error.
+fn check_written(what: &str, part: &Path, written: u64) {
+    let held = dejavu_core::mp4::read_tracks_path(part).map(|t| {
+        t.iter()
+            .find(|t| &t.handler == b"vide")
+            .map_or(0, |v| v.samples.len() as u64)
+    });
+    match held {
+        Ok(n) if n == written => {}
+        Ok(n) => dejavu_core::log::write(&format!(
+            "{what}: wrote {written} video samples but {} holds {n}",
+            file_name(part)
+        )),
+        Err(e) => dejavu_core::log::write(&format!(
+            "{what}: could not count the video samples of {}: {e}",
+            file_name(part)
+        )),
+    }
 }
 
 /// Reads every selected stream of one input to its end, handing each sample of a
@@ -670,9 +890,47 @@ pub fn mux_parallel_part(
     part: &Path,
 ) -> std::result::Result<Vec<Track>, String> {
     let audio_path = audio;
-    let run = || -> Result<Vec<Track>> {
+    let video_path = video;
+    // The vid_ file is fragmented: its video takes its times and keys from its trun
+    // boxes, as a save's copy does (see `copy_all`).
+    let keys = true_keys(video_path);
+    let mut written = 0u64;
+    let mut run = || -> Result<Vec<Track>> {
         ensure_started()?;
-        let video = open(video)?;
+        let video = open(video_path)?;
+        let hook = copy_hook();
+        let mut map = keys
+            .as_ref()
+            .filter(|_| !hook.unguarded)
+            .map(|k| FrameMap::new(&k.frames));
+        let guard_video = !hook.unguarded && keys.as_ref().is_some_and(|k| in_order(&k.frames));
+        let mut fault = Mistime::new(hook, keys.as_ref());
+        let mut counts = Counts::new();
+        // The next video sample with its true time, duration and key.
+        let mut next_video = |map: &mut Option<FrameMap>| -> Result<Option<(IMFSample, i64)>> {
+            let Some((s, time)) = read(&video, FIRST_VIDEO)? else {
+                return Ok(None);
+            };
+            let time = fault.apply(&s, time)?;
+            let said = unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+            let size = unsafe { s.GetTotalLength() }.unwrap_or(0);
+            match map.as_mut().and_then(|m| m.next(time, size, said)) {
+                Some(f) => unsafe {
+                    s.SetSampleTime(f.pts_100ns)?;
+                    s.SetSampleDuration(f.duration_100ns)?;
+                    s.SetUINT32(&MFSampleExtension_CleanPoint, f.key as u32)?;
+                    Ok(Some((s, f.pts_100ns)))
+                },
+                None => {
+                    if let Some(k) = &keys {
+                        unsafe {
+                            s.SetUINT32(&MFSampleExtension_CleanPoint, k.is_key(time, said) as u32)?
+                        };
+                    }
+                    Ok(Some((s, time)))
+                }
+            }
+        };
         let audio = open(audio_path)?;
         let streams = audio_streams_in_trak_order(&audio)?;
         if streams.is_empty() {
@@ -691,7 +949,7 @@ pub fn mux_parallel_part(
             writer.BeginWriting()?;
 
             // Slot 0 is the video; slot k + 1 the k-th audio trak.
-            let mut next = vec![read(&video, FIRST_VIDEO)?];
+            let mut next = vec![next_video(&mut map)?];
             for &s in &streams {
                 next.push(read(&audio, s)?);
             }
@@ -699,20 +957,36 @@ pub fn mux_parallel_part(
                 let times: Vec<Option<i64>> =
                     next.iter().map(|n| n.as_ref().map(|s| s.1)).collect();
                 let Some(i) = mux_pick(&times) else { break };
-                if let Some((s, _)) = next[i].take() {
+                if let Some((s, time)) = next[i].take() {
+                    let at = match i {
+                        0 if guard_video => counts.video.time(time),
+                        0 => counts.video.pass(time),
+                        _ if hook.unguarded => counts.audio(outs[i]).pass(time),
+                        _ => counts.audio(outs[i]).time(time),
+                    };
+                    if at != time {
+                        s.SetSampleTime(at)?;
+                    }
                     writer.WriteSample(outs[i], &s)?;
                 }
                 next[i] = if i == 0 {
-                    read(&video, FIRST_VIDEO)?
+                    next_video(&mut map)?
                 } else {
                     read(&audio, streams[i - 1])?
                 };
             }
             writer.Finalize()?;
         }
+        if let Some(why) = map.as_ref().and_then(FrameMap::mismatch) {
+            dejavu_core::log::write(&format!("join: {}: {why}", file_name(video_path)));
+        }
+        counts.log("join");
+        written = counts.video.written;
         Ok(tracks)
     };
-    run().map_err(hr_text)
+    let tracks = run().map_err(hr_text)?;
+    check_written("join", part, written);
+    Ok(tracks)
 }
 
 /// What a trim wrote. Times are in the source's timeline.
@@ -962,6 +1236,7 @@ fn write_trim(
         let mut video_ended = false;
         let mut written_video = 0u64;
         let mut end = i64::MIN;
+        let counts = std::cell::RefCell::new(Counts::new());
 
         let write_video = |id: u64,
                            start: i64,
@@ -973,7 +1248,10 @@ fn write_trim(
                     let duration = s.GetSampleDuration().unwrap_or(0);
                     *end = (*end).max(pts + duration);
                     // Only a key within the half-frame tolerance lies before the start.
-                    s.SetSampleTime((pts - start).max(0))?;
+                    // The source's own order stands; a time that does not move
+                    // forward is counted for the log.
+                    let at = counts.borrow_mut().video.pass((pts - start).max(0));
+                    s.SetSampleTime(at)?;
                     writer.WriteSample(video_out, &s)?;
                 }
             }
@@ -982,7 +1260,8 @@ fn write_trim(
         let write_audio = |a: &mut TrimAudio, id: u64, time: i64| -> Result<()> {
             if let Some(s) = a.pending.remove(&id) {
                 unsafe {
-                    s.SetSampleTime(time)?;
+                    let at = counts.borrow_mut().audio(a.output).time(time);
+                    s.SetSampleTime(at)?;
                     writer.WriteSample(a.output, &s)?;
                 }
             }
@@ -1064,6 +1343,9 @@ fn write_trim(
             return Err("The clip has no video between the trim points.".into());
         }
         unsafe { writer.Finalize() }.map_err(hr_text)?;
+        drop(writer);
+        counts.borrow().log("trim");
+        check_written("trim", part, written_video);
         Ok((start, end))
     };
     run()
@@ -1283,6 +1565,62 @@ mod tests {
         });
         assert_eq!(r.err().map(|e| e.code()), Some(E_FAIL));
         assert_eq!((calls(), written), (1, 0));
+    }
+
+    #[test]
+    fn mistime_moves_each_fragment_whose_key_is_inside_it() {
+        // Fragment 0 opens on its key, fragment 1 has its key at its third sample,
+        // fragment 2 has no key.
+        let frames: Vec<FragmentFrame> = (0..10u32)
+            .map(|i| FragmentFrame {
+                pts_100ns: i as i64 * 100,
+                duration_100ns: 100,
+                key: i == 0 || i == 6,
+                size: 1,
+                fragment: match i {
+                    0..4 => 0,
+                    4..8 => 1,
+                    _ => 2,
+                },
+            })
+            .collect();
+        assert_eq!(
+            mistime_steps(&frames),
+            vec![0, 0, 0, 0, 200, 200, 200, 200, 0, 0]
+        );
+        assert!(mistime_steps(&[]).is_empty());
+        // Off unless the hook asks.
+        let keys = FragmentKeys {
+            frames,
+            ..FragmentKeys::default()
+        };
+        assert!(
+            Mistime::new(CopyHook::default(), Some(&keys))
+                .steps
+                .is_empty()
+        );
+        let on = CopyHook {
+            mistime: true,
+            ..CopyHook::default()
+        };
+        assert_eq!(Mistime::new(on, Some(&keys)).steps[4], 200);
+        assert!(Mistime::new(on, None).steps.is_empty());
+    }
+
+    #[test]
+    fn copy_hook_is_per_thread() {
+        let on = CopyHook {
+            mistime: true,
+            unguarded: true,
+        };
+        set_copy_hook(on);
+        assert_eq!(copy_hook(), on);
+        assert_eq!(
+            std::thread::spawn(copy_hook).join().unwrap(),
+            CopyHook::default()
+        );
+        set_copy_hook(CopyHook::default());
+        assert_eq!(copy_hook(), CopyHook::default());
     }
 
     #[test]

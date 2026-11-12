@@ -826,6 +826,24 @@ pub struct FragmentKeys {
     /// fragment cut off by a crash) are not covered.
     pub end_100ns: i64,
     pub samples: u32,
+    /// Every video sample in decode (`trun`) order, with the times ffprobe reports.
+    /// Media Foundation's reader mis-times a fragment whose key is not its first
+    /// sample (it starts the fragment at the key's `tfra` time), so a copy takes the
+    /// `n`-th sample's time and key flag from here.
+    pub frames: Vec<FragmentFrame>,
+}
+
+/// One video sample of a fragmented MP4, from its `trun`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FragmentFrame {
+    pub pts_100ns: i64,
+    pub duration_100ns: i64,
+    pub key: bool,
+    /// Bytes of the sample (`trun` size, else the `tfhd` or `trex` default): what ties a
+    /// sample Media Foundation reads to its `trun` entry, as its time cannot.
+    pub size: u32,
+    /// Which `moof` holds it, counted from 0.
+    pub fragment: u32,
 }
 
 /// How far a sample time read through Media Foundation may sit from the time computed
@@ -849,6 +867,169 @@ impl FragmentKeys {
     }
 }
 
+/// How far a Media Foundation sample time may sit from the `trun` time of the same
+/// sample before the two are taken to be different samples (the reader skipped or
+/// added one): well past the ~300 ms the reader's fragment error reaches.
+pub const FRAME_MATCH_100NS: i64 = 10_000_000;
+
+/// Bytes Media Foundation's reader may put in front of a video sample it flags as a
+/// clean point: H.264 gets its SPS and PPS (35 bytes measured on a 1280x720 segment),
+/// AV1 its sequence header (14 bytes measured). Room for HDR VUI and more.
+pub const CLEAN_POINT_HEADER_MAX: u32 = 4096;
+
+/// Whether a sample of `read` bytes the reader flagged `clean_point` is the `trun`
+/// sample of `want` bytes: the same size, or a clean point a header longer.
+pub fn same_sample(read: u32, clean_point: bool, want: u32) -> bool {
+    read == want || (clean_point && read > want && read - want <= CLEAN_POINT_HEADER_MAX)
+}
+
+/// Why a `FrameMap` stopped trusting the `trun` boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parted {
+    /// The reader's time was over `FRAME_MATCH_100NS` from the sample's `trun` time.
+    Time,
+    /// The reader's sample is not the size of the `trun` sample at its index: the
+    /// reader skipped or added one, and every later index would take its
+    /// neighbour's time and key flag.
+    Size { read: u32, want: u32 },
+}
+
+/// Hands each video sample read through Media Foundation from a fragmented file the
+/// time, duration and key flag of the sample at the same index in its `trun` boxes.
+/// The `trun` times sit on the reader's timeline through the offset of the first
+/// sample. Each sample must match its `trun` entry by size (`same_sample`) and lie
+/// within `FRAME_MATCH_100NS` of its time; the first that does not, and every sample
+/// after it in the file, gets `None` (today's path: the reader's time,
+/// `FragmentKeys::is_key`), as does a sample past the parsed ones.
+#[derive(Debug, Clone)]
+pub struct FrameMap<'a> {
+    frames: &'a [FragmentFrame],
+    read: usize,
+    offset: Option<i64>,
+    /// The index where the reader and the `trun` boxes parted, and why.
+    parted: Option<(usize, Parted)>,
+}
+
+impl<'a> FrameMap<'a> {
+    pub fn new(frames: &'a [FragmentFrame]) -> Self {
+        FrameMap {
+            frames,
+            read: 0,
+            offset: None,
+            parted: None,
+        }
+    }
+
+    /// The true time of the next video sample, which the reader timed `reader_100ns`
+    /// and handed over as `size` bytes, flagged `clean_point` or not.
+    pub fn next(
+        &mut self,
+        reader_100ns: i64,
+        size: u32,
+        clean_point: bool,
+    ) -> Option<FragmentFrame> {
+        let n = self.read;
+        self.read += 1;
+        if self.parted.is_some() {
+            return None;
+        }
+        let f = *self.frames.get(n)?;
+        if !same_sample(size, clean_point, f.size) {
+            self.parted = Some((
+                n,
+                Parted::Size {
+                    read: size,
+                    want: f.size,
+                },
+            ));
+            return None;
+        }
+        let offset = *self.offset.get_or_insert(reader_100ns - f.pts_100ns);
+        let pts = f.pts_100ns + offset;
+        if (reader_100ns - pts).abs() > FRAME_MATCH_100NS {
+            self.parted = Some((n, Parted::Time));
+            return None;
+        }
+        Some(FragmentFrame {
+            pts_100ns: pts,
+            ..f
+        })
+    }
+
+    /// Video samples read so far.
+    pub fn read(&self) -> usize {
+        self.read
+    }
+
+    /// Why the copy did not take every sample from the `trun` boxes, for the log;
+    /// `None` when the reader read exactly the parsed samples and they all matched.
+    pub fn mismatch(&self) -> Option<String> {
+        let parsed = self.frames.len();
+        let read = self.read;
+        match self.parted {
+            Some((n, Parted::Time)) => Some(format!(
+                "reader time of video sample {n} is over a second from its fragment time;                  reader times from there on ({read} read, {parsed} in the fragments)"
+            )),
+            Some((n, Parted::Size { read: got, want })) => Some(format!(
+                "video sample {n} reads {got} bytes, {want} in its fragment;                  reader times from there on ({read} read, {parsed} in the fragments)"
+            )),
+            None if read != parsed => Some(format!(
+                "{read} video samples read, {parsed} in the fragments"
+            )),
+            None => None,
+        }
+    }
+}
+
+/// Keeps every sample time written to one output stream after the one before: the
+/// MP4 sink writer silently drops a sample whose time does not move forward (its
+/// `WriteSample` still returns OK), so a time that would not is moved to one
+/// `step_100ns` past the previous, and counted.
+#[derive(Debug, Clone, Default)]
+pub struct Forward {
+    last: Option<i64>,
+    step: i64,
+    /// Samples moved forward.
+    pub nudged: u64,
+    /// Samples passed.
+    pub written: u64,
+}
+
+impl Forward {
+    pub fn new(step_100ns: i64) -> Self {
+        Forward {
+            step: step_100ns.max(1),
+            ..Forward::default()
+        }
+    }
+
+    /// The time to write a sample timed `t` at.
+    pub fn time(&mut self, t: i64) -> i64 {
+        let t = match self.last {
+            Some(last) if t < last + self.step => {
+                self.nudged += 1;
+                last + self.step
+            }
+            _ => t,
+        };
+        self.last = Some(t);
+        self.written += 1;
+        t
+    }
+
+    /// Passes `t` unchanged, for a stream whose order is its own (composition offsets
+    /// reorder it); a time that does not move forward is still counted in `nudged`, so
+    /// the log shows what the writer may have dropped.
+    pub fn pass(&mut self, t: i64) -> i64 {
+        if self.last.is_some_and(|last| t < last + self.step) {
+            self.nudged += 1;
+        }
+        self.last = Some(self.last.map_or(t, |last| last.max(t)));
+        self.written += 1;
+        t
+    }
+}
+
 /// Largest `moof` read into memory; MF writes about one per third of a second.
 const MAX_MOOF: u64 = 64 << 20;
 /// `sample_is_non_sync_sample` in the sample flags.
@@ -857,6 +1038,7 @@ const NON_SYNC: u32 = 0x1_0000;
 #[derive(Debug, Clone, Copy, Default)]
 struct Trex {
     duration: u32,
+    size: u32,
     flags: u32,
 }
 
@@ -880,6 +1062,8 @@ pub fn fragment_keys<R: Read + Seek>(r: &mut R) -> Res<FragmentKeys> {
     let mut out = FragmentKeys::default();
     // Decode time where the next fragment starts without a tfdt, in media units.
     let mut next_dts = 0i128;
+    // Fragments read so far.
+    let mut moofs = 0u32;
     // A truncated tail (a crash mid-fragment) ends the walk, keeping what came before.
     while let Ok(Some(h)) = header(r, pos, len) {
         pos = h.end;
@@ -898,9 +1082,10 @@ pub fn fragment_keys<R: Read + Seek>(r: &mut R) -> Res<FragmentKeys> {
                     break;
                 }
                 let Ok(b) = body(r, &h, MAX_MOOF) else { break };
-                if parse_moof(&b, id, scale, trex, &mut next_dts, &mut out).is_err() {
+                if parse_moof(&b, id, scale, trex, moofs, &mut next_dts, &mut out).is_err() {
                     break;
                 }
+                moofs += 1;
             }
             _ => {}
         }
@@ -980,9 +1165,16 @@ fn fragment_video_track(moov: &[u8]) -> Res<(u32, u32, Trex)> {
                         let id = t.u32()?;
                         t.skip(4)?; // sample description index
                         let duration = t.u32()?;
-                        t.skip(4)?; // size
+                        let size = t.u32()?;
                         let flags = t.u32()?;
-                        trex.push((id, Trex { duration, flags }));
+                        trex.push((
+                            id,
+                            Trex {
+                                duration,
+                                size,
+                                flags,
+                            },
+                        ));
                     }
                 }
             }
@@ -1008,6 +1200,7 @@ fn parse_moof(
     id: u32,
     scale: u32,
     trex: Trex,
+    fragment: u32,
     next_dts: &mut i128,
     out: &mut FragmentKeys,
 ) -> Res<()> {
@@ -1017,7 +1210,7 @@ fn parse_moof(
         if &kind != b"traf" {
             continue;
         }
-        let (mut duration, mut flags) = (trex.duration, trex.flags);
+        let (mut duration, mut flags, mut size) = (trex.duration, trex.flags, trex.size);
         let mut ours = false;
         let mut dts = dts_after;
         for (k, b) in boxes(traf) {
@@ -1036,7 +1229,7 @@ fn parse_moof(
                         duration = b.u32()?;
                     }
                     if f & 0x10 != 0 {
-                        b.skip(4)?; // size
+                        size = b.u32()?;
                     }
                     if f & 0x20 != 0 {
                         flags = b.u32()?;
@@ -1071,9 +1264,7 @@ fn parse_moof(
                     };
                     for i in 0..n {
                         let d = if f & 0x100 != 0 { b.u32()? } else { duration };
-                        if f & 0x200 != 0 {
-                            b.skip(4)?;
-                        }
+                        let bytes = if f & 0x200 != 0 { b.u32()? } else { size };
                         let sf = if f & 0x400 != 0 { b.u32()? } else { flags };
                         let sf = if i == 0 { first.unwrap_or(sf) } else { sf };
                         let cto = if f & 0x800 != 0 {
@@ -1087,9 +1278,17 @@ fn parse_moof(
                             0
                         };
                         let pts = dts + cto;
-                        if sf & NON_SYNC == 0 {
+                        let key = sf & NON_SYNC == 0;
+                        if key {
                             add.keys_100ns.push(to_100ns(pts, scale));
                         }
+                        add.frames.push(FragmentFrame {
+                            pts_100ns: to_100ns(pts, scale),
+                            duration_100ns: to_100ns(pts + d as i128, scale) - to_100ns(pts, scale),
+                            key,
+                            size: bytes,
+                            fragment,
+                        });
                         add.end_100ns = add.end_100ns.max(to_100ns(pts + d as i128, scale));
                         add.samples += 1;
                         dts += d as i128;
@@ -1104,6 +1303,7 @@ fn parse_moof(
     }
     *next_dts = dts_after;
     out.keys_100ns.extend(add.keys_100ns);
+    out.frames.extend(add.frames);
     out.end_100ns = out.end_100ns.max(add.end_100ns);
     out.samples += add.samples;
     Ok(())
@@ -2077,11 +2277,254 @@ mod tests {
     }
 
     #[test]
+    fn fragment_frames_keep_a_mid_fragment_key_in_place() {
+        // 60 fps at timescale 10 000 is 166/167 units a frame; fragments of 20 samples
+        // with keys at 0 and 30, so the second key sits mid-fragment (sample 10 of the
+        // second fragment), where Media Foundation's reader mis-times the fragment.
+        // No tfdt: each fragment continues where the last ended, as MF writes them.
+        let d = |i: u32| if i % 3 == 2 { 166 } else { 167 };
+        let moofs: Vec<Vec<u8>> = (0..3)
+            .map(|f| {
+                let samples: Vec<_> = (f * 20..f * 20 + 20)
+                    .map(|i| (d(i), i.is_multiple_of(30)))
+                    .collect();
+                frag(2, None, &samples)
+            })
+            .collect();
+        let k = fkeys(&frag_file(&moofs)).unwrap();
+        assert_eq!(k.frames.len(), 60);
+        assert_eq!(k.samples, 60);
+        // The ffprobe times: pts = running dts (no composition offsets), in 100 ns.
+        let mut dts = 0i64;
+        for (i, f) in k.frames.iter().enumerate() {
+            assert_eq!(f.pts_100ns, dts * 1000, "frame {i}");
+            assert_eq!(f.duration_100ns, d(i as u32) as i64 * 1000, "frame {i}");
+            assert_eq!(f.key, i % 30 == 0, "frame {i}");
+            assert_eq!(f.size, 100, "frame {i}");
+            assert_eq!(f.fragment, i as u32 / 20, "frame {i}");
+            dts += d(i as u32) as i64;
+        }
+        // Never backwards, every step forward.
+        assert!(k.frames.windows(2).all(|w| w[1].pts_100ns > w[0].pts_100ns));
+        assert_eq!(k.keys_100ns, vec![0, k.frames[30].pts_100ns]);
+        assert_eq!(k.end_100ns, dts * 1000);
+    }
+
+    #[test]
+    fn fragment_frames_add_the_composition_offset() {
+        // trun with duration, flags and a signed (v1) composition offset per sample.
+        let mut f = frag_file(&[]);
+        let mut traf = bx(b"tfhd", &full(0, &be32(&[2])));
+        traf.extend(bx(b"tfdt", &full(0, &be32(&[5000]))));
+        let mut trun = vec![1, 0, 0x0D, 0x00];
+        trun.extend(be32(&[3]));
+        for (cto, sync) in [(2000i32, true), (-1000, false), (0, false)] {
+            trun.extend(be32(&[1000, if sync { 0 } else { NON_SYNC }, cto as u32]));
+        }
+        traf.extend(bx(b"trun", &trun));
+        f.extend(bx(b"moof", &bx(b"traf", &traf)));
+        let k = fkeys(&f).unwrap();
+        let pts: Vec<i64> = k.frames.iter().map(|f| f.pts_100ns).collect();
+        assert_eq!(pts, vec![7_000_000, 5_000_000, 7_000_000]);
+        let keys: Vec<bool> = k.frames.iter().map(|f| f.key).collect();
+        assert_eq!(keys, vec![true, false, false]);
+    }
+
+    #[test]
+    fn fragment_frame_sizes_fall_back_to_the_tfhd_and_trex_defaults() {
+        // trun with durations only: the first fragment's tfhd says 700 bytes a sample,
+        // the second has no default, so the video trex's 900 holds.
+        let mut m = bx(b"mvhd", &full(0, &be32(&[0, 0, 1000, 0, 0])));
+        m.extend(frag_trak(2, b"vide", 10_000));
+        m.extend(bx(
+            b"mvex",
+            &bx(b"trex", &full(0, &be32(&[2, 1, 1000, 900, 0]))),
+        ));
+        let mut f = bx(b"ftyp", b"isom");
+        f.extend(bx(b"moov", &m));
+        for tfhd_size in [Some(700u32), None] {
+            let mut tfhd = vec![0, 0, 0, if tfhd_size.is_some() { 0x10 } else { 0 }];
+            tfhd.extend(be32(&[2]));
+            if let Some(n) = tfhd_size {
+                tfhd.extend(be32(&[n]));
+            }
+            let mut traf = bx(b"tfhd", &tfhd);
+            let mut trun = vec![0, 0, 0x01, 0x00];
+            trun.extend(be32(&[2, 1000, 1000]));
+            traf.extend(bx(b"trun", &trun));
+            f.extend(bx(b"moof", &bx(b"traf", &traf)));
+            f.extend(bx(b"mdat", &[0; 16]));
+        }
+        let k = fkeys(&f).unwrap();
+        let got: Vec<(u32, u32)> = k.frames.iter().map(|f| (f.size, f.fragment)).collect();
+        assert_eq!(got, vec![(700, 0), (700, 0), (900, 1), (900, 1)]);
+    }
+
+    #[test]
+    fn fragment_frames_stop_at_a_cut() {
+        let a = frag(2, Some(0), &[(1000, true), (1000, false)]);
+        let b = frag(2, Some(2000), &[(1000, true), (1000, false)]);
+        let f = frag_file(&[a.clone(), b]);
+        let cut = frag_file(&[a]).len() + 20;
+        let k = fkeys(&f[..cut]).unwrap();
+        assert_eq!(k.frames.len(), 2);
+        assert_eq!(k.frames.len() as u32, k.samples);
+    }
+
+    fn frames_at(times: &[i64], keys: &[usize]) -> Vec<FragmentFrame> {
+        times
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| FragmentFrame {
+                pts_100ns: t,
+                duration_100ns: 166_667,
+                key: keys.contains(&i),
+                size: 1000 + i as u32,
+                fragment: 0,
+            })
+            .collect()
+    }
+
+    /// `FrameMap::next` for a reader sample at `t` of the size of `frames[i]`, flagged
+    /// as its `trun` flags it.
+    fn next_at(
+        m: &mut FrameMap,
+        frames: &[FragmentFrame],
+        i: usize,
+        t: i64,
+    ) -> Option<FragmentFrame> {
+        let (size, key) = frames.get(i).map_or((1, false), |f| (f.size, f.key));
+        m.next(t, size, key)
+    }
+
+    #[test]
+    fn frame_map_replaces_the_reader_times_by_index() {
+        // The reader's times run 40 ms ahead from the mid-fragment key at 3 and snap
+        // back at 6: the shape that made the sink writer drop frames.
+        let truth: Vec<i64> = (0..8).map(|i| i * 166_667).collect();
+        let frames = frames_at(&truth, &[0, 3]);
+        let reader: Vec<i64> = truth
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| if (3..6).contains(&i) { t + 400_000 } else { t })
+            .collect();
+        let mut m = FrameMap::new(&frames);
+        let got: Vec<FragmentFrame> = reader
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| next_at(&mut m, &frames, i, t).unwrap())
+            .collect();
+        assert_eq!(got, frames);
+        assert_eq!(m.mismatch(), None);
+        // A reader timeline that starts later keeps its base.
+        let mut m = FrameMap::new(&frames);
+        assert_eq!(next_at(&mut m, &frames, 0, 5_000).unwrap().pts_100ns, 5_000);
+        assert_eq!(
+            next_at(&mut m, &frames, 1, 171_667).unwrap().pts_100ns,
+            171_667
+        );
+    }
+
+    #[test]
+    fn frame_map_takes_a_clean_point_with_its_header_as_the_same_sample() {
+        // The reader puts the SPS and PPS (H.264) or the sequence header (AV1) in front
+        // of what it flags a clean point, its false one on a non-key included.
+        let frames = frames_at(&[0, 166_667, 333_333], &[0]);
+        let mut m = FrameMap::new(&frames);
+        assert!(m.next(0, frames[0].size + 35, true).unwrap().key);
+        let f = m.next(166_667, frames[1].size + 14, true).unwrap();
+        assert!(
+            !f.key,
+            "the trun flag wins over the reader's false clean point"
+        );
+        assert!(m.next(333_333, frames[2].size, false).is_some());
+        assert_eq!(m.mismatch(), None);
+        // Not without the clean point flag, and not past the header room.
+        let mut m = FrameMap::new(&frames);
+        assert_eq!(m.next(0, frames[0].size + 35, false), None);
+        let mut m = FrameMap::new(&frames);
+        assert_eq!(
+            m.next(0, frames[0].size + CLEAN_POINT_HEADER_MAX + 1, true),
+            None
+        );
+        assert!(same_sample(10, false, 10) && !same_sample(9, true, 10));
+    }
+
+    #[test]
+    fn frame_map_parts_where_the_reader_skips_a_sample() {
+        // The reader leaves out sample 3 (the key). By index alone sample 4 would take
+        // the key's time and flag, and the clip's stss would point at a P frame; the
+        // size tells them apart, so from there on the reader's own times and flags
+        // stand (FragmentKeys::is_key in the copy).
+        let truth: Vec<i64> = (0..8).map(|i| i * 166_667).collect();
+        let frames = frames_at(&truth, &[0, 3]);
+        let mut m = FrameMap::new(&frames);
+        for (i, &t) in truth.iter().enumerate().take(3) {
+            assert!(next_at(&mut m, &frames, i, t).is_some());
+        }
+        assert_eq!(m.next(truth[4], frames[4].size, false), None);
+        assert_eq!(
+            m.next(truth[5], frames[5].size, false),
+            None,
+            "parted for good"
+        );
+        let why = m.mismatch().unwrap();
+        assert!(
+            why.contains("video sample 3 reads 1004 bytes, 1003"),
+            "{why}"
+        );
+        // An added sample parts the same way.
+        let mut m = FrameMap::new(&frames);
+        assert!(next_at(&mut m, &frames, 0, 0).is_some());
+        assert_eq!(m.next(83_000, 77, false), None);
+        assert!(m.mismatch().unwrap().contains("sample 1 reads 77 bytes"));
+    }
+
+    #[test]
+    fn frame_map_falls_back_past_the_fragments_and_when_they_part() {
+        let frames = frames_at(&[0, 166_667], &[0]);
+        let mut m = FrameMap::new(&frames);
+        assert!(next_at(&mut m, &frames, 0, 0).is_some());
+        assert!(next_at(&mut m, &frames, 1, 166_667).is_some());
+        // A sample past the parsed fragments (a cut-off tail) keeps the reader's time.
+        assert_eq!(next_at(&mut m, &frames, 2, 333_333), None);
+        assert!(m.mismatch().unwrap().contains("3 video samples read, 2"));
+        // Fewer read than parsed is reported too.
+        let mut m = FrameMap::new(&frames);
+        next_at(&mut m, &frames, 0, 0);
+        assert!(m.mismatch().is_some());
+        // A reader time over a second off: different samples, today's path from there.
+        let frames = frames_at(&[0, 166_667, 333_333], &[0]);
+        let mut m = FrameMap::new(&frames);
+        next_at(&mut m, &frames, 0, 0);
+        assert_eq!(
+            next_at(&mut m, &frames, 1, 166_667 + FRAME_MATCH_100NS + 1),
+            None
+        );
+        assert_eq!(next_at(&mut m, &frames, 2, 333_333), None);
+        assert!(m.mismatch().unwrap().contains("time of video sample 1"));
+    }
+
+    #[test]
+    fn forward_never_lets_a_time_stand_still_or_go_back() {
+        let mut f = Forward::new(1);
+        let got: Vec<i64> = [0, 10, 10, 5, 30].iter().map(|&t| f.time(t)).collect();
+        assert_eq!(got, vec![0, 10, 11, 12, 30]);
+        assert_eq!((f.nudged, f.written), (2, 5));
+        // Pass keeps a reordered stream's times and only counts.
+        let mut f = Forward::new(1);
+        let got: Vec<i64> = [0, 20, 10, 30].iter().map(|&t| f.pass(t)).collect();
+        assert_eq!(got, vec![0, 20, 10, 30]);
+        assert_eq!((f.nudged, f.written), (1, 4));
+    }
+
+    #[test]
     fn fragment_keys_decide_what_they_cover() {
         let k = FragmentKeys {
             keys_100ns: vec![0, 10_000_000],
             end_100ns: 20_000_000,
             samples: 60,
+            frames: Vec::new(),
         };
         // MF's false clean point at 0.333 s is dropped; a real key MF missed is kept.
         assert!(!k.is_key(3_333_000, true));

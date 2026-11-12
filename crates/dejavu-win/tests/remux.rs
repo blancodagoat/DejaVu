@@ -12,9 +12,10 @@ use dejavu_win::mf::{
     audio_stream_count, measure_audio_level, measure_tone_level_stream, probe_video, stream_peaks,
     tone_onset_100ns,
 };
-use dejavu_win::remux::{concat, concat_runs, mux_parallel};
+use dejavu_win::remux::{CopyHook, concat, concat_runs, mux_parallel, set_copy_hook};
 use dejavu_win::testutil::{
-    FixtureCodec, FixtureExtras, FixtureSpec, fixture_track_hz, write_fixture, write_fixture_ex,
+    FixtureCodec, FixtureExtras, FixtureSpec, check_save_frames, fixture_track_hz,
+    reader_time_error, write_fixture, write_fixture_ex,
 };
 
 fn dir(test: &str) -> dejavu_core::testdir::TestDir {
@@ -740,4 +741,246 @@ fn media_clips_mark_one_default_group() {
         ["1", "0", "0"],
         "only the first audio stream is default"
     );
+}
+
+/// A busy segment for the frame-loss tests: `seconds` of the moving detail pattern at
+/// 60 fps, fragmented as the engine writes segments, timed as a capture is (jitter, a
+/// missing frame now and then, from 5 s), a 1 s GOP plus forced keys, so keys sit
+/// inside fragments. `None` without an AV1 encoder.
+fn busy_segment(
+    d: &Path,
+    name: &str,
+    codec: FixtureCodec,
+    seconds: u32,
+    audio: bool,
+) -> Option<PathBuf> {
+    let p = d.join(name);
+    let s = FixtureSpec {
+        width: 1280,
+        height: 720,
+        frames: 60 * seconds,
+        fps: 60,
+        luma: 0,
+        fragmented: true,
+        audio,
+    };
+    let extras = FixtureExtras {
+        gop: Some(60),
+        codec,
+        detail: true,
+        force_keys: (0..seconds).map(|s| s * 60 + 23).collect(),
+        capture_timing: true,
+        start_100ns: 50_000_000,
+        ..Default::default()
+    };
+    match write_fixture_ex(&p, &s, &extras) {
+        Ok(()) => Some(p),
+        Err(e) if e == "no AV1 encoder" => None,
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
+fn check(label: &str, inputs: &[PathBuf], clip: &Path, decoder: &str) {
+    match check_save_frames(inputs, clip, decoder) {
+        Ok(s) => println!("{label}: {s}"),
+        Err(e) => panic!("{label}: {e}"),
+    }
+}
+
+/// Frame loss in saves (release blocker): busy fragmented segments with keys inside
+/// fragments, saved video only, with their own audio, and through the vid_/aud_ join,
+/// keep every video sample and key of their fragments, each as long as it was, and
+/// decode without one error in a strict software decoder (libdav1d for AV1, which
+/// failed every frame up to the next key on the lost ones; ffmpeg's h264 for H.264).
+#[test]
+#[ignore = "media"]
+fn media_save_keeps_every_frame_of_busy_segments() {
+    let _g = ComGuard::mta();
+    let d = dir("frames");
+    let mut ran = 0;
+    for (codec, tag, decoder) in [
+        (FixtureCodec::H264, "h264", "h264"),
+        (FixtureCodec::Av1, "av1", "libdav1d"),
+    ] {
+        let Some(a) = busy_segment(&d, &format!("{tag}_a.mp4"), codec, 12, false) else {
+            println!("SKIP: {tag}: no AV1 encoder");
+            continue;
+        };
+        ran += 1;
+        let b = busy_segment(&d, &format!("{tag}_b.mp4"), codec, 12, false).unwrap();
+        let (off, back) = reader_time_error(&a);
+        println!("{tag}: the reader mis-times {off} samples, {back} go backwards");
+
+        let inputs = vec![a.clone(), b.clone()];
+        let clip = d.join(format!("{tag}_video.mp4"));
+        concat(&inputs, &clip).unwrap();
+        check(&format!("{tag} video only"), &inputs, &clip, decoder);
+
+        // With the segment's own audio (one file).
+        let sa = busy_segment(&d, &format!("{tag}_sa.mp4"), codec, 12, true).unwrap();
+        let sb = busy_segment(&d, &format!("{tag}_sb.mp4"), codec, 12, true).unwrap();
+        let inputs = vec![sa, sb];
+        let clip = d.join(format!("{tag}_audio.mp4"));
+        concat(&inputs, &clip).unwrap();
+        check(&format!("{tag} with audio"), &inputs, &clip, decoder);
+        assert!(measure_audio_level(&clip).unwrap() > 0.005, "{tag}: sound");
+
+        // Through the join: a vid_ file and an aud_ file make the seg_ the save reads.
+        let mut joined = Vec::new();
+        for (v, n) in [(&a, "ja"), (&b, "jb")] {
+            let aud = d.join(format!("aud_{tag}_{n}.mp4"));
+            let s = FixtureSpec {
+                frames: 30 * 12,
+                ..spec(320, 240, true)
+            };
+            write_fixture(&aud, &s).unwrap();
+            let seg = d.join(format!("seg_{tag}_{n}.mp4"));
+            // The join consumes its inputs; `v` stays to compare against.
+            let vid = d.join(format!("vid_{tag}_{n}.mp4"));
+            std::fs::copy(v, &vid).unwrap();
+            dejavu_win::buffer::join_segment(&vid, &aud, &seg);
+            assert!(seg.is_file(), "{tag}: joined");
+            check(
+                &format!("{tag} join {n}"),
+                std::slice::from_ref(v),
+                &seg,
+                decoder,
+            );
+            joined.push(seg);
+        }
+        let clip = d.join(format!("{tag}_joined.mp4"));
+        concat(&joined, &clip).unwrap();
+        check(&format!("{tag} joined"), &[a, b], &clip, decoder);
+        assert!(
+            measure_audio_level(&clip).unwrap() > 0.005,
+            "{tag}: joined sound"
+        );
+    }
+    assert!(ran > 0);
+}
+
+/// Sets this thread's copy hook, and puts the default back when dropped (also when the
+/// test panics).
+struct Hooked;
+
+impl Hooked {
+    fn set(hook: CopyHook) -> Hooked {
+        set_copy_hook(hook);
+        Hooked
+    }
+}
+
+impl Drop for Hooked {
+    fn drop(&mut self) {
+        set_copy_hook(CopyHook::default());
+    }
+}
+
+/// Joins the vid_ file `v` with a short aud_ fixture into `seg_<tag>_<n>.mp4`; `None`
+/// when the join kept the halves (the joined file did not decode).
+fn join_with_audio(d: &Path, v: &Path, tag: &str, n: &str) -> Option<PathBuf> {
+    let aud = d.join(format!("aud_{tag}_{n}.mp4"));
+    let s = FixtureSpec {
+        frames: 30 * 12,
+        ..spec(320, 240, true)
+    };
+    write_fixture(&aud, &s).unwrap();
+    let seg = d.join(format!("seg_{tag}_{n}.mp4"));
+    // The join consumes its inputs; `v` stays to compare against.
+    let vid = d.join(format!("vid_{tag}_{n}.mp4"));
+    std::fs::copy(v, &vid).unwrap();
+    dejavu_win::buffer::join_segment(&vid, &aud, &seg);
+    seg.is_file().then_some(seg)
+}
+
+/// Frame loss in saves (release blocker), with the reader error forced. The reader on
+/// this PC times these fixtures right, so the copy hook mis-times them the way the
+/// investigation saw (`CopyHook::mistime`: a fragment with a key inside it runs ahead
+/// by the samples before that key, and the next steps back). With the guards off
+/// (`unguarded`, the code before the fix) the real sink writer drops samples and the
+/// frame check catches it, in the save and in the vid_/aud_ join; with them on, every
+/// video sample and key of the fragments is kept and decodes clean. This proves the
+/// fix against that error shape, not that the shape is what the original reader did.
+#[test]
+#[ignore = "media"]
+fn media_save_keeps_every_frame_when_the_reader_mistimes_fragments() {
+    let _g = ComGuard::mta();
+    let d = dir("mistimed");
+    let guarded = CopyHook {
+        mistime: true,
+        unguarded: false,
+    };
+    let unguarded = CopyHook {
+        mistime: true,
+        unguarded: true,
+    };
+    let mut ran = 0;
+    for (codec, tag, decoder) in [
+        (FixtureCodec::H264, "h264", "h264"),
+        (FixtureCodec::Av1, "av1", "libdav1d"),
+    ] {
+        let Some(a) = busy_segment(&d, &format!("{tag}_a.mp4"), codec, 12, false) else {
+            println!("SKIP: {tag}: no AV1 encoder");
+            continue;
+        };
+        ran += 1;
+        let b = busy_segment(&d, &format!("{tag}_b.mp4"), codec, 12, false).unwrap();
+        // The fixture holds fragments the hook moves.
+        let k = dejavu_core::mp4::fragment_keys_path(&a).unwrap();
+        let moved = (0..=k.frames.last().map_or(0, |f| f.fragment))
+            .filter(|&n| {
+                let f: Vec<_> = k.frames.iter().filter(|f| f.fragment == n).collect();
+                f.iter().position(|f| f.key).is_some_and(|p| p > 0)
+            })
+            .count();
+        assert!(moved > 0, "{tag}: no fragment with a key inside it");
+        let inputs = vec![a.clone(), b.clone()];
+
+        // The save, before the fix: the sink writer drops what steps back.
+        {
+            let _h = Hooked::set(unguarded);
+            let clip = d.join(format!("{tag}_unguarded.mp4"));
+            concat(&inputs, &clip).unwrap();
+            let e = check_save_frames(&inputs, &clip, decoder)
+                .expect_err("the unguarded save must lose frames, or the test proves nothing");
+            println!("{tag} save unguarded ({moved} moved fragments a file): {e}");
+        }
+        // The join, before the fix.
+        {
+            let _h = Hooked::set(unguarded);
+            match join_with_audio(&d, &a, tag, "ua") {
+                Some(seg) => {
+                    let e = check_save_frames(std::slice::from_ref(&a), &seg, decoder)
+                        .expect_err("the unguarded join must lose frames");
+                    println!("{tag} join unguarded: {e}");
+                }
+                None => println!("{tag} join unguarded: the joined file did not decode"),
+            }
+        }
+
+        // With the fix.
+        let _h = Hooked::set(guarded);
+        let clip = d.join(format!("{tag}_guarded.mp4"));
+        concat(&inputs, &clip).unwrap();
+        check(&format!("{tag} save guarded"), &inputs, &clip, decoder);
+        let mut joined = Vec::new();
+        for (v, n) in [(&a, "ga"), (&b, "gb")] {
+            let seg = join_with_audio(&d, v, tag, n).expect("guarded join");
+            check(
+                &format!("{tag} join guarded {n}"),
+                std::slice::from_ref(v),
+                &seg,
+                decoder,
+            );
+            joined.push(seg);
+        }
+        let clip = d.join(format!("{tag}_joined.mp4"));
+        concat(&joined, &clip).unwrap();
+        check(&format!("{tag} joined guarded"), &inputs, &clip, decoder);
+        assert!(
+            measure_audio_level(&clip).unwrap() > 0.005,
+            "{tag}: joined sound"
+        );
+    }
+    assert!(ran > 0);
 }
