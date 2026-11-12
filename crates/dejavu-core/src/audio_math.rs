@@ -799,15 +799,18 @@ impl Lag {
 /// `max_lag` frames of `at` is tried; the best match is refined below one frame with a
 /// parabola through its neighbours. `None` when the clip or the reference is silent
 /// there, when the clip does not fit inside the reference, or when the best match sits
-/// on the edge of the search (the true place may lie outside it). The caller checks
+/// on the edge of the search (the true place may lie outside it), or when a second
+/// place matches as well as the best one (`lag_is_ambiguous`). The caller checks
 /// `Lag::usable` before placing by the result.
 ///
 /// The sum route subtracts the result from every stamp of that member, so the member
 /// lands where the endpoint capture has it. A periodic clip (a steady tone) matches at
-/// every period; calibrate on a stretch with a start or a change in it.
+/// every period and is refused; calibrate on a stretch with a start or a change in it.
+/// Under other sound a periodic clip is refused sooner: see `LAG_OTHER_SOUND_MARGIN`.
 pub fn measure_lag(reference: &[i16], clip: &[i16], at: usize, max_lag: usize) -> Option<Lag> {
     let (lo, scores) = lag_scores(reference, clip, at, max_lag)?;
-    lag_from_scores(lo, &scores, at).map(|(lag, _)| lag)
+    let (lag, best) = lag_from_scores(lo, &scores, at)?;
+    (!lag_is_ambiguous(&scores, best)).then_some(lag)
 }
 
 /// The match score of `clip` at every place of `reference` within `max_lag` of `at`:
@@ -881,15 +884,38 @@ fn lag_from_scores(lo: usize, scores: &[f64], at: usize) -> Option<(Lag, usize)>
 /// which period is the true place.
 const LAG_AMBIGUOUS_MARGIN: f64 = 0.004;
 const LAG_AMBIGUOUS_APART: usize = RATE as usize / 1000;
+/// How much of the other sound in the reference a second peak may owe its score to.
+/// A best score `s` leaves `sqrt(1 - s * s)` of the reference to other sound, and that
+/// sound adds to or takes from the score of every place, by its own match with the clip
+/// there. Two peaks closer in score than this share of it (0.12, a match of 0.06 either
+/// way) are not told apart by the clip: a quiet periodic member under a louder app has
+/// a peak at every period, and the louder app decided which one won. Gated run,
+/// 2026-11-12: a marked 660 Hz tone under a marked 1 kHz one at twice its level scored
+/// 0.50 to 0.54 where its marker met the louder tone's (12.35 ms) and 0.45 at its true
+/// place (22 to 33 ms), and the wrong place lay inside the trust window. A member alone
+/// scores 1.00, so nothing changes for it; a plain tone's start is told from the next
+/// period by 0.017 (660 Hz), so it is measured only while the member has nearly all of
+/// the reference, and sound of its own (speech, steps, a sweep) under louder sound as
+/// before, since its other peaks score far lower.
+const LAG_OTHER_SOUND_MARGIN: f64 = 0.12;
 
-/// Whether `scores` hold a second place as good as `best` (`LAG_AMBIGUOUS_MARGIN`)
-/// `LAG_AMBIGUOUS_APART` frames or more from it.
+/// Whether `scores` hold a second place as good as `best`, `LAG_AMBIGUOUS_APART` frames
+/// or more from it: any place within `LAG_AMBIGUOUS_MARGIN` of its score, or another
+/// peak (a place no lower than its neighbours) within the further
+/// `LAG_OTHER_SOUND_MARGIN` share of the other sound in the reference. The flank of the
+/// best peak itself (low sound, whose match falls off slowly) is no second peak.
 fn lag_is_ambiguous(scores: &[f64], best: usize) -> bool {
-    let bar = scores[best] - LAG_AMBIGUOUS_MARGIN;
-    scores
-        .iter()
-        .enumerate()
-        .any(|(i, s)| i.abs_diff(best) >= LAG_AMBIGUOUS_APART && *s >= bar)
+    let top = scores[best];
+    let near = top - LAG_AMBIGUOUS_MARGIN;
+    let other = (1.0 - top * top).max(0.0).sqrt();
+    let peak_bar = near - LAG_OTHER_SOUND_MARGIN * other;
+    let is_peak = |i: usize| {
+        (i == 0 || scores[i] >= scores[i - 1])
+            && (i + 1 == scores.len() || scores[i] >= scores[i + 1])
+    };
+    scores.iter().enumerate().any(|(i, s)| {
+        i.abs_diff(best) >= LAG_AMBIGUOUS_APART && (*s >= near || (*s >= peak_bar && is_peak(i)))
+    })
 }
 
 /// How far a packet's stamp sits from where the packet before it ended, in frames
@@ -1169,13 +1195,12 @@ pub struct LagJob {
 }
 
 impl LagJob {
-    /// `measure_lag`, refused (None) when the match is ambiguous: a member is never
-    /// placed a whole period off on a steady tone. It is measured again on a later
+    /// `measure_lag` over the sum route's search. None also when the match is
+    /// ambiguous: a member is never placed a whole period off on a steady tone, or
+    /// where a louder app's sound made one period win. It is measured again on a later
     /// sound with a start or a change in it.
     pub fn run(&self) -> Option<Lag> {
-        let (lo, scores) = lag_scores(&self.reference, &self.clip, self.at, SUM_LAG_SEARCH_FRAMES)?;
-        let (lag, best) = lag_from_scores(lo, &scores, self.at)?;
-        (!lag_is_ambiguous(&scores, best)).then_some(lag)
+        measure_lag(&self.reference, &self.clip, self.at, SUM_LAG_SEARCH_FRAMES)
     }
 }
 
@@ -3839,5 +3864,131 @@ mod tests {
         let mut out = Vec::new();
         s.take(SUM_RECHECK_FRAMES + 1, &mut out);
         assert!(s.wants_lag(1));
+    }
+    /// Frame `n` of the gated tests' marked tone (`testutil::tone_sample`): two thirds a
+    /// `hz` sine, one third a 1500 to 3000 Hz sweep that repeats every 0.24 s.
+    fn marked(hz: f64, peak: f64, n: i64) -> f64 {
+        use std::f64::consts::TAU;
+        let t = n as f64 / RATE as f64;
+        let tau = n.rem_euclid(11_520) as f64 / RATE as f64;
+        let sweep = (TAU * (1500.0 * tau + 3125.0 * tau * tau)).sin();
+        (2.0 * (TAU * hz * t).sin() + sweep) / 3.0 * peak
+    }
+
+    /// One measurement of a quiet member that the reference has `true_lag` frames
+    /// earlier, under `loud`. `lead`: the member holds nothing before that many frames
+    /// into the clip (its capture opened there, the reference ran on).
+    fn quiet_job(
+        quiet: &dyn Fn(i64) -> f64,
+        loud: &dyn Fn(i64) -> f64,
+        true_lag: i64,
+        lead: i64,
+    ) -> Option<Lag> {
+        let search = SUM_LAG_SEARCH_FRAMES as i64;
+        let (start, n) = (20_000i64, SUM_CAL_FRAMES as i64);
+        let clip: Vec<i16> = (start..start + n)
+            .map(|p| {
+                if p >= start + lead {
+                    quiet(p) as i16
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let reference: Vec<i16> = (start - search..start + n + search)
+            .map(|q| (quiet(q + true_lag) as i16).saturating_add(loud(q) as i16))
+            .collect();
+        LagJob {
+            member: 0,
+            reference,
+            clip,
+            at: search as usize,
+        }
+        .run()
+    }
+
+    #[test]
+    fn lag_job_never_places_a_quiet_marked_tone_by_a_louder_ones_marker() {
+        // The gated quiet-member run: a marked 660 Hz tone at half the level of a marked
+        // 1 kHz one, both steady. The quiet clip's sine matches at every period and its
+        // marker matches the louder tone's marker wherever that one sits, so the best
+        // place was the louder tone's (measured: 12.35 ms where the true lag is 22 to
+        // 33 ms) with a usable score, while the true place scores under the bar.
+        let true_lag = 1_056i64;
+        let mut refused = 0;
+        for lead in [480i64, 0] {
+            for shift in (0..11_520).step_by(53) {
+                let lag = quiet_job(
+                    &|p| marked(660.0, 18.0, p),
+                    &|p| marked(1000.0, 36.0, p + shift),
+                    true_lag,
+                    lead,
+                );
+                match lag {
+                    // 1 ms: where the two markers sit that close, the louder one's place
+                    // is the true one.
+                    Some(l) if l.usable() => assert!(
+                        (l.frames - true_lag as f64).abs() <= 48.0,
+                        "lead {lead}, marker {shift} frames apart: placed at {l:?}"
+                    ),
+                    _ => refused += 1,
+                }
+            }
+        }
+        assert!(refused > 0);
+    }
+
+    #[test]
+    fn lag_job_never_places_a_quiet_tone_start_a_period_off() {
+        // A plain tone's start under a louder steady tone: the start sets the true
+        // place apart from the next period by under 0.01 of score, less than the louder
+        // tone moves each score. Right or refused, never a period off.
+        use std::f64::consts::TAU;
+        let true_lag = 1_327i64;
+        for hz in [1000.0, 700.0, 440.0] {
+            for phase in 0..24 {
+                let quiet = |p: i64| {
+                    if p >= 20_480 {
+                        (TAU * 660.0 * p as f64 / RATE as f64).sin() * 18.0
+                    } else {
+                        0.0
+                    }
+                };
+                let loud = |p: i64| (TAU * hz * (p + phase * 7) as f64 / RATE as f64).sin() * 29.0;
+                if let Some(l) = quiet_job(&quiet, &loud, true_lag, 0)
+                    && l.usable()
+                {
+                    assert!(
+                        (l.frames - true_lag as f64).abs() <= 1.0,
+                        "under {hz} Hz, phase {phase}: placed at {l:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lag_job_places_a_quiet_member_by_its_own_sound_under_a_louder_one() {
+        // Sound of its own (a sweep, a burst of noise) has one place, and the quiet
+        // member is still measured there under a louder marked tone.
+        let true_lag = 1_327i64;
+        let own = sweep(4_320, 24.0);
+        let burst = noise(4_320, 24, 7);
+        for shift in (0..11_520).step_by(1_931) {
+            for sound in [&own, &burst] {
+                let quiet = |p: i64| {
+                    usize::try_from(p - 20_480)
+                        .ok()
+                        .and_then(|k| sound.get(k))
+                        .map_or(0.0, |v| *v as f64)
+                };
+                let l = quiet_job(&quiet, &|p| marked(1000.0, 36.0, p + shift), true_lag, 0)
+                    .expect("a lag on the member's own sound");
+                assert!(
+                    l.usable() && (l.frames - true_lag as f64).abs() <= 1.0,
+                    "marker {shift}: {l:?}"
+                );
+            }
+        }
     }
 }
