@@ -2226,15 +2226,15 @@ impl OwnTrack {
         }
     }
 
-    /// Places every member with a fixed lag that has no lag yet by that lag.
+    /// Places every member with a fixed lag that has no lag yet by that lag. The
+    /// stretch still asks for a measurement (`SumAssembler::place_fixed`): on a track
+    /// that calibrates, the first sound the reference holds too replaces the fixed
+    /// value before that sound is written, since a stamp rule alone is up to 14 ms off
+    /// (spike A7) and the bar is 3 ms.
     fn place_unmeasured(&mut self) {
-        let lags = self.asm.lags();
         for (i, fixed) in self.fixed.iter().enumerate() {
-            if let Some(frames) = *fixed
-                && lags.get(i).is_some_and(Option::is_none)
-                && !self.asm.job_out(i)
-            {
-                self.asm.set_lag(i, am::Lag { frames, score: 1.0 });
+            if let Some(frames) = *fixed {
+                self.asm.place_fixed(i, frames);
             }
         }
     }

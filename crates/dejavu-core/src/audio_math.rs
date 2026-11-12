@@ -992,6 +992,17 @@ pub const SUM_CAL_FRAMES: usize = RATE as usize / 10;
 /// A lag is measured again after this much audio (2 s, the oldest calibration S1
 /// measured), besides after a stamp step and a reference discontinuity.
 pub const SUM_RECHECK_FRAMES: i64 = 2 * RATE as i64;
+/// A measured stretch starts this long (10 ms) before its first sound, so a sound's
+/// start is inside the clip.
+const SUM_LEAD_FRAMES: i64 = RATE as i64 / 100;
+/// A clip the member does not hold whole yet is measured on what it holds only once
+/// the reference is this far (250 ms) past it. A capture can hand its frames over well
+/// after the reference got the same sound (measured: the endpoint loopback of a virtual
+/// device held 8 frames of a tone the reference already had 140 ms of), and a clip cut
+/// off there matches nothing: the one measurement that had the sound's start in it is
+/// lost. After the wait, what the member holds is all there is (a short sound whose
+/// stream ended).
+const SUM_LATE_FRAMES: i64 = RATE as i64 / 4;
 /// A sample this loud (left channel) counts as sound for picking a stretch to measure on.
 /// Low (-78 dB of full scale): a capture hands over an app's sound after its volume, and
 /// a member below this bar would never be measured, so never written. The gated tones
@@ -1088,6 +1099,9 @@ struct SumMember {
     next_id: u32,
     /// The job handed out and not yet back: its epoch and where its clip starts.
     job: Option<(u32, i64)>,
+    /// `take` dropped frames from the front of `buf`: what lies before it now was
+    /// sound once, not the silence before the capture's first frame.
+    trimmed: bool,
 }
 
 impl SumMember {
@@ -1206,7 +1220,13 @@ impl SumAssembler {
                 lag: None,
                 lag_at: 0,
                 want: true,
-                cal_from: p.pos,
+                // A member's first stretch may be measured from the silence before
+                // its first frame (`calibration_jobs`).
+                cal_from: if m.epochs.is_empty() {
+                    p.pos - SUM_LEAD_FRAMES
+                } else {
+                    p.pos
+                },
                 fails: 0,
             });
         } else if p.recheck {
@@ -1238,8 +1258,8 @@ impl SumAssembler {
     /// Lag measurements that can run now: at most one per member, for its oldest stretch
     /// that wants one and holds sound the reference covers with the search either side.
     /// The clip never reaches into the next stretch; a stretch that ended early (a short
-    /// sound) is measured on what it holds, since the reference reaching past it means
-    /// every frame of it has arrived.
+    /// sound) is measured on what it holds, once the reference is `SUM_LATE_FRAMES` past
+    /// the clip, so every frame of it has arrived.
     pub fn calibration_jobs(&mut self) -> Vec<LagJob> {
         let mut jobs = Vec::new();
         let n = SUM_CAL_FRAMES as i64;
@@ -1254,21 +1274,34 @@ impl SumAssembler {
                     continue;
                 }
                 let until = m.epochs.get(k + 1).map_or(i64::MAX, |x| x.from);
+                // A capture hands over nothing while nothing plays (an endpoint that is
+                // idle), so what lies before a member's first frame is silence, and the
+                // clip may reach back into it: the first sound's start is then inside
+                // the clip. Without that lead a tone that starts the capture is a
+                // steady tone from the clip's first frame, which matches at every later
+                // period and is refused. When the sound was playing before the capture
+                // opened, the reference holds no start there either, and the tone stays
+                // refused as it must.
+                let held_from = if m.trimmed { m.buf.from } else { i64::MIN };
                 // Never before the reference can cover the search (the member's first
                 // frames at a segment's start): measured a little later instead.
                 let from = e
                     .cal_from
                     .max(e.from)
-                    .max(m.buf.from)
+                    .max(held_from)
                     .max(self.ref_buf.from + search);
                 let to = until.min(m.buf.end());
                 let loud = |p: &i64| (m.buf.frame(*p).0 as i32).abs() >= SUM_SOUND_LEVEL;
-                let Some(sound) = (from..to).find(loud) else {
+                let Some(sound) = (from.max(m.buf.from)..to).find(loud) else {
                     continue;
                 };
-                let start = (sound - RATE as i64 / 100).max(from);
+                let start = (sound - SUM_LEAD_FRAMES).max(from);
                 let (lo, hi) = (start - search, start + n + search);
-                if self.ref_buf.data.is_empty() || lo < self.ref_buf.from || hi > self.ref_buf.end()
+                let whole = (start + n).min(until) <= m.buf.end();
+                let wait = if whole { 0 } else { SUM_LATE_FRAMES };
+                if self.ref_buf.data.is_empty()
+                    || lo < self.ref_buf.from
+                    || hi + wait > self.ref_buf.end()
                 {
                     continue;
                 }
@@ -1296,6 +1329,21 @@ impl SumAssembler {
     /// A job that found no match.
     pub fn lag_failed(&mut self, i: usize) {
         self.job_done(i, None);
+    }
+
+    /// Places member `i`'s newest stretch by `frames` while it has no lag: the value a
+    /// stamp rule gives a capture before anything is measured. Unlike `set_lag` the
+    /// stretch keeps asking for a measurement, so the first sound it shares with the
+    /// reference replaces the rule's value, and a caller that writes behind the
+    /// captures (`GUARD_HOLD`) writes that sound at its measured place.
+    pub fn place_fixed(&mut self, i: usize, frames: f64) {
+        let emitted = self.emitted;
+        if let Some(e) = self.members.get_mut(i).and_then(|m| m.epochs.back_mut())
+            && e.lag.is_none()
+        {
+            e.lag = Some(frames);
+            e.lag_at = emitted;
+        }
     }
 
     fn job_done(&mut self, i: usize, lag: Option<Lag>) {
@@ -1364,8 +1412,10 @@ impl SumAssembler {
         self.emitted = upto;
         let search = SUM_LAG_SEARCH_FRAMES as i64;
         for m in &mut self.members {
+            let had = m.buf.from;
             m.buf.trim_before(self.emitted - search);
             let kept = m.buf.from;
+            m.trimmed |= kept != had;
             while m.epochs.len() > 1 && m.epochs[1].from <= kept {
                 m.epochs.pop_front();
             }
@@ -2638,6 +2688,64 @@ mod tests {
     }
 
     #[test]
+    fn sum_assembler_fixed_place_is_replaced_by_the_first_measurement() {
+        let n = RATE as usize * 2;
+        // A device that is silent until 0.5 s, 9 ms off what its stamp rule says.
+        let a = sum_noise(7, n, |f| f < 24_000);
+        let feed_all = |s: &mut SumAssembler| {
+            feed(
+                &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+                &a,
+                0,
+                0.0,
+                480,
+                0.0,
+            );
+            feed(
+                &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+                &a,
+                0,
+                432.0,
+                480,
+                0.0,
+            );
+        };
+        let mut s = SumAssembler::new(1);
+        feed_all(&mut s);
+        s.place_fixed(0, 0.0);
+        assert_eq!(s.lags(), vec![Some(0.0)], "written by the rule meanwhile");
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 1, "the stretch still asks for a measurement");
+        let lag = jobs[0].run().expect("a lag on the onset");
+        s.set_lag(0, lag);
+        assert!((s.lags()[0].unwrap() - 432.0).abs() < 0.5, "{:?}", s.lags());
+        // A measured lag is never overwritten by the rule.
+        s.place_fixed(0, 0.0);
+        assert!((s.lags()[0].unwrap() - 432.0).abs() < 0.5, "{:?}", s.lags());
+        let mut out = Vec::new();
+        s.take(n as i64 - 2_000, &mut out);
+        let wrong = out
+            .iter()
+            .zip(&a)
+            .filter(|(o, r)| (**o as i32 - **r as i32).abs() > 0)
+            .count();
+        assert!(wrong <= 4, "{wrong} samples differ from the reference");
+
+        // `set_lag` with the rule's value (the old way) ends the asking: no job runs on
+        // the onset, and it is written 9 ms off.
+        let mut old = SumAssembler::new(1);
+        feed_all(&mut old);
+        old.set_lag(
+            0,
+            Lag {
+                frames: 0.0,
+                score: 1.0,
+            },
+        );
+        assert!(old.calibration_jobs().is_empty());
+    }
+
+    #[test]
     fn sum_assembler_dead_member_never_shortens_the_track() {
         let mut s = SumAssembler::new(2);
         let a = sum_noise(3, 4_800, |_| false);
@@ -2740,13 +2848,152 @@ mod tests {
         );
     }
 
+    /// A steady 440 Hz sine, stereo, `n` frames.
+    fn sum_sine(n: usize) -> Vec<i16> {
+        (0..n)
+            .flat_map(|f| {
+                let v =
+                    ((std::f64::consts::TAU * 440.0 * f as f64 / RATE as f64).sin() * 300.0) as i16;
+                [v, v]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sum_assembler_measures_a_tone_that_starts_the_capture() {
+        // An idle endpoint hands over nothing: the device's first packet is the tone's
+        // first frame, 9 ms off the reference, which heard silence before it.
+        let tone = sum_sine(24_000);
+        let mut reference = vec![0i16; 2 * 24_000];
+        reference.extend_from_slice(&tone);
+        let mut s = SumAssembler::new(1);
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &reference,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &tone,
+            24_000,
+            432.0,
+            480,
+            0.0,
+        );
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 1);
+        let lag = jobs[0].run().expect("the tone's start is in the clip");
+        assert!(lag.usable(), "{lag:?}");
+        assert!((lag.frames - 432.0).abs() < 0.5, "{lag:?}");
+
+        // The same capture opened while the tone was already playing: the reference
+        // holds no start, and the steady tone is refused.
+        let mut late = SumAssembler::new(1);
+        feed(
+            &mut |at, fr, fl, d| late.push_reference(at, fr, fl, d),
+            &sum_sine(48_000),
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        feed(
+            &mut |at, fr, fl, d| late.push_member(0, at, fr, fl, d),
+            &sum_sine(48_000)[2 * 24_000..],
+            24_000,
+            436.0,
+            480,
+            0.0,
+        );
+        let jobs = late.calibration_jobs();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].run(), None, "a steady tone is ambiguous");
+
+        // Frames `take` dropped are not silence: after a trim the clip never reaches
+        // back before what the buffer holds.
+        let mut trimmed = SumAssembler::new(1);
+        let noise = sum_noise(5, 48_000, |_| false);
+        feed(
+            &mut |at, fr, fl, d| trimmed.push_reference(at, fr, fl, d),
+            &noise,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        feed(
+            &mut |at, fr, fl, d| trimmed.push_member(0, at, fr, fl, d),
+            &noise,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        for job in trimmed.calibration_jobs() {
+            let lag = job.run().expect("noise is measured");
+            trimmed.set_lag(job.member, lag);
+        }
+        let mut out = Vec::new();
+        trimmed.take(30_000, &mut out);
+        assert!(trimmed.members[0].trimmed);
+        trimmed.members[0].recheck(0);
+        let jobs = trimmed.calibration_jobs();
+        assert_eq!(jobs.len(), 1);
+        let start = trimmed.members[0].job.expect("a job is out").1;
+        assert!(start >= trimmed.members[0].buf.from, "{start}");
+    }
+
+    #[test]
+    fn sum_assembler_waits_for_a_member_that_hands_its_frames_over_late() {
+        // A tone starts 0.5 s in. The reference has 190 ms of it when the member, 9 ms
+        // off, has handed over only its first 8 frames.
+        let tone = sum_sine(24_000);
+        let mut reference = vec![0i16; 2 * 24_000];
+        reference.extend_from_slice(&tone);
+        let mut s = SumAssembler::new(1);
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &reference[..2 * 33_120],
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        // The member's silent packets up to the tone, then 8 frames of it.
+        let mut member = vec![0i16; 2 * 24_000];
+        member.extend_from_slice(&tone);
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &member[..2 * 24_008],
+            0,
+            432.0,
+            480,
+            0.0,
+        );
+        assert!(
+            s.calibration_jobs().is_empty(),
+            "a clip of 8 frames is not measured while the rest can still arrive"
+        );
+        // The rest arrives: one measurement, on the whole clip with the start in it.
+        let rest = &member[2 * 24_008..2 * 33_000];
+        s.push_member(0, f64::NAN, (rest.len() / 2) as u32, 0, Some(rest));
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 1);
+        let lag = jobs[0].run().expect("the tone's start is in the clip");
+        assert!(lag.usable(), "{lag:?}");
+        assert!((lag.frames - 432.0).abs() < 0.5, "{lag:?}");
+    }
+
     #[test]
     fn sum_assembler_short_sound_is_measured_once_the_reference_passed_it() {
         // 50 ms of sound, then the member's stream ends: no later packet extends it.
         let sound = sum_noise(8, 2_400, |_| false);
         let mut reference = vec![0i16; 2 * 4_800];
         reference.extend_from_slice(&sound);
-        reference.resize(2 * 24_000, 0);
+        reference.resize(2 * 28_800, 0);
         let mut s = SumAssembler::new(1);
         feed(
             &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
@@ -2768,10 +3015,24 @@ mod tests {
             s.calibration_jobs().is_empty(),
             "the reference does not cover the search yet"
         );
+        // The reference covers the search, but the member holds half a clip: the rest
+        // may still be on its way.
         feed(
             &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
-            &reference[2 * 7_200..],
+            &reference[2 * 7_200..2 * 16_800],
             7_200,
+            0.0,
+            480,
+            0.0,
+        );
+        assert!(
+            s.calibration_jobs().is_empty(),
+            "the member may still hand the rest of the clip over"
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &reference[2 * 16_800..],
+            16_800,
             0.0,
             480,
             0.0,
