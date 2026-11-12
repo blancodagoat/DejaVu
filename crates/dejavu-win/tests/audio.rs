@@ -719,8 +719,9 @@ const ENDPOINT_MIX_MS: i64 = 15;
 const NEW_STREAM_MS: i64 = 16;
 
 /// The same against a process-loopback mix, whose stamps agree with the track's: 10 runs
-/// on the second PC (2026-11-12) read 1 to 3 ms, so 3 ms.
-const VAD_NEW_STREAM_MS: i64 = 3;
+/// on the second PC (2026-11-12) read 1 to 3 ms. This mix does not ship (it is the
+/// monitor-mode reference), so 5 ms leaves two packet-phase ms over what was read.
+const VAD_NEW_STREAM_MS: i64 = 5;
 
 /// `audio_tracks_stay_aligned` with a process-loopback mix (monitor mode while a
 /// Discord client runs). That mix loses frames against its own stamps and its pacing
