@@ -1145,6 +1145,53 @@ fn audio_sum_keeps_an_app_out() {
 
 #[test]
 #[ignore = "desktop"]
+fn audio_sum_quiet_member_is_heard_from_the_segment_start() {
+    // Owner decision 2026-11-12: sound is never dropped to keep the 3 ms bar. A quiet
+    // member under a louder one scores low against the reference and may not be
+    // measured for a while; it is written at the provisional lag meanwhile, so track 1
+    // holds it from the segment's first window on.
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum quiet member: no default render device");
+        return;
+    }
+    let _tee = ReferenceTee::on();
+    let quiet = dejavu_win::testutil::child_tone_marked(660.0, 9000, true).expect("quiet member");
+    let loud = dejavu_win::testutil::child_tone_marked(1000.0, 9000, false).expect("loud member");
+    // Both play before the segment starts.
+    std::thread::sleep(Duration::from_millis(600));
+    let p = sum_plan(&[Track::mix(), Track::game()], vec![quiet.pid, loud.pid]);
+    let r = record_sum("sum_quiet_member.mp4", &p, 4000);
+    drop(quiet);
+    drop(loud);
+    let windows = |stream: usize| {
+        dejavu_win::mf::stream_tone_windows(&r.path, stream, 660.0, 250).expect("tone windows")
+    };
+    let (s, e) = (windows(0), windows(1));
+    let _ = std::fs::remove_file(&r.path);
+    println!(
+        "sum quiet member: 660 Hz in track 1 {s:.5?}, on the endpoint {e:.5?}; {}",
+        r.route
+    );
+    assert!(r.route.contains("sum of 2 app captures"), "{}", r.route);
+    let n = s.len().min(e.len());
+    assert!(n >= 12, "track 1 ran 4 s");
+    if e[..n - 1].iter().any(|v| *v < DUAL_MEASURABLE / 4.0) {
+        println!("SKIP sum quiet member: the quiet tone is not measurable on the default device");
+        return;
+    }
+    // Every window but the last (the members stop while the tail is written).
+    for k in 0..n - 1 {
+        assert!(
+            s[k] > e[k] / 2.0,
+            "the quiet member is missing from track 1 in window {k} ({} ms)",
+            k * 250
+        );
+    }
+}
+
+#[test]
+#[ignore = "desktop"]
 fn audio_sum_dead_member_does_not_shorten() {
     let _com = ComGuard::mta();
     if !has_default_render() {
@@ -3309,9 +3356,9 @@ fn audio_sum_route_never_includes_dejavu() {
     let _tee = ReferenceTee::on();
     // Two sounds at once: each at `TONE_PEAK_DUAL` (the silence rule). A member is
     // placed against the default device, where the player is too, and a member under a
-    // louder sound scores below `LAG_MIN_SCORE` and is not written until it stands out
-    // (measured: the player at `TONE_PEAK` left the member a fifth of the energy, score
-    // 0.45, and track 1 held neither tone).
+    // louder sound scores below `LAG_MIN_SCORE` (measured: the player at `TONE_PEAK`
+    // left the member a fifth of the energy, score 0.45). Since 2026-11-12 such a member
+    // is written at the provisional lag, never dropped; the player still never is.
     let clip = player_clip_at("player_sum.mp4", dejavu_win::testutil::TONE_PEAK_DUAL);
     let member = child_member(0).expect("member child");
     let live = Arc::new(LiveApps::default());

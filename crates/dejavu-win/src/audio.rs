@@ -128,6 +128,16 @@ const SIDE_RESTAMP_MAX_FRAMES: i64 = SIDE_SETTLE_FRAMES;
 /// the lag measures 24 to 38 ms, so against an endpoint mix the track can be up to
 /// 14 ms early.
 const VAD_STAMP_LAG_FRAMES: i64 = RATE as i64 * 38 / 1000;
+/// The lag a sum member is written at on track 1 until its own is measured (owner
+/// decision 2026-11-12: sound is never dropped to keep the 3 ms bar; the bar applies
+/// once a member is measured). The measured default, not the stamp rule: include
+/// captures run 21.6 to 33.7 ms behind the endpoint capture inside a running stream
+/// (spike S1 second pass, 280 onsets) and 21.9 to 32.7 ms (second PC, 2026-11-12, 140
+/// member lags of 30 clean runs), so the middle, 27.65 ms, is at most about 6 ms off
+/// (5.7 ms here, median 2.5 ms). `VAD_STAMP_LAG_FRAMES` (38 ms) is 5.3 to 16.1 ms off
+/// the same lags. A measurement that lands within `GUARD_HOLD` replaces it before the
+/// sound it was measured on is written.
+const SUM_PROVISIONAL_LAG_FRAMES: i64 = RATE as i64 * 2765 / 100_000;
 /// How long track 1's system and extra-device part is held in memory before the mic is
 /// mixed in and it is written, while the mix guard runs: longer than one guard check
 /// (`DEFAULT_POLL`) plus a process snapshot, so the second before a check can never
@@ -2121,6 +2131,25 @@ struct SumState {
     live: Arc<LiveApps>,
 }
 
+impl SumState {
+    /// A lag worker's result for member `i`. A measurement that lands after sound of
+    /// the stretch was written at the provisional lag moves the write position once,
+    /// so track 1 skips or repeats the step there: logged with its size.
+    fn take_lag(&mut self, i: usize, lag: Option<am::Lag>) {
+        let Some(l) = lag else {
+            self.asm.lag_failed(i);
+            return;
+        };
+        if let Some(step) = self.asm.set_lag(i, l) {
+            let pid = self.caps.get(i).map_or(0, |c| c.pid);
+            log::write(&format!(
+                "track 1: pid {pid} measured {:.1} ms from its provisional place while it was being written (one skip or repeat there)",
+                step * 1000.0 / RATE as f64
+            ));
+        }
+    }
+}
+
 /// An Own app track, or a planned Game or Discord track: one include capture per root,
 /// placed on track 1's timeline like sum members and summed (`am::SumAssembler`), with
 /// track 1's system capture as the reference. Written `GUARD_HOLD` behind the mix, so a
@@ -2608,8 +2637,9 @@ impl AudioLoopback {
         self.failed_closed || self.guard_flags.track_one_held(qpc_now())
     }
 
-    /// The lag each sum member's newest stretch is placed by, in frames (`None`: not
-    /// measured, so not written); empty off the sum route. For the log and the tests.
+    /// The measured lag of each sum member's newest stretch, in frames (`None`: not
+    /// measured yet, so written at `SUM_PROVISIONAL_LAG_FRAMES`); empty off the sum
+    /// route. For the log and the tests.
     pub fn sum_lags(&self) -> Vec<Option<f64>> {
         com::lock(&self.state)
             .0
@@ -3318,8 +3348,10 @@ impl AudioLoopback {
                     }
                 })
                 .collect();
+            let mut asm = am::SumAssembler::new(caps.len());
+            asm.set_provisional(SUM_PROVISIONAL_LAG_FRAMES as f64);
             SumState {
-                asm: am::SumAssembler::new(caps.len()),
+                asm,
                 caps,
                 ref_gap: false,
                 out: Vec::new(),
@@ -3852,12 +3884,7 @@ impl Pump {
             read_member(c, i, &mut s.asm, written, timeline);
         }
         while let Ok((i, lag)) = s.lags.try_recv() {
-            match lag {
-                Some(l) => {
-                    s.asm.set_lag(i, l);
-                }
-                None => s.asm.lag_failed(i),
-            }
+            s.take_lag(i, lag);
         }
         for job in s.asm.calibration_jobs() {
             if let Err(e) = s.jobs.send(job) {
@@ -3896,10 +3923,7 @@ impl Pump {
             }
             let wait = until.saturating_duration_since(Instant::now());
             match s.lags.recv_timeout(wait) {
-                Ok((i, Some(l))) => {
-                    s.asm.set_lag(i, l);
-                }
-                Ok((i, None)) => s.asm.lag_failed(i),
+                Ok((i, lag)) => s.take_lag(i, lag),
                 Err(_) => break,
             }
         }

@@ -1091,7 +1091,8 @@ struct Epoch {
     id: u32,
     /// Member position of the stretch's first frame; `i64::MIN` for the first one.
     from: i64,
-    /// `None`: not measured yet, and its frames are not written.
+    /// `None`: not measured yet; its frames are written at the assembler's provisional
+    /// lag (`SumAssembler::set_provisional`), or not at all without one.
     lag: Option<f64>,
     /// `emitted` when `lag` was taken (the recheck timer).
     lag_at: i64,
@@ -1106,6 +1107,10 @@ struct Epoch {
     /// A recheck asked while the stretch had no measured lag: it waits for the first
     /// measurement (`SumMember::recheck`), then asks again from here.
     again_from: Option<i64>,
+    /// A frame with sound of this stretch was written at a lag that was not measured
+    /// (`place_fixed` or the provisional one): the measurement that replaces it is a
+    /// step someone can hear. Silence written there moves nothing audible.
+    sounded: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1170,8 +1175,11 @@ impl LagJob {
 /// (positions are relative to it, never raw clock values); each member's lag against the
 /// reference is measured on a stretch both hold and taken off its frames; the reference
 /// itself is never written, since it hears the apps kept out. A stretch of a member
-/// with no usable lag yet is not written at all (owner's 3 ms bar): the caller holds
-/// track 1 back (`GUARD_HOLD`) so the measurement lands first. `take` writes positions
+/// with no usable lag yet is written at the provisional lag (`set_provisional`; owner
+/// decision 2026-11-12: sound is never dropped to keep the 3 ms bar, which applies once
+/// a stretch is measured). The caller holds track 1 back (`GUARD_HOLD`), so a
+/// measurement that lands within the hold places the sound it was measured on before
+/// any of it is written at the provisional lag, and a later one steps once. `take` writes positions
 /// in order and always as many as asked (up to `SUM_MAX_GAP_FRAMES` a call), so a dead
 /// or silent member never shortens the track.
 #[derive(Debug, Clone, Default)]
@@ -1181,6 +1189,8 @@ pub struct SumAssembler {
     ref_seen: bool,
     members: Vec<SumMember>,
     emitted: i64,
+    /// The lag a stretch with no measured lag is written at; `None`: not written.
+    provisional: Option<f64>,
 }
 
 impl SumAssembler {
@@ -1189,6 +1199,14 @@ impl SumAssembler {
             members: vec![SumMember::default(); members],
             ..Default::default()
         }
+    }
+
+    /// Writes every stretch that has no measured lag (no `set_lag` or `place_fixed` value)
+    /// at `frames`, of every member, joined ones included, from its first frame. A
+    /// measurement still replaces it: before the stretch's first frame is written
+    /// there, with no step; later, with one step that `set_lag` hands back.
+    pub fn set_provisional(&mut self, frames: f64) {
+        self.provisional = frames.is_finite().then_some(frames);
     }
 
     /// A member that joined mid-segment; returns its index.
@@ -1256,6 +1274,7 @@ impl SumAssembler {
                 fails: 0,
                 fixed: false,
                 again_from: None,
+                sounded: false,
             });
         } else if p.recheck {
             m.recheck(p.pos);
@@ -1264,7 +1283,7 @@ impl SumAssembler {
     }
 
     /// The measured lag of each member's newest stretch; `None`: not measured yet, and
-    /// that stretch is not written.
+    /// that stretch is written at the provisional lag (not at all without one).
     pub fn lags(&self) -> Vec<Option<f64>> {
         self.members
             .iter()
@@ -1363,9 +1382,10 @@ impl SumAssembler {
 
     /// A job's result (without a job out: for the newest stretch). A usable lag is taken;
     /// anything else leaves what the stretch had and looks for a later sound. When it
-    /// replaces a `place_fixed` value some of the stretch was already written at, the
-    /// write position steps there once (skips or repeats that many frames, spike A7: up
-    /// to about 14 ms): the step in frames is returned, for the caller to log.
+    /// replaces a `place_fixed` or provisional value some of the stretch was already
+    /// written at, the write position steps there once (skips or repeats that many
+    /// frames, spike A7: up to about 14 ms): the step in frames is returned, for the
+    /// caller to log.
     pub fn set_lag(&mut self, i: usize, lag: Lag) -> Option<f64> {
         self.job_done(i, Some(lag))
     }
@@ -1393,6 +1413,7 @@ impl SumAssembler {
 
     fn job_done(&mut self, i: usize, lag: Option<Lag>) -> Option<f64> {
         let emitted = self.emitted;
+        let provisional = self.provisional;
         let m = self.members.get_mut(i)?;
         let held = m.buf.from;
         let job = m.job.take();
@@ -1404,15 +1425,19 @@ impl SumAssembler {
             // A lag is a place inside the search; anything else (not finite, or further
             // off than a measurement can find) is no match.
             Some(l) if l.usable() && l.frames.abs() <= SUM_LAG_SEARCH_FRAMES as f64 => {
-                // A rule's value some of this stretch was written at: the timeline
-                // position of its first frame held is behind what was handed out.
-                let step = match e.lag {
-                    Some(old) if e.fixed => {
-                        let first = e.from.max(held).saturating_sub(old.round() as i64);
-                        (first < emitted).then_some(l.frames - old)
-                    }
-                    _ => None,
+                // A rule's or the provisional value some of this stretch was written
+                // at: the timeline position of its first frame held is behind what was
+                // handed out.
+                let old = match e.lag {
+                    Some(old) if e.fixed => Some(old),
+                    None => provisional,
+                    Some(_) => None,
                 };
+                let step = old.filter(|_| e.sounded).and_then(|old| {
+                    let first = e.from.max(held).saturating_sub(old.round() as i64);
+                    (first < emitted).then_some(l.frames - old)
+                });
+                e.sounded = false;
                 e.lag = Some(l.frames);
                 e.lag_at = emitted;
                 e.fails = 0;
@@ -1440,8 +1465,8 @@ impl SumAssembler {
     }
 
     /// Writes timeline frames `emitted..upto` into `out` (cleared first): the sum of every
-    /// member stretch at its own measured lag, silence where none holds sound or none is
-    /// measured. Never fewer frames than asked, except that one call hands out at most
+    /// member stretch at its own measured lag (the provisional one while it has none),
+    /// silence where none holds sound or none is placed. Never fewer frames than asked, except that one call hands out at most
     /// `SUM_MAX_GAP_FRAMES`: a caller that jumps further ahead gets the newest of them and
     /// the positions before count as taken. Positions taken are never taken again.
     pub fn take(&mut self, upto: i64, out: &mut Vec<i16>) {
@@ -1455,20 +1480,26 @@ impl SumAssembler {
         let from = self.emitted;
         let n = (upto - from) as usize;
         out.resize(n * 2, 0);
-        for m in &self.members {
-            for (k, e) in m.epochs.iter().enumerate() {
-                let Some(lag) = e.lag.map(|l| l.round() as i64) else {
+        let level = |v: i16| (v as i32).abs() >= SUM_SOUND_LEVEL;
+        for m in &mut self.members {
+            for k in 0..m.epochs.len() {
+                let e = &m.epochs[k];
+                let Some(lag) = e.lag.or(self.provisional).map(|l| l.round() as i64) else {
                     continue;
                 };
+                let unmeasured = e.lag.is_none() || e.fixed;
                 // Member positions of this stretch, as timeline positions.
                 let until = m.epochs.get(k + 1).map_or(i64::MAX, |x| x.from);
                 let a = e.from.max(m.buf.from).saturating_sub(lag).max(from);
                 let b = until.min(m.buf.end()).saturating_sub(lag).min(upto);
+                let mut sounded = false;
                 for q in a..b {
                     let (l, r) = m.buf.frame(q + lag);
+                    sounded |= level(l) || level(r);
                     let f = (q - from) as usize;
                     sum_into(&mut out[2 * f..2 * f + 2], &[l, r]);
                 }
+                m.epochs[k].sounded |= unmeasured && sounded;
             }
         }
         self.emitted = upto;
@@ -3000,24 +3031,41 @@ mod tests {
     }
 
     #[test]
-    fn sum_assembler_uncalibrated_member_is_never_written() {
-        // The owner's 3 ms bar: a member with no usable lag is not placed by a guess.
-        let mut s = SumAssembler::new(1);
+    fn sum_assembler_unmeasured_member_is_written_at_the_provisional_lag() {
+        // Owner decision 2026-11-12: sound is never dropped to keep the 3 ms bar. A
+        // member with no usable lag is written at the provisional lag, here 44 frames
+        // short of its real 1 344, and steps once onto the measured lag.
         let a = sum_noise(4, 9_600, |_| false);
-        feed(
-            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
-            &a,
-            1_000,
-            1_344.0,
-            480,
-            0.0,
-        );
+        let feed_member = |s: &mut SumAssembler| {
+            feed(
+                &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+                &a,
+                1_000,
+                1_344.0,
+                480,
+                0.0,
+            );
+        };
+        // Without a provisional lag (no caller sets none on track 1): not written.
+        let mut bare = SumAssembler::new(1);
+        feed_member(&mut bare);
         let mut out = Vec::new();
+        bare.take(4_000, &mut out);
+        assert!(out.iter().all(|v| *v == 0), "written without any lag");
+
+        let mut s = SumAssembler::new(1);
+        s.set_provisional(1_300.0);
+        feed_member(&mut s);
         s.take(4_000, &mut out);
         assert_eq!(out.len(), 8_000);
-        assert!(out.iter().all(|v| *v == 0), "written without a lag");
-        assert_eq!(s.lags(), [None]);
-        // An unusable match changes nothing.
+        assert!(out[..2 * 1_044].iter().all(|v| *v == 0));
+        assert_eq!(
+            &out[2 * 1_044..],
+            &a[..2 * (4_000 - 1_044)],
+            "the provisional place"
+        );
+        assert_eq!(s.lags(), [None], "not measured");
+        // An unusable match changes nothing: still written, still provisional.
         s.set_lag(
             0,
             Lag {
@@ -3026,17 +3074,141 @@ mod tests {
             },
         );
         s.take(6_000, &mut out);
-        assert!(out.iter().all(|v| *v == 0), "written on an unusable lag");
-        // Once measured, what is still ahead is written at the measured place.
-        s.set_lag(
+        assert_eq!(&out[..], &a[2 * (4_000 - 1_044)..2 * (6_000 - 1_044)]);
+        // The measurement lands after sound was written at the provisional lag: one
+        // step of 44 frames (skipped here), handed back for the log.
+        let step = s.set_lag(
             0,
             Lag {
                 frames: 1_344.0,
                 score: 1.0,
             },
         );
+        assert_eq!(step, Some(44.0));
         s.take(1_000 + 9_600, &mut out);
         assert_eq!(&out[..], &a[2 * 5_000..], "placed by the measured lag");
+        // A later measurement of a measured stretch is no provisional step.
+        assert_eq!(
+            s.set_lag(
+                0,
+                Lag {
+                    frames: 1_344.0,
+                    score: 1.0,
+                },
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn sum_assembler_measurement_inside_the_hold_never_writes_the_provisional_place() {
+        // The caller writes behind the captures (`GUARD_HOLD`): a measurement that lands
+        // before the sound reaches the write position places that sound at its measured
+        // lag, and no frame of it is ever written at the provisional one.
+        let n = RATE as usize * 2;
+        let a = sum_noise(7, n, |f| f < 24_000);
+        let mut s = SumAssembler::new(1);
+        s.set_provisional(0.0);
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &a,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a,
+            0,
+            432.0,
+            480,
+            0.0,
+        );
+        // The silence before the sound is written at the provisional lag meanwhile.
+        let mut out = Vec::new();
+        s.take(20_000, &mut out);
+        assert!(out.iter().all(|v| *v == 0));
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 1, "a provisional stretch still asks for a lag");
+        let lag = jobs[0].run().expect("a lag on the onset");
+        assert_eq!(s.set_lag(0, lag), None, "no step: only silence moved");
+        s.take(n as i64 - 2_000, &mut out);
+        let wrong = out
+            .iter()
+            .zip(&a[2 * 20_000..])
+            .filter(|(o, r)| (**o as i32 - **r as i32).abs() > 0)
+            .count();
+        assert!(wrong <= 4, "{wrong} samples differ from the reference");
+    }
+
+    #[test]
+    fn sum_assembler_unmeasured_hum_and_joined_member_are_written() {
+        // A steady tone that was playing before the capture opened is never measured
+        // (ambiguous), and is now written at the provisional lag instead of never.
+        let mut s = SumAssembler::new(1);
+        s.set_provisional(400.0);
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &sum_sine(48_000),
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        let hum = sum_sine(48_000)[2 * 24_000..].to_vec();
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &hum,
+            24_000,
+            436.0,
+            480,
+            0.0,
+        );
+        for _ in 0..3 {
+            for job in s.calibration_jobs() {
+                match job.run() {
+                    Some(l) => drop(s.set_lag(job.member, l)),
+                    None => s.lag_failed(job.member),
+                }
+            }
+        }
+        assert_eq!(s.lags(), [None], "a steady tone is not measured");
+        // A member that joins mid-segment is written from its first frame.
+        let j = s.add_member();
+        let late = sum_noise(9, 4_800, |_| false);
+        feed(
+            &mut |at, fr, fl, d| s.push_member(j, at, fr, fl, d),
+            &late,
+            30_000,
+            400.0,
+            480,
+            0.0,
+        );
+        let mut out = Vec::new();
+        s.take(48_000, &mut out);
+        // The hum: member position 24 436 + f holds frame f, so timeline 24 036 + f.
+        for f in [0usize, 100, 4_000, 23_000] {
+            let q = 24_036 + f;
+            let joined = (30_000..34_800).contains(&q);
+            let want = hum[2 * f] as i32
+                + if joined {
+                    late[2 * (q - 30_000)] as i32
+                } else {
+                    0
+                };
+            assert_eq!(out[2 * q] as i32, want.clamp(-32768, 32767), "frame {q}");
+        }
+        assert!(out[..2 * 24_036].iter().all(|v| *v == 0));
+        // The joined member, from its first frame on (the provisional lag is its own).
+        for q in [30_000usize, 30_001, 34_799] {
+            let hum_at = hum[2 * (q - 24_036)] as i32;
+            assert_eq!(
+                out[2 * q] as i32 - hum_at,
+                late[2 * (q - 30_000)] as i32,
+                "{q}"
+            );
+        }
     }
 
     #[test]
