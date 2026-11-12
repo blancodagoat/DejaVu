@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use dejavu_core::apps::SYSTEM_SOUNDS_KEY;
 use dejavu_core::log;
 use dejavu_win::sessions::{self, AppsSnapshot, SessionWatcher};
-use dejavu_win::testutil::{ChildProc, child_blip, child_tone};
+use dejavu_win::testutil::{ChildProc, child_blip, child_tone, child_tone_marked};
 
 const HZ: f64 = 660.0;
 const PROBE_KEY: &str = "dejavu-probe";
@@ -887,4 +887,355 @@ fn dev_s8_include_on_routed_endpoint() {
         ),
         None => panic!("S8: no verdict (exit {status:?})"),
     }
+}
+
+// ---- Stage 4 gate spikes (P13): S2, S5, S6, S10 ----
+
+use dejavu_win::audio::{RawCapture, RawPacket};
+use dejavu_win::com::ComGuard;
+
+/// The loudest 100 ms window's amplitude of `hz` (sample units) in the left channel of
+/// `packets`, by Goertzel. A system sound is short and the rest of the capture quiet.
+fn left_tone(packets: &[RawPacket], hz: f64) -> f64 {
+    let mut left: Vec<i16> = Vec::new();
+    for p in packets {
+        match &p.data {
+            Some(d) => left.extend(d.iter().step_by(2).copied()),
+            None => left.extend(std::iter::repeat_n(0, p.frames as usize)),
+        }
+    }
+    let k = std::f64::consts::TAU * hz / 48_000.0;
+    let coef = 2.0 * k.cos();
+    left.chunks_exact(4800_usize.min(left.len().max(1)))
+        .map(|c| {
+            let (mut s1, mut s2) = (0.0f64, 0.0f64);
+            for v in c {
+                let s = *v as f64 + coef * s1 - s2;
+                s2 = s1;
+                s1 = s;
+            }
+            2.0 * (s1 * s1 + s2 * s2 - coef * s1 * s2).max(0.0).sqrt() / c.len() as f64
+        })
+        .fold(0.0, f64::max)
+}
+
+fn peak_of(packets: &[RawPacket]) -> i16 {
+    packets
+        .iter()
+        .filter_map(|p| p.data.as_ref())
+        .flat_map(|d| d.iter().map(|s| s.saturating_abs()))
+        .max()
+        .unwrap_or(0)
+}
+
+// ---- Spike S2: the step between routes inside one clip ----
+
+/// The S2 bar (design section 5): the step at a route change is under this, else remux
+/// applies a per-kind offset.
+const S2_BAR_MS: f64 = 15.0;
+
+/// Pulls `<key> [lo,hi]` out of an S1 verdict line.
+fn verdict_range(line: &str, key: &str) -> Option<(f64, f64)> {
+    let rest = line.split(&format!("{key} [")).nth(1)?;
+    let inner = rest.split(']').next()?;
+    let (lo, hi) = inner.split_once(',')?;
+    Some((lo.parse().ok()?, hi.parse().ok()?))
+}
+
+/// Spike S2 (design section 5): the step a clip takes where track 1 changes route,
+/// endpoint to exclude to sum, same onset. Each route's onset is read against the
+/// endpoint capture's by the S1 tool (`dejavu-probe apps sum 2 runs 5`): the endpoint
+/// route is the reference (position 0), the sum is calibrated to it, and the exclude
+/// route is whatever `exclude_vs_endpoint_ms` prints. The steps are the differences of
+/// those positions at their extremes. The numbers are printed; the test fails when a
+/// step is over 15 ms, the finding the plan's Q9 answers (a per-kind offset in remux).
+/// Named `dev_*`: it plays on the default endpoint.
+#[test]
+#[ignore = "desktop"]
+fn dev_s2_route_step_inside_one_clip() {
+    if !session_is_active() {
+        println!("SKIP dev_s2_route_step_inside_one_clip: no active desktop session");
+        return;
+    }
+    let (text, status) = probe_apps(&["sum", "2", "runs", "5"]);
+    let Some(v) = text.lines().find(|l| l.starts_with("S1 verdict n=2 ")) else {
+        panic!("S2: no S1 verdict (exit {status:?})");
+    };
+    let Some((ex_lo, ex_hi)) = verdict_range(v, "exclude_vs_endpoint_ms") else {
+        panic!("S2: the exclude route was not measured: {v}");
+    };
+    let (sum_lo, sum_hi) = verdict_range(v, "range_ms").unwrap_or((0.0, 0.0));
+    let endpoint_to_exclude = ex_lo.abs().max(ex_hi.abs());
+    let endpoint_to_sum = sum_lo.abs().max(sum_hi.abs());
+    let exclude_to_sum = (ex_lo - sum_hi).abs().max((ex_hi - sum_lo).abs());
+    println!(
+        "S2 steps ms: endpoint to exclude {endpoint_to_exclude:.1} (exclude {ex_lo:+.1}..{ex_hi:+.1}), \
+         endpoint to sum {endpoint_to_sum:.1} (sum {sum_lo:+.2}..{sum_hi:+.2}), exclude to sum {exclude_to_sum:.1}, bar {S2_BAR_MS}"
+    );
+    assert!(
+        endpoint_to_sum <= S2_BAR_MS,
+        "S2: the sum is {endpoint_to_sum:.1} ms from the endpoint route"
+    );
+    assert!(
+        endpoint_to_exclude <= S2_BAR_MS && exclude_to_sum <= S2_BAR_MS,
+        "S2: a clip that changes route steps by up to {:.1} ms at the exclude boundary (bar {S2_BAR_MS} ms): remux applies the per-kind offset (Q9)",
+        endpoint_to_exclude.max(exclude_to_sum)
+    );
+}
+
+// ---- Spike S5: the Windows sounds session ----
+
+/// A 1 s mono 48 kHz 1 kHz sine at `TONE_PEAK` amplitude, as a WAV file.
+fn write_quiet_wav(path: &Path) {
+    let n = 48_000usize;
+    let mut data = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let s = (dejavu_win::testutil::TONE_PEAK
+            * (std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin()) as i16;
+        data.extend_from_slice(&s.to_le_bytes());
+    }
+    let mut w = Vec::new();
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&48_000u32.to_le_bytes());
+    w.extend_from_slice(&96_000u32.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    w.extend_from_slice(&data);
+    std::fs::write(path, w).unwrap();
+}
+
+/// Spike S5 (design section 5): a process plays a quiet sound as a Windows system
+/// sound (`PlaySound` with `SND_SYSTEM`, from a PowerShell child), and the session
+/// watcher, the endpoint capture, an include capture of that process and an exclude
+/// capture of it read it. Bar: either the sound can be captured alone by include of
+/// some process (enabling Own for Windows sounds), or the limit is confirmed (printed;
+/// the UI text stays as P3 wrote it). Prints `SKIP` when the endpoint itself did not
+/// hear the sound, and then measured nothing. Records only. Named `dev_*`: it
+/// plays a quiet sound on the default endpoint.
+#[test]
+#[ignore = "desktop"]
+fn dev_s5_system_sounds_session() {
+    if !session_is_active() {
+        println!("SKIP dev_s5_system_sounds_session: no active desktop session");
+        return;
+    }
+    let _com = ComGuard::mta();
+    let wav = scratch("s5.wav");
+    write_quiet_wav(&wav);
+    let script = format!(
+        "Add-Type -Name W -Namespace S5 -MemberDefinition '[DllImport(\"winmm.dll\", CharSet=CharSet.Unicode)] public static extern bool PlaySound(string s, IntPtr h, uint f);'; \
+         Write-Output $PID; \
+         for ($i = 0; $i -lt 6; $i++) {{ [void][S5.W]::PlaySound('{}', [IntPtr]::Zero, 0x220003); Start-Sleep -Milliseconds 300 }}",
+        wav.display()
+    );
+    let w = watcher();
+    let mut child = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("powershell starts");
+    use std::io::BufRead;
+    let mut line = String::new();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    reader.read_line(&mut line).ok();
+    let Ok(pid) = line.trim().parse::<u32>() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        w.stop();
+        println!("SKIP dev_s5_system_sounds_session: the helper did not report a pid");
+        return;
+    };
+    let mut endpoint = RawCapture::endpoint().expect("endpoint capture");
+    let mut include = RawCapture::process(pid, true);
+    let mut exclude = RawCapture::process(pid, false);
+    let (mut e, mut i, mut x) = (Vec::new(), Vec::new(), Vec::new());
+    let mut system_rows = 0usize;
+    let mut system_active = false;
+    let mut system_pids = std::collections::BTreeSet::new();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(7) {
+        let _ = endpoint.read(&mut e);
+        if let Ok(c) = include.as_mut() {
+            let _ = c.read(&mut i);
+        }
+        if let Ok(c) = exclude.as_mut() {
+            let _ = c.read(&mut x);
+        }
+        let snap = w.snapshot();
+        for r in snap.sessions.iter().filter(|r| r.system_sounds) {
+            system_rows += 1;
+            system_active |= r.active;
+            system_pids.insert(r.pid);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    w.stop();
+    let (le, li, lx) = (
+        left_tone(&e, 1000.0),
+        left_tone(&i, 1000.0),
+        left_tone(&x, 1000.0),
+    );
+    println!(
+        "S5: helper pid {pid}; system-sounds rows {system_rows} (pids {system_pids:?}, active seen {system_active}); \
+         1 kHz endpoint {le:.1}, include {li:.1} (opened: {}), exclude {lx:.1} (opened: {}); peaks {} {} {}",
+        include.is_ok(),
+        exclude.is_ok(),
+        peak_of(&e),
+        peak_of(&i),
+        peak_of(&x)
+    );
+    if le < 20.0 {
+        println!("SKIP dev_s5_system_sounds_session: the endpoint did not hear the sound");
+        return;
+    }
+    println!(
+        "S5 result: include of the playing process captures it {}; exclude of it drops it {}",
+        li > le / 2.0,
+        lx < le / 2.0
+    );
+    // A sound the process plays itself lands in that process's own session, so an
+    // include capture of it hears it: that is not the shell's system sound, whose session
+    // belongs to no process we can name. The finding is printed, not asserted; Own stays
+    // off for Windows sounds (P3) until a shell-played sound is measured.
+}
+
+// ---- Spike S6: a capture on an exited pid ----
+
+/// Spike S6 (design section 5), raw part: an include capture of a process that exits
+/// while it is captured keeps answering `read` at once (an error or nothing, never a
+/// hang), the first error comes within 1 s of the exit when there is one, and a capture
+/// asked for on the already exited pid fails or answers within the activation wait.
+/// The pump's own handling (a sum member marked dead, the guard's hit on a restart
+/// under a new pid) is `audio_s6_restart_under_a_new_pid_is_a_guard_hit` in `buffer.rs`.
+#[test]
+#[ignore = "desktop"]
+fn dev_s6_capture_on_an_exited_pid() {
+    if !session_is_active() {
+        println!("SKIP dev_s6_capture_on_an_exited_pid: no active desktop session");
+        return;
+    }
+    let _com = ComGuard::mta();
+    let child = child_tone(HZ, 20_000, true).expect("tone child");
+    let pid = child.pid;
+    let mut cap = RawCapture::process(pid, true).expect("include capture opens");
+    let mut out = Vec::new();
+    std::thread::sleep(Duration::from_millis(600));
+    let _ = cap.read(&mut out);
+    assert!(
+        peak_of(&out) > 0,
+        "S6: the capture heard the child before it exited"
+    );
+    drop(child);
+    let exited = Instant::now();
+    let mut first_error = None;
+    let mut slowest = Duration::ZERO;
+    let mut reads = 0u32;
+    while exited.elapsed() < Duration::from_secs(3) {
+        let t = Instant::now();
+        out.clear();
+        let r = cap.read(&mut out);
+        slowest = slowest.max(t.elapsed());
+        reads += 1;
+        if r.is_err() && first_error.is_none() {
+            first_error = Some(exited.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("S6: {reads} reads after the exit; slowest {slowest:?}; first error {first_error:?}");
+    drop(cap);
+    let t = Instant::now();
+    let late = RawCapture::process(pid, true);
+    let took = t.elapsed();
+    println!(
+        "S6: a capture asked for on the exited pid: {} after {took:?}",
+        if late.is_ok() { "opened" } else { "refused" }
+    );
+    assert!(
+        slowest < Duration::from_millis(250),
+        "S6: a read after the exit took {slowest:?}"
+    );
+    assert!(
+        first_error.is_none_or(|e| e < Duration::from_secs(1)),
+        "S6: the first read error came {first_error:?} after the exit"
+    );
+    assert!(
+        took < Duration::from_secs(4),
+        "S6: opening on a dead pid took {took:?}"
+    );
+}
+
+// ---- Spike S10: include capture silence on build 26200 ----
+
+/// How many reopen rounds S10 makes.
+const S10_ROUNDS: usize = 20;
+/// The design's bar: sound is heard this soon after a capture opens, else the watchdog
+/// (the silent-capture reopen of design 2.13) has something to do.
+const S10_HEARD_WITHIN: Duration = Duration::from_secs(3);
+
+/// Spike S10 (design section 5): include capture of a playing child, opened and closed
+/// 20 times in a row on this build of Windows (26200 is the build MeetCap #38 reports
+/// zeros on). Each capture must hear its child within 3 s (the watchdog's window), so a
+/// round that stays silent is the failure the watchdog exists for. The session meter is
+/// not read: a child that plays a tone has a meter reading by construction. The product
+/// has no silent-capture watchdog yet (design 2.13); this measures whether it is needed.
+/// Named `dev_*`: it plays a quiet tone on the default endpoint.
+#[test]
+#[ignore = "desktop"]
+fn dev_s10_include_capture_hears_a_playing_app() {
+    if !session_is_active() {
+        println!("SKIP dev_s10_include_capture_hears_a_playing_app: no active desktop session");
+        return;
+    }
+    let _com = ComGuard::mta();
+    let mut child = child_tone_marked(HZ, 60_000, true).expect("tone child");
+    let mut silent = Vec::new();
+    let mut times = Vec::new();
+    for round in 0..S10_ROUNDS {
+        let Ok(mut cap) = RawCapture::process(child.pid, true) else {
+            silent.push(format!("round {round}: the capture did not open"));
+            continue;
+        };
+        let began = Instant::now();
+        let mut out = Vec::new();
+        let mut heard = None;
+        while began.elapsed() < S10_HEARD_WITHIN && heard.is_none() {
+            out.clear();
+            let _ = cap.read(&mut out);
+            if peak_of(&out) > 20 {
+                heard = Some(began.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match heard {
+            Some(t) => times.push(t.as_secs_f64() * 1000.0),
+            None => silent.push(format!(
+                "round {round}: silent for {S10_HEARD_WITHIN:?} (child alive: {})",
+                child.alive()
+            )),
+        }
+        drop(cap);
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "S10: {} of {S10_ROUNDS} captures heard the app; time to first sound ms: min {:.0}, median {:.0}, max {:.0}; silent: {silent:?}",
+        times.len(),
+        times.first().copied().unwrap_or(0.0),
+        times.get(times.len() / 2).copied().unwrap_or(0.0),
+        times.last().copied().unwrap_or(0.0)
+    );
+    assert!(
+        silent.is_empty(),
+        "S10: include captures stayed silent while the app played: {silent:?}; the design 2.13 watchdog is needed"
+    );
 }
