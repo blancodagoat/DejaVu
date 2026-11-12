@@ -5,6 +5,7 @@
 //! window that never starts, fails or hangs leaves the hotkey, the save and the exit
 //! exactly as they were.
 
+pub(crate) mod apps;
 mod chrome;
 mod glprobe;
 mod home;
@@ -57,6 +58,8 @@ pub enum OpenTarget {
     Home,
     Clip(PathBuf),
     Settings,
+    /// Settings, scrolled to the Audio section (the tray's App audio `More...`).
+    SettingsAudio,
 }
 
 /// Where the Slint loop is in its life.
@@ -176,6 +179,7 @@ thread_local! {
     static JOB_STATES: RefCell<HashMap<String, JobState>> = RefCell::new(HashMap::new());
     /// The jobs link was clicked: the settings page opens at the shrink row.
     static SCROLL_TO_SHRINK: Cell<bool> = const { Cell::new(false) };
+    static SCROLL_TO_AUDIO: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One update for the views: a clip's job state, or the service's whole for the title
@@ -439,6 +443,7 @@ fn show(target: OpenTarget) -> Result<(), String> {
     match target {
         OpenTarget::Clip(path) => open_clip(&path),
         OpenTarget::Settings => show_settings(),
+        OpenTarget::SettingsAudio => show_settings_at_audio(),
         OpenTarget::Home => {}
     }
     // Clips added or removed in Explorer since the last look; cheap with a warm cache.
@@ -710,12 +715,29 @@ pub(crate) fn show_settings() {
     with_player(player::PlayerController::leave);
     with_settings(settings::SettingsView::opened);
     let scroll = SCROLL_TO_SHRINK.with(|s| s.replace(false));
+    let audio = SCROLL_TO_AUDIO.with(|s| s.replace(false));
     if let Some(ui) = current_window() {
         ui.set_view(2);
         if scroll {
             scroll_to_shrink(&ui);
+        } else if audio {
+            scroll_to_audio(&ui);
         }
     }
+}
+
+/// Main thread: the settings page, scrolled so the Audio section shows (the tray's App
+/// audio `More...`). Navigation only.
+pub(crate) fn show_settings_at_audio() {
+    SCROLL_TO_AUDIO.with(|s| s.set(true));
+    show_settings();
+}
+
+/// Main thread: the settings page scrolled so the Audio section's heading is on top.
+fn scroll_to_audio(ui: &AppWindow) {
+    let max = (ui.get_settings_content_height() - ui.get_settings_visible_height()).max(0.0);
+    let y = (ui.get_settings_audio_y() - 8.0).clamp(0.0, max);
+    ui.global::<SettingsVm>().set_viewport_y(-y);
 }
 
 /// Main thread: one library event for the home, the player and the settings page.

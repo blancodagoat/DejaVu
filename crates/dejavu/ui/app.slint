@@ -7,9 +7,10 @@ import { TitleBar, StatusState } from "titlebar.slint";
 import { Rail, GameItem } from "rail.slint";
 import { Home, HomeRow, ClipCard } from "home.slint";
 import { PlayerView, ListRow, ListMetrics } from "player.slint";
-import { SettingsPage, CaptureOption, RecordingSettings, AudioSettings, SavingSettings, StartupSettings, GameSetting } from "settings.slint";
+import { SettingsPage, CaptureOption, RecordingSettings, AudioSettings, AudioDevice, SavingSettings, StartupSettings, GameSetting } from "settings.slint";
+import { AppAudioRow } from "apps.slint";
 
-export { Theme, StatusState, GameItem, HomeRow, ClipCard, ListRow, ListMetrics, CaptureOption, RecordingSettings, AudioSettings, SavingSettings, StartupSettings, GameSetting }
+export { Theme, StatusState, GameItem, HomeRow, ClipCard, ListRow, ListMetrics, CaptureOption, RecordingSettings, AudioSettings, AudioDevice, AppAudioRow, SavingSettings, StartupSettings, GameSetting }
 
 // What the settings page shows and what it asks for. Only window/settings.rs writes it,
 // on the Slint thread. The names follow SettingsPage's.
@@ -20,6 +21,11 @@ export global SettingsVm {
     in-out property <StartupSettings> startup;
     in-out property <bool> admin-visible: true;
     in-out property <[GameSetting]> games;
+    in-out property <[AppAudioRow]> apps;
+    in-out property <[AppAudioRow]> discord-clients;
+    in-out property <bool> clients-open;
+    in-out property <string> apps-status;
+    in-out property <string> apps-file-note;
     in-out property <string> version;
     in-out property <length> viewport-y;
     in-out property <bool> shrink-on;
@@ -36,7 +42,13 @@ export global SettingsVm {
     callback pick-fps(int);
     callback pick-backend(int);
     callback toggle(int);
-    callback toggle-device(int);
+    callback pick-device(int, int);
+    callback set-discord(bool);
+    callback pick-app(string, int);
+    callback pin-app(string, bool);
+    callback add-app(string);
+    callback toggle-clients;
+    callback apps-tick;
     callback pick-indicator(int);
     callback check-updates;
     callback toggle-startup;
@@ -235,6 +247,8 @@ export component AppWindow inherits Window {
     out property <length> rec-dot-x: bar.rec-dot-x;
     // Where the settings page's shrink row sits in its content, for the jobs link.
     out property <length> settings-shrink-y: settings.shrink-y;
+    // Where the Audio heading sits, for the tray's App audio `More...`.
+    out property <length> settings-audio-y: settings.audio-y;
 
     callback minimize-clicked;
     callback maximize-clicked;
@@ -440,6 +454,11 @@ export component AppWindow inherits Window {
                         startup: SettingsVm.startup;
                         admin-visible: SettingsVm.admin-visible;
                         games: SettingsVm.games;
+                        apps: SettingsVm.apps;
+                        discord-clients: SettingsVm.discord-clients;
+                        clients-open: SettingsVm.clients-open;
+                        apps-status: SettingsVm.apps-status;
+                        apps-file-note: SettingsVm.apps-file-note;
                         version: SettingsVm.version;
                         shrink-on: SettingsVm.shrink-on;
                         shrink-available: SettingsVm.shrink-available;
@@ -456,7 +475,13 @@ export component AppWindow inherits Window {
                         pick-fps(i) => { SettingsVm.pick-fps(i); }
                         pick-backend(i) => { SettingsVm.pick-backend(i); }
                         toggle(i) => { SettingsVm.toggle(i); }
-                        toggle-device(i) => { SettingsVm.toggle-device(i); }
+                        pick-device(i, n) => { SettingsVm.pick-device(i, n); }
+                        set-discord(on) => { SettingsVm.set-discord(on); }
+                        pick-app(key, code) => { SettingsVm.pick-app(key, code); }
+                        pin-app(key, on) => { SettingsVm.pin-app(key, on); }
+                        add-app(name) => { SettingsVm.add-app(name); }
+                        toggle-clients => { SettingsVm.toggle-clients(); }
+                        apps-tick => { SettingsVm.apps-tick(); }
                         pick-indicator(i) => { SettingsVm.pick-indicator(i); }
                         check-updates => { SettingsVm.check-updates(); }
                         toggle-startup => { SettingsVm.toggle-startup(); }

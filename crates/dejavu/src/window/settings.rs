@@ -12,19 +12,23 @@
 //! "Checking…".
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::rc::Rc;
 
-use dejavu_core::audio_devices::{OutputDevice, device_rows};
+use dejavu_core::apps::{self as app_map, AppState, DiscordState};
+use dejavu_core::audio_devices::{DeviceChoice, OutputDevice, device_rows_with_choice};
+use dejavu_core::audio_route::SUM_ROUTE_VERIFIED;
 use dejavu_core::config::{self, Config, GameProfileCfg, HdrPref, Quality};
 use dejavu_core::ui::{
     BACKENDS, INDICATOR_CHOICES, display_label, indicator_choice, target_checked, window_label,
 };
-use slint::{ComponentHandle, Image, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 
+use super::apps::{self, AppRow, AppsInput};
 use super::{
-    AppWindow, AudioDevice, AudioSettings, CaptureOption, GameSetting, RecordingSettings,
-    SavingSettings, SettingsVm, StartupSettings,
+    AppAudioRow, AppWindow, AudioDevice, AudioSettings, CaptureOption, GameSetting,
+    RecordingSettings, SavingSettings, SettingsVm, StartupSettings,
 };
 use crate::autostart::Reading;
 use crate::library::GameRow;
@@ -61,6 +65,9 @@ pub trait Host {
     fn shrink_available(&self) -> bool;
     /// This PC has a hardware AV1 Main 10 encoder (what HDR recording needs).
     fn hdr_available(&self) -> bool;
+    /// What the app list is built from (`AppLink::apps_input`): copies, never an
+    /// enumeration.
+    fn apps(&self) -> AppsInput;
 }
 
 /// The note on a PC without hardware AV1 decode.
@@ -214,6 +221,12 @@ impl Host for Live {
         dejavu_win::engine::av1_10bit_available()
     }
 
+    fn apps(&self) -> AppsInput {
+        crate::ui::link()
+            .map(|l| l.apps_input())
+            .unwrap_or_default()
+    }
+
     fn icon(&self, path: &Path) -> Option<Image> {
         let mut out = None;
         super::with_home(|h| out = h.icon(path));
@@ -314,13 +327,106 @@ pub fn pick_command(kind: Pick, i: i32, fps: &[u32]) -> Option<Command> {
     })
 }
 
-/// The command a click on row `i` of the device list stands for; `None` for the
-/// default output (always recorded) or an index outside the list.
-pub fn device_command(outputs: &[OutputDevice], c: &Config, i: i32) -> Option<Command> {
-    let row = device_rows(outputs, &c.extra_audio_devices)
-        .into_iter()
-        .nth(usize::try_from(i).ok()?)?;
-    (!row.is_default).then_some(Command::ExtraDevice(row.id))
+/// The device list's rows, as the page shows them.
+fn device_list(outputs: &[OutputDevice], c: &Config) -> Vec<dejavu_core::audio_devices::DeviceRow> {
+    device_rows_with_choice(outputs, &c.extra_audio_devices, &c.extra_audio_tracks)
+}
+
+/// The choice behind segment `n` of a device row: Off, Mix, Own track.
+const DEVICE_CHOICES: [DeviceChoice; 3] =
+    [DeviceChoice::Off, DeviceChoice::Mix, DeviceChoice::Track];
+
+/// The command a pick of segment `n` on row `i` of the device list stands for; `None`
+/// for the default output (always recorded), the choice it has already, an index outside
+/// the list, or Own track while two other outputs have theirs.
+pub fn device_command(outputs: &[OutputDevice], c: &Config, i: i32, n: i32) -> Option<Command> {
+    let rows = device_list(outputs, c);
+    let row = rows.get(usize::try_from(i).ok()?)?;
+    let to = *DEVICE_CHOICES.get(usize::try_from(n).ok()?)?;
+    if row.is_default || row.choice == to {
+        return None;
+    }
+    if to == DeviceChoice::Track && tracks_full(c, &row.id) {
+        return None;
+    }
+    Some(Command::DeviceChoice(row.id.clone(), to))
+}
+
+/// Two outputs other than `id` already have their own track.
+fn tracks_full(c: &Config, id: &str) -> bool {
+    c.extra_audio_tracks
+        .iter()
+        .filter(|t| !dejavu_core::audio_devices::same_id(t, id))
+        .count()
+        >= config::MAX_DEVICE_TRACKS
+}
+
+/// An app state's code in the page: 0 Off, 1 Mix, 2 Own.
+fn state_code(s: AppState) -> i32 {
+    match s {
+        AppState::Off => 0,
+        AppState::Mix => 1,
+        AppState::Own => 2,
+    }
+}
+
+fn code_state(code: i32) -> Option<AppState> {
+    Some(match code {
+        0 => AppState::Off,
+        1 => AppState::Mix,
+        2 => AppState::Own,
+        _ => return None,
+    })
+}
+
+/// One app row for the page.
+fn app_row(r: &AppRow) -> AppAudioRow {
+    AppAudioRow {
+        key: ss(&r.key),
+        title: ss(&r.title),
+        live: r.live,
+        peak: r.peak,
+        options: strings(r.offered.iter().map(|&s| apps::state_label(s).to_string())),
+        codes: ModelRc::new(VecModel::from(
+            r.offered.iter().map(|&s| state_code(s)).collect::<Vec<_>>(),
+        )),
+        selected: r
+            .offered
+            .iter()
+            .position(|&s| s == r.state)
+            .map_or(-1, |i| i as i32),
+        pinned: r.pinned,
+        note: ss(&r.note),
+    }
+}
+
+/// Puts `rows` into `model` in place: a row whose data is unchanged is left alone, so a
+/// meter tick never rebuilds the list (and never takes focus from a control in it).
+fn sync_rows(model: &VecModel<AppAudioRow>, rows: Vec<AppAudioRow>) {
+    let same_shape = model.row_count() == rows.len()
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(i, r)| model.row_data(i).is_some_and(|m| m.key == r.key));
+    if !same_shape {
+        model.set_vec(rows);
+        return;
+    }
+    for (i, r) in rows.into_iter().enumerate() {
+        let old = model.row_data(i);
+        let changed = old.is_none_or(|o| {
+            o.title != r.title
+                || o.live != r.live
+                || o.peak != r.peak
+                || o.selected != r.selected
+                || o.pinned != r.pinned
+                || o.note != r.note
+                || o.options.row_count() != r.options.row_count()
+        });
+        if changed {
+            model.set_row_data(i, r);
+        }
+    }
 }
 
 /// Which control a pick came from.
@@ -505,6 +611,15 @@ struct Inner {
     hdr_available: bool,
     /// The game whose Profile panel is open, if any.
     profile_open: Option<String>,
+    /// The app list's inputs, with picks shown at once.
+    apps: AppsInput,
+    /// Keys set to Own on this visit: their note says when the track starts.
+    own_now: BTreeSet<String>,
+    /// The Discord clients expander is open.
+    clients_open: bool,
+    /// The app list and the Discord clients, updated in place.
+    apps_model: Rc<VecModel<AppAudioRow>>,
+    clients_model: Rc<VecModel<AppAudioRow>>,
 }
 
 /// The settings page's Rust side; the window keeps one for its life.
@@ -541,7 +656,18 @@ impl SettingsView {
             shrink_available: true,
             hdr_available: true,
             profile_open: None,
+            apps: AppsInput::default(),
+            own_now: BTreeSet::new(),
+            clients_open: false,
+            apps_model: Rc::new(VecModel::default()),
+            clients_model: Rc::new(VecModel::default()),
         }));
+        {
+            let i = inner.borrow();
+            let vm = window.global::<SettingsVm>();
+            vm.set_apps(ModelRc::from(i.apps_model.clone()));
+            vm.set_discord_clients(ModelRc::from(i.clients_model.clone()));
+        }
         let view = SettingsView { inner };
         view.wire(&window.global::<SettingsVm>());
         let vm = window.global::<SettingsVm>();
@@ -576,16 +702,81 @@ impl SettingsView {
         vm.on_pick_indicator(pick(Pick::Indicator));
 
         let w = Rc::downgrade(&self.inner);
-        vm.on_toggle_device(move |i: i32| {
+        vm.on_pick_device(move |i: i32, n: i32| {
             if let Some(inner) = w.upgrade() {
                 let cmd = {
                     let i_ = inner.borrow();
-                    device_command(&i_.outputs, &i_.config, i)
+                    device_command(&i_.outputs, &i_.config, i, n)
                 };
                 if let Some(cmd) = cmd {
                     run_previewed(&inner, cmd);
                 }
             }
+        });
+
+        let w = Rc::downgrade(&self.inner);
+        vm.on_set_discord(move |on: bool| {
+            if let Some(inner) = w.upgrade() {
+                let to = if on {
+                    DiscordState::Own
+                } else {
+                    DiscordState::Off
+                };
+                run_previewed(&inner, Command::Discord(to));
+            }
+        });
+        let w = Rc::downgrade(&self.inner);
+        vm.on_pick_app(move |key, code| {
+            let Some(inner) = w.upgrade() else { return };
+            let cmd = code_state(code)
+                .and_then(|to| apps::state_command(key.as_str(), to, SUM_ROUTE_VERIFIED));
+            if let Some(cmd) = cmd {
+                run_previewed(&inner, cmd);
+            }
+        });
+        let w = Rc::downgrade(&self.inner);
+        vm.on_pin_app(move |key, _on| {
+            let Some(inner) = w.upgrade() else { return };
+            let cmds = {
+                let i = inner.borrow();
+                let p = i.apps_page();
+                p.apps
+                    .iter()
+                    .chain(&p.discord_clients)
+                    .find(|r| r.key == key.as_str())
+                    .map(apps::pin_commands)
+                    .unwrap_or_default()
+            };
+            for cmd in cmds {
+                run_previewed(&inner, cmd);
+            }
+        });
+        let w = Rc::downgrade(&self.inner);
+        vm.on_add_app(move |name| {
+            let Some(inner) = w.upgrade() else { return };
+            let cmd = {
+                let i = inner.borrow();
+                apps::add_command(name.as_str(), &i.apps, &i.config, SUM_ROUTE_VERIFIED)
+            };
+            if let Some(cmd) = cmd {
+                run_previewed(&inner, cmd);
+            }
+        });
+        let w = Rc::downgrade(&self.inner);
+        vm.on_toggle_clients(move || {
+            let Some(inner) = w.upgrade() else { return };
+            let mut i = inner.borrow_mut();
+            i.clients_open = !i.clients_open;
+            i.render();
+        });
+        let w = Rc::downgrade(&self.inner);
+        vm.on_apps_tick(move || {
+            let Some(inner) = w.upgrade() else { return };
+            let Ok(mut i) = inner.try_borrow_mut() else {
+                return;
+            };
+            i.apps = i.host.apps();
+            i.render_apps();
         });
 
         let w = Rc::downgrade(&self.inner);
@@ -780,6 +971,7 @@ impl Inner {
         self.shrink = self.host.shrink();
         self.shrink_available = self.host.shrink_available();
         self.hdr_available = self.host.hdr_available();
+        self.apps = self.host.apps();
         let reading = self.host.startup();
         if let Some(r) = reading {
             self.startup = Some(r);
@@ -810,10 +1002,39 @@ impl Inner {
                 }
             }
             Command::CheckUpdates => self.checking = true,
+            Command::AppState(key, to) => {
+                app_map::set_state(&mut self.apps.map, key, *to, SUM_ROUTE_VERIFIED);
+                if *to == AppState::Own {
+                    self.own_now.insert(key.clone());
+                } else {
+                    self.own_now.remove(key);
+                }
+            }
+            Command::AppPinned(key, on) => app_map::set_pinned(&mut self.apps.map, key, *on),
+            Command::Discord(to) => app_map::set_discord(&mut self.apps.map, *to),
             cmd => {
                 crate::ui::apply(cmd, &mut self.config);
             }
         }
+    }
+
+    fn apps_page(&self) -> apps::AppsPage {
+        apps::page(&self.apps, &self.config, SUM_ROUTE_VERIFIED, &self.own_now)
+    }
+
+    /// The app list, the Discord clients and the status lines.
+    fn render_apps(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let vm = ui.global::<SettingsVm>();
+        let p = self.apps_page();
+        sync_rows(&self.apps_model, p.apps.iter().map(app_row).collect());
+        sync_rows(
+            &self.clients_model,
+            p.discord_clients.iter().map(app_row).collect(),
+        );
+        vm.set_clients_open(self.clients_open);
+        vm.set_apps_status(ss(&p.status));
+        vm.set_apps_file_note(ss(&p.file_note));
     }
 
     /// The Start with Windows state shown: a pending click's, else the newest reading.
@@ -865,23 +1086,38 @@ impl Inner {
                 .position(|&b| b == c.capture_backend)
                 .map_or(0, |i| i as i32),
         });
+        let devices = device_list(&self.outputs, c);
         vm.set_audio(AudioSettings {
             system_audio: Toggle::SystemAudio.get(c),
             microphone: Toggle::Microphone.get(c),
-            keep_discord_out: Toggle::KeepDiscordOut.get(c),
+            discord_own: self.apps.map.discord == DiscordState::Own,
             app_audio_only: Toggle::AppAudioOnly.get(c),
+            any_device_on: devices.iter().any(|r| !r.is_default && r.ticked),
+            tracks_full: c.extra_audio_tracks.len() >= config::MAX_DEVICE_TRACKS,
             devices: ModelRc::new(VecModel::from(
-                device_rows(&self.outputs, &c.extra_audio_devices)
+                devices
                     .into_iter()
                     .map(|r| AudioDevice {
                         name: ss(&r.name),
-                        on: r.ticked,
+                        choice: DEVICE_CHOICES
+                            .iter()
+                            .position(|&d| d == r.choice)
+                            .map_or(0, |i| i as i32),
+                        pickable: if !r.is_default
+                            && r.choice != DeviceChoice::Track
+                            && tracks_full(c, &r.id)
+                        {
+                            2
+                        } else {
+                            3
+                        },
                         is_default: r.is_default,
                         disconnected: r.disconnected,
                     })
                     .collect::<Vec<_>>(),
             )),
         });
+        self.render_apps();
         let folder = c.save_root.to_string_lossy().into_owned();
         let choice = indicator_choice(c.show_indicator, &c.indicator_style);
         vm.set_saving(SavingSettings {
@@ -975,6 +1211,7 @@ mod tests {
         shrink: Cell<Option<(bool, u32, u64, bool)>>,
         shrink_set: RefCell<Vec<bool>>,
         no_hw_av1: bool,
+        apps: RefCell<AppsInput>,
     }
 
     impl Fake {
@@ -1039,6 +1276,42 @@ mod tests {
         }
         fn hdr_available(&self) -> bool {
             true
+        }
+        fn apps(&self) -> AppsInput {
+            self.apps.borrow().clone()
+        }
+    }
+
+    /// A fake watcher snapshot: these apps play now, at these peaks.
+    fn playing(keys: &[(&str, f32)]) -> AppsInput {
+        use dejavu_core::apps::SYSTEM_SOUNDS_KEY;
+        use dejavu_core::audio_route::SessionRow;
+        let mut snap = dejavu_win::sessions::AppsSnapshot::default();
+        for (k, peak) in keys {
+            snap.sessions.push(SessionRow {
+                pid: 10,
+                key: k.to_string(),
+                active: true,
+                system_sounds: *k == SYSTEM_SOUNDS_KEY,
+                multi_process: false,
+                device: "{d}".into(),
+                on_default: true,
+            });
+            snap.peaks.insert(k.to_string(), *peak);
+            let title = match *k {
+                SYSTEM_SOUNDS_KEY => "Windows sounds",
+                "spotify" => "Spotify",
+                "chrome" => "Google Chrome",
+                "discord" => "Discord",
+                "discordptb" => "Discord PTB",
+                "eldenring" => "ELDEN RING",
+                k => k,
+            };
+            snap.titles.insert(k.to_string(), title.to_string());
+        }
+        AppsInput {
+            snapshot: std::sync::Arc::new(snap),
+            ..AppsInput::default()
         }
     }
 
@@ -1145,7 +1418,7 @@ mod tests {
         );
         assert_eq!(
             pick_command(Pick::Toggle, 2, &fps),
-            Some(Command::Toggle(Toggle::KeepDiscordOut))
+            Some(Command::Toggle(Toggle::AppAudioOnly))
         );
         assert_eq!(
             pick_command(Pick::Indicator, 2, &fps),
@@ -1193,7 +1466,7 @@ mod tests {
             0,
             "shown before the shell ran it"
         );
-        vm.invoke_toggle(4);
+        vm.invoke_toggle(3);
         assert!(!vm.get_saving().save_sound);
         vm.invoke_pick_capture(4);
         let rec = vm.get_recording();
@@ -1332,7 +1605,7 @@ mod tests {
         // Tab never stops on the hidden button.
         let w = r.ui.window();
         let mut seen = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..50 {
             key(w, Key::Tab);
             seen.push(r.ui.get_settings_focus_id());
         }
@@ -1352,7 +1625,7 @@ mod tests {
         // Tab order: every control in visual order, the games in between.
         let mut order = Vec::new();
         let mut games = Vec::new();
-        for _ in 0..30 {
+        for _ in 0..40 {
             key(w, Key::Tab);
             let id = r.ui.get_settings_focus_id();
             if id != 0 {
@@ -1370,7 +1643,9 @@ mod tests {
         }
         assert_eq!(
             order,
-            (1..=14)
+            (1..=9)
+                .chain([24, 25])
+                .chain(10..=14)
                 .chain([21])
                 .chain(15..=18)
                 .chain([20])
@@ -1409,7 +1684,7 @@ mod tests {
         }
         assert_eq!(r.ui.get_settings_focus_id(), 6);
         key(w, Key::Space);
-        for _ in 0..4 {
+        for _ in 0..6 {
             key(w, Key::Tab);
         }
         assert_eq!(r.ui.get_settings_focus_id(), 10);
@@ -1806,63 +2081,97 @@ mod tests {
         println!("lowest: {} at {:.1} %", worst.1, worst.0 * 100.0);
     }
 
+    fn out(id: &str, name: &str, is_default: bool) -> OutputDevice {
+        OutputDevice {
+            id: id.into(),
+            name: name.into(),
+            is_default,
+        }
+    }
+
     #[test]
-    fn extra_output_devices_list_and_toggle() {
-        use slint::Model;
+    fn extra_output_devices_list_and_choose() {
         let r = rig();
         let vm = r.ui.global::<SettingsVm>();
         // One output only: no list at all.
         assert_eq!(vm.get_audio().devices.row_count(), 0);
-        let out = |id: &str, name: &str, is_default: bool| OutputDevice {
-            id: id.into(),
-            name: name.into(),
-            is_default,
-        };
         r.view.outputs_listed(vec![
             out("{chat}", "Sonar - Chat", false),
             out("{game}", "Sonar - Gaming", true),
+            out("{media}", "Sonar - Media", false),
         ]);
-        let rows: Vec<(String, bool, bool)> = vm
+        let rows: Vec<(String, i32, bool)> = vm
             .get_audio()
             .devices
             .iter()
-            .map(|d| (d.name.to_string(), d.on, d.is_default))
+            .map(|d| (d.name.to_string(), d.choice, d.is_default))
             .collect();
         assert_eq!(
             rows,
             [
-                ("Sonar - Gaming".to_string(), true, true),
-                ("Sonar - Chat".to_string(), false, false),
+                ("Sonar - Gaming".to_string(), 1, true),
+                ("Sonar - Chat".to_string(), 0, false),
+                ("Sonar - Media".to_string(), 0, false),
             ]
         );
-        vm.set_viewport_y(-440.0);
-        save_png("settings-devices", &shot(&r));
-        // The default is always recorded: a click on it is no command.
-        vm.invoke_toggle_device(0);
-        vm.invoke_toggle_device(7);
+        // The default is always recorded: a pick on it is no command, nor is the choice
+        // a row has already, nor an index outside the list.
+        vm.invoke_pick_device(0, 0);
+        vm.invoke_pick_device(1, 0);
+        vm.invoke_pick_device(7, 1);
+        vm.invoke_pick_device(1, 3);
         assert!(r.host.ran.borrow().is_empty());
-        vm.invoke_toggle_device(1);
+        vm.invoke_pick_device(1, 2);
+        vm.invoke_pick_device(2, 1);
         assert_eq!(
             r.host.ran.borrow().as_slice(),
-            [Command::ExtraDevice("{chat}".into())]
+            [
+                Command::DeviceChoice("{chat}".into(), DeviceChoice::Track),
+                Command::DeviceChoice("{media}".into(), DeviceChoice::Mix),
+            ]
         );
-        // Previewed at once: the switch is on before the shell answers.
-        assert!(vm.get_audio().devices.row_data(1).unwrap().on);
+        // Previewed at once: the choices show before the shell answers.
+        let d = vm.get_audio().devices;
+        assert_eq!(
+            (d.row_data(1).unwrap().choice, d.row_data(2).unwrap().choice),
+            (2, 1)
+        );
+        assert!(vm.get_audio().any_device_on);
     }
 
     #[test]
-    fn extra_device_command_toggles_the_config_and_restarts() {
-        let mut c = Config::defaults(std::path::PathBuf::from(r"C:\V"));
-        assert!(crate::ui::apply(
-            &Command::ExtraDevice("{chat}".into()),
-            &mut c
-        ));
-        assert_eq!(c.extra_audio_devices, ["{chat}"]);
-        assert!(crate::ui::apply(
-            &Command::ExtraDevice("{CHAT}".into()),
-            &mut c
-        ));
-        assert!(c.extra_audio_devices.is_empty());
+    fn own_track_is_fixed_once_two_outputs_have_theirs() {
+        let mut c = Fake::cfg();
+        c.extra_audio_tracks = vec!["{a}".into(), "{b}".into()];
+        let outputs = [
+            out("{def}", "Speakers", true),
+            out("{a}", "A", false),
+            out("{b}", "B", false),
+            out("{c}", "C", false),
+        ];
+        assert_eq!(device_command(&outputs, &c, 3, 2), None, "the cap");
+        assert_eq!(
+            device_command(&outputs, &c, 3, 1),
+            Some(Command::DeviceChoice("{c}".into(), DeviceChoice::Mix))
+        );
+        assert_eq!(
+            device_command(&outputs, &c, 1, 1),
+            Some(Command::DeviceChoice("{a}".into(), DeviceChoice::Mix))
+        );
+        let r = rig_with(Fake {
+            config: RefCell::new(Some(c)),
+            ..Fake::default()
+        });
+        r.view.outputs_listed(outputs.to_vec());
+        let vm = r.ui.global::<SettingsVm>();
+        let audio = vm.get_audio();
+        assert!(audio.tracks_full);
+        let pickable: Vec<i32> = audio.devices.iter().map(|d| d.pickable).collect();
+        assert_eq!(pickable, [3, 3, 3, 2], "only C has Own track fixed");
+        assert!(
+            include_str!("../../ui/settings.slint")
+                .contains("Up to 2 outputs can have their own track.")
+        );
     }
 
     fn discord_games() -> Vec<GameRow> {
@@ -2009,7 +2318,7 @@ mod tests {
         let _ = shot(&r);
         let mut ids = Vec::new();
         let mut names = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..60 {
             key(w, Key::Tab);
             let id = r.ui.get_settings_focus_id();
             if id != 0 {
@@ -2056,6 +2365,202 @@ mod tests {
             Toggle::ALL
                 .iter()
                 .all(|t| !format!("{t:?}").to_lowercase().contains("shrink"))
+        );
+
+        // Audio: no toggle writes audioExclude, discordTrack or the output lists; the
+        // output lists have one writer (DeviceChoice) and App audio none in the config.
+        let base = Fake::cfg();
+        for t in Toggle::ALL {
+            let mut c = base.clone();
+            crate::ui::apply(&Command::Toggle(t), &mut c);
+            assert_eq!(c.audio_exclude, base.audio_exclude, "{t:?}");
+            assert_eq!(c.discord_track, base.discord_track, "{t:?}");
+            assert_eq!(c.extra_audio_devices, base.extra_audio_devices, "{t:?}");
+            assert_eq!(c.extra_audio_tracks, base.extra_audio_tracks, "{t:?}");
+        }
+        for cmd in [
+            Command::Discord(DiscordState::Own),
+            Command::AppState("spotify".into(), AppState::Off),
+            Command::AppPinned("spotify".into(), true),
+        ] {
+            let mut c = base.clone();
+            crate::ui::apply(&cmd, &mut c);
+            assert_eq!(c, base, "{cmd:?} writes no config value");
+        }
+        let mut c = base.clone();
+        crate::ui::apply(
+            &Command::DeviceChoice("{x}".into(), DeviceChoice::Track),
+            &mut c,
+        );
+        assert_eq!(c.audio_exclude, base.audio_exclude);
+        assert_eq!(c.extra_audio_tracks, ["{x}"]);
+
+        // The Discord state has exactly one control kind: the page's switch and the
+        // tray's Discord entry both send `Command::Discord`; a client's own pick is that
+        // client's entry, a separate value.
+        let host = Fake::default();
+        *host.apps.borrow_mut() = playing(&[("discord", 0.3), ("spotify", 0.2)]);
+        let r = rig_with(host);
+        let vm = r.ui.global::<SettingsVm>();
+        vm.invoke_set_discord(true);
+        vm.invoke_toggle_clients();
+        vm.invoke_pick_app("discord".into(), 0);
+        assert_eq!(
+            r.host.ran.borrow().as_slice(),
+            [
+                Command::Discord(DiscordState::Own),
+                Command::AppState("discord".into(), AppState::Off)
+            ]
+        );
+        let input = playing(&[("discord", 0.3)]);
+        let tray = apps::tray_apps(&apps::page(&input, &base, true, &BTreeSet::new()), true);
+        let discord_cmds: Vec<&Command> = tray
+            .iter()
+            .flat_map(|t| t.choices.iter().map(|(c, _, _)| c))
+            .filter(|c| matches!(c, Command::Discord(_)))
+            .collect();
+        assert_eq!(discord_cmds.len(), 2, "Off and Own track");
+        assert_eq!(
+            tray.iter().filter(|t| t.label.contains("Discord")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn app_list_shows_the_snapshot_and_picks_run_app_commands() {
+        use dejavu_core::apps::SYSTEM_SOUNDS_KEY;
+        let host = Fake::default();
+        *host.apps.borrow_mut() = playing(&[
+            ("spotify", 0.6),
+            ("chrome", 0.2),
+            (SYSTEM_SOUNDS_KEY, 0.05),
+            ("dejavu", 0.9),
+            ("discord", 0.1),
+        ]);
+        let r = rig_with(host);
+        let vm = r.ui.global::<SettingsVm>();
+        let rows: Vec<(String, Vec<String>, i32)> = vm
+            .get_apps()
+            .iter()
+            .map(|a| {
+                (
+                    a.title.to_string(),
+                    a.options.iter().map(|o| o.to_string()).collect(),
+                    a.selected,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "Spotify".to_string(),
+                    vec!["Off".to_string(), "Mix".into(), "Own track".into()],
+                    1
+                ),
+                (
+                    "Google Chrome".to_string(),
+                    vec!["Off".to_string(), "Mix".into(), "Own track".into()],
+                    1
+                ),
+                (
+                    "Windows sounds".to_string(),
+                    vec!["Mix".to_string(), "Off".into()],
+                    0
+                ),
+            ],
+            "loudest first; DejaVu and Discord are not app rows"
+        );
+        assert_eq!(vm.get_discord_clients().row_count(), 1);
+        // A pick shows at once and goes to the shell as an App audio command.
+        vm.invoke_pick_app("spotify".into(), 2);
+        assert_eq!(vm.get_apps().row_data(0).unwrap().selected, 2);
+        assert_eq!(vm.get_apps().row_data(0).unwrap().note, apps::NEXT_SEGMENT);
+        // A pin on an app without an entry stores its state first.
+        vm.invoke_pin_app("chrome".into(), true);
+        vm.invoke_add_app("  Notepad.exe ".into());
+        vm.invoke_add_app("   ".into());
+        // A state a key is not offered runs nothing.
+        vm.invoke_pick_app("discord".into(), 1);
+        assert_eq!(
+            r.host.ran.borrow().as_slice(),
+            [
+                Command::AppState("spotify".into(), AppState::Own),
+                Command::AppState("chrome".into(), AppState::Mix),
+                Command::AppPinned("chrome".into(), true),
+                Command::AppState("notepad".into(), AppState::Mix),
+            ]
+        );
+        assert!(vm.get_apps().row_data(1).unwrap().pinned);
+        // A meter tick updates rows in place.
+        *r.host.apps.borrow_mut() = playing(&[("spotify", 0.1), ("chrome", 0.2)]);
+        vm.invoke_apps_tick();
+        assert_eq!(vm.get_apps().row_count(), 2);
+    }
+
+    #[test]
+    fn broken_apps_file_shows_a_status_row() {
+        let host = Fake::default();
+        host.apps.borrow_mut().loaded = dejavu_core::apps::Loaded::Broken {
+            moved_to: Some(PathBuf::from(r"C:\A\apps.json.broken-20261112_101010")),
+            reason: "bad json".into(),
+        };
+        host.apps.borrow_mut().status =
+            Some("Track 1 paused: Spotify is off and cannot be separated".into());
+        let r = rig_with(host);
+        let vm = r.ui.global::<SettingsVm>();
+        assert_eq!(
+            vm.get_apps_file_note(),
+            "App audio settings could not be read; using safe defaults. The old file was kept as apps.json.broken-20261112_101010."
+        );
+        assert_eq!(
+            vm.get_apps_status(),
+            "Track 1 paused: Spotify is off and cannot be separated"
+        );
+        // Read fine: no row.
+        *r.host.apps.borrow_mut() = AppsInput::default();
+        r.view.refresh();
+        assert_eq!(vm.get_apps_file_note(), "");
+        assert_eq!(vm.get_apps_status(), "");
+    }
+
+    #[test]
+    fn settings_audio_renders() {
+        use dejavu_core::apps::SYSTEM_SOUNDS_KEY;
+        let host = Fake::default();
+        let mut input = playing(&[
+            ("spotify", 0.62),
+            ("chrome", 0.31),
+            ("eldenring", 0.8),
+            (SYSTEM_SOUNDS_KEY, 0.04),
+            ("discord", 0.2),
+        ]);
+        input.map.apps.insert(
+            "obs64".into(),
+            dejavu_core::apps::AppEntry {
+                state: AppState::Off,
+                pinned: false,
+                title: Some("OBS Studio".into()),
+            },
+        );
+        input.game = Some("eldenring".into());
+        *host.apps.borrow_mut() = input;
+        let r = rig_with(host);
+        r.view.outputs_listed(vec![
+            out("{game}", "Sonar - Gaming", true),
+            out("{chat}", "Sonar - Chat", false),
+        ]);
+        let _ = shot(&r);
+        let vm = r.ui.global::<SettingsVm>();
+        let y = (r.ui.get_settings_audio_y() - 8.0).max(0.0);
+        vm.set_viewport_y(-y);
+        let img = shot(&r);
+        save_png("settings-audio", &img);
+        assert_eq!((img.width, img.height), (1120, 680));
+        assert_eq!(px(&img, 1000, 70), BG);
+        assert!(
+            r.ui.get_settings_audio_y() > 300.0,
+            "the Audio heading is below Recording"
         );
     }
 

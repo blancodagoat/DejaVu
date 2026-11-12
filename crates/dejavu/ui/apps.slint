@@ -1,0 +1,110 @@
+// The Audio page's app list (stage 4b): every app with a sound session, loudest first,
+// then remembered apps greyed. Each row has a live peak meter, the app's state (only the
+// states it is offered) and a pin. Rust (window/apps.rs, window/settings.rs) owns every
+// value; a pick only reports itself.
+//
+// Focus inside the list is reported as a string through `focus-changed`, like the
+// Games rows: "app <key>", "pin <key>".
+
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, Segmented, Divider } from "widgets.slint";
+
+export struct AppAudioRow {
+    key: string,
+    title: string,
+    // It has a session now; false for a remembered app.
+    live: bool,
+    // 0..1, the watcher's last peak.
+    peak: float,
+    // The offered states' labels and their codes (0 Off, 1 Mix, 2 Own).
+    options: [string],
+    codes: [int],
+    // Index into `options`.
+    selected: int,
+    pinned: bool,
+    // A dim line under the title: no free track, or when an Own track starts.
+    note: string,
+}
+
+// A 48x4 bar: the app's level now. Dim for an app with no session.
+component PeakMeter inherits Rectangle {
+    in property <float> peak;
+    in property <bool> live;
+    width: 48px;
+    height: 4px;
+    border-radius: 2px;
+    background: Theme.field;
+    accessible-role: none;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.peak, 0, 1);
+        height: parent.height;
+        border-radius: 2px;
+        background: root.live ? Theme.dim : Theme.border;
+        animate width { duration: 120ms; easing: ease-out; }
+    }
+}
+
+export component AppList inherits VerticalLayout {
+    in property <[AppAudioRow]> rows;
+    callback pick(string, int);
+    callback pin(string, bool);
+    callback focus-changed(string, bool);
+    spacing: 0;
+    for app[i] in root.rows: VerticalLayout {
+        spacing: 0;
+        if i > 0: Divider { }
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                horizontal-stretch: 1;
+                Text {
+                    text: app.title;
+                    font-family: Theme.font-text;
+                    font-size: Theme.body;
+                    color: app.live ? Theme.text : Theme.dim;
+                    overflow: elide;
+                    accessible-role: text;
+                    accessible-label: app.live ? app.title : app.title + ", not playing now";
+                }
+                if app.note != "": Text {
+                    text: app.note;
+                    font-family: Theme.font-text;
+                    font-size: Theme.meta;
+                    color: Theme.dim;
+                    wrap: word-wrap;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                PeakMeter {
+                    peak: app.peak;
+                    live: app.live;
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                width: 230px;
+                Segmented {
+                    label: "Audio of " + app.title;
+                    controlled: true;
+                    options: app.options;
+                    selected: app.selected;
+                    picked(n) => { root.pick(app.key, app.codes[n]); }
+                    changed has-focus => { root.focus-changed("app " + app.key, self.has-focus); }
+                }
+            }
+            Button {
+                kind: ButtonKind.quiet;
+                width: 72px;
+                text: app.pinned ? "Unpin" : "Pin";
+                clicked => { root.pin(app.key, !app.pinned); }
+                changed has-focus => { root.focus-changed("pin " + app.key, self.has-focus); }
+            }
+        }
+    }
+}

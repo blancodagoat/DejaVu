@@ -9,6 +9,10 @@
 // Saving ends with the shrink switch, the only shrink control. About's Licenses button
 // shows THIRD-PARTY-NOTICES.md in place of the page.
 //
+// Audio holds the app list (apps.slint): each app with a sound session gets Off, Mix or
+// Own track, only the states it is offered. The Discord switch is the one Discord
+// control; its expander sets a single client. None of these restart recording.
+//
 // Each Games row ends with a Profile disclosure (closed by default): a frame rate,
 // a quality and an HDR choice for that game, where `Global` means "follow the setting
 // above" and is stored as nothing. Rust owns which row is open (`GameSetting.open`).
@@ -16,6 +20,7 @@
 import { Theme } from "theme.slint";
 import { Button, ButtonKind, Switch, Segmented, Kbd, Divider, FocusRing, ScrollArea } from "widgets.slint";
 import { AboutSlint, Palette } from "std-widgets.slint";
+import { AppList, AppAudioRow } from "apps.slint";
 
 // One line of the capture list: a pick, or the "Windows" heading above the windows.
 export struct CaptureOption {
@@ -41,19 +46,27 @@ export struct RecordingSettings {
 // One output device in the "Also record" list.
 export struct AudioDevice {
     name: string,
-    on: bool,
-    // The default output: always recorded, shown without a switch.
+    // 0 Off, 1 Mix, 2 Own track.
+    choice: int,
+    // 3, or 2 while two other outputs have their own track (Own track is then fixed).
+    pickable: int,
+    // The default output: always recorded, shown without a choice.
     is-default: bool,
-    // Ticked but not plugged in, kept so it can be unticked.
+    // Listed but not plugged in, kept so it can be set to Off.
     disconnected: bool,
 }
 
 export struct AudioSettings {
     system-audio: bool,
     microphone: bool,
-    keep-discord-out: bool,
+    // Record Discord on its own track (apps.json, never config.json).
+    discord-own: bool,
     app-audio-only: bool,
     devices: [AudioDevice],
+    // Two outputs have their own track.
+    tracks-full: bool,
+    // Any output besides the default is recorded.
+    any-device-on: bool,
 }
 
 export struct SavingSettings {
@@ -345,13 +358,18 @@ component CaptureList {
 component NameField {
     in property <string> name;
     in property <string> key;
+    in property <string> spoken: "Name for " + root.name;
     out property <bool> has-focus: input.has-focus;
+    out property <string> text: input.text;
+    public function clear() {
+        input.text = "";
+    }
     callback accepted(string);
     callback focus-changed(bool);
     height: 30px;
     width: 240px;
     accessible-role: text-input;
-    accessible-label: "Name for " + root.name;
+    accessible-label: root.spoken;
     accessible-value: input.text;
     forward-focus: input;
     changed name => {
@@ -414,6 +432,13 @@ export component SettingsPage {
     in property <StartupSettings> startup;
     in property <bool> admin-visible: true;
     in property <[GameSetting]> games;
+    // App audio: the list, the Discord clients for the expander, whether it is open, the
+    // fail-closed line and the broken-file line ("" for none).
+    in property <[AppAudioRow]> apps;
+    in property <[AppAudioRow]> discord-clients;
+    in property <bool> clients-open;
+    in property <string> apps-status;
+    in property <string> apps-file-note;
     in property <string> version;
     // Shrink: the switch, whether this PC decodes AV1 in hardware, and the dim lines
     // under the description (cloud-only, the stats, or the no-hardware note).
@@ -434,17 +459,28 @@ export component SettingsPage {
     out property <length> visible-height: scroll.visible-height;
     // Where the title bar's jobs link scrolls to: the shrink row, at the end of Saving.
     out property <length> shrink-y: shrink-row.y;
+    // Where the tray's App audio `More...` scrolls to: the Audio heading.
+    out property <length> audio-y: audio-title.y;
 
     callback pick-capture(int);
     callback pick-buffer(int);
     callback pick-quality(int);
     callback pick-fps(int);
     callback pick-backend(int);
-    // A `Toggle` index: 0 system audio, 1 microphone, 2 Keep Discord out, 3 captured
-    // app audio only, 4 save sound, 5 notify about new versions.
+    // A `Toggle` index: 0 system audio, 1 microphone, 2 captured app audio only, 3 save
+    // sound, 4 notify about new versions.
     callback toggle(int);
-    // An index into `audio.devices`.
-    callback toggle-device(int);
+    // An index into `audio.devices` and the choice picked (0 Off, 1 Mix, 2 Own track).
+    callback pick-device(int, int);
+    // The Discord switch: on is Own track.
+    callback set-discord(bool);
+    // One app's state (0 Off, 1 Mix, 2 Own), a pin, and "Add app by name".
+    callback pick-app(string, int);
+    callback pin-app(string, bool);
+    callback add-app(string);
+    callback toggle-clients;
+    // The page is showing: the meters read the snapshot again.
+    callback apps-tick;
     callback pick-indicator(int);
     callback check-updates;
     callback toggle-startup;
@@ -468,7 +504,7 @@ export component SettingsPage {
     out property <int> focus-id: capture.has-focus ? 1 : buffer.has-focus ? 2 : quality.has-focus ? 3
         : fps.has-focus ? 4 : backend.has-focus ? 5 : system-audio.has-focus ? 6
         : microphone.has-focus ? 7 : discord.has-focus ? 8 : app-only.has-focus ? 9
-        : hotkey.has-focus ? 10 : save-sound.has-focus ? 11 : indicator.has-focus ? 12
+        : add-name.has-focus ? 24 : add-button.has-focus ? 25 : hotkey.has-focus ? 10 : save-sound.has-focus ? 11 : indicator.has-focus ? 12
         : open-folder.has-focus ? 13 : change-folder.has-focus ? 14 : shrink.has-focus ? 21
         : startup-switch.has-focus ? 15 : notify.has-focus ? 16 : updates.has-focus ? 17
         : admin.has-focus ? 18 : report.has-focus ? 20 : licenses.has-focus ? 22
@@ -495,6 +531,13 @@ export component SettingsPage {
         focus-on-tab-navigation: false;
         width: 0;
         height: 0;
+    }
+
+    // The meters follow the watcher's snapshot while the page shows.
+    Timer {
+        interval: 250ms;
+        running: root.visible && !root.licenses-open;
+        triggered => { root.apps-tick(); }
     }
 
     VerticalLayout {
@@ -590,7 +633,27 @@ export component SettingsPage {
                         }
                     }
 
-                    SectionTitle { text: "Audio"; }
+                    audio-title := SectionTitle { text: "Audio"; }
+                    if root.apps-status != "" || root.apps-file-note != "": VerticalLayout {
+                        padding-bottom: 8px;
+                        spacing: 3px;
+                        if root.apps-status != "": Text {
+                            text: root.apps-status;
+                            font-family: Theme.font-text;
+                            font-size: Theme.body;
+                            color: Theme.warning;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                        }
+                        if root.apps-file-note != "": Text {
+                            text: root.apps-file-note;
+                            font-family: Theme.font-text;
+                            font-size: Theme.body;
+                            color: Theme.warning;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                        }
+                    }
                     Row {
                         label: "System audio";
                         rule: false;
@@ -611,12 +674,43 @@ export component SettingsPage {
                         }
                     }
                     Row {
-                        label: "Keep Discord out of clips";
+                        label: "Record Discord on its own track";
+                        description: "Off: Discord is never recorded. On: Discord gets its own track and stays out of the main mix. Discord in a browser tab is recorded with the browser.";
+                        if root.discord-clients.length > 0: Button {
+                            kind: ButtonKind.quiet;
+                            text: root.clients-open ? "Hide clients" : "Each client";
+                            clicked => { root.toggle-clients(); }
+                            changed has-focus => {
+                                if (self.has-focus) {
+                                    root.game-focus = "clients";
+                                } else if (root.game-focus == "clients") {
+                                    root.game-focus = "";
+                                }
+                            }
+                        }
                         discord := Switch {
-                            label: "Keep Discord out of clips";
+                            label: "Record Discord on its own track";
                             controlled: true;
-                            on: root.audio.keep-discord-out;
-                            toggled => { root.toggle(2); }
+                            on: root.audio.discord-own;
+                            toggled => { root.set-discord(!root.audio.discord-own); }
+                        }
+                    }
+                    // One Discord client at a time: its own track, or never recorded.
+                    // Hidden while shut, so Tab never lands in it.
+                    if root.clients-open && root.discord-clients.length > 0: VerticalLayout {
+                        padding-left: 28px;
+                        padding-bottom: 8px;
+                        AppList {
+                            rows: root.discord-clients;
+                            pick(key, code) => { root.pick-app(key, code); }
+                            pin(key, on) => { root.pin-app(key, on); }
+                            focus-changed(name, on) => {
+                                if (on) {
+                                    root.game-focus = "client " + name;
+                                } else if (root.game-focus == "client " + name) {
+                                    root.game-focus = "";
+                                }
+                            }
                         }
                     }
                     Row {
@@ -626,13 +720,63 @@ export component SettingsPage {
                             label: "Captured app audio only";
                             controlled: true;
                             on: root.audio.app-audio-only;
-                            toggled => { root.toggle(3); }
+                            toggled => { root.toggle(2); }
+                        }
+                    }
+                    Row {
+                        label: "Apps";
+                        description: "Mix: in the main track. Own track: in the main track and on a track of its own. Off: never recorded. Changes apply within seconds, without restarting.";
+                        rule: true;
+                    }
+                    if root.apps.length == 0: Text {
+                        height: 32px;
+                        text: "Apps appear here when they play sound.";
+                        font-family: Theme.font-text;
+                        font-size: Theme.body;
+                        color: Theme.dim;
+                        vertical-alignment: center;
+                    }
+                    AppList {
+                        rows: root.apps;
+                        pick(key, code) => { root.pick-app(key, code); }
+                        pin(key, on) => { root.pin-app(key, on); }
+                        focus-changed(name, on) => {
+                            if (on) {
+                                root.game-focus = name;
+                            } else if (root.game-focus == name) {
+                                root.game-focus = "";
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-top: 8px;
+                        padding-bottom: 4px;
+                        spacing: 8px;
+                        alignment: end;
+                        add-name := NameField {
+                            name: "";
+                            key: "add";
+                            width: 220px;
+                            spoken: "App to add, by its exe name";
+                            accepted(text) => {
+                                root.add-app(text);
+                                self.clear();
+                            }
+                        }
+                        add-button := Button {
+                            text: "Add app by name";
+                            clicked => {
+                                root.add-app(add-name.text);
+                                add-name.clear();
+                            }
                         }
                     }
                     if root.audio.devices.length > 1: Row {
                         label: "Also record these outputs";
                         description: "For mixers such as SteelSeries Sonar or Elgato Wave Link that put chat on its own output. The default output is always recorded.";
-                        note: root.audio.keep-discord-out ? "Discord stays out: an output Discord plays on is skipped." : "";
+                        note: (root.audio.any-device-on ? "Discord stays out: an output Discord plays on is skipped." : "")
+                            + (root.audio.any-device-on && root.audio.tracks-full ? "\n" : "")
+                            + (root.audio.tracks-full ? "Up to 2 outputs can have their own track." : "");
                         top-aligned: true;
                         VerticalLayout {
                             spacing: 8px;
@@ -647,7 +791,7 @@ export component SettingsPage {
                                     vertical-alignment: center;
                                     horizontal-alignment: right;
                                     overflow: elide;
-                                    max-width: 260px;
+                                    max-width: 220px;
                                     accessible-role: none;
                                 }
                                 if d.is-default: Text {
@@ -659,11 +803,20 @@ export component SettingsPage {
                                     accessible-role: text;
                                     accessible-label: d.name + ", always recorded";
                                 }
-                                if !d.is-default: Switch {
+                                if !d.is-default: Segmented {
                                     label: d.name;
                                     controlled: true;
-                                    on: d.on;
-                                    toggled => { root.toggle-device(i); }
+                                    options: ["Off", "Mix", "Own track"];
+                                    selected: d.choice;
+                                    pickable: d.pickable;
+                                    picked(n) => { root.pick-device(i, n); }
+                                    changed has-focus => {
+                                        if (self.has-focus) {
+                                            root.game-focus = "device " + i;
+                                        } else if (root.game-focus == "device " + i) {
+                                            root.game-focus = "";
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -685,7 +838,7 @@ export component SettingsPage {
                             label: "Save sound";
                             controlled: true;
                             on: root.saving.save-sound;
-                            toggled => { root.toggle(4); }
+                            toggled => { root.toggle(3); }
                         }
                     }
                     Row {
@@ -750,7 +903,7 @@ export component SettingsPage {
                             label: "Notify about new versions";
                             controlled: true;
                             on: root.startup.notify;
-                            toggled => { root.toggle(5); }
+                            toggled => { root.toggle(4); }
                         }
                     }
                     Row {
