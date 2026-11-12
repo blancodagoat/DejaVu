@@ -2,9 +2,10 @@
 //!
 //! Every scene is set through the setters the live window uses (`HomeView::apply`,
 //! `PlayerController::open`, `SettingsView`), then rendered by the software renderer at
-//! 1120x680 logical, scale 2.0. The data is the fictional library in
-//! `.superpowers/launch/footage/manifest.json`; nothing here reads a real clip, the
-//! config or the registry.
+//! 1120x680 logical, scale 2.0. The data is the fictional library in the `manifest.json`
+//! of the folder `DEJAVU_DEMO_FOOTAGE` names (absolute, or relative to the repo root). The
+//! footage is not part of the public tree, so without it these tests print `SKIP`. Nothing
+//! here reads a real clip, the config or the registry.
 //!
 //! Images reach the views through a loader that decodes the footage thumbnails with
 //! `imaging::decode_file` and the same `shrink` the live loader uses, and answers at
@@ -65,9 +66,17 @@ const TEXT_BLOCK: f32 = 43.0;
 const ABOVE_LIST: f32 = 40.0 + 22.0 + 32.0 + 20.0;
 const TILES: usize = 12;
 
-/// The footage folder of this checkout.
-pub fn footage_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.superpowers/launch/footage")
+/// The footage folder `DEJAVU_DEMO_FOOTAGE` names, relative to the repo root unless absolute.
+pub fn footage_dir() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("DEJAVU_DEMO_FOOTAGE")?);
+    if p.is_absolute() {
+        return Some(p);
+    }
+    Some(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(p),
+    )
 }
 
 /// `m:ss` or `h:mm:ss` to seconds.
@@ -615,7 +624,10 @@ impl Scenes {
 }
 
 fn skip_or_load(scratch_name: &str) -> Option<Demo> {
-    let footage = footage_dir();
+    let Some(footage) = footage_dir() else {
+        println!("SKIP: DEJAVU_DEMO_FOOTAGE is not set (the footage folder)");
+        return None;
+    };
     if !Demo::has_footage(&footage) {
         println!(
             "SKIP: no manifest in {} (Task 4 makes the footage)",
@@ -862,9 +874,14 @@ fn readme_screenshot() {
 }
 
 #[test]
+#[ignore = "footage"]
 fn the_manifest_becomes_a_library() {
-    let footage = footage_dir();
-    assert!(Demo::has_footage(&footage), "the footage is committed");
+    let footage = footage_dir().expect("DEJAVU_DEMO_FOOTAGE names the footage folder");
+    assert!(
+        Demo::has_footage(&footage),
+        "no manifest in {}",
+        footage.display()
+    );
     let scratch = std::env::temp_dir().join(format!("dejavu-demo-{}", std::process::id()));
     let demo = Demo::load(&footage, &scratch);
     let s = &demo.snap;
