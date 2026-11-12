@@ -1764,12 +1764,18 @@ fn second_launch_opens_the_window() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Give the foreground back before any assert can fail.
+    // Judge who holds the foreground while the attempt is still current, then give it back
+    // before any assert can fail.
+    let out_of_reach = if foreground {
+        None
+    } else {
+        foreground_out_of_reach(pid)
+    };
     let quit = home.quit();
     let log = home.log();
     let app = app.unwrap_or_else(|| panic!("no window after a second launch:\n{log}"));
     assert_eq!(app.title, "DejaVu");
-    if !foreground && let Some(why) = foreground_out_of_reach(pid) {
+    if let Some(why) = out_of_reach {
         // Not a verdict on the product: Windows does not let a non-elevated process take
         // the foreground from this window, and the test cannot change who holds it.
         println!(
