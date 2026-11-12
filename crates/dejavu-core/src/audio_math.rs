@@ -1124,8 +1124,9 @@ struct Epoch {
     id: u32,
     /// Member position of the stretch's first frame; `i64::MIN` for the first one.
     from: i64,
-    /// `None`: not measured yet; its frames are written at the assembler's provisional
-    /// lag (`SumAssembler::set_provisional`), or not at all without one.
+    /// `None`: not measured yet; its frames are written at the member's provisional lag
+    /// (`SumAssembler::set_member_provisional`), else the assembler's
+    /// (`SumAssembler::set_provisional`), or not at all without either.
     lag: Option<f64>,
     /// `emitted` when `lag` was taken (the recheck timer).
     lag_at: i64,
@@ -1157,6 +1158,9 @@ struct SumMember {
     /// `take` dropped frames from the front of `buf`: what lies before it now was
     /// sound once, not the silence before the capture's first frame.
     trimmed: bool,
+    /// This member's own provisional lag (`SumAssembler::set_member_provisional`); `None`:
+    /// the assembler's.
+    provisional: Option<f64>,
 }
 
 impl SumMember {
@@ -1241,6 +1245,17 @@ impl SumAssembler {
     /// there, with no step; later, with one step that `set_lag` hands back.
     pub fn set_provisional(&mut self, frames: f64) {
         self.provisional = frames.is_finite().then_some(frames);
+    }
+
+    /// `set_provisional` for member `i` alone, over the assembler's value: a side track
+    /// whose captures differ in kind writes each at its own default. Every stretch of
+    /// the member with no measured lag is written there, so a stretch a newer one
+    /// followed before anything placed it is never left out (owner answer A,
+    /// 2026-11-12). Not finite: the assembler's value again.
+    pub fn set_member_provisional(&mut self, i: usize, frames: f64) {
+        if let Some(m) = self.members.get_mut(i) {
+            m.provisional = frames.is_finite().then_some(frames);
+        }
     }
 
     /// A member that joined mid-segment; returns its index.
@@ -1458,7 +1473,7 @@ impl SumAssembler {
         // A rule's or the provisional value this stretch is written at until measured.
         let old = match e.lag {
             Some(old) if e.fixed => Some(old),
-            None => provisional,
+            None => m.provisional.or(provisional),
             Some(_) => None,
         };
         let trusted = |l: &Lag| old.is_none_or(|o| (l.frames - o).abs() <= LAG_TRUST_FRAMES);
@@ -1522,7 +1537,12 @@ impl SumAssembler {
         for m in &mut self.members {
             for k in 0..m.epochs.len() {
                 let e = &m.epochs[k];
-                let Some(lag) = e.lag.or(self.provisional).map(|l| l.round() as i64) else {
+                let Some(lag) = e
+                    .lag
+                    .or(m.provisional)
+                    .or(self.provisional)
+                    .map(|l| l.round() as i64)
+                else {
                     continue;
                 };
                 let unmeasured = e.lag.is_none() || e.fixed;
@@ -3367,6 +3387,89 @@ mod tests {
             out[9_600..].iter().all(|v| *v == 0),
             "the new stretch was written before its lag was measured"
         );
+    }
+
+    #[test]
+    fn sum_assembler_member_provisional_writes_every_unmeasured_stretch() {
+        // Owner answer A (2026-11-12): sound is never dropped while a lag is unmeasured.
+        // A side track placed only its member's newest stretch by the stamp rule
+        // (`place_fixed`, once a tick), so a stretch that a newer one followed before
+        // the next tick was never written. A member's own provisional lag covers every
+        // stretch it has no measured lag for.
+        let a = sum_noise(6, 4_800, |_| false);
+        let b = sum_noise(7, 4_800, |_| false);
+        // Two stretches before any tick: the second one's stamps step 10 ms.
+        let feed_both = |s: &mut SumAssembler, i: usize| {
+            feed(
+                &mut |at, fr, fl, d| s.push_member(i, at, fr, fl, d),
+                &a,
+                0,
+                1_000.0,
+                480,
+                0.0,
+            );
+            feed(
+                &mut |at, fr, fl, d| s.push_member(i, at, fr, fl, d),
+                &b,
+                4_800,
+                1_480.0,
+                480,
+                0.0,
+            );
+        };
+        // Both stretches at the member's value, 1 000: the second sits 480 frames late.
+        let check = |out: &[i16]| {
+            assert_eq!(&out[..9_600], &a[..], "the first stretch");
+            assert!(out[9_600..2 * 5_280].iter().all(|v| *v == 0));
+            assert_eq!(&out[2 * 5_280..], &b[..2 * (9_600 - 5_280)], "the second");
+        };
+        let mut out = Vec::new();
+
+        // The old way: the rule's value reaches the newest stretch only.
+        let mut old = SumAssembler::new(1);
+        feed_both(&mut old, 0);
+        old.place_fixed(0, 1_000.0);
+        old.take(9_600, &mut out);
+        assert!(
+            out[..9_600].iter().all(|v| *v == 0),
+            "the older stretch was written without a value"
+        );
+
+        let mut s = SumAssembler::new(1);
+        s.set_member_provisional(0, 1_000.0);
+        feed_both(&mut s, 0);
+        assert_eq!(s.lags(), [None], "not measured");
+        assert!(s.wants_lag(0), "still asks for a measurement");
+        s.take(9_600, &mut out);
+        check(&out);
+
+        // A member's value overrides the assembler's; a member without one, joined ones
+        // included, keeps the assembler's.
+        let mut g = SumAssembler::new(1);
+        g.set_provisional(300.0);
+        let joined = g.add_member();
+        g.set_member_provisional(joined, 1_000.0);
+        feed_both(&mut g, joined);
+        g.take(9_600, &mut out);
+        check(&out);
+        let mut g = SumAssembler::new(2);
+        g.set_provisional(1_000.0);
+        g.set_member_provisional(0, f64::NAN);
+        g.set_member_provisional(7, 0.0);
+        feed_both(&mut g, 1);
+        g.take(9_600, &mut out);
+        check(&out);
+
+        // A measurement far from the member's value is no match, as it is from the
+        // assembler's.
+        let far = |frames: f64| Lag {
+            frames,
+            score: 0.61,
+        };
+        s.set_lag(0, far(1_000.0 + LAG_TRUST_FRAMES + 1.0));
+        assert_eq!(s.lags(), [None]);
+        s.set_lag(0, far(1_000.0 + 400.0));
+        assert_eq!(s.lags(), [Some(1_400.0)]);
     }
 
     /// A steady 440 Hz sine, stereo, `n` frames.

@@ -668,11 +668,12 @@ fn audio_tracks_stay_aligned() {
     assert!(fails.is_empty(), "{}", fails.join("; "));
 }
 
-/// The Game track's bound for a tone that opens its stream on a planned route: 20 runs
-/// on the second PC (2026-11-12) read 0 ms in 15 (measured in time) and 4 to 9 ms in 5
-/// (the provisional lag), so 9 ms plus one 1 ms window. A running stream read 0 ms in
-/// all 20.
-const PLANNED_NEW_STREAM_MS: i64 = 10;
+/// The Game track's bound for a tone that opens its stream on a planned route. With
+/// every unmeasured stretch written at the measured default (`set_member_provisional`),
+/// 11 runs on the second PC (2026-11-12) read 4 to 6 ms, so 6 ms; a running stream read
+/// 0 ms in all 11. Before, when only a member's newest stretch got a value, 20 runs read
+/// 0 ms in 15 and 4 to 9 ms in 5.
+const PLANNED_NEW_STREAM_MS: i64 = 6;
 
 /// `audio_tracks_stay_aligned` on the stamp rule alone (no planned route): the mix and
 /// the game track hear the child from two different captures, a whole-endpoint mix,
@@ -711,11 +712,15 @@ fn audio_tracks_stay_aligned_stamp_rule() {
 /// track can be up to 14 ms early (spike doc A7).
 const ENDPOINT_MIX_MS: i64 = 15;
 
-/// The bound when the tone opens its own stream: the process-loopback device places a
-/// new stream's first packets only to about one packet (0 or 12 ms measured against a
-/// process-loopback mix whose stamps agreed within 2 ms), so a stream start may be a
-/// packet off; the save path's own bound for joined segments is 25 ms.
-const NEW_STREAM_MS: i64 = 25;
+/// The bound when the tone opens its own stream against an endpoint mix, on the stamp
+/// rule: the process-loopback device places a new stream's first packets only to about
+/// one packet. 10 runs on the second PC (2026-11-12) read 3 to 16 ms (six of them 14 to
+/// 16 ms), so 16 ms.
+const NEW_STREAM_MS: i64 = 16;
+
+/// The same against a process-loopback mix, whose stamps agree with the track's: 10 runs
+/// on the second PC (2026-11-12) read 1 to 3 ms, so 3 ms.
+const VAD_NEW_STREAM_MS: i64 = 3;
 
 /// `audio_tracks_stay_aligned` with a process-loopback mix (monitor mode while a
 /// Discord client runs). That mix loses frames against its own stamps and its pacing
@@ -738,7 +743,7 @@ fn audio_tracks_stay_aligned_vad_mix() {
         fails.push(format!("process-loopback mix: onsets differ by {diff} ms"));
     }
     if let Some(diff) = new_stream
-        && diff > NEW_STREAM_MS
+        && diff > VAD_NEW_STREAM_MS
     {
         fails.push(format!(
             "process-loopback mix, new stream: onsets differ by {diff} ms"
@@ -3148,9 +3153,10 @@ fn audio_discord_routed_device_is_not_two_tracks() {
 /// onset stays at the provisional lag (owner decision 2026-11-12: written, never
 /// dropped) until a later sound is measured.
 /// The device track's bound for a tone that opens its stream, at the provisional lag:
-/// 10 runs on the second PC (2026-11-12) read -2 ms in seven, 3, -10 and 11 ms (with the
-/// 38 ms stamp rule before: 7 to 14 ms), so 11 ms plus one 1 ms window.
-const DEVICE_NEW_STREAM_MS: i64 = 12;
+/// 11 runs on the second PC (2026-11-12, every unmeasured stretch written) read 0 to
+/// 11 ms off (11 ms in three, the device track late), so 11 ms. Before that change 10
+/// runs read -2 ms in seven, 3, -10 and 11 ms; with the 38 ms stamp rule, 7 to 14 ms.
+const DEVICE_NEW_STREAM_MS: i64 = 11;
 
 #[test]
 #[ignore = "desktop"]
