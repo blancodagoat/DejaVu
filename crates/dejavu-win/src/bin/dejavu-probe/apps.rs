@@ -1886,11 +1886,20 @@ enum RotateMode {
 /// the bytes in busy heap blocks (`heap_allocated`) after the warm-up. Measured (spike doc
 /// C.5, X4): the buffer's path -0.5 to 3.7, a raw loop with no DejaVu code 1.2, and a
 /// deliberate 64 byte leak per activation 64.0 to 66.0, so a quarter of that leak fails.
+/// A leak under 16 bytes per activation passes: the bar sits above the noise (3.7) with
+/// room to spare, and 16 bytes over 16,000 activations is 256 KB.
 const S3_SLOPE_BAR: f64 = 16.0;
+/// Busy heap bytes a reading must hold to count: the probe's own heap use (Rust's
+/// allocator and COM run on the process heap) is far above this, so a reading under it
+/// means `HeapWalk` saw nothing, and a flat line of nothing would pass any slope bar.
+const S3_HEAP_FLOOR: f64 = 65_536.0;
 /// Private bytes a rotation may gain over its run. They climb 20 to 200 bytes per
 /// activation early on and level off (a raw loop with no DejaVu code does the same) while
 /// the heap stays flat, so they are not judged by slope; this cap catches a capture or a
-/// thread kept per round (8 per round, each far above 250 bytes).
+/// thread kept per round (8 per round, each far above 250 bytes). Not caught: memory kept
+/// outside the heaps `HeapWalk` reads (`VirtualAlloc`, a heap that refuses `HeapLock`) at
+/// under about 250 bytes per activation, which stays under the cap over 2,000 rounds. A
+/// second-half slope test would not help: with no leak the halves swing from 7 to 215.
 const S3_ROTATE_PRIVATE_SLACK: u64 = 4 * 1_048_576;
 
 /// The least-squares slope of `y` over `x`; `None` with fewer than two distinct `x`.
@@ -1912,6 +1921,12 @@ fn slope(points: &[(f64, f64)]) -> Option<f64> {
 /// A rotation passes the slope bar only with a slope read.
 fn rotate_slope_ok(slope: Option<f64>) -> bool {
     slope.is_some_and(|s| s < S3_SLOPE_BAR)
+}
+
+/// The heap gauge saw the heap: every reading at least `S3_HEAP_FLOOR` (a heap that could
+/// not be walked reads 0), and at least two of them.
+fn heap_gauge_ok(points: &[(f64, f64)]) -> bool {
+    points.len() >= 2 && points.iter().all(|p| p.1 >= S3_HEAP_FLOOR)
 }
 
 /// A holder's sound: silence, and one burst (`BURST_MS` at `TONE_PEAK_DUAL`) from the
@@ -2632,18 +2647,21 @@ fn rotate(args: &[String]) -> ExitCode {
         text(slope(&heap[..half])),
         text(slope(&heap[half..]))
     );
-    let slope_ok = rotate_slope_ok(per_heap);
+    let gauge_ok = heap_gauge_ok(&heap);
+    let slope_ok = gauge_ok && rotate_slope_ok(per_heap);
     let pass = failures == 0 && grown.is_empty() && slope_ok;
+    let lowest = heap.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
     println!(
-        "S3 rotate verdict pass {pass} grew [{}] heap slope_ok {slope_ok} (bar {S3_SLOPE_BAR} bytes per activation)",
-        grown.join(", ")
+        "S3 rotate verdict pass {pass} grew [{}] heap slope_ok {slope_ok}{} (bar {S3_SLOPE_BAR} bytes per activation, lowest heap reading {lowest:.0})",
+        grown.join(", "),
+        if gauge_ok { "" } else { " gauge blind" }
     );
     ExitCode::SUCCESS
 }
 
 /// Bytes in busy blocks of every heap of this process, by `HeapWalk`: what was asked for
 /// and not freed, without the commit steps that make private bytes jump. A heap that
-/// cannot be locked is left out.
+/// cannot be locked is left out; with none locked it reads 0, which `heap_gauge_ok` fails.
 fn heap_allocated() -> u64 {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Memory::{
@@ -2780,6 +2798,9 @@ mod raw {
             };
         }
         let event = unsafe { CreateEventW(None, false, false, None)? };
+        // Set when the handler is forgotten on a timeout: it may still call `SetEvent`, so
+        // the event is leaked with it rather than closed under it.
+        let mut forgotten = false;
         let result = (|| {
             let handler: IActivateAudioInterfaceCompletionHandler = Done(event).into();
             let operation = unsafe {
@@ -2794,6 +2815,7 @@ mod raw {
                 // Never seen in the rotations; leak rather than free under the service.
                 std::mem::forget(operation);
                 std::mem::forget(handler);
+                forgotten = true;
                 return Err(Error::from(HRESULT(0x8000_000Au32 as i32)));
             }
             let mut hr = HRESULT(0);
@@ -2826,7 +2848,9 @@ mod raw {
             unsafe { client.Start()? };
             Ok(Open { client, capture })
         })();
-        let _ = unsafe { CloseHandle(event) };
+        if !forgotten {
+            let _ = unsafe { CloseHandle(event) };
+        }
         result
     }
 }
@@ -3258,6 +3282,22 @@ mod tests {
         assert!(!rotate_slope_ok(Some(60.0)));
         assert!(!rotate_slope_ok(Some(190.0)));
         assert!(!rotate_slope_ok(None));
+    }
+
+    #[test]
+    fn a_blind_heap_gauge_fails_the_rotation() {
+        let seen: Vec<(f64, f64)> = (0..10).map(|i| (i as f64 * 200.0, 2e6)).collect();
+        assert!(heap_gauge_ok(&seen));
+        // Every heap refused HeapLock: flat zeros, a slope of 0 that must not pass.
+        let blind: Vec<(f64, f64)> = (0..10).map(|i| (i as f64 * 200.0, 0.0)).collect();
+        assert_eq!(slope(&blind), Some(0.0));
+        assert!(!heap_gauge_ok(&blind));
+        // One reading that saw nothing is enough to distrust the line.
+        let mut one = seen.clone();
+        one[4].1 = 0.0;
+        assert!(!heap_gauge_ok(&one));
+        assert!(!heap_gauge_ok(&seen[..1]));
+        assert!(!heap_gauge_ok(&[]));
     }
 
     #[test]
