@@ -984,3 +984,57 @@ fn media_save_keeps_every_frame_when_the_reader_mistimes_fragments() {
     }
     assert!(ran > 0);
 }
+
+/// A real capture segment that Media Foundation's reader mis-times: 28 fragments
+/// (9 s, AV1, quality Low) cut from a `DejaVu.exe` segment of a full-screen moving test
+/// pattern, with its `mfra` index rebuilt for the fragments kept. The reader starts
+/// each fragment that holds a key at the key's `tfra` time, so a fragment whose key is
+/// not its first sample runs ahead, and at fragment 25 the times step back by 268 ms.
+/// It does so only for files whose Media Foundation writer box names Windows 10
+/// (`10.0.x`), which `DejaVu.exe` writes thanks to its manifest; a test binary has no
+/// manifest, writes `6.2.9200`, and its own segments read right. Before the fix the
+/// save kept 414 of the 426 frames and libdav1d failed every frame up to the next key.
+fn reader_mistime_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reader-mistime.mp4")
+}
+
+/// Frame loss in saves, on the segment that showed it: the save, and the vid_/aud_
+/// join, keep every video sample and key of its fragments and libdav1d decodes them
+/// without an error.
+#[test]
+#[ignore = "media"]
+fn media_save_keeps_every_frame_of_the_mistimed_capture_segment() {
+    let _g = ComGuard::mta();
+    let d = dir("mistime");
+    let seg = d.join("vid_mistime.mp4");
+    std::fs::copy(reader_mistime_fixture(), &seg).unwrap();
+    let (off, back) = reader_time_error(&seg);
+    if back == 0 {
+        println!(
+            "NOTE: this Windows reads the fixture right ({off} samples off); the save is still checked"
+        );
+    } else {
+        println!("the reader mis-times {off} samples, {back} go backwards");
+    }
+
+    let clip = d.join("clip.mp4");
+    concat(std::slice::from_ref(&seg), &clip).unwrap();
+    check("save", std::slice::from_ref(&seg), &clip, "libdav1d");
+
+    // Through the join: the join reads the vid_ file with the same reader.
+    let aud = d.join("aud_mistime.mp4");
+    let s = FixtureSpec {
+        frames: 30 * 9,
+        ..spec(320, 240, true)
+    };
+    write_fixture(&aud, &s).unwrap();
+    let vid = d.join("vid_join.mp4");
+    std::fs::copy(&seg, &vid).unwrap();
+    let joined = d.join("seg_mistime.mp4");
+    dejavu_win::buffer::join_segment(&vid, &aud, &joined);
+    assert!(joined.is_file(), "joined");
+    check("join", std::slice::from_ref(&seg), &joined, "libdav1d");
+    let clip = d.join("clip_joined.mp4");
+    concat(std::slice::from_ref(&joined), &clip).unwrap();
+    check("joined save", std::slice::from_ref(&seg), &clip, "libdav1d");
+}
