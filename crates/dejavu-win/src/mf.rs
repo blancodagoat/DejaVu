@@ -942,14 +942,15 @@ pub fn audio_sample_times(path: &Path) -> std::result::Result<Vec<i64>, String> 
 }
 
 /// The first video stream's native samples as Media Foundation's reader reports them:
-/// `(time, clean point)` in decode order. For tests and diagnostics.
-pub fn video_sample_times(path: &Path) -> std::result::Result<Vec<(i64, bool)>, String> {
-    let run = || -> Result<Vec<(i64, bool)>> {
+/// `(time, clean point, bytes)` in decode order. For tests and diagnostics.
+pub fn video_sample_times(path: &Path) -> std::result::Result<Vec<(i64, bool, u32)>, String> {
+    let run = || -> Result<Vec<(i64, bool, u32)>> {
         let reader = open_reader(path, FIRST_VIDEO, None)?;
         let mut times = Vec::new();
         read_samples(&reader, FIRST_VIDEO, |s, ts| {
             let key = unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
-            times.push((ts, key));
+            let size = unsafe { s.GetTotalLength() }.unwrap_or(0);
+            times.push((ts, key, size));
             Ok(true)
         })?;
         Ok(times)

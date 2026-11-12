@@ -572,16 +572,24 @@ fn copy_all(
         // A fragmented input's video takes its times and keys from its trun boxes,
         // sample by sample: the reader's own times can step back, and the sink writer
         // drops what does not move forward.
-        let mut map = keys.as_ref().map(|k| FrameMap::new(&k.frames));
+        let hook = copy_hook();
+        let mut map = keys
+            .as_ref()
+            .filter(|_| !hook.unguarded)
+            .map(|k| FrameMap::new(&k.frames));
         // Forward only guards video in presentation order (no composition offsets).
-        let guard_video = keys.as_ref().is_some_and(|k| in_order(&k.frames));
+        let guard_video = !hook.unguarded && keys.as_ref().is_some_and(|k| in_order(&k.frames));
+        let mut fault = Mistime::new(hook, keys.as_ref());
         copy_file(reader, &stream_map, |o, sample| unsafe {
             let read_time = sample.GetSampleTime()?;
             // Duration is optional on compressed samples; absent counts as zero.
             let read_duration = sample.GetSampleDuration().unwrap_or(0);
             if Some(o) == out.video {
+                let read_time = fault.apply(sample, read_time)?;
                 let said = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-                let (time, duration, key) = match map.as_mut().and_then(|m| m.next(read_time)) {
+                let size = sample.GetTotalLength().unwrap_or(0);
+                let next = map.as_mut().and_then(|m| m.next(read_time, size, said));
+                let (time, duration, key) = match next {
                     Some(f) => {
                         sample.SetSampleDuration(f.duration_100ns)?;
                         (f.pts_100ns, f.duration_100ns, f.key)
@@ -617,7 +625,12 @@ fn copy_all(
             if !ends.keeps(o, at, read_duration, shift, false) {
                 return Ok(());
             }
-            sample.SetSampleTime(counts.audio(o).time(at))?;
+            let at = if hook.unguarded {
+                counts.audio(o).pass(at)
+            } else {
+                counts.audio(o).time(at)
+            };
+            sample.SetSampleTime(at)?;
             writer.WriteSample(o, sample)
         })?;
         write_gaps(
@@ -645,6 +658,98 @@ fn copy_all(
 /// reorder them, so the sink writer's forward-only rule holds for every one.
 fn in_order(frames: &[FragmentFrame]) -> bool {
     frames.windows(2).all(|w| w[1].pts_100ns > w[0].pts_100ns)
+}
+
+/// Test hooks for the video copy of a save and of the vid_/aud_ join, on the calling
+/// thread only (both copy on the thread that asks). Debug and `test-hooks` builds only;
+/// a release build ignores [`set_copy_hook`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyHook {
+    /// A fragmented input's video samples come back from the reader mis-timed the way
+    /// the frame-loss investigation saw: every sample of a fragment whose first key is
+    /// not its first sample is timed as if the fragment started at that key, so the
+    /// fragment runs ahead by the samples before its key and the next one steps back.
+    pub mistime: bool,
+    /// The copy trusts the reader's times as it did before the fix: no `FrameMap`, and
+    /// `Forward` only counts, so a test shows what the sink writer drops without them.
+    pub unguarded: bool,
+}
+
+thread_local! {
+    static COPY_HOOK: std::cell::Cell<CopyHook> = const {
+        std::cell::Cell::new(CopyHook {
+            mistime: false,
+            unguarded: false,
+        })
+    };
+}
+
+/// Sets the [`CopyHook`] of this thread's copies until the next call.
+#[doc(hidden)]
+pub fn set_copy_hook(hook: CopyHook) {
+    if cfg!(any(debug_assertions, feature = "test-hooks")) {
+        COPY_HOOK.with(|h| h.set(hook));
+    }
+}
+
+fn copy_hook() -> CopyHook {
+    if cfg!(any(debug_assertions, feature = "test-hooks")) {
+        COPY_HOOK.with(|h| h.get())
+    } else {
+        CopyHook::default()
+    }
+}
+
+/// What [`CopyHook::mistime`] adds to the reader time of each video sample (decode
+/// order) of a file with these `trun` samples: in a fragment whose first key is not
+/// its first sample, every sample moves by the time from the fragment's first sample
+/// to that key.
+fn mistime_steps(frames: &[FragmentFrame]) -> Vec<i64> {
+    let mut steps = vec![0; frames.len()];
+    let mut start = 0;
+    while start < frames.len() {
+        let fragment = frames[start].fragment;
+        let end = frames[start..]
+            .iter()
+            .position(|f| f.fragment != fragment)
+            .map_or(frames.len(), |n| start + n);
+        if let Some(k) = frames[start..end].iter().position(|f| f.key)
+            && k > 0
+        {
+            let step = frames[start + k].pts_100ns - frames[start].pts_100ns;
+            steps[start..end].fill(step);
+        }
+        start = end;
+    }
+    steps
+}
+
+/// Applies [`CopyHook::mistime`] to one file's video samples, in read order.
+struct Mistime {
+    steps: Vec<i64>,
+    read: usize,
+}
+
+impl Mistime {
+    fn new(hook: CopyHook, keys: Option<&FragmentKeys>) -> Mistime {
+        let steps = match keys {
+            Some(k) if hook.mistime => mistime_steps(&k.frames),
+            _ => Vec::new(),
+        };
+        Mistime { steps, read: 0 }
+    }
+
+    /// The reader time of the next video sample, `time` as read, set on `sample`.
+    fn apply(&mut self, sample: &IMFSample, time: i64) -> Result<i64> {
+        let step = self.steps.get(self.read).copied().unwrap_or(0);
+        self.read += 1;
+        if step == 0 {
+            return Ok(time);
+        }
+        unsafe { sample.SetSampleTime(time + step)? };
+        Ok(time + step)
+    }
 }
 
 /// The step a sample time that would not move forward is moved past the previous one
@@ -793,15 +898,23 @@ pub fn mux_parallel_part(
     let mut run = || -> Result<Vec<Track>> {
         ensure_started()?;
         let video = open(video_path)?;
-        let mut map = keys.as_ref().map(|k| FrameMap::new(&k.frames));
-        let guard_video = keys.as_ref().is_some_and(|k| in_order(&k.frames));
+        let hook = copy_hook();
+        let mut map = keys
+            .as_ref()
+            .filter(|_| !hook.unguarded)
+            .map(|k| FrameMap::new(&k.frames));
+        let guard_video = !hook.unguarded && keys.as_ref().is_some_and(|k| in_order(&k.frames));
+        let mut fault = Mistime::new(hook, keys.as_ref());
         let mut counts = Counts::new();
         // The next video sample with its true time, duration and key.
-        let next_video = |map: &mut Option<FrameMap>| -> Result<Option<(IMFSample, i64)>> {
+        let mut next_video = |map: &mut Option<FrameMap>| -> Result<Option<(IMFSample, i64)>> {
             let Some((s, time)) = read(&video, FIRST_VIDEO)? else {
                 return Ok(None);
             };
-            match map.as_mut().and_then(|m| m.next(time)) {
+            let time = fault.apply(&s, time)?;
+            let said = unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+            let size = unsafe { s.GetTotalLength() }.unwrap_or(0);
+            match map.as_mut().and_then(|m| m.next(time, size, said)) {
                 Some(f) => unsafe {
                     s.SetSampleTime(f.pts_100ns)?;
                     s.SetSampleDuration(f.duration_100ns)?;
@@ -810,8 +923,6 @@ pub fn mux_parallel_part(
                 },
                 None => {
                     if let Some(k) = &keys {
-                        let said =
-                            unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
                         unsafe {
                             s.SetUINT32(&MFSampleExtension_CleanPoint, k.is_key(time, said) as u32)?
                         };
@@ -850,6 +961,7 @@ pub fn mux_parallel_part(
                     let at = match i {
                         0 if guard_video => counts.video.time(time),
                         0 => counts.video.pass(time),
+                        _ if hook.unguarded => counts.audio(outs[i]).pass(time),
                         _ => counts.audio(outs[i]).time(time),
                     };
                     if at != time {
@@ -1453,6 +1565,62 @@ mod tests {
         });
         assert_eq!(r.err().map(|e| e.code()), Some(E_FAIL));
         assert_eq!((calls(), written), (1, 0));
+    }
+
+    #[test]
+    fn mistime_moves_each_fragment_whose_key_is_inside_it() {
+        // Fragment 0 opens on its key, fragment 1 has its key at its third sample,
+        // fragment 2 has no key.
+        let frames: Vec<FragmentFrame> = (0..10u32)
+            .map(|i| FragmentFrame {
+                pts_100ns: i as i64 * 100,
+                duration_100ns: 100,
+                key: i == 0 || i == 6,
+                size: 1,
+                fragment: match i {
+                    0..4 => 0,
+                    4..8 => 1,
+                    _ => 2,
+                },
+            })
+            .collect();
+        assert_eq!(
+            mistime_steps(&frames),
+            vec![0, 0, 0, 0, 200, 200, 200, 200, 0, 0]
+        );
+        assert!(mistime_steps(&[]).is_empty());
+        // Off unless the hook asks.
+        let keys = FragmentKeys {
+            frames,
+            ..FragmentKeys::default()
+        };
+        assert!(
+            Mistime::new(CopyHook::default(), Some(&keys))
+                .steps
+                .is_empty()
+        );
+        let on = CopyHook {
+            mistime: true,
+            ..CopyHook::default()
+        };
+        assert_eq!(Mistime::new(on, Some(&keys)).steps[4], 200);
+        assert!(Mistime::new(on, None).steps.is_empty());
+    }
+
+    #[test]
+    fn copy_hook_is_per_thread() {
+        let on = CopyHook {
+            mistime: true,
+            unguarded: true,
+        };
+        set_copy_hook(on);
+        assert_eq!(copy_hook(), on);
+        assert_eq!(
+            std::thread::spawn(copy_hook).join().unwrap(),
+            CopyHook::default()
+        );
+        set_copy_hook(CopyHook::default());
+        assert_eq!(copy_hook(), CopyHook::default());
     }
 
     #[test]
