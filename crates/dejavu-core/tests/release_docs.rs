@@ -463,3 +463,226 @@ fn release_home_is_gitlab() {
     assert!(!contributing.contains("Forgejo prerelease"));
     assert!(!contributing.contains("?limit=10"));
 }
+
+// ---- README (Task 6) ----
+
+/// winget and scoop wait until the owner decides the GitHub-hosted channels are back (C2), so
+/// the README names neither while this is true.
+const CHANNELS_PAUSED: bool = true;
+
+/// Every millisecond figure the README may print, each with where it was measured. A figure
+/// outside this list fails `readme_timing_is_measured`. Source for all of them: the stage 4
+/// spike report `docs/superpowers/specs/2026-11-06-dejavu-2-stage4-spikes.md` (section C.3.1,
+/// the sum route, 60 runs on this project's RTX 4070 SUPER PC) and the gated alignment suite
+/// `crates/dejavu-win/tests/audio.rs` (`audio_tracks_stay_aligned` and
+/// `audio_device_track_lag_within_3_ms`, 11 runs each on 2026-11-12). The stage 4 gate
+/// (P13) report is the same data: no separate P13 file exists in the repo.
+///   0.06  worst onset error of the calibrated sum route (track 1 with an app kept out)
+///   0     what a sound inside a running stream read in 11 runs
+///   3     the bar every sound inside a running stream is held to
+///   4, 6  a Game track when its sound opens a stream of its own: 4 to 6 ms in 11 runs
+///   11    a device track in the same case: 0 to 11 ms in 11 runs
+///   19    the bound the tests hold that case to (the owner's bar is under 20 ms)
+const MEASURED_MS: [&str; 7] = ["0", "0.06", "3", "4", "6", "11", "19"];
+
+/// Numbers written as `<n> ms` (or `<n>ms`) in `text`, as the digit strings.
+fn ms_figures(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'm' && bytes[i + 1] == b's' {
+            let after = bytes.get(i + 2).copied();
+            let word_end = !matches!(after, Some(c) if c.is_ascii_alphanumeric());
+            let mut j = i;
+            if j > 0 && bytes[j - 1] == b' ' {
+                j -= 1;
+            }
+            let end = j;
+            while j > 0 && (bytes[j - 1].is_ascii_digit() || bytes[j - 1] == b'.') {
+                j -= 1;
+            }
+            if word_end && j < end {
+                out.push(text[j..end].to_string());
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn ms_figures_reads_numbers_before_ms() {
+    assert_eq!(
+        ms_figures("within 3 ms, 0.06 ms and 11ms."),
+        ["3", "0.06", "11"]
+    );
+    assert!(ms_figures("items, forms, ms-dos, arms").is_empty());
+}
+
+#[test]
+fn readme_describes_2_0() {
+    // Brackets stripped, so a markdown link reads as plain text.
+    let text = read("README.md").replace(['[', ']'], "");
+    for needle in [
+        "per-app",
+        "Built with Slint",
+        "DejaVu-Setup-",
+        "Run anyway",
+        "Off, Mix or Own",
+        "idle desktop",
+        "separate tracks",
+        "Upgrading from 1.x",
+        "window.json",
+        "apps.json",
+    ] {
+        assert!(text.contains(needle), "README lacks {needle}");
+    }
+}
+
+#[test]
+fn readme_drops_1_4_only_text() {
+    let text = read("README.md").to_lowercase();
+    for banned in [
+        "clipcapgb",
+        "clip folder cap",
+        "there is no main window",
+        "dotnet ",
+        "~160 kb",
+        "160 mb",
+        "~8 mb",
+        "a third smaller",
+        "wiped on a clean exit",
+        "no third-party components",
+        "every setting lives in the tray menu",
+        "a few times a day",
+        "github.com",
+        "export for discord",
+        "self-contained",
+        "portable",
+        "one exe",
+        "scoop",
+        "winget",
+    ] {
+        assert!(!text.contains(banned), "README still has {banned}");
+    }
+}
+
+#[test]
+fn readme_keeps_required_sections() {
+    let text = read("README.md");
+    for needle in [
+        "python tools/make-icons.py",
+        "python tools/make-icons.py --out DIR",
+        "assets/brand/guidelines.md",
+        "cargo test --workspace --locked",
+        "Built with [Slint]",
+        "_emergency",
+        "Upgrading from 1.x",
+        "DejaVu-Setup-",
+        "idle desktop",
+        "Run anyway",
+        "https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest",
+    ] {
+        assert!(text.contains(needle), "README lacks {needle}");
+    }
+}
+
+#[test]
+fn readme_links_resolve() {
+    let text = read("README.md");
+    let mut targets = Vec::new();
+    for marker in ["](", "src=\""] {
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(marker) {
+            rest = &rest[at + marker.len()..];
+            let end = rest.find([')', '"']).unwrap_or(rest.len());
+            targets.push(rest[..end].to_string());
+        }
+    }
+    assert!(!targets.is_empty());
+    let mut private: Vec<String> = PRIVATE_HEX.iter().map(|h| unhex(h)).collect();
+    private.extend(PRIVATE_PREFIXES.iter().map(|s| s.to_string()));
+    for t in targets {
+        if t.starts_with("http") || t.starts_with('#') || t.starts_with("mailto:") {
+            continue;
+        }
+        let path = t.split('#').next().unwrap();
+        assert!(
+            exists(path),
+            "README links to {path}, which is not in the repo"
+        );
+        assert!(
+            !private
+                .iter()
+                .any(|p| path.starts_with(p.as_str()) || path == p),
+            "README links to a private path: {path}"
+        );
+    }
+}
+
+#[test]
+fn readme_has_no_paused_channels() {
+    assert!(
+        std::hint::black_box(CHANNELS_PAUSED),
+        "flip the README tests together with the channels"
+    );
+    let text = read("README.md").to_lowercase();
+    assert!(!text.contains("winget"));
+    assert!(!text.contains("scoop install"));
+}
+
+#[test]
+fn readme_timing_is_measured() {
+    let text = read("README.md");
+    let found = ms_figures(&text);
+    assert!(!found.is_empty(), "the README states no timing");
+    for f in found {
+        assert!(
+            MEASURED_MS.contains(&f.as_str()),
+            "README prints {f} ms, which no report measured (MEASURED_MS)"
+        );
+    }
+}
+
+#[test]
+fn readme_has_no_em_dash_and_no_assistant_names() {
+    let text = read("README.md");
+    assert!(!text.contains('\u{2014}'), "README has an em dash");
+    let lower = text.to_lowercase();
+    for hex in FORBIDDEN_HEX {
+        assert!(
+            !lower.contains(&unhex(hex)),
+            "README names the assistant or its vendor"
+        );
+    }
+}
+
+#[test]
+fn readme_tables_are_rectangular() {
+    let text = read("README.md");
+    let mut cols: Option<usize> = None;
+    let mut in_code = false;
+    for (n, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+        }
+        if in_code {
+            continue;
+        }
+        if line.trim_start().starts_with('|') {
+            let count = line.matches('|').count() - line.matches("\\|").count();
+            match cols {
+                None => cols = Some(count),
+                Some(c) => assert_eq!(
+                    c,
+                    count,
+                    "README line {} has {count} pipes, table has {c}",
+                    n + 1
+                ),
+            }
+        } else {
+            cols = None;
+        }
+    }
+}

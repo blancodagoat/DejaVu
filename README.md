@@ -4,11 +4,11 @@
 
 # DejaVu
 
-### Your last 5 to 25 minutes, always recorded. One key saves it.
+### Your last few minutes, always recorded. One key saves them.
 
-**Like ShadowPlay, except it never turns itself off, survives crashes,<br>and keeps Discord out of your clips.**
+**Like ShadowPlay, except it does not turn itself off, survives crashes,<br>and keeps each app's audio where you want it.**
 
-`one exe` · `any GPU` · `no account` · `no uploads` · `no telemetry`
+`any GPU` · `no account` · `no uploads` · `no telemetry`
 
 <img src="assets/screenshot.png" width="760" alt="The Replay recovered notification: a crashed session's buffer saved as a clip on the next launch">
 
@@ -18,72 +18,105 @@
 
 ## The whole app in 10 seconds
 
-1. **A red dot in the corner** means your screen is being buffered. It starts with Windows and stays on.
+1. **A tray icon** shows that your screen is being buffered. It starts with Windows and stays on.
 2. **Something clip-worthy happens.**
-3. **Press <kbd>Alt</kbd>+<kbd>F10</kbd>** and `eldenring_2026-08-11_224513.mp4` lands in `Videos\DejaVu`. A short chime plays and a balloon confirms it; clicking the balloon opens the file. The chime matters more than it sounds: Windows hides balloons while a game is fullscreen, so the sound is the confirmation you actually get mid-match.
+3. **Press <kbd>Alt</kbd>+<kbd>F10</kbd>** and `eldenring_2026-08-11_224513.mp4` lands in `Videos\DejaVu`. A short chime plays and a balloon confirms it; clicking the balloon opens the file. Windows hides balloons while a game is fullscreen, so the chime is the confirmation you get mid-match.
 
-That's the entire app. There is no main window and nothing to set up; every setting lives in the tray menu. You don't have to wait for the buffer to fill either: press the key ninety seconds after launch and you get a ninety-second clip.
+You do not have to wait for the buffer to fill: press the key ninety seconds after launch and you get a ninety-second clip.
 
-**Get it:** `DejaVu.exe` from the [latest release](https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest). If your browser saved it as `DejaVu (1).exe` next to an old copy, run it anyway: on launch it deletes the stale copies beside it and renames itself back.
+Open the window from the tray to browse your clips. It has four pages: Clips, Starred, Games and Settings.
+
+**Get it:** `DejaVu-Setup-<version>.exe` from the [latest release](https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest). Setup installs for your user only, needs no administrator rights and puts DejaVu in `%LOCALAPPDATA%\Programs\DejaVu`.
+
+The setup is not code-signed yet, so Windows SmartScreen warns about an unknown publisher. Choose More info, then Run anyway. Uninstalling leaves your clips and settings where they are.
+
+### Upgrading from 1.x
+
+Run the 2.0 setup. It asks before it closes a running DejaVu, and it never kills a process. 2.0 reads the same `%APPDATA%\DejaVu\config.json` that 1.x wrote, so your settings carry over. If the autostart entry pointed at an old 1.x copy, setup offers to delete that copy, and it leaves the clips folder alone. Quit 1.x before you start 2.0 by hand: both use the same single-instance lock.
 
 ---
 
-## Why it doesn't let you down
+## Why it does not let you down
 
 | The usual pain | DejaVu |
 |---|---|
-| ShadowPlay turns itself off silently, so you press the key and nothing was recording | Always on; if capture breaks it falls back to the main display, keeps going, and tells you so |
+| ShadowPlay turns itself off silently, so you press the key and nothing was recording | Always on. If capture breaks it falls back to the main display, keeps going and tells you |
 | OBS makes you remember to start the buffer every session | Buffering starts the moment the app launches, including at boot |
-| A crash eats your clip, because RAM buffers lose everything | The buffer lives on disk in crash-safe segments; after a crash, the next launch saves what survived |
-| Discord pings and voice chat leak into shared clips | Capture a game window and the clip carries that game's audio, nothing else. Monitor capture excludes Discord from the mix by default |
+| A crash eats your clip, because RAM buffers lose everything | The buffer lives on disk in crash-safe segments. After a crash, the next launch saves what survived |
+| Quitting throws away the last minutes | On an orderly exit with something buffered, DejaVu saves the buffer as an `_emergency` clip. 1.x cleared the buffer on exit |
+| Discord pings and voice chat leak into shared clips | Discord is recorded on no track. Recording it on its own track is a switch you turn on |
+| One mixed audio track, so you cannot cut the game from the voice chat | Per-app audio: each app is Off, Mix or Own. Own puts it on its own track |
 | `Replay_2024_final(3).mp4` filename chaos | Clips are named after the game that was on screen |
-| Saved clips eat your disk forever | An optional cap rolls the oldest clips off past 10/25/50 GB, and the newest is never touched |
 
 ---
 
-## Everything you can change (all in the tray menu)
+## Audio, app by app
 
-| Setting | Options |
+The clip's first track is the mix, and it is the one most players play. Per-app audio lets you decide app by app, from the tray (App audio) or from Settings, Apps:
+
+| Setting | What the clip gets |
 |---|---|
-| Buffer length | 5 / 10 / 15 / 20 / 25 min |
-| Capture | Auto (follows your game), any monitor, or one window |
-| Quality | Low / Medium / High. Constant-quality encoding: action gets the bits, menus cost almost nothing |
-| Frame rate | 30 to 240 fps, offered up to what your display can actually show |
-| Capture method | Windows Graphics Capture, or Desktop Duplication. Windows 10 paints a yellow border around anything the first one records and gives no way to turn it off; the second draws no border, at the cost of recording whole displays only |
-| System audio | On or off |
-| Microphone | Off by default. On mixes your default mic into the clip's audio |
-| Captured app audio only | On by default. With a window captured, the clip carries that app's audio alone, even when a virtual mixer like SteelSeries Sonar routes the app to its own output device |
-| Keep Discord out of clips | Applies to monitor capture; one click puts voice chat back into the mix |
-| Save sound | A chime when a clip saves, a low buzz when a save fails. Off if you prefer silence |
-| Replays folder | Open it or move it somewhere else, both from the menu |
-| Clip folder cap | Off / 10 / 25 / 50 GB |
-| Hotkey | Click-to-rebind dialog |
-| Corner indicator | Off, the red dot, or the app icon. It sits on the display being recorded, stays above fullscreen games, and never appears in your clips |
-| Notify about new versions | Off by default, so the app stays silent on the network. On, it asks gitlab.com a few times a day; on a scoop install, clicking the update balloon runs the whole update and restarts the app |
+| Off | The app is kept out of the clip |
+| Mix | The app is in the first track, mixed with the rest |
+| Own | The app gets a track of its own, so an editor can mute it or keep it |
 
-> **Yellow border on Windows 10?** That is the OS telling you something is capturing the
-> screen, and Windows 10 has no setting for it. Switch *Capture method* to Desktop
-> Duplication in the tray menu — it records displays rather than single windows, and
-> draws no border.
+A clip can carry up to 6 audio tracks, and players that handle separate tracks let you pick between them. An output device you add under "Also record these outputs" can get its own track as well. Discord stays out of every track until you turn on "Record Discord on its own track"; it never goes into the first track.
 
-> **Admin games:** if the hotkey stops working while a game with anti-cheat has focus, hit *Restart as administrator* in the tray once. That's a Windows rule, not ours.
+Sound timing is measured against the video, not assumed:
+
+- With an app kept out of track 1, the first track's onset was off by at most 0.06 ms in 60 runs.
+- A sound inside a stream that is already running is held to 3 ms and read 0 ms in 11 runs.
+- A sound that opens a stream of its own can start late. The Game track measured 4 to 6 ms in 11 runs and a device track 0 to 11 ms. The tests hold that case to 19 ms.
 
 ---
 
-## vs the big two
+## What you can change
 
-| | ShadowPlay | OBS Replay Buffer | DejaVu |
-|---|---|---|---|
-| Stays on | silently dies | manual start | always, and self-heals |
-| Crash survival | RAM, all lost | MKV remux dance | auto-recovers on boot |
-| "Saved" feedback | sometimes nothing | none natively | balloon, click to open |
-| Discord-free audio | no | manual per-app setup | default |
-| Install | NVIDIA App + overlay | full OBS + scenes | one exe (~160 KB) |
-| GPU | NVIDIA only | any | any with a hardware encoder |
+Everything is in the window under Settings, and the tray menu has the actions you use mid-game: Open DejaVu, Save now, Pause buffering, App audio, Open clips folder and Exit.
 
-<sub>Based on each tool's design and widely reported user complaints; both evolve, so verify against current versions.</sub>
+| Section | Options |
+|---|---|
+| Recording | Buffer length, quality, frame rate, capture target (Auto follows your game, any monitor, or one window), and the capture method |
+| Audio | System audio, microphone (off by default), Discord on its own track (off by default), captured app audio only, and the per-app list |
+| Apps | Which apps are Off, Mix or Own, and which extra outputs to record |
+| Saving | The save hotkey, the save sound, the corner indicator, the replays folder, and shrinking clips while the PC is idle |
+| Startup and updates | Start with Windows, notify about new versions (off by default), check for updates |
+| Administrator | Restart as administrator, for games whose anti-cheat takes the hotkey away |
+| Games | Frame rate, quality and HDR per game |
+| About | Version, third-party notices, "Built with [Slint](https://slint.dev)" |
 
-**Honest numbers:** while buffering 1440p60 at High, DejaVu's measured working set is about 160 MB, most of it the hardware encoder's own working space, and shrinking it further is an active work item. Paused, it's a tray icon. There is no overlay, no background service, and no FPS tax from an in-game UI. On modern GPUs (RTX 40+, RX 7000+, Arc) it records AV1, which gets you the same quality in roughly a third smaller files; everywhere else it falls back to H.264 on its own — including mid-session, if the encoder turns out to produce AV1 the container can't hold.
+> **Yellow border on Windows 10?** Windows draws it around anything that is being captured, and
+> it has no setting for it. Switch *Capture method* to Desktop Duplication in Settings, Recording.
+> It records whole displays rather than single windows and draws no border.
+
+> **Admin games:** if the hotkey stops working while a game with anti-cheat has focus, use
+> *Restart as administrator* once. That is a Windows rule: a normal process does not
+> receive hotkeys while an elevated window has focus.
+
+---
+
+## Shrinking saved clips
+
+While the PC is idle, DejaVu can re-encode a saved clip to AV1 and keep the result when it is smaller. Otherwise it keeps the original. It applies to new clips only. On real game footage at High, 1080p60, the re-encode saved 51, 80, 91 and 86 percent of the file size. At Medium, at Low and at 1440p some clips came out no smaller, and those kept the original. Turn it off in Settings, Saving.
+
+---
+
+## What it costs
+
+Measured on the release build of `2.0.0-beta.1`, on an idle desktop:
+
+| | Measured |
+|---|---|
+| Installed exe | 27.5 MB |
+| Setup, `DejaVu-Setup-2.0.0-beta.1.exe` | 10.2 MB |
+| Working set while buffering | 150 MB (median of 60 one-second samples) |
+| Private bytes while buffering | 229 MB (median of the same samples) |
+| CPU while buffering | 6.2 % of one core (mean over 59 s) |
+| Codec | AV1, 1920x1080 at 60 fps, on an RTX 4070 SUPER |
+
+The PC was an idle desktop on a 2560x1440, 144 Hz display with nothing moving on screen, so the working set and CPU are for that case. Games and busy screens raise them, and an in-game figure has not been measured yet. The 60-second clip that run saved on exit held 12 video frames, because the screen did not change.
+
+There is no overlay and no background service. On GPUs with hardware AV1 (RTX 40, RX 7000, Arc) it records AV1. Everywhere else it uses H.264, and it switches to H.264 on its own mid-session if the encoder's AV1 output cannot be read back.
 
 ---
 
@@ -92,26 +125,14 @@ That's the entire app. There is no main window and nothing to set up; every sett
 
 <br>
 
-- The capture engine is our own: frames go straight into a Media Foundation hardware encoder (AV1 where the GPU can, H.264 otherwise), never leave the GPU, and there are no third-party components in the app at all. Two sources feed it — Windows.Graphics.Capture by default, and DXGI Desktop Duplication for displays where the Windows 10 capture border has to go, which arrives without a cursor so one is drawn back in.
-- Capture never stops. The encoder rotates between one-minute fragmented-MP4 segment files, so a seam costs at most one frame, and killing the power mid-write still leaves playable files. Old segments delete themselves, which keeps disk use flat.
-- Saving stitches the segments covering your window into one standard MP4. It's a lossless remux, no re-encode, done in a couple of seconds.
-- Segments on disk at launch mean the last session died, so they're stitched into `recovered_*.mp4` automatically and you get a balloon. A recovered clip that won't decode is thrown away rather than handed to you.
-- If a capture source delivers zero frames, the buffer drops it for the main display and says so. A sleeping or locked screen just idles until you're back. Repeated hard failures pause it for a minute at a time between retries, and it reports that too; it never stops silently.
-- Replay audio matches what you capture. A captured window records that app's audio: through the app's own output device when a virtual mixer (SteelSeries Sonar, per-app output settings) routes it there, through include-mode process loopback otherwise. Monitor capture records the system mix with the `audioExclude` process trees removed (Discord, Canary, PTB, and Vesktop by default). Either way it's encoded to AAC live, muxed per segment, with the default mic mixed in when Microphone is on, and the route each session took is written to the log.
-- Everything the app does gets a line in `%APPDATA%\DejaVu\log.txt`, so a problem in the field leaves a trace instead of a vanished balloon.
-
-</details>
-
-<details>
-<summary><b>Runs on old PCs, and that's the point</b></summary>
-
-<br>
-
-DejaVu is built for roughly 2015 machines and up:
-
-- Windows 10 2004 or later. The same build provides the process-loopback audio device, so Discord exclusion works everywhere the app runs.
-- Any GPU with a hardware H.264 encoder: NVENC since 2012, QuickSync since 2011, AMD VCE since 2013. Without one, encoding falls back to software and costs CPU.
-- The buffer lives on disk instead of RAM by design. On an old 8 GB machine, RAM is what your game needs, and the buffer takes none of it. The disk writes are light enough for a 2015 hard drive.
+- The capture engine is DejaVu's own. Frames go to a hardware encoder through Media Foundation, AV1 where the GPU can and H.264 otherwise. Two sources feed it: Windows.Graphics.Capture by default, and DXGI Desktop Duplication for displays where the Windows 10 border has to go.
+- The encoder rotates between one-minute fragmented-MP4 segment files and deletes old ones, which keeps disk use flat. Killing the power mid-write still leaves playable files.
+- Saving stitches the segments covering your window into one standard MP4. It is a lossless remux with no re-encode.
+- Segments on disk at launch mean the last session died. They are stitched into a `recovered_*.mp4` clip automatically and you get a balloon. A recovered clip that does not decode is discarded rather than handed to you.
+- If a capture source delivers zero frames, the buffer drops to the main display and says so. A sleeping or locked screen idles until you are back.
+- Audio is encoded to AAC live and muxed per segment. The route each session took is written to the log.
+- Everything the app does gets a line in `%APPDATA%\DejaVu\log.txt`.
+- The window is built with [Slint](https://slint.dev). The AV1 encoder is SVT-AV1. `THIRD-PARTY-NOTICES.txt` lists everything the exe includes.
 
 </details>
 
@@ -120,49 +141,47 @@ DejaVu is built for roughly 2015 machines and up:
 
 <br>
 
-- The buffer lives in `%LOCALAPPDATA%\DejaVu\buffer` and is wiped on a clean exit. After a crash it becomes your recovered clip instead.
-- Nothing leaves your machine. No uploads, no account, no telemetry. The app never phones home; the update check in the tray menu runs only when you click it. The one exception is opt-in: turn on "Notify about new versions" and it asks gitlab.com a few times a day, which means that server sees your IP.
-- Failure balloons offer "click to report": that click only copies a short report (the log tail, usernames scrubbed) to your clipboard and opens the DejaVu Discord, for you to paste in #support or just close. The app itself sends nothing, ever.
-- Pause buffering any time from the tray; the dot turns grey.
-- The mic is off unless you turn it on, and Discord voices are kept out of the mix by default.
+- The buffer lives in `%LOCALAPPDATA%\DejaVu\buffer`. After a crash it becomes your recovered clip. On a clean exit DejaVu saves it as an `_emergency` clip.
+- Nothing leaves your machine: no uploads, no account, no telemetry. The one network call is opt-in. With "Notify about new versions" on, DejaVu asks gitlab.com for the latest release about two minutes after launch and every 6 hours after that, and that server sees your IP. "Check for updates" asks once, when you click it.
+- Failure balloons offer "click to report". The click copies a short report (the log tail, usernames scrubbed) to your clipboard for you to paste or close. The app itself sends nothing.
+- Pause buffering from the tray at any time. The microphone is off unless you turn it on.
 
 </details>
 
 <details>
-<summary><b>Files &amp; config</b></summary>
+<summary><b>Files and config</b></summary>
 
 <br>
 
 | Where | What |
 |---|---|
-| `Videos\DejaVu` | your saved replays |
-| `%APPDATA%\DejaVu\config.json` | all settings (missing keys fill themselves in; out-of-range values are clamped in memory without rewriting your file) |
+| `Videos\DejaVu` | your saved clips |
+| `%APPDATA%\DejaVu\config.json` | settings, shared with 1.x. Missing keys fill themselves in |
+| `%APPDATA%\DejaVu\apps.json` | the per-app audio choices (Off, Mix or Own) |
+| `%APPDATA%\DejaVu\window.json` | the window's size and position |
+| `%APPDATA%\DejaVu\log.txt` | the log |
 | `%LOCALAPPDATA%\DejaVu\buffer` | the rolling buffer |
 
-Config keys: `bufferMinutes` (5 to 25) · `quality` · `fps` · `saveHotkey` · `saveRoot` · `captureTarget` (`"auto"` or `\\.\DISPLAY2`) · `showIndicator` · `indicatorStyle` (`"dot"` or `"icon"`) · `systemAudio` · `microphone` · `appAudioOnly` · `clipCapGB` · `audioExclude` · `saveSound` · `updateNotify` · `captureBackend` (`"wgc"` or `"duplication"`)
+To run DejaVu against other folders, for a test, set `DEJAVU_DATA_DIR` and `DEJAVU_BUFFER_DIR`.
 
 </details>
 
 <details>
-<summary><b>Building &amp; tests</b></summary>
+<summary><b>Building and tests</b></summary>
 
 <br>
 
 ```
-dotnet build src/DejaVu/DejaVu.csproj
-dotnet run --project tests/DejaVu.Tests            # unit tests
-dotnet run --project tests/DejaVu.Tests -- smoke   # + live capture / crash-recovery / audio-exclusion proof
-dotnet run --project tests/DejaVu.Tests -- soak 12 # crash-kill soak: hard-kills a recording process at
-                                                   # random moments, then proves every recovered clip
-                                                   # decodes head to tail ("soak 500" = overnight run)
+cargo build --release --locked -p dejavu   # target/release/DejaVu.exe
+cargo test --workspace --locked            # pure tests, no desktop or GPU needed
 ```
 
-The smoke test records the real screen and plays a test tone to prove exclusion strips it from the captured mix. It skips itself if the screen is locked or asleep, since a sleeping desktop delivers no frames.
+The capture, encode and audio suites need a desktop and a GPU and are ignored by default. [`CONTRIBUTING.md`](CONTRIBUTING.md) lists every suite, how to run it, and the Rust, MSVC, NASM and CMake setup. The 1.x C# code stays in `src/` as the behavioral reference.
 
 </details>
 
 <details>
-<summary><b>Icons &amp; brand files</b></summary>
+<summary><b>Icons and brand files</b></summary>
 
 <br>
 
@@ -173,7 +192,7 @@ python tools/make-icons.py              # writes into assets/
 python tools/make-icons.py --out DIR    # or anywhere else, to compare
 ```
 
-It writes `assets/app.ico` (16, 20, 24, 32, 40, 48, 64, 256), `assets/tray-light.ico` (white glyph for dark taskbars) and `assets/tray-dark.ico` (ink glyph for light taskbars), their recording twins `assets/tray-recording-light.ico` / `tray-recording-dark.ico` (red dot), all 16 to 48 including 28 for 175% scaling, `assets/logo.png`, and the SVG masters in `assets/brand/`. Sizes up to 64 are hand-tuned pixel cuts (the `TRAY` and `TILE` tables), not downscales; change the mark there, never by editing the generated files. Usage rules are in [`assets/brand/guidelines.md`](assets/brand/guidelines.md).
+It writes `assets/app.ico`, the tray icons for light and dark taskbars and their recording twins, `assets/logo.png`, and the SVG masters in `assets/brand/`. Sizes up to 64 are hand-tuned pixel cuts (the `TRAY` and `TILE` tables), not downscales. Change the mark there, never by editing the generated files. Usage rules are in [`assets/brand/guidelines.md`](assets/brand/guidelines.md).
 
 </details>
 
@@ -181,6 +200,6 @@ It writes `assets/app.ico` (16, 20, 24, 32, 40, 48, 64, 256), `assets/tray-light
 
 <div align="center">
 
-**[MIT license](LICENSE)** · sibling of [Memento](https://github.com/blancodagoat/memento), the screenshot tool that stays out of your way
+**[MIT license](LICENSE)**
 
 </div>
