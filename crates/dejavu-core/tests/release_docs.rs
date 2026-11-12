@@ -903,6 +903,7 @@ fn notes_dry_run_uses_the_file() {
 const VIDEO_CLAIMS: &str = ".superpowers/launch/claims.txt";
 const VIDEO_CAPTIONS: &str = ".superpowers/launch/composition/captions.js";
 const VIDEO_SHARE_COPY: &str = ".superpowers/launch/share-copy.txt";
+const VIDEO_SLOGANS: &str = ".superpowers/launch/slogans.txt";
 
 /// The double-quoted strings of a captions file: one caption per line, written as `"text",`.
 fn quoted_captions(text: &str) -> Vec<String> {
@@ -950,10 +951,16 @@ fn captions_are_matched_whole_or_as_joined_lines() {
     assert!(!caption_is_listed(&captions, 2, &claims));
 }
 
-/// Every sentence the launch video shows, and every line of its share copy, is in README or
-/// the release notes word for word. A later edit to either document that breaks a claim fails
-/// here, and the video has to be rendered again. The composition may only draw text that is
-/// part of a listed claim.
+/// What the launch video may draw, in three lists kept apart:
+/// - `claims.txt`, plain line: a sentence that is in README or the release notes word for word.
+/// - `claims.txt`, `caption <= backing`: a caption in the video's own words that states a fact.
+///   It names the sentence that backs it, and that sentence is in README or the notes word for
+///   word (several, joined by ` + `, are each checked).
+/// - `slogans.txt`: taglines that state no fact. No digits, so a figure cannot hide there.
+///
+/// A later edit to either document that breaks a backing sentence fails here, and the video has
+/// to be looked at again. The composition may only draw text from these lists, and the share
+/// copy only plain claims.
 #[test]
 fn video_claims_are_in_the_docs() {
     if !exists(VIDEO_CLAIMS) {
@@ -967,23 +974,62 @@ fn video_claims_are_in_the_docs() {
     let readme = read("README.md");
     let notes = read(&notes_path());
     let claims_text = read(VIDEO_CLAIMS);
-    let claims: Vec<&str> = claims_text
+    let listed: Vec<&str> = claims_text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    assert!(claims.len() >= 5, "{VIDEO_CLAIMS} lists too few claims");
+    assert!(listed.len() >= 5, "{VIDEO_CLAIMS} lists too few claims");
     let forbidden: Vec<String> = FORBIDDEN_HEX.iter().map(|h| unhex(h)).collect();
-    for claim in &claims {
-        assert!(
-            readme.contains(claim) || notes.contains(claim),
-            "the video claims {claim:?}, which neither README nor the notes say"
-        );
-        assert!(!claim.contains('\u{2014}'), "em dash in claim {claim:?}");
-        let lower = claim.to_lowercase();
+    let clean = |text: &str, what: &str| {
+        assert!(!text.contains('\u{2014}'), "em dash in {what} {text:?}");
+        let lower = text.to_lowercase();
         assert!(
             !forbidden.iter().any(|f| lower.contains(f.as_str())),
-            "claim {claim:?} names the assistant or its vendor"
+            "{what} {text:?} names the assistant or its vendor"
+        );
+    };
+    // `plain` are document sentences; `claims` adds the captions that name a backing sentence.
+    let mut plain: Vec<&str> = Vec::new();
+    let mut claims: Vec<&str> = Vec::new();
+    for line in &listed {
+        clean(line, "claim");
+        let (caption, backing) = match line.split_once(" <= ") {
+            Some((caption, backing)) => (caption.trim(), backing.trim()),
+            None => (*line, *line),
+        };
+        assert!(!caption.is_empty(), "claim {line:?} has no caption");
+        for sentence in backing.split(" + ").map(str::trim) {
+            assert!(
+                !sentence.is_empty() && (readme.contains(sentence) || notes.contains(sentence)),
+                "the video says {caption:?} on {sentence:?}, which neither README nor the notes say"
+            );
+        }
+        if caption == backing {
+            plain.push(caption);
+        }
+        claims.push(caption);
+    }
+    let slogans_text = if exists(VIDEO_SLOGANS) {
+        read(VIDEO_SLOGANS)
+    } else {
+        String::new()
+    };
+    let slogans: Vec<&str> = slogans_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(slogans.len() <= 8, "{VIDEO_SLOGANS} lists too many slogans");
+    for slogan in &slogans {
+        clean(slogan, "slogan");
+        assert!(
+            !slogan.chars().any(|c| c.is_ascii_digit()),
+            "slogan {slogan:?} carries a figure; figures are claims"
+        );
+        assert!(
+            !claims.contains(slogan),
+            "{slogan:?} is listed as a claim and as a slogan"
         );
     }
     let captions = quoted_captions(&read(VIDEO_CAPTIONS));
@@ -993,8 +1039,8 @@ fn video_claims_are_in_the_docs() {
     );
     for (i, caption) in captions.iter().enumerate() {
         assert!(
-            caption_is_listed(&captions, i, &claims),
-            "the composition draws {caption:?}, which {VIDEO_CLAIMS} does not list"
+            caption_is_listed(&captions, i, &claims) || caption_is_listed(&captions, i, &slogans),
+            "the composition draws {caption:?}, which neither {VIDEO_CLAIMS} nor {VIDEO_SLOGANS} lists"
         );
     }
     let share = read(VIDEO_SHARE_COPY);
@@ -1009,8 +1055,8 @@ fn video_claims_are_in_the_docs() {
     );
     for line in lines {
         assert!(
-            claims.contains(&line),
-            "the share copy says {line:?}, which {VIDEO_CLAIMS} does not list"
+            plain.contains(&line),
+            "the share copy says {line:?}, which {VIDEO_CLAIMS} does not list as a document sentence"
         );
     }
 }
