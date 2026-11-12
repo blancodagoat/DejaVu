@@ -817,16 +817,18 @@ fn s3_secs() -> String {
 
 /// Spike S3 (plan P1d, there named `apps_s3_concurrent_includes`): 1, 4, 8 and 16 include
 /// captures of quiet child apps, each held for `DEJAVU_S3_SECS` seconds (default 30) with
-/// 8 activated in parallel, then 1,000 open-and-close rounds of 8. Bars: no activation
+/// 8 activated in parallel, then 2,000 open-and-close rounds of 8. Bars: no activation
 /// failure, 8 active within 5 s, every capture hears its app's burst right after it
 /// opened and again after the hold, the probe's CPU at most 3 % of a core at 8, no growth
-/// in handles, threads or private bytes. The CPU reading is the probe's own share on the
+/// in handles, threads or heap bytes. The CPU reading is the probe's own share on the
 /// PC it runs on; it does not settle the plan's bar, which is for a 4500U core. Every
 /// burst is `TONE_PEAK_DUAL`, one at a time, asked for by the probe once the captures
-/// are open. The growth limit is 5 % plus a slack (1 MB of private bytes): it catches a
-/// capture or a thread that is never released, not the 60 to 190 bytes per activation the
-/// spike measured over rotations (spike doc C.5, open). Named `dev_*`: it plays on the
-/// default endpoint (nextest `audio` group).
+/// are open. The rotation (2,000 rounds of 8) is judged by the least-squares slope of the
+/// bytes in busy heap blocks, under `S3_SLOPE_BAR` (16) bytes per activation: the buffer's
+/// path reads -0.5 to 3.7, a deliberate 64 byte leak per activation 64 to 66 (spike doc
+/// C.5). Private bytes climb early and level off, as a raw loop with no DejaVu code does,
+/// so they only have a 4 MB cap; handles and threads keep 5 % plus their slack. Named
+/// `dev_*`: it plays on the default endpoint (nextest `audio` group).
 #[test]
 #[ignore = "desktop"]
 fn dev_s3_concurrent_includes() {
@@ -847,7 +849,7 @@ fn dev_s3_concurrent_includes() {
             None => failures.push(format!("n={n}: no verdict (exit {status:?})")),
         }
     }
-    let (text, status) = probe_apps(&["rotate", "8", "count", "1000"]);
+    let (text, status) = probe_apps(&["rotate", "8", "count", "2000"]);
     match text.lines().find(|l| l.starts_with("S3 rotate verdict ")) {
         Some(v) if v.contains("pass true") => {}
         Some(v) => failures.push(v.to_string()),
