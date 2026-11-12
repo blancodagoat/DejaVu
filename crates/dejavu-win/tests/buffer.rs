@@ -2013,16 +2013,32 @@ fn audio_restarted_discord_hits_the_guard_within_2s() {
     let _activity = Activity::start();
     let d = dir("s6-restart");
     let (b, failures, buffer_dir, _) =
-        audio_buffer(&d, 30, &[DISCORD_CLIENT], |c| c.discord_track = false);
+        apps_buffer(&d, 30, &[DISCORD_CLIENT], |c| c.discord_track = false);
     let first = dejavu_win::testutil::child_named(
         DISCORD_CLIENT,
-        &["tone", "5000", "40000", "long", "dual"],
+        &["tone", "5000", "40000", "long", "dual", "marked"],
     )
     .expect("the Discord stand-in");
     let ours = ours(true);
+    let log_from = log_text().len();
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(secs(2));
+    // On a sum route a restarted app is not a member, so it stays out by construction and
+    // the guard has nothing to catch. Other apps playing on this PC choose that route.
+    // The guard's 2 s bound is only exercised on the exclude route, so say so.
+    if log_text()
+        .get(log_from..)
+        .unwrap_or("")
+        .contains("system mix as a sum of")
+    {
+        println!(
+            "SKIP audio_restarted_discord_hits_the_guard_within_2s: the route is a sum of apps (other apps are playing), the guard's exclude-route hit was not exercised"
+        );
+        drop((first, ours));
+        b.shutdown();
+        return;
+    }
     let mut old = first;
     for round in 0..2 {
         let old_pid = old.pid;
@@ -2032,7 +2048,7 @@ fn audio_restarted_discord_hits_the_guard_within_2s() {
         let at = chrono::Local::now().naive_local();
         let new = dejavu_win::testutil::child_named(
             DISCORD_CLIENT,
-            &["tone", "5000", "40000", "long", "dual"],
+            &["tone", "5000", "40000", "long", "dual", "marked"],
         )
         .expect("the restarted stand-in");
         assert_ne!(new.pid, old_pid, "the restart has a new pid");
@@ -2868,13 +2884,21 @@ fn apps_s9_rotation_storm_and_saves() {
     // The design's bar is the p99 equal to the Mix alone; the same quarter plus 100 ms
     // of slack as the median, since two phases never tie. Only judged with 200 saves a
     // phase, where the p99 is not just the slowest save.
+    // Under 200 saves a phase the p99 is just the slowest save, so the bar cannot be
+    // judged. That fails the test unless a shorter run was asked for with DEJAVU_S9_SECS.
     if alone.len() >= 200 && storm.len() >= 200 {
         assert!(
             s <= a + a / 4 + ms(100),
             "S9: the p99 save took {s:?} in the storm against {a:?} with the Mix alone"
         );
     } else {
-        println!("S9: p99 not judged, under 200 saves a phase");
+        assert!(
+            std::env::var("DEJAVU_S9_SECS").is_ok(),
+            "S9: only {} and {} saves, under 200 a phase: the p99 was not judged",
+            alone.len(),
+            storm.len()
+        );
+        println!("S9: p99 NOT JUDGED, under 200 saves a phase (short run asked for)");
     }
     assert!(
         s < RESTART_BOUND && a < RESTART_BOUND,
