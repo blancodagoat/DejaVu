@@ -901,3 +901,95 @@ fn notes_dry_run_uses_the_file() {
     assert_eq!(control.0, Some(3), "{}", control.1);
     assert!(control.1.contains("no release notes"), "{}", control.1);
 }
+
+/// The launch video's claim list, the caption strings its composition draws and the share copy.
+/// They live in the private working folder, which the public tree does not have.
+const VIDEO_CLAIMS: &str = ".superpowers/launch/claims.txt";
+const VIDEO_CAPTIONS: &str = ".superpowers/launch/composition/captions.js";
+const VIDEO_SHARE_COPY: &str = ".superpowers/launch/share-copy.txt";
+
+/// The double-quoted strings of a captions file: one caption per line, written as `"text",`.
+fn quoted_captions(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim().trim_end_matches(',');
+            let inner = l.strip_prefix('"')?.strip_suffix('"')?;
+            Some(inner.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn quoted_captions_reads_one_string_per_line() {
+    let text = "window.CAPTIONS = [
+  \"One key saves them.\",
+  \"DejaVu 2.0\"
+];
+";
+    assert_eq!(quoted_captions(text), ["One key saves them.", "DejaVu 2.0"]);
+}
+
+/// Every sentence the launch video shows, and every line of its share copy, is in README or
+/// the release notes word for word. A later edit to either document that breaks a claim fails
+/// here, and the video has to be rendered again. The composition may only draw text that is
+/// part of a listed claim.
+#[test]
+fn video_claims_are_in_the_docs() {
+    if !exists(VIDEO_CLAIMS) {
+        assert!(
+            !exists("docs/superpowers/HANDOFF.md"),
+            "the private tree has no {VIDEO_CLAIMS}"
+        );
+        eprintln!("SKIP: no launch video in this tree");
+        return;
+    }
+    let readme = read("README.md");
+    let notes = read(&notes_path());
+    let claims_text = read(VIDEO_CLAIMS);
+    let claims: Vec<&str> = claims_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(claims.len() >= 5, "{VIDEO_CLAIMS} lists too few claims");
+    let forbidden: Vec<String> = FORBIDDEN_HEX.iter().map(|h| unhex(h)).collect();
+    for claim in &claims {
+        assert!(
+            readme.contains(claim) || notes.contains(claim),
+            "the video claims {claim:?}, which neither README nor the notes say"
+        );
+        assert!(!claim.contains('\u{2014}'), "em dash in claim {claim:?}");
+        let lower = claim.to_lowercase();
+        assert!(
+            !forbidden.iter().any(|f| lower.contains(f.as_str())),
+            "claim {claim:?} names the assistant or its vendor"
+        );
+    }
+    let captions = quoted_captions(&read(VIDEO_CAPTIONS));
+    assert!(
+        captions.len() >= 5,
+        "{VIDEO_CAPTIONS} holds too few captions"
+    );
+    for caption in &captions {
+        assert!(
+            claims.iter().any(|c| c.contains(caption.as_str())),
+            "the composition draws {caption:?}, which {VIDEO_CLAIMS} does not list"
+        );
+    }
+    let share = read(VIDEO_SHARE_COPY);
+    let lines: Vec<&str> = share
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(
+        (1..=4).contains(&lines.len()),
+        "{VIDEO_SHARE_COPY} is 1 to 3 sentences and the link"
+    );
+    for line in lines {
+        assert!(
+            claims.contains(&line),
+            "the share copy says {line:?}, which {VIDEO_CLAIMS} does not list"
+        );
+    }
+}
