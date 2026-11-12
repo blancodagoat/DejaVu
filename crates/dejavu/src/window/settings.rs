@@ -2454,12 +2454,12 @@ mod tests {
             rows,
             [
                 (
-                    "Spotify".to_string(),
+                    "Google Chrome".to_string(),
                     vec!["Off".to_string(), "Mix".into(), "Own track".into()],
                     1
                 ),
                 (
-                    "Google Chrome".to_string(),
+                    "Spotify".to_string(),
                     vec!["Off".to_string(), "Mix".into(), "Own track".into()],
                     1
                 ),
@@ -2469,13 +2469,13 @@ mod tests {
                     0
                 ),
             ],
-            "loudest first; DejaVu and Discord are not app rows"
+            "by title; DejaVu and Discord are not app rows"
         );
         assert_eq!(vm.get_discord_clients().row_count(), 1);
         // A pick shows at once and goes to the shell as an App audio command.
         vm.invoke_pick_app("spotify".into(), 2);
-        assert_eq!(vm.get_apps().row_data(0).unwrap().selected, 2);
-        assert_eq!(vm.get_apps().row_data(0).unwrap().note, apps::NEXT_SEGMENT);
+        assert_eq!(vm.get_apps().row_data(1).unwrap().selected, 2);
+        assert_eq!(vm.get_apps().row_data(1).unwrap().note, apps::NEXT_SEGMENT);
         // A pin on an app without an entry stores its state first.
         vm.invoke_pin_app("chrome".into(), true);
         vm.invoke_add_app("  Notepad.exe ".into());
@@ -2491,7 +2491,7 @@ mod tests {
                 Command::AppState("notepad".into(), AppState::Mix),
             ]
         );
-        assert!(vm.get_apps().row_data(1).unwrap().pinned);
+        assert!(vm.get_apps().row_data(0).unwrap().pinned);
         // A meter tick updates rows in place.
         *r.host.apps.borrow_mut() = playing(&[("spotify", 0.1), ("chrome", 0.2)]);
         vm.invoke_apps_tick();

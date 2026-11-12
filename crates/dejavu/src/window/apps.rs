@@ -179,12 +179,13 @@ pub fn page(
         }
     };
     let mut rows: Vec<AppRow> = live.iter().map(|k| row(k, true)).collect();
-    // Most active first: the loudest, then pinned, then by title.
+    // A stable order, so rows do not move under the pointer while the meters tick:
+    // pinned first, then by title. The peak drives the meter only (the tray sorts by it).
     rows.sort_by(|a, b| {
-        b.peak
-            .total_cmp(&a.peak)
-            .then(b.pinned.cmp(&a.pinned))
+        b.pinned
+            .cmp(&a.pinned)
             .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            .then(a.key.cmp(&b.key))
     });
     let mut remembered: Vec<AppRow> = input
         .map
@@ -286,10 +287,10 @@ pub struct TrayApp {
 /// The tray's "App audio" submenu: up to `TRAY_APPS` apps playing now, most active first,
 /// then the one Discord control.
 pub fn tray_apps(p: &AppsPage, sum_route: bool) -> Vec<TrayApp> {
-    let mut out: Vec<TrayApp> = p
-        .apps
-        .iter()
-        .filter(|r| r.live)
+    let mut live: Vec<&AppRow> = p.apps.iter().filter(|r| r.live).collect();
+    live.sort_by(|a, b| b.peak.total_cmp(&a.peak)); // stable: ties keep the page order
+    let mut out: Vec<TrayApp> = live
+        .into_iter()
         .take(TRAY_APPS)
         .map(|r| TrayApp {
             label: r.title.clone(),
@@ -483,8 +484,8 @@ mod tests {
             3,
             "{notes:?}"
         );
-        assert_eq!(p.apps[0].key, "own6");
-        assert_eq!(p.apps[0].note, NEXT_SEGMENT);
+        let own6 = p.apps.iter().find(|r| r.key == "own6").unwrap();
+        assert_eq!(own6.note, NEXT_SEGMENT);
         let tray = tray_apps(&p, true);
         assert_eq!(tray.iter().filter(|t| t.note.is_some()).count(), 3);
     }
@@ -531,5 +532,28 @@ mod tests {
                 Command::AppPinned("chrome".into(), true)
             ]
         );
+    }
+
+    #[test]
+    fn page_order_is_stable_when_peaks_swap() {
+        let c = cfg();
+        let keys = |input: &AppsInput| -> Vec<String> {
+            page(input, &c, false, &BTreeSet::new())
+                .apps
+                .iter()
+                .map(|r| r.key.clone())
+                .collect()
+        };
+        let a = fake_input(&[("spotify", 0.9), ("chrome", 0.1)]);
+        let b = fake_input(&[("spotify", 0.1), ("chrome", 0.9)]);
+        assert_eq!(keys(&a), keys(&b), "swapped peaks keep the row order");
+        let tray = |i: &AppsInput| -> Vec<String> {
+            tray_apps(&page(i, &c, false, &BTreeSet::new()), false)
+                .iter()
+                .map(|t| t.label.clone())
+                .collect()
+        };
+        assert_eq!(tray(&a)[0], "Spotify");
+        assert_eq!(tray(&b)[0], "Google Chrome", "the tray stays loudest first");
     }
 }
