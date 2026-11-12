@@ -957,10 +957,15 @@ fn verdict_range(line: &str, key: &str) -> Option<(f64, f64)> {
 /// endpoint to exclude to sum, same onset. Each route's onset is read against the
 /// endpoint capture's by the S1 tool (`dejavu-probe apps sum 2 runs 5`): the endpoint
 /// route is the reference (position 0), the sum is calibrated to it, and the exclude
-/// route is whatever `exclude_vs_endpoint_ms` prints. The steps are the differences of
-/// those positions at their extremes. The numbers are printed; the test fails when a
-/// step is over 15 ms, the finding the plan's Q9 answers (a per-kind offset in remux).
-/// Named `dev_*`: it plays on the default endpoint.
+/// route is whatever `exclude_vs_endpoint_ms` prints. In a clip each route's segment is
+/// then moved by the save as its sidecar's route says (`route_audio_shift_100ns`, the
+/// remedy of the plan's Q9): the exclude route earlier by 27.65 ms, the sum and the
+/// endpoint not at all. The steps are the differences of the moved positions at their
+/// extremes, and the test fails when one is over 15 ms (owner's bar: under 20 ms). That
+/// the save applies exactly that move to a segment of each route is checked on files by
+/// `media_save_moves_a_process_loopback_segment` and
+/// `media_concat_keeps_moved_segments_in_order` (`tests/remux.rs`); the raw steps are
+/// printed too. Named `dev_*`: it plays on the default endpoint.
 #[test]
 #[ignore = "desktop"]
 fn dev_s2_route_step_inside_one_clip() {
@@ -976,12 +981,31 @@ fn dev_s2_route_step_inside_one_clip() {
         panic!("S2: the exclude route was not measured: {v}");
     };
     let (sum_lo, sum_hi) = verdict_range(v, "range_ms").unwrap_or((0.0, 0.0));
+    let raw_exclude = ex_lo.abs().max(ex_hi.abs());
+    // The save's move per route, in ms (100 ns / 10 000).
+    use dejavu_core::remux_plan::route_audio_shift_100ns;
+    use dejavu_core::tracks::RouteKind;
+    let moved = |r: RouteKind| route_audio_shift_100ns(Some(r), None) as f64 / 10_000.0;
+    let (ex_lo, ex_hi) = (
+        ex_lo + moved(RouteKind::Exclude),
+        ex_hi + moved(RouteKind::Exclude),
+    );
+    let (sum_lo, sum_hi) = (
+        sum_lo + moved(RouteKind::Sum),
+        sum_hi + moved(RouteKind::Sum),
+    );
+    assert_eq!(
+        moved(RouteKind::Endpoint),
+        0.0,
+        "the endpoint route is the reference"
+    );
     let endpoint_to_exclude = ex_lo.abs().max(ex_hi.abs());
     let endpoint_to_sum = sum_lo.abs().max(sum_hi.abs());
     let exclude_to_sum = (ex_lo - sum_hi).abs().max((ex_hi - sum_lo).abs());
     println!(
-        "S2 steps ms: endpoint to exclude {endpoint_to_exclude:.1} (exclude {ex_lo:+.1}..{ex_hi:+.1}), \
-         endpoint to sum {endpoint_to_sum:.1} (sum {sum_lo:+.2}..{sum_hi:+.2}), exclude to sum {exclude_to_sum:.1}, bar {S2_BAR_MS}"
+        "S2 steps ms after the save's move: endpoint to exclude {endpoint_to_exclude:.1} (exclude {ex_lo:+.1}..{ex_hi:+.1}, \
+         {raw_exclude:.1} before the move), endpoint to sum {endpoint_to_sum:.1} (sum {sum_lo:+.2}..{sum_hi:+.2}), \
+         exclude to sum {exclude_to_sum:.1}, bar {S2_BAR_MS}"
     );
     assert!(
         endpoint_to_sum <= S2_BAR_MS,
@@ -989,7 +1013,7 @@ fn dev_s2_route_step_inside_one_clip() {
     );
     assert!(
         endpoint_to_exclude <= S2_BAR_MS && exclude_to_sum <= S2_BAR_MS,
-        "S2: a clip that changes route steps by up to {:.1} ms at the exclude boundary (bar {S2_BAR_MS} ms): remux applies the per-kind offset (Q9)",
+        "S2: a clip that changes route steps by up to {:.1} ms at the exclude boundary after the save's move (bar {S2_BAR_MS} ms)",
         endpoint_to_exclude.max(exclude_to_sum)
     );
 }

@@ -494,6 +494,183 @@ fn media_mux_parallel_n_streams() {
     assert!(!Path::new(&part).exists(), "no part file left");
 }
 
+/// Joins a fresh `vid_` fixture with an `aud_` fixture of `tracks` audio streams and the
+/// sidecar `sidecar` (none for `None`) through the buffer's join, as a segment's end
+/// does, and returns the `seg_` file.
+fn joined_segment(d: &Path, name: &str, tracks: u32, sidecar: Option<&str>) -> PathBuf {
+    let v = fixture(d, &format!("vid_{name}.mp4"), &spec(320, 240, false));
+    let a = d.join(format!("aud_{name}.mp4"));
+    let extras = FixtureExtras {
+        audio_tracks: tracks,
+        ..Default::default()
+    };
+    write_fixture_ex(&a, &spec(320, 240, true), &extras).unwrap();
+    if let Some(text) = sidecar {
+        std::fs::write(tracks_sidecar(&a), text).unwrap();
+    }
+    let seg = d.join(format!("seg_{name}.mp4"));
+    dejavu_win::buffer::join_segment(&v, &a, &seg);
+    assert!(seg.is_file(), "{name}: joined");
+    seg
+}
+
+fn audio_times(p: &Path, k: u32) -> Vec<i64> {
+    dejavu_win::mf::audio_sample_times_track(p, k).unwrap()
+}
+
+/// The S2 remedy (spike S2, owner Q9): a segment whose sidecar says track 1 was a
+/// process-loopback capture (`route:exclude`, `route:app-only`) keeps that route next to
+/// its `seg_` file through the join, and a save moves every audio stream of it earlier
+/// by the known lag (27.65 ms) or the sidecar's measured one. The video, old segments
+/// (no route line) and the endpoint and sum routes keep their times; the `seg_` file
+/// itself is never moved (a file cannot hold the negative times).
+#[test]
+#[ignore = "media"]
+fn media_save_moves_a_process_loopback_segment() {
+    let _g = ComGuard::mta();
+    let d = dir("save-route");
+    let clip_of = |seg: &Path, name: &str| -> PathBuf {
+        let out = d.join(format!("clip_{name}.mp4"));
+        concat(&[seg.to_path_buf()], &out).unwrap();
+        out
+    };
+    let base_seg = joined_segment(&d, "old", 3, Some("Mix,Game,Discord"));
+    assert!(
+        !tracks_sidecar(&base_seg).exists(),
+        "a named old segment keeps no sidecar"
+    );
+    let base = clip_of(&base_seg, "old");
+    let base_times: Vec<Vec<i64>> = (0..3).map(|k| audio_times(&base, k)).collect();
+    assert!(base_times.iter().all(|t| t.len() > 10));
+    let base_video = probe_video(&base, 1000).unwrap();
+    let frame = base_times[0][1] - base_times[0][0];
+    let cases: [(&str, &str, i64); 5] = [
+        ("endpoint", "Mix,Game,Discord\nroute:endpoint", 0),
+        ("sum", "Mix,Game,Discord\nroute:sum", 0),
+        ("exclude", "Mix,Game,Discord\nroute:exclude", -276_500),
+        ("apponly", "Mix,Game,Discord\nroute:app-only", -276_500),
+        (
+            "measured",
+            "Mix,Game,Discord\nroute:exclude\nlag-us:31000",
+            -310_000,
+        ),
+    ];
+    for (name, text, shift) in cases {
+        let seg = joined_segment(&d, name, 3, Some(text));
+        assert_eq!(audio_names(&seg), ["Mix", "Game", "Discord"], "{name}");
+        assert_eq!(
+            tracks_sidecar(&seg).exists(),
+            shift != 0,
+            "{name}: the route stays next to the segment only when it moves it"
+        );
+        // The segment file holds the capture's times.
+        assert_eq!(
+            audio_times(&seg, 0),
+            audio_times(&base_seg, 0),
+            "{name}: seg_ unmoved"
+        );
+        let clip = clip_of(&seg, name);
+        assert_eq!(audio_names(&clip), ["Mix", "Game", "Discord"], "{name}");
+        for (k, want) in base_times.iter().enumerate() {
+            let got = audio_times(&clip, k as u32);
+            // Moved earlier, the frames before the clip's start are left out: the
+            // first frame kept is the first one at or after 0.
+            let kept: Vec<i64> = want.iter().map(|w| w + shift).filter(|t| *t >= 0).collect();
+            assert_eq!(got.len(), kept.len(), "{name} stream {k}: {got:?}");
+            // Fixtures written apart differ by a fraction of a sample in their AAC
+            // times; 0.1 ms tells that from a 27.65 ms move.
+            for (g, w) in got.iter().zip(&kept) {
+                assert!((g - w).abs() <= 1_000, "{name} stream {k}: {g} for {w}");
+            }
+            if shift != 0 {
+                assert!(got[0] < frame, "{name} stream {k}: starts within a frame");
+            }
+        }
+        let video = probe_video(&clip, 1000).unwrap();
+        assert_eq!(
+            (video.frames, video.duration_100ns),
+            (base_video.frames, base_video.duration_100ns),
+            "{name}: the video keeps its times"
+        );
+    }
+    // A Mix-alone segment carries its route in a sidecar of one title.
+    let mix_seg = joined_segment(&d, "mix", 1, Some("Mix\nroute:exclude"));
+    assert!(tracks_sidecar(&mix_seg).exists());
+    let plain_seg = joined_segment(&d, "plain", 1, None);
+    let (p, m) = (
+        audio_times(&clip_of(&plain_seg, "plain"), 0),
+        audio_times(&clip_of(&mix_seg, "mix"), 0),
+    );
+    let kept: Vec<i64> = p.iter().map(|t| t - 276_500).filter(|t| *t >= 0).collect();
+    assert_eq!(m.len(), kept.len());
+    assert!(m.iter().zip(&kept).all(|(m, k)| (m - k).abs() <= 1_000));
+}
+
+/// A clip that steps from an endpoint segment to a moved exclude segment, to another
+/// one and back to the endpoint: audio times only go forward, the second exclude
+/// segment follows the first with no hole and no overlap, at an endpoint-to-exclude
+/// step at most half a frame lies over the endpoint's last sound and no hole opens, and
+/// every video frame is kept.
+#[test]
+#[ignore = "media"]
+fn media_concat_keeps_moved_segments_in_order() {
+    let _g = ComGuard::mta();
+    let d = dir("concat-route");
+    let e1 = joined_segment(&d, "e1", 1, None);
+    let x1 = joined_segment(&d, "x1", 1, Some("Mix\nroute:exclude"));
+    let x2 = joined_segment(&d, "x2", 1, Some("Mix\nroute:exclude"));
+    let e2 = joined_segment(&d, "e2", 1, Some("Mix\nroute:endpoint"));
+    let one = audio_times(&e1, 0);
+    let frame = one[1] - one[0];
+    let clip = d.join("clip.mp4");
+    concat(&[e1.clone(), x1.clone(), x2.clone(), e2.clone()], &clip).unwrap();
+    assert_eq!(frames(&clip), 120);
+    let t = audio_times(&clip, 0);
+    println!(
+        "S2 concat: {} frames of 4 x {}; frame {frame}",
+        t.len(),
+        one.len()
+    );
+    assert!(t[0] >= 0);
+    assert!(
+        t.windows(2).all(|w| w[1] > w[0]),
+        "audio times only go forward"
+    );
+    for w in t.windows(2) {
+        let step = w[1] - w[0];
+        // A hole at the exclude-to-endpoint step is the 27.65 ms the exclude capture
+        // never held; everywhere else the frames follow on.
+        assert!(
+            step <= frame + 1_000 || (step - frame - 276_500).abs() <= 1_000,
+            "step {step} at {}",
+            w[1]
+        );
+        assert!(
+            step >= frame / 2 - 1_000,
+            "more than half a frame over at {}",
+            w[1]
+        );
+    }
+    // At most two frames of the first exclude segment lie wholly over the endpoint
+    // one's last sound; none of the second.
+    assert!(
+        t.len() >= 4 * one.len() - 2,
+        "{} of {}",
+        t.len(),
+        4 * one.len()
+    );
+    // Starting on a moved segment: what falls before the clip is left out.
+    let clip2 = d.join("clip2.mp4");
+    concat(&[x1, e2], &clip2).unwrap();
+    let t2 = audio_times(&clip2, 0);
+    assert!(
+        t2[0] >= 0 && t2[0] < frame,
+        "clip starts within a frame: {}",
+        t2[0]
+    );
+    assert_eq!(frames(&clip2), 60);
+}
+
 #[test]
 #[ignore = "media"]
 fn media_single_track_unchanged() {

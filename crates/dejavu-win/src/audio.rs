@@ -44,7 +44,7 @@ use dejavu_core::audio_math::{
 };
 use dejavu_core::audio_route::{self, SessionRow, TrackOne};
 use dejavu_core::drift_mixer::DriftMixer;
-use dejavu_core::tracks::{self, Track, TrackKind, TrackSet};
+use dejavu_core::tracks::{self, RouteKind, Track, TrackKind, TrackSet};
 use dejavu_core::{log, naming};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::{E_POINTER, ERROR_TIMEOUT, HMODULE};
@@ -522,14 +522,16 @@ pub struct LiveApps {
 }
 
 /// Writes `aud_<ts>.tracks` through `aud_<ts>.tracks.part` and a rename, so a
-/// multi-track `aud_` file never exists without the titles of its streams.
-fn write_sidecar(aud: &Path, set: &TrackSet) -> std::io::Result<PathBuf> {
+/// multi-track `aud_` file never exists without the titles of its streams. `route` is
+/// how track 1 was captured: remux moves a process-loopback segment's audio by it
+/// (spike S2).
+fn write_sidecar(aud: &Path, set: &TrackSet, route: Option<RouteKind>) -> std::io::Result<PathBuf> {
     use std::io::Write;
     let done = naming::tracks_sidecar(aud);
     let part = aud.with_extension(&naming::TRACKS_PART_SUFFIX[1..]);
     let write = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&part)?;
-        f.write_all(tracks::sidecar_text(set, None).as_bytes())?;
+        f.write_all(tracks::sidecar_text(set, route).as_bytes())?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&part, &done)
@@ -2714,6 +2716,8 @@ impl AudioLoopback {
         let mut guard = None;
         let mut main_hears = MainHears::Endpoint;
         let mut mix_vad = false;
+        // Track 1's process-loopback capture, `Some(include)`, for the sidecar's route.
+        let mut loopback: Option<bool> = None;
         let mut failed_closed = held_whole;
         // Task 17': track 1's system part is silent while the player may be heard.
         let mut player_gate = false;
@@ -2774,6 +2778,10 @@ impl AudioLoopback {
             };
             count_activation(TrackKind::Mix);
             mix_vad = matches!(chosen.path, Some(am::Path::ProcessLoopback { .. }));
+            loopback = match chosen.path {
+                Some(am::Path::ProcessLoopback { include, .. }) => Some(include),
+                _ => None,
+            };
             let holds_self = match chosen.path {
                 Some(am::Path::ProcessLoopback { pid, include: true }) => include_holds(
                     pid,
@@ -2895,8 +2903,20 @@ impl AudioLoopback {
             tracks.insert(Track::mix());
         }
         let mut sidecar = SidecarGuard(None);
-        if tracks.len() > 1 {
-            match write_sidecar(path, &tracks) {
+        // The route travels in the sidecar, so a Mix-alone segment on a process-loopback
+        // track 1 gets one too (no sidecar reads as the endpoint route).
+        let sidecar_route =
+            RouteKind::of_capture(sum_members.is_some(), loopback, capture.is_some());
+        if tracks.len() == 1 && tracks::sidecar_wanted(1, sidecar_route) {
+            if let Err(e) = write_sidecar(path, &tracks, sidecar_route).map(|p| sidecar.0 = Some(p))
+            {
+                // The mix is recorded either way; only the route's move in remux is lost.
+                log::write(&format!(
+                    "audio: could not write the route ({e}); this segment keeps its capture timing"
+                ));
+            }
+        } else if tracks.len() > 1 {
+            match write_sidecar(path, &tracks, sidecar_route) {
                 Ok(p) => sidecar.0 = Some(p),
                 Err(e) => {
                     log::write(&format!(
@@ -7522,5 +7542,14 @@ mod tests {
         // Silence in: nothing was taken out, so nothing is filled in.
         let quiet = split_system(None, true);
         assert!(quiet.written.is_none() && quiet.reference.is_none() && !quiet.replaced);
+    }
+
+    #[test]
+    fn the_save_moves_by_the_lag_the_sum_is_written_at() {
+        // The save's move of a process-loopback segment (spike S2) and the sum's
+        // provisional member lag are one measured value, within one frame.
+        let us = SUM_PROVISIONAL_LAG_FRAMES as f64 * 1_000_000.0 / RATE as f64;
+        let save = f64::from(dejavu_core::remux_plan::PROCESS_LOOPBACK_LAG_US);
+        assert!((us - save).abs() < 1_000_000.0 / RATE as f64, "{us} {save}");
     }
 }

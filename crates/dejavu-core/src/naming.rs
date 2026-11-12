@@ -445,7 +445,8 @@ pub fn recovery_plan(snapshot: &[PathBuf], buffer_dir: &Path) -> RecoveryPlan {
 }
 
 /// The track sidecar of a buffer file: `aud_<ts>.tracks` next to `aud_<ts>.mp4`, and
-/// `seg_<ts>.tracks` next to a `seg_` whose names could not be patched in.
+/// `seg_<ts>.tracks` next to a `seg_` whose names could not be patched in, or whose
+/// route moves its audio at the save (a process-loopback track 1, spike S2).
 pub fn tracks_sidecar(media: &Path) -> PathBuf {
     media.with_extension(TRACKS_EXT)
 }

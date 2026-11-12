@@ -448,7 +448,12 @@ fn audio_game_track_is_the_app() {
         r.route
     );
     let sidecar = std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(&r.path)).unwrap();
-    assert_eq!(sidecar, "Mix,Game");
+    // Line 1 holds the titles; the route line follows (spike S2).
+    assert_eq!(sidecar.lines().next(), Some("Mix,Game"), "{sidecar}");
+    assert!(
+        dejavu_core::tracks::parse_sidecar(&sidecar).is_some_and(|s| s.route.is_some()),
+        "{sidecar}"
+    );
     assert_eq!(dejavu_win::mf::audio_stream_count(&r.path).unwrap(), 2);
     let (m440, m660) = (level(&r, 0, TONE_HZ), level(&r, 0, CHILD_HZ));
     let (g440, g660) = (level(&r, 1, TONE_HZ), level(&r, 1, CHILD_HZ));
@@ -985,6 +990,41 @@ fn audio_mix_only_writes_no_sidecar() {
     assert!(!dejavu_core::naming::tracks_sidecar(&path).exists());
     assert_eq!(dejavu_win::mf::audio_stream_count(&path).unwrap(), 1);
     let _ = std::fs::remove_file(&path);
+}
+
+/// A Mix-alone segment whose track 1 is a process-loopback capture writes its route in
+/// a sidecar of one title (spike S2: the save moves its audio by the route's lag), the
+/// exclude route as `exclude`, the include of one app as `app-only`. The file keeps
+/// one stream.
+#[test]
+#[ignore = "desktop"]
+fn audio_process_loopback_mix_alone_writes_its_route() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP route sidecar: no default render device");
+        return;
+    }
+    for (name, include, want) in [
+        ("exclude", false, dejavu_core::tracks::RouteKind::Exclude),
+        ("include", true, dejavu_core::tracks::RouteKind::AppOnly),
+    ] {
+        let path = tmp(&format!("route_sidecar_{name}.mp4"));
+        let capture = AudioLoopback::try_start(&path, std::process::id(), include, true, false)
+            .expect("capture");
+        let route = capture.route().to_string();
+        assert_eq!(titles(&capture.tracks()), ["Mix"]);
+        std::thread::sleep(Duration::from_millis(500));
+        drop(capture);
+        let side = dejavu_core::naming::tracks_sidecar(&path);
+        let text = std::fs::read_to_string(&side).unwrap_or_default();
+        println!("route sidecar {name}: {route}: {text:?}");
+        let parsed = dejavu_core::tracks::parse_sidecar(&text).expect("a sidecar that parses");
+        assert_eq!(parsed.route, Some(want), "{name}: {route}");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(dejavu_win::mf::audio_stream_count(&path).unwrap(), 1);
+        let _ = std::fs::remove_file(&side);
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 // ---- the mix guard (stage 4, Task 14) ----

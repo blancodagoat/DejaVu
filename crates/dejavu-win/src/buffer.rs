@@ -3110,7 +3110,11 @@ pub fn join_segment_with(video: &Path, audio: &Path, segment: &Path, hook: JoinH
                 }
                 // The halves stay when the segment would lose roles they still hold.
                 let mut keep_halves = false;
-                if unnamed {
+                // A process-loopback segment's route travels on in `seg_<ts>.tracks`:
+                // the save moves its audio by it (spike S2). Losing it costs only the
+                // move, so the halves do not stay for it.
+                let moves = remux::audio_shift_of(audio) != 0;
+                if unnamed || moves {
                     let copy = || {
                         if hook.fail_sidecar {
                             Err(std::io::Error::other("test hook"))
@@ -3119,15 +3123,18 @@ pub fn join_segment_with(video: &Path, audio: &Path, segment: &Path, hook: JoinH
                         }
                     };
                     if let Err(e) = copy().or_else(|_| copy()) {
-                        keep_halves = aud_tracks.is_file();
+                        keep_halves = unnamed && aud_tracks.is_file();
                         let kept = if keep_halves {
                             "; its halves stay for recovery"
                         } else {
                             ""
                         };
-                        log::write(&format!(
-                            "segment track names could not be kept: {e} ({name}){kept}"
-                        ));
+                        let what = if unnamed {
+                            "segment track names could not be kept"
+                        } else {
+                            "segment route could not be kept, its audio is not moved"
+                        };
+                        log::write(&format!("{what}: {e} ({name}){kept}"));
                     }
                 } else {
                     // From an earlier join a crash cut off; this segment is named.

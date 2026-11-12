@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use crate::tracks::{MAX_AUDIO_TRACKS, Track, TrackKind, TrackSet};
+use crate::tracks::{MAX_AUDIO_TRACKS, RouteKind, Track, TrackKind, TrackSet};
 
 /// What a source reader holds, as `WriteAll` probes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,10 +252,56 @@ impl Retimer {
         time + self.offset
     }
 
+    /// [`Retimer::sample`] for a sample of a segment whose audio moved by `shift`
+    /// (`route_audio_shift_100ns`): the file's end is still taken from its own time,
+    /// so the next segment starts where it would have, and only the output moves.
+    pub fn sample_moved(&mut self, time: i64, duration: i64, shift: i64) -> i64 {
+        self.sample(time, duration) + shift
+    }
+
     pub fn end_file(&mut self) {
         self.offset += self.file_end;
         self.file_end = 0;
     }
+}
+
+/// How far a process-loopback track 1 runs behind the endpoint route, in microseconds:
+/// the middle of the measured 21.6 to 33.7 ms (spike S1 second pass; the same value as
+/// `SUM_PROVISIONAL_LAG_FRAMES` in the capture). Spike S2 measured the exclude route
+/// 24.1 to 34.3 ms behind the endpoint route inside one clip.
+pub const PROCESS_LOOPBACK_LAG_US: u32 = 27_650;
+
+/// A measured lag past this (60 ms) is not trusted, and the known lag is used instead.
+pub const MAX_TRUSTED_LAG_US: u32 = 60_000;
+
+/// The move (100 ns, added to every audio sample time) a segment's audio takes when it
+/// is written into a clip, so a clip that changes route does not step (spike S2, owner
+/// Q9). The route comes from the segment's sidecar, which the join keeps next to its
+/// `seg_` file (a file cannot hold the negative times the move gives its first frames). A process-loopback track 1 (exclude, app-only) runs behind the
+/// endpoint route, and the segment's other tracks are placed against track 1, so all
+/// of its audio moves earlier by the lag: the measured one (`lag_us`, from the sidecar)
+/// when it is within `MAX_TRUSTED_LAG_US`, else `PROCESS_LOOPBACK_LAG_US`. The endpoint
+/// and sum routes, and a segment with no route (an old sidecar, no sidecar, 1.x), do
+/// not move.
+pub fn route_audio_shift_100ns(route: Option<RouteKind>, lag_us: Option<u32>) -> i64 {
+    if !route.is_some_and(RouteKind::is_process_loopback) {
+        return 0;
+    }
+    let lag = lag_us
+        .filter(|l| *l <= MAX_TRUSTED_LAG_US)
+        .unwrap_or(PROCESS_LOOPBACK_LAG_US);
+    -(i64::from(lag) * 10)
+}
+
+/// Whether an audio sample retimed to `out_time` (`duration` long) is written to a
+/// clip whose output stream so far ends at `stream_end`. A segment whose audio moved
+/// earlier (`route_audio_shift_100ns`) has its first frames before its own start. After
+/// a segment that moved by the same amount they fill its tail exactly. After one that
+/// did not move (the endpoint route) the frames that lie over its last ones hold the
+/// same sound twice: a frame more than half over is left out, one less than half over
+/// is kept. Nothing goes before the clip's start, which a file cannot hold.
+pub fn clip_keeps(out_time: i64, duration: i64, stream_end: i64) -> bool {
+    out_time >= 0 && out_time + duration.max(0) / 2 >= stream_end
 }
 
 /// The stream whose next sample is earliest; ties go to the lowest index (video is 0).
@@ -639,5 +685,143 @@ mod tests {
         assert!(p.dropped_tracks.is_empty());
         let f = fills(&r, &p.include, &p.layout);
         assert!(f.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn route_shift_moves_only_process_loopback_segments() {
+        // Old segments (no sidecar, no route line, 1.x) and the endpoint and sum
+        // routes keep their times.
+        assert_eq!(route_audio_shift_100ns(None, None), 0);
+        assert_eq!(route_audio_shift_100ns(None, Some(30_000)), 0);
+        assert_eq!(route_audio_shift_100ns(Some(RouteKind::Endpoint), None), 0);
+        assert_eq!(
+            route_audio_shift_100ns(Some(RouteKind::Sum), Some(30_000)),
+            0
+        );
+        // A process-loopback track 1 moves earlier by the known lag.
+        assert_eq!(
+            route_audio_shift_100ns(Some(RouteKind::Exclude), None),
+            -276_500
+        );
+        assert_eq!(
+            route_audio_shift_100ns(Some(RouteKind::AppOnly), None),
+            -276_500
+        );
+        // A measured lag wins when it is believable, else the known one.
+        assert_eq!(
+            route_audio_shift_100ns(Some(RouteKind::Exclude), Some(31_200)),
+            -312_000
+        );
+        assert_eq!(
+            route_audio_shift_100ns(Some(RouteKind::Exclude), Some(0)),
+            0
+        );
+        assert_eq!(
+            route_audio_shift_100ns(Some(RouteKind::Exclude), Some(MAX_TRUSTED_LAG_US + 1)),
+            -276_500
+        );
+    }
+
+    #[test]
+    fn route_shift_brings_the_measured_s2_steps_under_the_bar() {
+        // Spike S2 (C.7): the exclude route measured 24.1 to 34.3 ms behind the
+        // endpoint route, the sum 0.0 ms. After the move every step is within 15 ms
+        // (the S2 bar) and within the owner's 20 ms.
+        let bar_100ns = 150_000;
+        for lag_ms in [21.6, 24.1, 27.65, 30.0, 34.3] {
+            let late = (lag_ms * 10_000.0) as i64;
+            let ex = late + route_audio_shift_100ns(Some(RouteKind::Exclude), None);
+            let sum = route_audio_shift_100ns(Some(RouteKind::Sum), None);
+            assert!(ex.abs() <= bar_100ns, "exclude {lag_ms} ms leaves {ex}");
+            assert!((ex - sum).abs() <= bar_100ns);
+        }
+        // Without the move the worst measured step was over the bar.
+        assert!(343_000 > bar_100ns);
+    }
+
+    #[test]
+    fn moved_segments_join_without_a_hole_or_an_overlap() {
+        // Two exclude segments of 1 s, each with AAC frames from 0; moved earlier
+        // by the lag, the second segment's first frames fill the first one's tail,
+        // and the clip keeps none before its start.
+        let frame = 10_240_000 / 48; // 1024 frames at 48 kHz, in 100 ns
+        let shift = route_audio_shift_100ns(Some(RouteKind::Exclude), None);
+        let mut r = Retimer::default();
+        let mut out: Vec<(i64, i64)> = Vec::new();
+        for _ in 0..2 {
+            // The video sets the segment's end.
+            r.sample(0, 10_000_000);
+            let mut t = 0;
+            while t < 10_000_000 {
+                let at = r.sample_moved(t, frame, shift);
+                let end = out.last().map_or(0, |(a, d)| a + d);
+                if clip_keeps(at, frame, end) {
+                    out.push((at, frame));
+                }
+                t += frame;
+            }
+            r.end_file();
+        }
+        assert!(out.first().unwrap().0 >= 0);
+        assert!(
+            out.first().unwrap().0 < frame,
+            "the clip's audio starts within one frame"
+        );
+        for w in out.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            assert!(b.0 >= a.0 + a.1 - 1, "overlap at {}", b.0);
+        }
+        // Inside the clip, the step between segments is where the frames are, not
+        // a gap of the lag: the second segment's first frame starts before the
+        // first segment's end.
+        let second_start = out
+            .iter()
+            .find(|(t, _)| *t >= 10_000_000 + shift)
+            .unwrap()
+            .0;
+        assert!(second_start < 10_000_000);
+    }
+
+    #[test]
+    fn clip_keeps_nothing_before_its_start() {
+        assert!(clip_keeps(0, 100, 0));
+        assert!(clip_keeps(1, 100, 0));
+        assert!(!clip_keeps(-1, 100, 0));
+        // Over the previous segment's last frame: kept while less than half over.
+        assert!(clip_keeps(950, 100, 1000));
+        assert!(clip_keeps(951, 100, 1000));
+        assert!(!clip_keeps(949, 100, 1000));
+        assert!(clip_keeps(1000, 100, 1000));
+    }
+
+    #[test]
+    fn an_endpoint_segment_then_a_moved_one_keeps_every_new_sound() {
+        // Endpoint segment, 1 s of AAC frames from 0 (its last one runs past the
+        // video), then an exclude segment moved earlier by 27.65 ms. What the moved
+        // segment holds before the endpoint one's end is the same sound twice; at
+        // most half a frame of it is kept, and no hole opens.
+        let frame = 10_240_000 / 48;
+        let shift = route_audio_shift_100ns(Some(RouteKind::Exclude), None);
+        let mut r = Retimer::default();
+        let mut out: Vec<(i64, i64)> = Vec::new();
+        for s in [0, shift] {
+            r.sample(0, 10_000_000);
+            let mut t = 0;
+            while t < 10_000_000 {
+                let at = r.sample_moved(t, frame, s);
+                let end = out.last().map_or(0, |(a, d)| a + d);
+                if clip_keeps(at, frame, end) {
+                    out.push((at, frame));
+                }
+                t += frame;
+            }
+            r.end_file();
+        }
+        for w in out.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            assert!(b.0 > a.0, "times go forward");
+            assert!(b.0 <= a.0 + a.1, "no hole at {}", b.0);
+            assert!(b.0 >= a.0 + a.1 - frame / 2, "at most half a frame over");
+        }
     }
 }

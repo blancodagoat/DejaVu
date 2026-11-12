@@ -10,10 +10,10 @@ use std::path::{Path, PathBuf};
 use dejavu_core::mp4::{FragmentKeys, fragment_keys_path};
 use dejavu_core::mp4_tracks::{self, TrackPatch};
 use dejavu_core::remux_plan::{
-    ConcatPlan, Retimer, RunSplit, StreamInfo, filler_times, fills, mux_pick, plan_concat,
-    runs_text, split_reason, split_runs,
+    ConcatPlan, Retimer, RunSplit, StreamInfo, clip_keeps, filler_times, fills, mux_pick,
+    plan_concat, route_audio_shift_100ns, runs_text, split_reason, split_runs,
 };
-use dejavu_core::tracks::{Track, TrackSet, parse_sidecar};
+use dejavu_core::tracks::{Sidecar, Track, TrackSet, parse_sidecar};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{GUID, HSTRING, Result};
@@ -268,6 +268,8 @@ pub fn concat_runs(
 struct Scan {
     info: StreamInfo,
     tracks: Vec<Track>,
+    /// `audio_shift_of` the file.
+    shift: i64,
 }
 
 /// Pre-scans one reader: the last video stream wins, and the audio streams get their
@@ -300,13 +302,38 @@ fn scan(reader: &IMFSourceReader, path: Option<&Path>) -> Result<Scan> {
     for t in &tracks {
         info.audio.insert(t.clone());
     }
-    Ok(Scan { info, tracks })
+    let shift = match (audio, path) {
+        (0, _) | (_, None) => 0,
+        (_, Some(p)) => audio_shift_of(p),
+    };
+    Ok(Scan {
+        info,
+        tracks,
+        shift,
+    })
 }
 
 /// The sidecar next to `media`, when it parses.
-fn read_sidecar(media: &Path) -> Option<TrackSet> {
+fn read_sidecar_full(media: &Path) -> Option<Sidecar> {
     let text = std::fs::read_to_string(dejavu_core::naming::tracks_sidecar(media)).ok()?;
-    parse_sidecar(&text).map(|s| s.tracks)
+    parse_sidecar(&text)
+}
+
+/// The track titles of the sidecar next to `media`, when it parses.
+fn read_sidecar(media: &Path) -> Option<TrackSet> {
+    read_sidecar_full(media).map(|s| s.tracks)
+}
+
+/// The move (100 ns) every audio sample of `media` takes when it is written into a clip,
+/// from the route in the sidecar next to it (spike S2): 0 without a sidecar, without a
+/// route line, or on the endpoint and sum routes. The join keeps an `aud_` sidecar
+/// that moves its audio as `seg_<ts>.tracks` (a file cannot hold the negative times
+/// the move gives the first frames), so the move is applied once, at the save.
+#[doc(hidden)]
+pub fn audio_shift_of(media: &Path) -> i64 {
+    read_sidecar_full(media)
+        .map(|s| route_audio_shift_100ns(s.route, s.lag_us))
+        .unwrap_or(0)
 }
 
 /// The titles of a file's `count` audio streams, in `trak` order: (1) the `hdlr` names
@@ -462,11 +489,14 @@ fn copy_all(
 ) -> Result<()> {
     unsafe { writer.BeginWriting()? };
     let mut retimer = Retimer::default();
+    // Where each audio output stream ends so far, for `clip_keeps`.
+    let mut ends: HashMap<u32, i64> = HashMap::new();
     for (i, reader) in readers.iter().enumerate() {
         if !plan.include[i] {
             continue;
         }
         let keys = &keys[i];
+        let shift = scans[i].shift;
         unsafe { reader.SetStreamSelection(ALL_STREAMS, true)? };
 
         let mut stream_map = HashMap::new();
@@ -510,35 +540,56 @@ fn copy_all(
         let mut next_gap = 0;
         // A filler counts as zero length toward the file end: its last frame may run
         // past the input's own end, and the next input must not move by it.
-        let write_gaps = |upto: i64, next: &mut usize, retimer: &mut Retimer| -> Result<()> {
+        // The fillers move with the segment's audio, as its own tracks do.
+        let write_gaps = |upto: i64,
+                          next: &mut usize,
+                          retimer: &mut Retimer,
+                          ends: &mut HashMap<u32, i64>|
+         -> Result<()> {
             let Some(payload) = out.silence else {
                 return Ok(());
             };
             while let Some(&(time, d, o)) = gaps.get(*next)
                 && time <= upto
             {
-                let s = silent_sample(payload, retimer.sample(time, 0), d)?;
-                unsafe { writer.WriteSample(o, &s)? };
                 *next += 1;
+                let at = retimer.sample_moved(time, 0, shift);
+                let end = ends.entry(o).or_insert(0);
+                if !clip_keeps(at, d, *end) {
+                    continue;
+                }
+                *end = at + d;
+                let s = silent_sample(payload, at, d)?;
+                unsafe { writer.WriteSample(o, &s)? };
             }
             Ok(())
         };
 
         copy_file(reader, &stream_map, |o, sample| unsafe {
             let time = sample.GetSampleTime()?;
-            write_gaps(time, &mut next_gap, &mut retimer)?;
-            if Some(o) == out.video
-                && let Some(k) = keys
-            {
-                let said = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-                sample.SetUINT32(&MFSampleExtension_CleanPoint, k.is_key(time, said) as u32)?;
-            }
+            write_gaps(time, &mut next_gap, &mut retimer, &mut ends)?;
             // Duration is optional on compressed samples; absent counts as zero.
             let duration = sample.GetSampleDuration().unwrap_or(0);
-            sample.SetSampleTime(retimer.sample(time, duration))?;
+            if Some(o) == out.video {
+                if let Some(k) = keys {
+                    let said = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
+                    sample.SetUINT32(&MFSampleExtension_CleanPoint, k.is_key(time, said) as u32)?;
+                }
+                sample.SetSampleTime(retimer.sample(time, duration))?;
+                return writer.WriteSample(o, sample);
+            }
+            // Audio moves by the segment's route (spike S2); what would land before
+            // the clip, or over the previous segment's sound, is left out.
+            let at = retimer.sample_moved(time, duration, shift);
+            let end = ends.entry(o).or_insert(0);
+            if !clip_keeps(at, duration, *end) {
+                return Ok(());
+            }
+            *end = at + duration;
+            sample.SetSampleTime(at)?;
             writer.WriteSample(o, sample)
         })?;
-        write_gaps(i64::MAX, &mut next_gap, &mut retimer)?;
+        write_gaps(i64::MAX, &mut next_gap, &mut retimer, &mut ends)?;
         retimer.end_file();
     }
     unsafe { writer.Finalize() }

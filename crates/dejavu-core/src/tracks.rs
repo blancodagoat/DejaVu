@@ -233,6 +233,28 @@ impl RouteKind {
             _ => return None,
         })
     }
+
+    /// The route a segment's track 1 was actually captured on, for the sidecar: the sum
+    /// (`sum`), else a process-loopback capture (`loopback`: `Some(include)`), else a
+    /// whole device (`captures_system` alone). `None` when track 1 records no system
+    /// audio (the microphone alone, or failed closed), which remux reads as no shift.
+    pub fn of_capture(sum: bool, loopback: Option<bool>, captures_system: bool) -> Option<Self> {
+        if !captures_system {
+            return None;
+        }
+        Some(match (sum, loopback) {
+            (true, _) => Self::Sum,
+            (false, Some(true)) => Self::AppOnly,
+            (false, Some(false)) => Self::Exclude,
+            (false, None) => Self::Endpoint,
+        })
+    }
+
+    /// Track 1 is a process-loopback capture, whose sound runs behind the endpoint
+    /// route's (spike S2). The sum is placed against the endpoint capture already.
+    pub fn is_process_loopback(self) -> bool {
+        matches!(self, Self::Exclude | Self::AppOnly)
+    }
 }
 
 /// An app that wants its own track.
@@ -431,6 +453,20 @@ pub fn plan_tracks(i: &TrackInputs) -> TrackSet {
 pub struct Sidecar {
     pub tracks: TrackSet,
     pub route: Option<RouteKind>,
+    /// Track 1's lag behind the endpoint route, in microseconds, when the segment
+    /// measured it (`lag-us:<n>`); `None` uses the route's known lag.
+    pub lag_us: Option<u32>,
+}
+
+/// The largest `lag-us:` a sidecar may carry (200 ms); anything past it is not a lag.
+pub const MAX_SIDECAR_LAG_US: u32 = 200_000;
+
+/// An `aud_` file gets a sidecar when it has more than one stream, or when its route
+/// moves its audio in remux (a process-loopback track 1, spike S2). A Mix-alone
+/// segment on the endpoint or sum route writes none, as before; a missing sidecar
+/// reads as the endpoint route.
+pub fn sidecar_wanted(streams: usize, route: Option<RouteKind>) -> bool {
+    streams > 1 || route.is_some_and(RouteKind::is_process_loopback)
 }
 
 /// The `aud_<ts>.tracks` sidecar text. Line 1: the titles in stream (`trak`) order,
@@ -438,6 +474,11 @@ pub struct Sidecar {
 /// present, `route:<kind>` and one `app:<index>:<key>` per App stream, each on its
 /// own line.
 pub fn sidecar_text(set: &TrackSet, route: Option<RouteKind>) -> String {
+    sidecar_text_lag(set, route, None)
+}
+
+/// [`sidecar_text`] with a measured track 1 lag (`lag-us:<n>`, after the route line).
+pub fn sidecar_text_lag(set: &TrackSet, route: Option<RouteKind>, lag_us: Option<u32>) -> String {
     let mut out = String::new();
     for (i, t) in set.iter().enumerate() {
         if i > 0 {
@@ -453,6 +494,9 @@ pub fn sidecar_text(set: &TrackSet, route: Option<RouteKind>) -> String {
     if let Some(r) = route {
         out.push_str("\nroute:");
         out.push_str(r.as_str());
+    }
+    if let Some(l) = lag_us {
+        out.push_str(&format!("\nlag-us:{l}"));
     }
     for (i, t) in set.iter().enumerate() {
         if let (TrackKind::App, Some(key)) = (t.kind, &t.app) {
@@ -491,6 +535,7 @@ pub fn parse_sidecar(text: &str) -> Option<Sidecar> {
         return None;
     }
     let mut route = None;
+    let mut lag_us = None;
     let mut keys: Vec<String> = Vec::new();
     for line in lines {
         if let Some(r) = line.strip_prefix("route:") {
@@ -498,6 +543,15 @@ pub fn parse_sidecar(text: &str) -> Option<Sidecar> {
                 return None;
             }
             route = Some(RouteKind::parse(r)?);
+        } else if let Some(l) = line.strip_prefix("lag-us:") {
+            if lag_us.is_some() || l.is_empty() || !l.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let l: u32 = l.parse().ok()?;
+            if l > MAX_SIDECAR_LAG_US {
+                return None;
+            }
+            lag_us = Some(l);
         } else {
             let rest = line.strip_prefix("app:")?;
             let (idx, key) = rest.split_once(':')?;
@@ -522,9 +576,11 @@ pub fn parse_sidecar(text: &str) -> Option<Sidecar> {
     for t in &tracks {
         set.insert(t.clone());
     }
-    set.iter()
-        .eq(tracks.iter())
-        .then_some(Sidecar { tracks: set, route })
+    set.iter().eq(tracks.iter()).then_some(Sidecar {
+        tracks: set,
+        route,
+        lag_us,
+    })
 }
 
 #[cfg(test)]
@@ -767,6 +823,81 @@ mod tests {
         assert_eq!(names(&c.tracks), ["Mix", "Game", "Speakers"]);
         assert_eq!(c.tracks.iter().nth(2).unwrap().kind, TrackKind::Device);
         assert_eq!(c.route, None);
+    }
+
+    #[test]
+    fn sidecar_carries_a_measured_lag() {
+        let s = set_of(&[Track::mix(), Track::app("spotify", "Spotify")]);
+        let text = sidecar_text_lag(&s, Some(RouteKind::Exclude), Some(27_650));
+        assert_eq!(
+            text,
+            "Mix,Spotify\nroute:exclude\nlag-us:27650\napp:1:spotify"
+        );
+        let back = parse_sidecar(&text).unwrap();
+        assert_eq!(
+            (back.tracks, back.route, back.lag_us),
+            (s.clone(), Some(RouteKind::Exclude), Some(27_650))
+        );
+        // Mix alone with its route: the carrier of an exclude segment's route.
+        let mix = set_of(&[Track::mix()]);
+        let back = parse_sidecar(&sidecar_text(&mix, Some(RouteKind::Exclude))).unwrap();
+        assert_eq!((back.route, back.lag_us), (Some(RouteKind::Exclude), None));
+        // Strict: one lag, digits only, never past the bound.
+        for bad in [
+            "Mix\nlag-us:",
+            "Mix\nlag-us:-5",
+            "Mix\nlag-us:1.5",
+            "Mix\nlag-us:1\nlag-us:1",
+            "Mix\nlag-us:200001",
+            "Mix\nlag-us:99999999999",
+        ] {
+            assert_eq!(parse_sidecar(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_sidecar("Mix\nlag-us:200000").unwrap().lag_us,
+            Some(200_000)
+        );
+    }
+
+    #[test]
+    fn route_of_capture_follows_what_track_one_records() {
+        assert_eq!(
+            RouteKind::of_capture(false, None, true),
+            Some(RouteKind::Endpoint)
+        );
+        assert_eq!(
+            RouteKind::of_capture(false, Some(false), true),
+            Some(RouteKind::Exclude)
+        );
+        assert_eq!(
+            RouteKind::of_capture(false, Some(true), true),
+            Some(RouteKind::AppOnly)
+        );
+        assert_eq!(
+            RouteKind::of_capture(true, None, true),
+            Some(RouteKind::Sum)
+        );
+        assert_eq!(
+            RouteKind::of_capture(true, Some(false), true),
+            Some(RouteKind::Sum)
+        );
+        // No system part (microphone only, failed closed): no route.
+        assert_eq!(RouteKind::of_capture(false, Some(false), false), None);
+        assert!(RouteKind::Exclude.is_process_loopback());
+        assert!(RouteKind::AppOnly.is_process_loopback());
+        assert!(!RouteKind::Endpoint.is_process_loopback());
+        assert!(!RouteKind::Sum.is_process_loopback());
+    }
+
+    #[test]
+    fn mix_alone_gets_a_sidecar_only_when_its_route_moves_it() {
+        assert!(!sidecar_wanted(1, None));
+        assert!(!sidecar_wanted(1, Some(RouteKind::Endpoint)));
+        assert!(!sidecar_wanted(1, Some(RouteKind::Sum)));
+        assert!(sidecar_wanted(1, Some(RouteKind::Exclude)));
+        assert!(sidecar_wanted(1, Some(RouteKind::AppOnly)));
+        assert!(sidecar_wanted(2, None));
+        assert!(sidecar_wanted(2, Some(RouteKind::Endpoint)));
     }
 
     #[test]
