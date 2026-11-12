@@ -18,6 +18,7 @@ pub mod player;
 pub mod policy;
 pub mod recovery;
 pub mod remux;
+pub mod sessions;
 pub mod shellops;
 pub mod svt;
 pub mod swap;

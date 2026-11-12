@@ -12,13 +12,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dejavu_core::mp4::{self, Detail, Edit, TrackTable};
+use dejavu_core::mp4_tracks::{TrackPatch, patch_file};
 use dejavu_core::mp4_write::{AudioTrack, MdatMode, Mp4Writer, VideoTrack};
 use dejavu_core::size_policy::{SourceCodec, encode_threads, marker_json};
 use dejavu_win::com::ComGuard;
 use dejavu_win::engine::av1_available;
 use dejavu_win::mf::{audio_sample_times, measure_tone_level_track, probe_video};
-use dejavu_win::testutil::{fixture_track_hz, write_detail_fixture};
+use dejavu_win::testutil::{
+    FixtureCodec, fixture_track_hz, write_detail_fixture, write_detail_fixture_as,
+};
 use dejavu_win::transcode::{Control, EncodeStats, shrink_encode};
+use dejavu_win::verify::check_shrink;
 
 const FRAME_60: i64 = 166_667;
 /// One AAC frame at 48 kHz, in 100 ns.
@@ -538,6 +542,75 @@ fn multi_audio_tracks_survive() {
         println!("track {n}: {own:.4} at its tone, {other:.4} at the next");
         assert!(own > 0.05 && own > other * 5.0, "track {n}");
     }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Rewrites the flags and `alternate_group` of the last `tkhd` in the file in place.
+fn set_last_tkhd(path: &Path, flags: u8, group: u16) {
+    let mut b = std::fs::read(path).unwrap();
+    let at = b
+        .windows(4)
+        .rposition(|w| w == b"tkhd")
+        .expect("a tkhd box");
+    let body = at + 4; // version and flags
+    // Version and flags, the times, id, reserved and duration, 8 reserved, then layer.
+    let off = if b[body] == 1 {
+        4 + 32 + 8 + 2
+    } else {
+        4 + 20 + 8 + 2
+    };
+    b[body + 3] = flags;
+    b[body + off..body + off + 2].copy_from_slice(&group.to_be_bytes());
+    std::fs::write(path, b).unwrap();
+}
+
+/// A named 3-track AV1 clip shrinks with the same track count, order, names, flags
+/// and group, and the verifier accepts it.
+#[test]
+#[ignore = "media"]
+fn media_shrink_keeps_named_tracks() {
+    let _com = ComGuard::mta();
+    if !av1_available() {
+        println!("SKIP: no hardware AV1, so there is no AV1 fixture and nothing was exercised");
+        return;
+    }
+    let d = dir("named");
+    let src = d.join("src.mp4");
+    write_detail_fixture_as(&src, 640, 360, 30, 3, 3, FixtureCodec::Av1).unwrap();
+    let names = ["Mix", "Game", "Microphone"];
+    let patch = TrackPatch {
+        names: names.iter().map(|n| Some(n.to_string())).collect(),
+        group_audio: true,
+        colr: None,
+    };
+    patch_file(&src, &patch).unwrap();
+    // The last track gets flags and a group the writer default never produces, so a
+    // shrink that fell back to `tkhd: None` would fail the comparison below.
+    set_last_tkhd(&src, 3, 2);
+    let st = tracks(&src);
+    assert_eq!(
+        audio_of(&st)
+            .iter()
+            .map(|t| (t.name.as_str(), t.tkhd_flags, t.alternate_group))
+            .collect::<Vec<_>>(),
+        [("Mix", 3, 1), ("Game", 2, 1), ("Microphone", 3, 2)],
+        "the fixture itself"
+    );
+    let part = d.join("src.shrink.mp4.part.mp4");
+    shrink(&src, &part, 32);
+    let ot = tracks(&part);
+    let (sa, oa) = (audio_of(&st), audio_of(&ot));
+    assert_eq!(oa.len(), 3);
+    for (n, (s, o)) in sa.iter().zip(&oa).enumerate() {
+        assert_eq!(s.name, o.name, "track {n} name");
+        assert_eq!(s.tkhd_flags, o.tkhd_flags, "track {n} flags");
+        assert_eq!(s.alternate_group, o.alternate_group, "track {n} group");
+        assert_eq!(unit_hash(&src, s), unit_hash(&part, o), "track {n} samples");
+    }
+    let v = check_shrink(&src, &part, &Control::default(), &mut |_, _| {});
+    println!("{v:?}");
+    assert!(v.ok, "{:?}", v.reason);
+    assert_eq!(v.audio_tracks, 3);
     let _ = std::fs::remove_dir_all(d);
 }
 

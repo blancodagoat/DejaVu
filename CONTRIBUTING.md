@@ -45,7 +45,7 @@ The suites, named after the files in `crates/*/tests/`:
 
 | Crate | Suites |
 |---|---|
-| `dejavu-win` | `audio`, `buffer`, `duplication`, `encode`, `engine`, `foundation`, `frames`, `gameinfo`, `hdr`, `idle`, `imaging`, `media`, `mp4`, `native`, `player`, `policy`, `recovery`, `remux`, `shellops`, `swap`, `thumbs`, `tracks`, `transcode`, `trim`, `verify`, `vmaf`, `worker` |
+| `dejavu-win` | `apps`, `audio`, `buffer`, `duplication`, `encode`, `engine`, `foundation`, `frames`, `gameinfo`, `hdr`, `idle`, `imaging`, `media`, `mp4`, `native`, `player`, `policy`, `recovery`, `remux`, `shellops`, `swap`, `thumbs`, `tracks`, `transcode`, `trim`, `verify`, `vmaf`, `worker` |
 | `dejavu` | `exe` (plus the window tests inside the binary: `--bin DejaVu`) |
 | `svt-av1-sys` | `cache`, `svt` |
 | `dejavu-core` | `release_docs` (pure) |
@@ -57,7 +57,7 @@ To run every gated suite in one pass with per-resource limits, use the nextest p
 cargo nextest run --workspace --locked --profile gated --run-ignored only
 ```
 
-Some gated suites (`audio`, `buffer`, `engine`, `tracks` and the exe tests) play test tones
+Some gated suites (`apps`, `audio`, `buffer`, `engine`, `tracks` and the exe tests) play test tones
 through the default output, so run them only when sound is fine.
 
 A test that prints `SKIP:` did not exercise its path (no hardware AV1, no second GPU, no

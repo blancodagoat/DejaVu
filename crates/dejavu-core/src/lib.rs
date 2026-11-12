@@ -1,7 +1,9 @@
 //! Pure DejaVu logic: no Windows API dependency.
 
+pub mod apps;
 pub mod audio_devices;
 pub mod audio_math;
+pub mod audio_route;
 pub mod av1_obu;
 pub mod bench_cache;
 pub mod buffer_logic;

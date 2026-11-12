@@ -68,6 +68,15 @@ pub struct FixtureExtras {
     pub track_titles: Vec<String>,
     /// `track_silent[n]` makes track `n` silence; tracks past the end keep their tone.
     pub track_silent: Vec<bool>,
+    /// Adds one more audio track after the others, as the last `trak`, carrying the
+    /// first track's tone (the Mix copy of the per-app design). Without `track_titles`
+    /// the tracks are titled "Mix", "Track 2" ... and "Mix (copy)", and the patch's
+    /// `group_audio` gives the last one `tkhd` flags 2 like every non-first track. With
+    /// `track_titles` the caller names the copy itself and the length already counts it.
+    pub mix_copy_last: bool,
+    /// Peak amplitude of the tones in 16-bit units (default 8000). A test that plays the
+    /// file through the speakers passes `TONE_PEAK`.
+    pub tone_peak: Option<f64>,
 }
 
 /// Length of one `audio_marks` block, in 48 kHz samples (100 ms).
@@ -85,10 +94,43 @@ impl FixtureExtras {
         if !self.track_titles.is_empty() {
             self.track_titles.len() as u32
         } else if self.audio_tracks == 0 {
-            spec.audio as u32
+            spec.audio as u32 + self.mix_copy_last as u32
         } else {
-            self.audio_tracks
+            self.audio_tracks + self.mix_copy_last as u32
         }
+    }
+
+    /// The tone of track `track` in a file of `total` audio tracks: the Mix copy (the
+    /// last track with `mix_copy_last`) repeats the first track's tone.
+    fn track_hz(&self, track: u32, total: u32) -> f64 {
+        if self.mix_copy_last && total > 1 && track + 1 == total {
+            fixture_track_hz(0)
+        } else {
+            fixture_track_hz(track)
+        }
+    }
+
+    /// The titles patched into the file: the caller's, else the generated ones for a
+    /// `mix_copy_last` file, else none.
+    fn effective_titles(&self, total: u32) -> Vec<String> {
+        if !self.track_titles.is_empty() {
+            return self.track_titles.clone();
+        }
+        if !self.mix_copy_last || total < 2 {
+            return Vec::new();
+        }
+        (0..total)
+            .map(|i| match i {
+                0 => "Mix".to_string(),
+                i if i + 1 == total => "Mix (copy)".to_string(),
+                i => format!("Track {}", i + 1),
+            })
+            .collect()
+    }
+
+    /// The tone amplitude in 16-bit units.
+    fn amplitude(&self) -> f64 {
+        self.tone_peak.unwrap_or(8000.0)
     }
 }
 
@@ -111,9 +153,10 @@ pub fn write_fixture_ex(
         return Err("no AV1 encoder".into());
     }
     write(path, spec, extras, None, 1_000_000).map_err(hr_text)?;
-    if !extras.track_titles.is_empty() {
+    let titles = extras.effective_titles(extras.tracks(spec));
+    if !titles.is_empty() {
         let patch = dejavu_core::mp4_tracks::TrackPatch {
-            names: extras.track_titles.iter().cloned().map(Some).collect(),
+            names: titles.into_iter().map(Some).collect(),
             group_audio: true,
             colr: None,
         };
@@ -434,13 +477,14 @@ fn write(
         }
 
         let mut audio = Vec::new();
-        for track in 0..extras.tracks(spec) {
+        let total = extras.tracks(spec);
+        for track in 0..total {
             let aac = create_audio_type(&MFAudioFormat_AAC, RATE as u32, 2, 16, 24_000, 0)?;
             let a = writer.AddStream(&aac)?;
             let pcm =
                 create_audio_type(&MFAudioFormat_PCM, RATE as u32, 2, 16, RATE as u32 * 4, 4)?;
             writer.SetInputMediaType(a, &pcm, None)?;
-            audio.push((a, track, fixture_track_hz(track)));
+            audio.push((a, track, extras.track_hz(track, total)));
         }
         writer.BeginWriting()?;
 
@@ -476,7 +520,11 @@ fn write(
                 for n in from..to {
                     let on = !extras.audio_marks || fixture_audio_on(track, n as u64);
                     let silent = extras.track_silent.get(track as usize) == Some(&true);
-                    let amp = if on && !silent { 8000.0 } else { 0.0 };
+                    let amp = if on && !silent {
+                        extras.amplitude()
+                    } else {
+                        0.0
+                    };
                     let v = ((TAU * hz * n as f64 / RATE as f64).sin() * amp) as i16;
                     pcm.extend_from_slice(&v.to_le_bytes());
                     pcm.extend_from_slice(&v.to_le_bytes());
@@ -628,50 +676,142 @@ fn render_tone(
     stop: &std::sync::atomic::AtomicBool,
     started: &std::sync::mpsc::Sender<std::result::Result<(), String>>,
 ) -> Result<()> {
+    let legs = [SineLeg {
+        device: Some(id.to_string()),
+        until: None,
+    }];
+    render_sine(
+        &legs,
+        TONE_HZ,
+        TONE_PEAK,
+        std::time::Duration::ZERO,
+        stop,
+        &mut || {
+            let _ = started.send(Ok(()));
+        },
+    )
+}
+
+/// One stretch of `render_sine`: the output device (`None`: the default one) and when,
+/// counted from the start, the next leg takes over (`None`: until stopped).
+#[derive(Debug, Clone)]
+pub struct SineLeg {
+    pub device: Option<String>,
+    pub until: Option<std::time::Duration>,
+}
+
+/// The marker of a marked tone repeats after this many frames (0.24 s, a whole number
+/// of the sweep's cycles, so it repeats without a click).
+const MARK_FRAMES: u64 = RATE as u64 * 24 / 100;
+
+/// Frame `n` of a `hz` sine, never above `peak`. Plain, it is the sine at `peak`.
+/// `marked`, the sine takes two thirds of `peak` and a sweep from 1500 to 3000 Hz that
+/// repeats every 0.24 s takes the last third: a steady sine matches itself at every
+/// period, so a capture of it alone can never be placed against another capture
+/// (`audio_math::LagJob::run` refuses it), and a sum member or an Own track that plays
+/// nothing else is never written. The sweep matches at one place only, and it sits far
+/// from the 440, 660 and 1000 Hz bins the tests measure.
+pub fn tone_sample(hz: f64, peak: f64, n: u64, marked: bool) -> i16 {
+    let t = n as f64 / RATE as f64;
+    let sine = (TAU * hz * t).sin();
+    if !marked {
+        return (sine * peak) as i16;
+    }
+    let tau = (n % MARK_FRAMES) as f64 / RATE as f64;
+    let sweep = (TAU * (1500.0 * tau + 3125.0 * tau * tau)).sin();
+    ((2.0 * sine + sweep) / 3.0 * peak) as i16
+}
+
+/// Renders a `hz` sine at `peak` through shared-mode WASAPI, leg by leg (a move from
+/// one output device to another keeps the phase), until the last leg ends or `stop` is
+/// set. The first `lead` of the stream is digital silence, so the sound starts inside a
+/// stream that is already running. `started` runs once the first leg's stream is
+/// running.
+pub fn render_sine(
+    legs: &[SineLeg],
+    hz: f64,
+    peak: f64,
+    lead: std::time::Duration,
+    stop: &std::sync::atomic::AtomicBool,
+    started: &mut dyn FnMut(),
+) -> Result<()> {
+    render_tone_legs(legs, hz, peak, false, lead, stop, started)
+}
+
+/// `render_sine`, with the marker of `tone_sample` when `marked`.
+pub fn render_tone_legs(
+    legs: &[SineLeg],
+    hz: f64,
+    peak: f64,
+    marked: bool,
+    lead: std::time::Duration,
+    stop: &std::sync::atomic::AtomicBool,
+    started: &mut dyn FnMut(),
+) -> Result<()> {
     use dejavu_core::audio_math::{
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, waveformatex,
     };
     use windows::Win32::Media::Audio::{
         AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
-        MMDeviceEnumerator, WAVEFORMATEX,
+        MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
     };
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     #[repr(C, align(8))]
     struct Format([u8; 18]);
     let format = Format(waveformatex());
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDevice(&HSTRING::from(id))?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-        client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            2_000_000,
-            0,
-            format.0.as_ptr() as *const WAVEFORMATEX,
-            None,
-        )?;
-        let render: IAudioRenderClient = client.GetService()?;
-        let size = client.GetBufferSize()?;
-        client.Start()?;
-        let _ = started.send(Ok(()));
-        let mut n: u64 = 0;
-        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-            let free = size - client.GetCurrentPadding()?;
-            if free > 0 {
-                let data = render.GetBuffer(free)? as *mut i16;
-                for f in 0..free as usize {
-                    let v = ((TAU * TONE_HZ * n as f64 / RATE as f64).sin() * TONE_PEAK) as i16;
-                    *data.add(2 * f) = v;
-                    *data.add(2 * f + 1) = v;
-                    n += 1;
-                }
-                render.ReleaseBuffer(free, 0)?;
+    let begun = std::time::Instant::now();
+    let mut n: u64 = 0;
+    let lead = (lead.as_secs_f64() * RATE as f64) as u64;
+    let mut first = true;
+    for leg in legs {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = match &leg.device {
+                Some(id) => enumerator.GetDevice(&HSTRING::from(id.as_str()))?,
+                None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
+            };
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2_000_000,
+                0,
+                format.0.as_ptr() as *const WAVEFORMATEX,
+                None,
+            )?;
+            let render: IAudioRenderClient = client.GetService()?;
+            let size = client.GetBufferSize()?;
+            client.Start()?;
+            if first {
+                first = false;
+                started();
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            while !stop.load(std::sync::atomic::Ordering::SeqCst)
+                && leg.until.is_none_or(|u| begun.elapsed() < u)
+            {
+                let free = size - client.GetCurrentPadding()?;
+                if free > 0 {
+                    let data = render.GetBuffer(free)? as *mut i16;
+                    for f in 0..free as usize {
+                        let v = if n < lead {
+                            0
+                        } else {
+                            tone_sample(hz, peak, n - lead, marked)
+                        };
+                        *data.add(2 * f) = v;
+                        *data.add(2 * f + 1) = v;
+                        n += 1;
+                    }
+                    render.ReleaseBuffer(free, 0)?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = client.Stop();
         }
-        let _ = client.Stop();
+        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
     }
     Ok(())
 }
@@ -775,7 +915,12 @@ impl crate::swap::Journal for FileJournal {
 /// A `dejavu-probe` child that is killed and waited on when dropped.
 pub struct ChildProc {
     pub pid: u32,
+    /// The first line the child printed (`playing`, `ready`, or `ready <pid>..`).
+    pub said: String,
     child: std::process::Child,
+    /// The folders holding renamed copies of the probe (`child_named`, `child_tree`),
+    /// removed once the child is gone.
+    copies: Vec<std::path::PathBuf>,
 }
 
 impl ChildProc {
@@ -801,6 +946,16 @@ impl Drop for ChildProc {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        for dir in self.copies.drain(..) {
+            // A copy run by a child of the child (`child_tree`) ends with its job a
+            // moment after the parent; its file is locked until then.
+            for _ in 0..40 {
+                if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
     }
 }
 
@@ -825,9 +980,19 @@ fn probe_exe() -> std::result::Result<std::path::PathBuf, String> {
 
 /// Spawns `dejavu-probe <args>` and returns once it printed a line.
 fn spawn_probe(args: &[String]) -> std::result::Result<ChildProc, String> {
+    spawn_exe(&probe_exe()?, args, Vec::new())
+}
+
+/// `spawn_probe` for the probe at `exe`; `copies` are the folders to remove with the
+/// child.
+fn spawn_exe(
+    exe: &std::path::Path,
+    args: &[String],
+    copies: Vec<std::path::PathBuf>,
+) -> std::result::Result<ChildProc, String> {
     use std::io::BufRead;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(probe_exe()?)
+    let mut child = Command::new(exe)
         .args(args)
         .stdout(Stdio::piped())
         .spawn()
@@ -837,7 +1002,12 @@ fn spawn_probe(args: &[String]) -> std::result::Result<ChildProc, String> {
     let mut line = String::new();
     // The pipe is dropped after the first line: the child prints nothing else.
     let read = std::io::BufReader::new(out).read_line(&mut line);
-    let proc = ChildProc { pid, child };
+    let proc = ChildProc {
+        pid,
+        said: line.trim().to_string(),
+        child,
+        copies,
+    };
     match read {
         Ok(n) if n > 0 => Ok(proc),
         Ok(_) => Err("the probe exited before printing".into()),
@@ -855,15 +1025,373 @@ pub fn child_tone(hz: f64, ms: u32, dual: bool) -> std::result::Result<ChildProc
     spawn_probe(&args)
 }
 
+/// `child_tone` with the marker of `tone_sample`, for `ms` (at most 60 000), rendered
+/// through WASAPI on the default output: a tone the sum route, or a track placed by a
+/// measured lag, can place while it plays steadily. A plain steady sine that began
+/// before a segment did is never placed there, so it is never written.
+pub fn child_tone_marked(hz: f64, ms: u32, dual: bool) -> std::result::Result<ChildProc, String> {
+    let mut args = vec![
+        "tone".to_string(),
+        hz.to_string(),
+        ms.to_string(),
+        "long".into(),
+        "marked".into(),
+    ];
+    if dual {
+        args.push("dual".into());
+    }
+    spawn_probe(&args)
+}
+
+/// `child_tone` rendered through WASAPI shared mode: on `device` (`None`: the default
+/// output) and, with `moved`, on the second device from that many ms on. The probe's
+/// `tone <hz> <ms> [dual] [device <id>] [move <id> <ms>]`.
+pub fn child_tone_on(
+    hz: f64,
+    ms: u32,
+    dual: bool,
+    device: Option<&str>,
+    moved: Option<(&str, u32)>,
+) -> std::result::Result<ChildProc, String> {
+    let mut args = vec!["tone".to_string(), hz.to_string(), ms.to_string()];
+    if dual {
+        args.push("dual".into());
+    }
+    if let Some(d) = device {
+        args.extend(["device".to_string(), d.to_string()]);
+    }
+    if let Some((d, at)) = moved {
+        args.extend(["move".to_string(), d.to_string(), at.to_string()]);
+    }
+    if device.is_none() && moved.is_none() {
+        // Without an option the probe plays through PlaySoundW; ask for WASAPI anyway.
+        args.extend(["device".to_string(), "default".to_string()]);
+    }
+    spawn_probe(&args)
+}
+
+/// A child that prints `playing` at once and starts a `hz` sine (default output,
+/// WASAPI) of `ms` after `wait_ms`, so a capture of its pid can start before its sound.
+pub fn child_tone_after(
+    hz: f64,
+    ms: u32,
+    dual: bool,
+    wait_ms: u32,
+) -> std::result::Result<ChildProc, String> {
+    let mut args = vec!["tone".to_string(), hz.to_string(), ms.to_string()];
+    if dual {
+        args.push("dual".into());
+    }
+    args.extend(["wait".to_string(), wait_ms.to_string()]);
+    spawn_probe(&args)
+}
+
+/// A child that prints `playing` and starts a default-output WASAPI stream at once, which
+/// renders `lead_ms` of digital silence and then a `hz` sine of `ms`: the sound's onset
+/// falls inside a running stream, as a game's does (a new stream's first packets are
+/// placed only to about one packet by the process-loopback device).
+pub fn child_tone_lead(hz: f64, ms: u32, lead_ms: u32) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&[
+        "tone".to_string(),
+        hz.to_string(),
+        ms.to_string(),
+        "lead".to_string(),
+        lead_ms.to_string(),
+    ])
+}
+
+/// `child_tone_lead` on the output `device`: the stream opens there at once and the
+/// sine starts `lead_ms` in, inside the running stream.
+pub fn child_tone_on_lead(
+    hz: f64,
+    ms: u32,
+    device: &str,
+    lead_ms: u32,
+) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&[
+        "tone".to_string(),
+        hz.to_string(),
+        ms.to_string(),
+        "device".to_string(),
+        device.to_string(),
+        "lead".to_string(),
+        lead_ms.to_string(),
+    ])
+}
+
+/// A child that prints `playing` at once and, `wait_ms` later, opens a default-output
+/// WASAPI stream that renders `ms` of digital silence and closes: nothing is heard, but
+/// the audio engine sees an app open and close a stream, which moves a process-loopback
+/// capture's stamps.
+pub fn child_silent_stream(ms: u32, wait_ms: u32) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&[
+        "tone".to_string(),
+        "660".to_string(),
+        ms.to_string(),
+        "wait".to_string(),
+        wait_ms.to_string(),
+        "lead".to_string(),
+        "3000".to_string(),
+    ])
+}
+
+/// A child whose session plays a `hz` sine (`TONE_PEAK_DUAL`, WASAPI, default output)
+/// for `on_ms`, closes its stream for `gap_ms`, then plays `on_ms` again: one session
+/// that goes active, inactive and active. Returns once the first stream runs.
+pub fn child_blip(hz: f64, on_ms: u32, gap_ms: u32) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&[
+        "apps".to_string(),
+        "blip".to_string(),
+        hz.to_string(),
+        on_ms.to_string(),
+        gap_ms.to_string(),
+    ])
+}
+
 /// A silent child that stays alive for `ms` (at most 60 000). Returns once it printed
 /// `ready`.
 pub fn child_idle(ms: u32) -> std::result::Result<ChildProc, String> {
     spawn_probe(&["idle".to_string(), ms.to_string()])
 }
 
+/// The probe's `apps member <k>` (spike S1): a child with its own WASAPI stream on the
+/// default output that plays a 100 ms sweep from 1500 to 3000 Hz at 1500 ms + 250 ms
+/// per `k`, then a tone (`k` 0: 1 kHz from 3600 to 5200 ms; else a 100 ms 660 Hz burst
+/// at 3700 ms + 200 ms per `k - 1`), everything at `TONE_PEAK_DUAL`; the stream ends
+/// with the tone. Returns once the child printed `playing`.
+pub fn child_member(k: usize) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&["apps".to_string(), "member".to_string(), k.to_string()])
+}
+
+/// `child_idle` under another process name: the probe is copied to `<name>.exe` in a
+/// folder of its own under the temp folder and run from there, so a test can stand in
+/// two differently named Discord clients. The copy is removed with the child.
+pub fn child_idle_named(name: &str, ms: u32) -> std::result::Result<ChildProc, String> {
+    child_named(name, &["idle", &ms.to_string()])
+}
+
+/// A copy of the probe as `<name>.exe` in a fresh folder of its own under the temp
+/// folder: `(folder, exe)`. The process it runs as is named `name`.
+fn probe_copy(name: &str) -> std::result::Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir =
+        std::env::temp_dir().join(format!("dejavu-standin-{}-{n}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let exe = dir.join(format!("{name}.exe"));
+    match std::fs::copy(probe_exe()?, &exe) {
+        Ok(_) => Ok((dir, exe)),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(e.to_string())
+        }
+    }
+}
+
+/// The probe run with `args` under the process name `name` (see `child_idle_named`):
+/// a stand-in for an app the tests keep out by its name, a Discord client among them.
+/// Returns once it printed a line; the copy is removed with the child.
+pub fn child_named(name: &str, args: &[&str]) -> std::result::Result<ChildProc, String> {
+    let (dir, exe) = probe_copy(name)?;
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let spawned = spawn_exe(&exe, &args, vec![dir.clone()]);
+    if spawned.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    spawned
+}
+
+/// An app with child processes: a probe (`apps spawn-child`) that starts one child per
+/// entry of `children`, each the probe run with those arguments under the given process
+/// name (`None`: the probe's own). Returns the parent and the children's pids, in order,
+/// once every child printed its first line. The children end with the parent (a
+/// kill-on-close job), and the copies are removed with it.
+pub fn child_tree(
+    children: &[(Option<&str>, &[&str])],
+) -> std::result::Result<(ChildProc, Vec<u32>), String> {
+    let mut copies = Vec::new();
+    let mut args = vec!["apps".to_string(), "spawn-child".to_string()];
+    let build = (|| -> std::result::Result<(), String> {
+        for (i, (name, child_args)) in children.iter().enumerate() {
+            if i > 0 {
+                args.push("--".into());
+            }
+            match name {
+                Some(name) => {
+                    let (dir, exe) = probe_copy(name)?;
+                    copies.push(dir);
+                    args.push(exe.to_string_lossy().into_owned());
+                }
+                None => args.push("self".into()),
+            }
+            args.extend(child_args.iter().map(|a| a.to_string()));
+        }
+        Ok(())
+    })();
+    let spawned = build.and_then(|()| spawn_exe(&probe_exe()?, &args, copies.clone()));
+    let parent = match spawned {
+        Ok(p) => p,
+        Err(e) => {
+            for dir in copies {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return Err(e);
+        }
+    };
+    let pids: Vec<u32> = parent
+        .said
+        .strip_prefix("ready")
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    if pids.len() != children.len() {
+        return Err(format!("the probe parent said {:?}", parent.said));
+    }
+    Ok((parent, pids))
+}
+
+extern "system" fn stage_proc(
+    h: windows::Win32::Foundation::HWND,
+    m: u32,
+    w: windows::Win32::Foundation::WPARAM,
+    l: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, w, l) }
+}
+
+/// An off-screen tool window shown without activation, with a player surface on it, for
+/// the tests that play a clip beside a capture (Task 17'). No test takes the foreground;
+/// both windows are destroyed on drop, on the thread that made them.
+pub struct PlayerStage {
+    parent: windows::Win32::Foundation::HWND,
+    pub surface: isize,
+}
+
+impl PlayerStage {
+    pub fn new(w: u32, h: u32) -> std::result::Result<PlayerStage, String> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow, WNDCLASSEXW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+        unsafe {
+            let inst = GetModuleHandleW(None).map_err(hr_text)?;
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(stage_proc),
+                hInstance: inst.into(),
+                lpszClassName: windows::core::w!("DejaVu.AudioTestStage"),
+                ..Default::default()
+            };
+            // A second registration fails with "class already exists"; that is fine.
+            RegisterClassExW(&wc);
+            let parent = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                windows::core::w!("DejaVu.AudioTestStage"),
+                windows::core::w!("DejaVu audio test"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                w as i32,
+                h as i32,
+                None,
+                None,
+                Some(inst.into()),
+                None,
+            )
+            .map_err(hr_text)?;
+            let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+            match crate::player::create_surface(parent.0 as isize, (0, 0, w, h)) {
+                Ok(surface) => {
+                    crate::player::place_surface(surface, (0, 0, w, h), true);
+                    Ok(PlayerStage { parent, surface })
+                }
+                Err(e) => {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(parent);
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PlayerStage {
+    fn drop(&mut self) {
+        crate::player::destroy_surface(self.surface);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.parent);
+        }
+    }
+}
+
+/// Dispatches the calling thread's waiting window messages.
+pub fn pump_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One lag measurement of a member that plays `marked` or plain 440 Hz from before
+    /// the capture began, 20 ms late against the reference.
+    fn steady_tone_lag(marked: bool) -> Option<dejavu_core::audio_math::Lag> {
+        use dejavu_core::audio_math::SumAssembler;
+        let frames = 24_000u64;
+        let pcm: Vec<i16> = (0..frames)
+            .flat_map(|n| {
+                let v = tone_sample(TONE_HZ, TONE_PEAK_DUAL, n + 5_000, marked);
+                [v, v]
+            })
+            .collect();
+        let mut s = SumAssembler::new(1);
+        for (k, packet) in pcm.chunks(960).enumerate() {
+            let at = (k * 480) as f64;
+            s.push_reference(at, 480, 0, Some(packet));
+            s.push_member(0, at + 960.0, 480, 0, Some(packet));
+        }
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 1);
+        jobs[0].run()
+    }
+
+    #[test]
+    fn a_marked_tone_can_be_placed_and_a_plain_one_cannot() {
+        assert_eq!(steady_tone_lag(false), None, "a steady sine is ambiguous");
+        let lag = steady_tone_lag(true).expect("the marker gives one place");
+        assert!(lag.usable(), "{lag:?}");
+        assert!((lag.frames - 960.0).abs() < 0.5, "{lag:?}");
+    }
+
+    #[test]
+    fn a_marked_tone_stays_under_its_peak_and_keeps_two_thirds_of_the_sine() {
+        let n = RATE as u64;
+        let top = (0..n)
+            .map(|i| tone_sample(TONE_HZ, TONE_PEAK, i, true).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(f64::from(top) <= TONE_PEAK, "{top}");
+        // The 440 Hz part by projection on the sine: two thirds of the peak.
+        let (mut dot, mut norm) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let r = (TAU * TONE_HZ * i as f64 / RATE as f64).sin();
+            dot += r * f64::from(tone_sample(TONE_HZ, TONE_PEAK, i, true));
+            norm += r * r;
+        }
+        let part = dot / norm / TONE_PEAK;
+        assert!((part - 2.0 / 3.0).abs() < 0.02, "{part}");
+    }
 
     fn spec(width: u32, frames: u32) -> FixtureSpec {
         FixtureSpec {
@@ -890,6 +1418,46 @@ mod tests {
         };
         assert_eq!(two.tracks(&s), 2);
         assert_eq!(FixtureExtras::default().codec, FixtureCodec::H264);
+    }
+
+    #[test]
+    fn mix_copy_last_adds_a_track_that_plays_the_mix_tone() {
+        let s = spec(320, 10);
+        let plain = FixtureExtras {
+            audio_tracks: 4,
+            ..FixtureExtras::default()
+        };
+        assert_eq!(plain.tracks(&s), 4);
+        assert_eq!(plain.track_hz(3, 4), fixture_track_hz(3));
+        let copy = FixtureExtras {
+            mix_copy_last: true,
+            ..plain.clone()
+        };
+        assert_eq!(copy.tracks(&s), 5);
+        assert_eq!(copy.track_hz(0, 5), fixture_track_hz(0));
+        assert_eq!(copy.track_hz(3, 5), fixture_track_hz(3));
+        assert_eq!(copy.track_hz(4, 5), fixture_track_hz(0));
+        assert_eq!(copy.effective_titles(5).len(), 5);
+        assert_eq!(copy.effective_titles(5)[0], "Mix");
+        assert_eq!(copy.effective_titles(5)[4], "Mix (copy)");
+        assert!(plain.effective_titles(4).is_empty());
+        let named = FixtureExtras {
+            track_titles: vec!["Mix".into(), "Game".into(), "Mix (copy)".into()],
+            mix_copy_last: true,
+            ..FixtureExtras::default()
+        };
+        assert_eq!(named.tracks(&s), 3);
+        assert_eq!(named.effective_titles(3), named.track_titles);
+    }
+
+    #[test]
+    fn tone_peak_scales_the_fixture_amplitude() {
+        assert_eq!(FixtureExtras::default().amplitude(), 8000.0);
+        let quiet = FixtureExtras {
+            tone_peak: Some(TONE_PEAK),
+            ..FixtureExtras::default()
+        };
+        assert_eq!(quiet.amplitude(), TONE_PEAK);
     }
 
     #[test]

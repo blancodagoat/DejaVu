@@ -413,5 +413,186 @@ fn trim_of_unmarked_is_unchanged() {
     assert_eq!(&info.codec, b"avc1", "went through the MF path");
     assert!(dejavu_core::mp4::read_marker_path(&dst).is_none());
     assert_eq!(info.audio_tracks, 1);
+    // Apart from the patch that names it, a one-track trim is the stage 2 file.
+    assert_eq!(
+        dejavu_core::mp4_tracks::read_track_names(&dst).unwrap(),
+        [Some("Mix".to_string())]
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The 10 s fixture with `extras`' audio tracks (each `fixture_track_hz(n)`, the Mix
+/// copy repeating track 1's tone), patched with names and flags like a saved clip.
+fn tracks_fixture(d: &Path, name: &str, extras: FixtureExtras) -> PathBuf {
+    let p = d.join(name);
+    let spec = FixtureSpec {
+        width: 1280,
+        height: 720,
+        frames: FRAMES,
+        fps: 30,
+        luma: 120,
+        fragmented: false,
+        audio: true,
+    };
+    let extras = FixtureExtras {
+        gop: Some(30),
+        luma_ramp: true,
+        ..extras
+    };
+    write_fixture_ex(&p, &spec, &extras).unwrap();
+    p
+}
+
+/// Trims `src` from the key at or before 4 s to 7 s into `dst` and checks every audio
+/// track: within 50 ms of the video, its first pts within one AAC frame of 0, and
+/// holding `tones[k]` louder than any other fixture tone.
+fn trim_and_check_tracks(src: &Path, dst: &Path, tones: &[f64]) {
+    use dejavu_win::mf::{
+        audio_duration_100ns_track, audio_sample_times_track, measure_tone_level_track,
+    };
+    let keys = read_info_path(src, Detail::Keyframes)
+        .unwrap()
+        .keyframes_100ns;
+    let start = snap_before(&keys, 4 * SEC);
+    trim(src, start, 7 * SEC, dst).unwrap();
+    let info = read_info_path(dst, Detail::Summary).unwrap();
+    assert_eq!(info.audio_tracks as usize, tones.len(), "audio streams");
+    let all: Vec<f64> = {
+        let mut t = tones.to_vec();
+        t.sort_by(f64::total_cmp);
+        t.dedup();
+        t
+    };
+    for (k, &hz) in tones.iter().enumerate() {
+        let n = k as u32;
+        let len = audio_duration_100ns_track(dst, n).unwrap();
+        assert!(
+            (len - info.duration_100ns).abs() <= 500_000,
+            "track {k}: audio {len} vs video {}",
+            info.duration_100ns
+        );
+        let times = audio_sample_times_track(dst, n).unwrap();
+        let first = *times.iter().min().unwrap();
+        assert!(first.abs() <= 213_334, "track {k}: first audio pts {first}");
+        let own = measure_tone_level_track(dst, hz, n).unwrap();
+        for &other in all.iter().filter(|o| **o != hz) {
+            let level = measure_tone_level_track(dst, other, n).unwrap();
+            assert!(
+                own > 0.05 && own > level * 5.0,
+                "track {k}: {hz} Hz at {own}, {other} Hz at {level}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "media"]
+fn media_trim_keeps_every_track() {
+    use dejavu_core::mp4::read_tracks_path;
+    use dejavu_core::mp4_tracks::read_audio_tracks;
+    use dejavu_core::tracks::TrackKind;
+    use dejavu_win::testutil::fixture_track_hz;
+
+    let _g = ComGuard::mta();
+    let d = dir("every-track");
+
+    // Mix 440, Game 660, Microphone 880.
+    let titles = ["Mix", "Game", "Microphone"];
+    let src = tracks_fixture(
+        &d,
+        "src3.mp4",
+        FixtureExtras {
+            track_titles: titles.iter().map(|t| t.to_string()).collect(),
+            ..FixtureExtras::default()
+        },
+    );
+    let dst = d.join("out3.mp4");
+    trim_and_check_tracks(&src, &dst, &[440.0, 660.0, 880.0]);
+    let got: Vec<String> = read_audio_tracks(&dst)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.title)
+        .collect();
+    assert_eq!(got, titles);
+    let flags: Vec<u32> = read_tracks_path(&dst)
+        .unwrap()
+        .iter()
+        .filter(|t| &t.handler == b"soun")
+        .map(|t| t.tkhd_flags)
+        .collect();
+    assert_eq!(flags, [3, 2, 2], "track 1 alone is enabled");
+
+    // Mix, two more tracks and a Mix copy last: four named streams, the copy still last
+    // with flags 2 and the Mix's tone.
+    let src = tracks_fixture(
+        &d,
+        "src4.mp4",
+        FixtureExtras {
+            audio_tracks: 3,
+            mix_copy_last: true,
+            ..FixtureExtras::default()
+        },
+    );
+    let dst = d.join("out4.mp4");
+    trim_and_check_tracks(
+        &src,
+        &dst,
+        &[
+            fixture_track_hz(0),
+            fixture_track_hz(1),
+            fixture_track_hz(2),
+            fixture_track_hz(0),
+        ],
+    );
+    let tracks = read_audio_tracks(&dst).unwrap();
+    let got: Vec<&str> = tracks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(got, ["Mix", "Track 2", "Track 3", "Mix (copy)"]);
+    assert_eq!(tracks[3].kind, TrackKind::MixCopy);
+    let flags: Vec<u32> = read_tracks_path(&dst)
+        .unwrap()
+        .iter()
+        .filter(|t| &t.handler == b"soun")
+        .map(|t| t.tkhd_flags)
+        .collect();
+    assert_eq!(flags, [3, 2, 2, 2]);
+    assert!(no_part_files(&d));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+#[ignore = "media"]
+fn media_trim_keeps_the_colour_box() {
+    use dejavu_core::mp4::read_tracks_path;
+    use dejavu_core::mp4_tracks::{HDR10, TrackPatch, patch_file};
+
+    let _g = ComGuard::mta();
+    let d = dir("colour");
+    let colour = |p: &Path| {
+        read_tracks_path(p)
+            .unwrap()
+            .iter()
+            .find(|t| &t.handler == b"vide")
+            .unwrap()
+            .colour
+    };
+    let plain = fixture(&d, "sdr.mp4");
+    let src_colour = colour(&plain);
+    let dst = d.join("sdr_trim.mp4");
+    trim(&plain, 3 * SEC, 6 * SEC, &dst).unwrap();
+    assert_eq!(colour(&dst), src_colour, "an SDR source keeps what it had");
+
+    let tagged = fixture(&d, "hdr.mp4");
+    patch_file(
+        &tagged,
+        &TrackPatch {
+            colr: Some(HDR10),
+            ..TrackPatch::default()
+        },
+    )
+    .unwrap();
+    let dst = d.join("hdr_trim.mp4");
+    trim(&tagged, 3 * SEC, 6 * SEC, &dst).unwrap();
+    assert_eq!(colour(&dst), Some(HDR10));
+    assert!(no_part_files(&d));
     let _ = std::fs::remove_dir_all(&d);
 }

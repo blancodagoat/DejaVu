@@ -868,9 +868,16 @@ fn audio_discord_profile_never_becomes_game_pid() {
     let lookups = policy::image_path_lookups(child.pid());
     let (_fg, src) = front(child.pid());
     b.set_foreground_source(src);
+    // The game stays whatever real window had the focus when the buffer started (on a
+    // desktop in use that is some app's pid, not 0: measured 12 s with the stand-in in
+    // front, still that app). It must never be the stand-in.
     let until = Instant::now() + PROFILE_DWELL + 3 * POLICY_POLL;
     while Instant::now() < until {
-        assert_eq!(b.game_pid(), 0, "the Discord stand-in became the game");
+        assert_ne!(
+            b.game_pid(),
+            child.pid(),
+            "the Discord stand-in became the game"
+        );
         thread::sleep(ms(100));
     }
     let text = log_since(mark);

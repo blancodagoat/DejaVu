@@ -120,11 +120,37 @@ pub fn prune_keep(buffer_minutes: u32, segment_seconds: u32) -> usize {
     (buffer_minutes * 60 / segment_seconds) as usize + 2
 }
 
-/// Everything but the `keep` newest segments.
-pub fn prune_victims(segs: &[(PathBuf, NaiveDateTime)], keep: usize) -> Vec<PathBuf> {
+/// The span `Prune` keeps whatever the count says: what `select_segments` can reach
+/// back from the newest segment (the buffer plus one segment).
+pub fn prune_span_secs(buffer_minutes: u32, segment_seconds: u32) -> i64 {
+    buffer_minutes as i64 * 60 + segment_seconds as i64
+}
+
+/// Everything but the `keep` newest segments and the ones that start within
+/// `span_secs` of the newest one, newest first.
+///
+/// The count alone assumes full-length segments. A segment that was rotated early (the
+/// mix guard, Task 14) is shorter, and a run of them would otherwise shrink the buffer
+/// to `keep` short segments. The span is measured from the newest stamp, never from
+/// the wall clock, and only ever keeps more than the count: a clock jump still cannot
+/// age the buffer out. With steady segments it keeps nothing the count does not.
+pub fn prune_victims(
+    segs: &[(PathBuf, NaiveDateTime)],
+    keep: usize,
+    span_secs: i64,
+) -> Vec<PathBuf> {
     let mut sorted: Vec<_> = segs.iter().collect();
     sorted.sort_by_key(|s| std::cmp::Reverse(s.1));
-    sorted.into_iter().skip(keep).map(|s| s.0.clone()).collect()
+    let Some(newest) = sorted.first().map(|s| s.1) else {
+        return Vec::new();
+    };
+    let cutoff = newest - chrono::Duration::seconds(span_secs);
+    sorted
+        .into_iter()
+        .skip(keep)
+        .filter(|s| s.1 <= cutoff)
+        .map(|s| s.0.clone())
+        .collect()
 }
 
 /// Timestamped clip path that never overwrites: DST fall-back replays the same
@@ -610,8 +636,59 @@ mod tests {
             .rev()
             .map(|i| (p(&format!("s{i}")), now() + Duration::minutes(i)))
             .collect();
-        assert_eq!(joined(prune_victims(&list, 7)), "s1,s0");
-        assert!(prune_victims(&list, 9).is_empty());
+        let span = prune_span_secs(5, 60);
+        assert_eq!(span, 360);
+        assert_eq!(joined(prune_victims(&list, 7, span)), "s1,s0");
+        assert!(prune_victims(&list, 9, span).is_empty());
+    }
+
+    #[test]
+    fn pruning_keeps_the_window_through_short_segments() {
+        // A 2 minute buffer of 60 s segments keeps 4. Twelve minutes of history where
+        // the last three minutes rotated every 5 s (early rotations): by count alone
+        // the buffer would shrink to 20 s.
+        let keep = prune_keep(2, 60);
+        let span = prune_span_secs(2, 60);
+        assert_eq!((keep, span), (4, 180));
+        let mut list = Vec::new();
+        for i in 0..9i64 {
+            list.push((p(&format!("long{i}")), now() + Duration::seconds(i * 60)));
+        }
+        for i in 0..36i64 {
+            list.push((
+                p(&format!("short{i}")),
+                now() + Duration::seconds(540 + i * 5),
+            ));
+        }
+        let victims = prune_victims(&list, keep, span);
+        let newest = now() + Duration::seconds(540 + 35 * 5);
+        let kept: Vec<_> = list.iter().filter(|s| !victims.contains(&s.0)).collect();
+        // Everything a save made now could stitch is still there...
+        let wanted = select_segments(&list, newest + Duration::seconds(1), 120, 60);
+        assert!(wanted.len() > keep);
+        assert!(wanted.iter().all(|w| kept.iter().any(|k| &k.0 == w)));
+        // ...and nothing older is.
+        assert_eq!(kept.len(), wanted.len());
+        let oldest = kept.iter().map(|s| s.1).min().unwrap();
+        assert!((newest - oldest).num_seconds() >= 120);
+        assert!(victims.contains(&p("long0")));
+    }
+
+    #[test]
+    fn pruning_by_span_never_ages_out_after_a_clock_jump() {
+        // The newest stamp jumped an hour ahead: the count still keeps the newest 4.
+        let keep = prune_keep(2, 60);
+        let span = prune_span_secs(2, 60);
+        let mut list: Vec<_> = (0..6i64)
+            .map(|i| (p(&format!("s{i}")), now() + Duration::minutes(i)))
+            .collect();
+        list.push((p("jumped"), now() + Duration::minutes(65)));
+        assert_eq!(joined(prune_victims(&list, keep, span)), "s2,s1,s0");
+        // With steady segments the span keeps no more than the count does.
+        let steady: Vec<_> = (0..9i64)
+            .map(|i| (p(&format!("s{i}")), now() + Duration::minutes(i)))
+            .collect();
+        assert_eq!(prune_victims(&steady, keep, span).len(), 9 - keep);
     }
 
     #[test]
