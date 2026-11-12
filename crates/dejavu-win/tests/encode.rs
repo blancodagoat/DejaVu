@@ -290,7 +290,9 @@ fn colour_tags_reach_the_file() {
     for codec in key_codecs() {
         let tex = texture(&gpu, 640, 360, 0x80);
         let mut sink = Sink::new(&gpu, 640, 360, 60, 85, codec).unwrap();
-        let out = dir(&format!("colour-{codec:?}")).until_exit().join("seg.mp4");
+        let out = dir(&format!("colour-{codec:?}"))
+            .until_exit()
+            .join("seg.mp4");
         encode(&mut sink, &tex, 60, frame_ticks(60), &out);
         assert_eq!(sink.codec(), codec, "the encoder fell back");
         assert!(sink.colour_tagged(), "{codec:?}: written untagged");
@@ -347,7 +349,9 @@ fn tag_refusal_never_poisons_av1() {
         sink::fail_tagged_at(Some(step));
         let before = log_count("encoder refused colour tags");
         let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::Av1).unwrap();
-        let out = dir(&format!("refuse-{step:?}")).until_exit().join("seg.mp4");
+        let out = dir(&format!("refuse-{step:?}"))
+            .until_exit()
+            .join("seg.mp4");
         let frames = encode(&mut sink, &tex, 60, frame_ticks(60), &out);
         assert_eq!(sink.codec(), Codec::Av1, "{step:?}: fell back to H.264");
         assert!(!av1_rejected(), "{step:?}: AV1 poisoned");
@@ -480,7 +484,9 @@ fn keyframes_every_second() {
             let label = format!("{codec:?} {}", if paced { "paced" } else { "back to back" });
             let tex = texture(&gpu, w, h, 0);
             let mut sink = Sink::new(&gpu, w, h, fps, 70, codec).unwrap();
-            let out = dir(&format!("keys-{codec:?}-{paced}")).until_exit().join("seg.mp4");
+            let out = dir(&format!("keys-{codec:?}-{paced}"))
+                .until_exit()
+                .join("seg.mp4");
             sink.create_writer(&out).unwrap();
             assert_eq!(sink.codec(), codec, "the encoder fell back");
             // 5 s of sample time at full rate, every frame different.
@@ -538,7 +544,9 @@ fn keyframes_every_second_on_a_static_screen() {
     for codec in key_codecs() {
         let tex = texture(&gpu, w, h, 0);
         let mut sink = Sink::new(&gpu, w, h, fps, 70, codec).unwrap();
-        let out = dir(&format!("static-{codec:?}")).until_exit().join("seg.mp4");
+        let out = dir(&format!("static-{codec:?}"))
+            .until_exit()
+            .join("seg.mp4");
         sink.create_writer(&out).unwrap();
         assert_eq!(sink.codec(), codec, "the encoder fell back");
         let mut prev = 0;
@@ -633,7 +641,9 @@ fn keyframe_interval_cost() {
             let tex = texture(&gpu, w, h, 0);
             let mut sink = Sink::new(&gpu, w, h, fps, 85, codec).unwrap();
             sink.set_key_control(keys);
-            let out = dir(&format!("cost-{codec:?}-{keys}")).until_exit().join("seg.mp4");
+            let out = dir(&format!("cost-{codec:?}-{keys}"))
+                .until_exit()
+                .join("seg.mp4");
             sink.create_writer(&out).unwrap();
             for i in 0..frames {
                 let off = (i as u32 * shift * 4) as usize;
