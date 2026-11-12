@@ -344,9 +344,14 @@ fn public_tree_is_clean() {
     );
 }
 
-/// Files outside our ownership that may keep a reference to the private notes (1.x sources and
-/// tests are never edited on this branch). Each entry is a path prefix and why. Empty today.
-const PRIVATE_REF_ALLOW_LIST: [(&str, &str); 0] = [];
+/// Files that may keep a reference to the private notes: ones outside our ownership (1.x
+/// sources and tests are never edited on this branch) and test-only code that works without
+/// the private folder. Each entry is a path prefix and why.
+const PRIVATE_REF_ALLOW_LIST: [(&str, &str); 1] = [(
+    "crates/dejavu/src/window/demo.rs",
+    "test-only launch stills: they read the fictional footage in the private working folder \
+     and print SKIP when it is absent, as it is in the public tree",
+)];
 
 /// The public tree must stand alone: outside the private set no tracked text file names the
 /// handoff notes, the plans folder or the private working folder. This file names the prefixes
@@ -485,30 +490,32 @@ const CHANNELS_PAUSED: bool = true;
 ///   19    the bound the tests hold that case to (the owner's bar is under 20 ms)
 const MEASURED_MS: [&str; 7] = ["0", "0.06", "3", "4", "6", "11", "19"];
 
-/// Numbers written as `<n> ms` (or `<n>ms`) in `text`, as the digit strings.
-fn ms_figures(text: &str) -> Vec<String> {
+/// Numbers written as `<n> <unit>` (or `<n><unit>`) in `text`, as the digit strings. A unit
+/// that runs on into a longer word (`ms-dos` is fine, `msec` and `MBps` are not) is skipped.
+fn unit_figures(text: &str, unit: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'm' && bytes[i + 1] == b's' {
-            let after = bytes.get(i + 2).copied();
-            let word_end = !matches!(after, Some(c) if c.is_ascii_alphanumeric());
-            let mut j = i;
-            if j > 0 && bytes[j - 1] == b' ' {
-                j -= 1;
-            }
-            let end = j;
-            while j > 0 && (bytes[j - 1].is_ascii_digit() || bytes[j - 1] == b'.') {
-                j -= 1;
-            }
-            if word_end && j < end {
-                out.push(text[j..end].to_string());
-            }
+    for (i, _) in text.match_indices(unit) {
+        let after = bytes.get(i + unit.len()).copied();
+        let word_end = !matches!(after, Some(c) if c.is_ascii_alphanumeric());
+        let mut j = i;
+        if j > 0 && bytes[j - 1] == b' ' {
+            j -= 1;
         }
-        i += 1;
+        let end = j;
+        while j > 0 && (bytes[j - 1].is_ascii_digit() || bytes[j - 1] == b'.') {
+            j -= 1;
+        }
+        if word_end && j < end {
+            out.push(text[j..end].to_string());
+        }
     }
     out
+}
+
+/// Numbers written as `<n> ms` (or `<n>ms`) in `text`, as the digit strings.
+fn ms_figures(text: &str) -> Vec<String> {
+    unit_figures(text, "ms")
 }
 
 #[test]
@@ -518,6 +525,11 @@ fn ms_figures_reads_numbers_before_ms() {
         ["3", "0.06", "11"]
     );
     assert!(ms_figures("items, forms, ms-dos, arms").is_empty());
+    assert_eq!(
+        unit_figures("27.5 MB, 150MB, 3 MBps", "MB"),
+        ["27.5", "150"]
+    );
+    assert_eq!(unit_figures("6.2 % of one core, 50%.", "%"), ["6.2", "50"]);
 }
 
 #[test]
@@ -695,4 +707,195 @@ fn readme_tables_are_rectangular() {
             cols = None;
         }
     }
+}
+
+// ---- Release notes (Task 8) ----
+
+/// The final whose notes must exist. Bump it together with the next final's notes file.
+const PREPARING: &str = "2.0.0";
+
+fn notes_path() -> String {
+    format!("docs/release-notes/v{PREPARING}.md")
+}
+
+#[test]
+fn notes_exist_for_the_final_being_prepared() {
+    let rel = notes_path();
+    assert!(exists(&rel), "{rel} is missing");
+    let text = read(&rel);
+    assert_eq!(
+        text.lines().next().unwrap_or(""),
+        format!("# DejaVu {PREPARING}")
+    );
+    // The sections, in this order.
+    let mut at = 0;
+    for heading in [
+        "## Installing",
+        "## Upgrading from 1.x",
+        "## New in 2.0",
+        "## Changed from 1.x",
+        "## Numbers",
+        "## Known limits",
+    ] {
+        let line = format!("\n{heading}\n");
+        let found = text[at..]
+            .find(&line)
+            .unwrap_or_else(|| panic!("{rel} lacks {heading}, or has it out of order"));
+        at += found + line.len();
+    }
+    let setup = format!("DejaVu-Setup-{PREPARING}.exe");
+    let sha = format!("{setup}.sha256");
+    for needle in [
+        setup.as_str(),
+        sha.as_str(),
+        "THIRD-PARTY-NOTICES.txt",
+        "Get-FileHash",
+        "More info",
+        "Run anyway",
+        "not code-signed",
+        "Built with [Slint](https://slint.dev)",
+        "MIT",
+        "idle desktop",
+        // New in 2.0: the README's list.
+        "Off, Mix or Own",
+        "at most six",
+        "Per-game profiles",
+        "HDR",
+        "new clips only",
+        // Changed from 1.x.
+        "installer instead of a portable exe",
+        "_emergency",
+        "waits for a save",
+        "no folder cap",
+        "clipCapGB",
+        "going back to 1.x",
+        "every running Discord client",
+        "Windows sounds leave track 1",
+        "never in a clip",
+        "title bar",
+        "seek 5 seconds",
+        "second launch opens the window",
+        "named after the last game",
+        "keeps AV1",
+        "switches to H.264",
+    ] {
+        assert!(text.contains(needle), "{rel} lacks {needle}");
+    }
+    let lower = text.to_lowercase();
+    for banned in [
+        "beta",
+        "github.com",
+        "git.blancodagoat.dev",
+        "export for discord",
+        "self-contained",
+        "~160 kb",
+        "160 mb",
+        "~8 mb",
+        "a third smaller",
+    ] {
+        assert!(!lower.contains(banned), "{rel} has {banned}");
+    }
+    assert!(
+        std::hint::black_box(CHANNELS_PAUSED),
+        "flip the notes tests together with the channels"
+    );
+    assert!(!lower.contains("winget"), "{rel} names winget");
+    assert!(!lower.contains("scoop"), "{rel} names scoop");
+    assert!(!text.contains('\u{2014}'), "{rel} has an em dash");
+    for hex in FORBIDDEN_HEX {
+        assert!(
+            !lower.contains(&unhex(hex)),
+            "{rel} names the assistant or its vendor"
+        );
+    }
+}
+
+/// Every `ms`, `MB` and `%` figure in the notes is one the README prints with the same unit,
+/// or (for `ms`) one in `MEASURED_MS`. The notes state at least one `ms` and one `MB` figure.
+#[test]
+fn notes_match_readme_numbers() {
+    let rel = notes_path();
+    let notes = read(&rel);
+    let readme = read("README.md");
+    for unit in ["ms", "MB", "%"] {
+        let allowed = unit_figures(&readme, unit);
+        let found = unit_figures(&notes, unit);
+        if unit != "%" {
+            assert!(!found.is_empty(), "{rel} states no {unit} figure");
+        }
+        for f in found {
+            let measured = unit == "ms" && MEASURED_MS.contains(&f.as_str());
+            assert!(
+                measured || allowed.contains(&f),
+                "{rel} prints {f} {unit}, which the README does not"
+            );
+        }
+    }
+}
+
+#[test]
+fn notes_exist_for_a_final_pkg_version() {
+    let pkg = env!("CARGO_PKG_VERSION");
+    if !pkg.contains('-') {
+        let rel = format!("docs/release-notes/v{pkg}.md");
+        assert!(exists(&rel), "{rel} is missing for the final {pkg}");
+    }
+}
+
+/// The release script, rehearsed for the final being prepared with the real notes folder. A
+/// final without notes exits 3 (the control run, against an empty folder, shows it), so exit 0
+/// with the default folder means the script found this file. Offline (`-ReleasesJson`),
+/// `-DryRun`, no token.
+#[cfg(windows)]
+#[test]
+fn notes_dry_run_uses_the_file() {
+    let dir = std::env::temp_dir().join(format!("dejavu-notes-dry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = dir.join("out");
+    let empty = dir.join("no-notes");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&empty).unwrap();
+    let setup = dir.join("DejaVu-Setup-fake.exe");
+    let notices = dir.join("notices.txt");
+    let releases = dir.join("releases.json");
+    std::fs::write(&setup, b"abc").unwrap();
+    std::fs::write(&notices, "notices\n").unwrap();
+    std::fs::write(&releases, "[]").unwrap();
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let run = |notes_dir: Option<&Path>| {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(manifest.join("../../tools/release/release.ps1"))
+            .args(["-Tag", &format!("v{PREPARING}"), "-Setup"])
+            .arg(&setup)
+            .arg("-Notices")
+            .arg(&notices)
+            .arg("-CargoToml")
+            .arg(manifest.join("tests/fixtures/final-Cargo.toml"))
+            .arg("-ReleasesJson")
+            .arg(&releases)
+            .arg("-OutDir")
+            .arg(&out)
+            .args([
+                "-Target",
+                "0123456789abcdef0123456789abcdef01234567",
+                "-DryRun",
+            ])
+            .env_remove("FORGEJO_TOKEN")
+            .env_remove("GITLAB_TOKEN");
+        if let Some(d) = notes_dir {
+            c.arg("-NotesDir").arg(d);
+        }
+        let o = c.output().expect("powershell.exe runs");
+        let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&o.stderr));
+        (o.status.code(), text)
+    };
+    let real = run(None);
+    let control = run(Some(&empty));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(real.0, Some(0), "{}", real.1);
+    assert!(!real.1.contains("no release notes"), "{}", real.1);
+    assert_eq!(control.0, Some(3), "{}", control.1);
+    assert!(control.1.contains("no release notes"), "{}", control.1);
 }
