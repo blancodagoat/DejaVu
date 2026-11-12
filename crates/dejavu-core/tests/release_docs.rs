@@ -929,6 +929,31 @@ fn quoted_captions_reads_one_string_per_line() {
     assert_eq!(quoted_captions(text), ["One key saves them.", "DejaVu 2.0"]);
 }
 
+/// A caption is listed when it equals a claim, or when it is one line of a claim that the
+/// composition draws as two or more consecutive captions joined by a space.
+fn caption_is_listed(captions: &[String], index: usize, claims: &[&str]) -> bool {
+    claims.iter().any(|claim| {
+        if captions[index] == *claim {
+            return true;
+        }
+        (0..=index).any(|start| {
+            (index..captions.len()).any(|end| captions[start..=end].join(" ") == *claim)
+        })
+    })
+}
+
+#[test]
+fn captions_are_matched_whole_or_as_joined_lines() {
+    let captions: Vec<String> = ["A b c.", "D e.", "Per-app audio"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let claims = ["A b c. D e.", "Per-app audio. More words here."];
+    assert!(caption_is_listed(&captions, 0, &claims));
+    assert!(caption_is_listed(&captions, 1, &claims));
+    assert!(!caption_is_listed(&captions, 2, &claims));
+}
+
 /// Every sentence the launch video shows, and every line of its share copy, is in README or
 /// the release notes word for word. A later edit to either document that breaks a claim fails
 /// here, and the video has to be rendered again. The composition may only draw text that is
@@ -970,9 +995,9 @@ fn video_claims_are_in_the_docs() {
         captions.len() >= 5,
         "{VIDEO_CAPTIONS} holds too few captions"
     );
-    for caption in &captions {
+    for (i, caption) in captions.iter().enumerate() {
         assert!(
-            claims.iter().any(|c| c.contains(caption.as_str())),
+            caption_is_listed(&captions, i, &claims),
             "the composition draws {caption:?}, which {VIDEO_CLAIMS} does not list"
         );
     }
