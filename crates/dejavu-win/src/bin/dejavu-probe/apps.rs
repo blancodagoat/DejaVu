@@ -21,6 +21,14 @@
 //! and summed, beside the exclude route and the endpoint capture.
 //! `apps prove`: the S1 measuring tools read known shifts of a real capture.
 //! `apps member <k>` is their helper: one member's sweep and tone.
+//! `apps includes <n> [secs <s>]`: spike S3, n include captures held for `s` seconds
+//! (default 600), 8 at a time activated in parallel, read together; prints activation
+//! and read times, the probe's and the audio engine's CPU share, handle, thread and
+//! private byte growth and a verdict.
+//! `apps rotate <n> [count <c>]`: spike S3, `c` (default 1000) rounds of opening n include
+//! captures in parallel and closing them, with the same growth readings.
+//! `apps hold <ms>` is their helper: a silent stream for `ms` that plays one burst for
+//! each line on its stdin and ends when stdin closes.
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -51,6 +59,15 @@ pub fn run(args: &[String]) -> ExitCode {
         Some("orphan") => orphan(),
         Some("sum") => sum(&args[1..]),
         Some("prove") => prove(),
+        Some("includes") => includes(&args[1..]),
+        Some("rotate") => rotate(&args[1..]),
+        Some("hold") => match args.get(1).and_then(|m| m.parse::<u64>().ok()) {
+            Some(ms) => hold_child(ms),
+            None => {
+                eprintln!("usage: apps hold <ms>");
+                ExitCode::from(2)
+            }
+        },
         Some("member") => match args.get(1).and_then(|k| k.parse::<usize>().ok()) {
             Some(k) if k < 8 => member_child(k),
             _ => {
@@ -1731,10 +1748,930 @@ fn prove() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// ---- Spike S3: many include captures at once (P1d) ----
+
+/// Include captures activated at the same time (the plan's "8 activated in parallel").
+const S3_PARALLEL: usize = 8;
+/// Bars (plan P1d): 8 activate within this long, in parallel.
+const S3_ACTIVATE_BAR_MS: f64 = 5000.0;
+/// The probe's own CPU while it reads, in percent of one core, at 8 members. The plan's
+/// bar is 3 % of one 4500U core for the audio work: a pass here on a faster core does not
+/// settle it, only the first PC's reading does.
+const S3_CPU_BAR_PCT: f64 = 3.0;
+/// Growth allowed between the warmed-up start and the end of a leg.
+const S3_GROWTH_PCT: f64 = 5.0;
+/// Slack on top of the percentage (handles, threads, bytes of heap).
+const S3_SLACK: (f64, f64, f64) = (4.0, 2.0, 1_048_576.0);
+/// A member whose activation takes this much longer than the median one, and at least
+/// `S3_SLOW_MS`, delays the others (D-P5).
+const S3_SLOW_FACTOR: f64 = 3.0;
+const S3_SLOW_MS: f64 = 500.0;
+/// A read pass over every capture that takes this long holds a 10 ms packet of every
+/// other capture back (D-P5).
+const S3_PASS_SLOW_MS: f64 = 10.0;
+/// A burst is heard when a member's capture peaks above this (the burst peaks at 163).
+const S3_HEARD_PEAK: i16 = 20;
+/// A burst round: the probe asks one holder after the other for its burst, this far
+/// apart, so that one burst sounds at a time.
+const S3_BURST_STEP_MS: u64 = 250;
+/// How long a round keeps listening after its last ask.
+const S3_BURST_TAIL_MS: u64 = 600;
+/// The captures run this long before the first usage reading; the first burst round
+/// falls inside it.
+const S3_WARM_MS: u64 = 5000;
+/// A holder looks for a burst request and tops its stream up this often, and keeps this
+/// much sound queued, so a burst sounds at most their sum after it was asked for.
+const HOLD_TICK_MS: u64 = 20;
+const HOLD_QUEUE_MS: u64 = 80;
+/// How often the captures are read: the audio pump's tick (`run_pump` in `audio.rs`), so
+/// the probe's CPU share is that of a pump reading n captures.
+const S3_TICK_MS: u64 = 10;
+
+/// `<n 1..=16> [secs <1..=1200>]`.
+fn parse_includes(args: &[String]) -> Option<(usize, u64)> {
+    let n: usize = args.first()?.parse().ok()?;
+    if !(1..=16).contains(&n) {
+        return None;
+    }
+    let secs = match args.get(1).map(String::as_str) {
+        None => 600,
+        Some("secs") => args
+            .get(2)?
+            .parse::<u64>()
+            .ok()
+            .filter(|s| (1..=1200).contains(s))?,
+        Some(_) => return None,
+    };
+    Some((n, secs))
+}
+
+/// `<n 1..=16> [count <1..=5000>]`.
+fn parse_rotate(args: &[String]) -> Option<(usize, usize)> {
+    let n: usize = args.first()?.parse().ok()?;
+    if !(1..=16).contains(&n) {
+        return None;
+    }
+    let count = match args.get(1).map(String::as_str) {
+        None => 1000,
+        Some("count") => args
+            .get(2)?
+            .parse::<usize>()
+            .ok()
+            .filter(|c| (1..=5000).contains(c))?,
+        Some(_) => return None,
+    };
+    Some((n, count))
+}
+
+/// A holder's sound: silence, and one burst (`BURST_MS` at `TONE_PEAK_DUAL`) from the
+/// frame it was asked at.
+#[derive(Debug, Default)]
+struct HoldTone {
+    from: Option<u64>,
+}
+
+impl HoldTone {
+    fn burst_frames() -> u64 {
+        BURST_MS as u64 * RATE as u64 / 1000
+    }
+
+    /// Starts a burst at frame `n`. A request that arrives while a burst still sounds is
+    /// dropped, so a burst is never cut or restarted.
+    fn ask(&mut self, n: u64) {
+        if !self.from.is_some_and(|f| n < f + Self::burst_frames()) {
+            self.from = Some(n);
+        }
+    }
+
+    fn sample(&self, n: u64) -> i16 {
+        use std::f64::consts::TAU;
+        match self.from {
+            Some(f) if (f..f + Self::burst_frames()).contains(&n) => {
+                ((TAU * 660.0 * (n - f) as f64 / RATE as f64).sin() * testutil::TONE_PEAK_DUAL)
+                    as i16
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// Whether the next holder (`asked` were asked so far, of `n`) is due its burst, `ms`
+/// into a round.
+fn burst_due(asked: usize, n: usize, ms: u64) -> bool {
+    asked < n && ms >= asked as u64 * S3_BURST_STEP_MS
+}
+
+/// How long a burst round of `n` holders lasts.
+fn burst_round_ms(n: usize) -> u64 {
+    n.saturating_sub(1) as u64 * S3_BURST_STEP_MS + BURST_MS as u64 + S3_BURST_TAIL_MS
+}
+
+/// `apps hold <ms>`: a silent render stream on the default output for `ms`, so the
+/// process has an active session. Each line on stdin makes it play one burst. The probe
+/// that started it asks for the bursts after its captures are open, one holder at a
+/// time. The holder ends when its stdin closes, so it never outlives that probe.
+fn hold_child(ms: u64) -> ExitCode {
+    use dejavu_core::audio_math::{
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, waveformatex,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, WAVEFORMATEX,
+    };
+    #[repr(C, align(8))]
+    struct Format([u8; 18]);
+    let total = ms * RATE as u64 / 1000;
+    let queue = HOLD_QUEUE_MS * RATE as u64 / 1000;
+    let asked = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    {
+        let (asked, closed) = (asked.clone(), closed.clone());
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::stdin().lock().lines() {
+                if line.is_err() {
+                    break;
+                }
+                asked.store(true, Ordering::SeqCst);
+            }
+            closed.store(true, Ordering::SeqCst);
+        });
+    }
+    let _com = ComGuard::mta();
+    let format = Format(waveformatex());
+    let run = || -> Result<()> {
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2_000_000,
+                0,
+                format.0.as_ptr() as *const WAVEFORMATEX,
+                None,
+            )?;
+            let render: IAudioRenderClient = client.GetService()?;
+            let size = client.GetBufferSize()? as u64;
+            client.Start()?;
+            {
+                use std::io::Write;
+                println!("playing");
+                let _ = std::io::stdout().flush();
+            }
+            let mut tone = HoldTone::default();
+            let mut n: u64 = 0;
+            while n < total && !closed.load(Ordering::SeqCst) {
+                if asked.swap(false, Ordering::SeqCst) {
+                    tone.ask(n);
+                }
+                let padding = client.GetCurrentPadding()? as u64;
+                let fill = queue.min(size).saturating_sub(padding).min(total - n) as u32;
+                if fill > 0 {
+                    let data = render.GetBuffer(fill)? as *mut i16;
+                    for f in 0..fill as usize {
+                        let v = tone.sample(n);
+                        // SAFETY: GetBuffer handed over `fill` stereo 16-bit frames.
+                        *data.add(2 * f) = v;
+                        *data.add(2 * f + 1) = v;
+                        n += 1;
+                    }
+                    render.ReleaseBuffer(fill, 0)?;
+                }
+                std::thread::sleep(Duration::from_millis(HOLD_TICK_MS));
+            }
+            let _ = client.Stop();
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("hold: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// This process's handles, threads, private bytes and CPU time (user + kernel, seconds).
+#[derive(Debug, Clone, Copy, Default)]
+struct Usage {
+    handles: u32,
+    threads: u32,
+    private: u64,
+    cpu_s: f64,
+}
+
+fn filetime_seconds(f: windows::Win32::Foundation::FILETIME) -> f64 {
+    (((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64) as f64 / 1e7
+}
+
+fn usage() -> Usage {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessHandleCount, GetProcessTimes,
+    };
+    let mut u = Usage::default();
+    unsafe {
+        let me = GetCurrentProcess();
+        let _ = GetProcessHandleCount(me, &mut u.handles);
+        let mut c = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            me,
+            (&mut c as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            c.cb,
+        )
+        .is_ok()
+        {
+            u.private = c.PrivateUsage as u64;
+        }
+        let (mut a, mut b, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        if GetProcessTimes(me, &mut a, &mut b, &mut kernel, &mut user).is_ok() {
+            u.cpu_s = filetime_seconds(kernel) + filetime_seconds(user);
+        }
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) {
+            let mut e = THREADENTRY32 {
+                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let pid = std::process::id();
+            let mut ok = Thread32First(snap, &mut e).is_ok();
+            while ok {
+                if e.th32OwnerProcessID == pid {
+                    u.threads += 1;
+                }
+                ok = Thread32Next(snap, &mut e).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+    u
+}
+
+/// CPU time (user + kernel, seconds) of process `pid`, when it can be opened.
+fn cpu_seconds(pid: u32) -> Option<f64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut a, mut b, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let read = GetProcessTimes(process, &mut a, &mut b, &mut kernel, &mut user);
+        let _ = CloseHandle(process);
+        read.ok()?;
+        Some(filetime_seconds(kernel) + filetime_seconds(user))
+    }
+}
+
+/// Every audio engine process (`audiodg`) with its CPU time so far: the engine's side of
+/// the streams and captures, which the probe's own CPU time does not show.
+fn engine_cpu() -> Vec<(u32, f64)> {
+    native::process_rows()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, _, name)| dejavu_core::apps::app_key(name).as_deref() == Some("audiodg"))
+        .filter_map(|(pid, _, _)| Some((pid, cpu_seconds(pid)?)))
+        .collect()
+}
+
+/// CPU seconds the engine processes spent between two readings. `None` when there is no
+/// reading or an engine process started or ended in between: the difference would be
+/// that of a different set of processes.
+fn engine_cpu_between(a: &[(u32, f64)], b: &[(u32, f64)]) -> Option<f64> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let mut sum = 0.0;
+    for (pid, before) in a {
+        let (_, after) = b.iter().find(|(p, _)| p == pid)?;
+        sum += after - before;
+    }
+    Some(sum)
+}
+
+fn pct_text(seconds: Option<f64>, wall: f64) -> String {
+    match seconds {
+        Some(s) => format!("{:.3}", s / wall * 100.0),
+        None => "n/a".into(),
+    }
+}
+
+/// `end` grew past `start` by more than `pct` percent plus `slack`.
+fn grew(start: f64, end: f64, pct: f64, slack: f64) -> bool {
+    end > start * (1.0 + pct / 100.0) + slack
+}
+
+/// Names what grew between two readings (handles, threads, private bytes); empty when
+/// nothing did.
+fn growth(a: &Usage, b: &Usage) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if grew(
+        a.handles as f64,
+        b.handles as f64,
+        S3_GROWTH_PCT,
+        S3_SLACK.0,
+    ) {
+        v.push("handles");
+    }
+    if grew(
+        a.threads as f64,
+        b.threads as f64,
+        S3_GROWTH_PCT,
+        S3_SLACK.1,
+    ) {
+        v.push("threads");
+    }
+    if grew(
+        a.private as f64,
+        b.private as f64,
+        S3_GROWTH_PCT,
+        S3_SLACK.2,
+    ) {
+        v.push("private bytes");
+    }
+    v
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    match s.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => s[n / 2],
+        n => (s[n / 2 - 1] + s[n / 2]) / 2.0,
+    }
+}
+
+/// Whether one activation delays the rest: the slowest is `S3_SLOW_FACTOR` times the
+/// median and at least `S3_SLOW_MS`.
+fn slow_client(each_ms: &[f64]) -> bool {
+    let max = each_ms.iter().copied().fold(0.0, f64::max);
+    max >= S3_SLOW_MS && max > S3_SLOW_FACTOR * median(each_ms)
+}
+
+/// One leg's readings.
+#[derive(Debug, Clone, Default)]
+struct S3Leg {
+    n: usize,
+    failures: usize,
+    /// Wall time of the first parallel batch.
+    batch_ms: f64,
+    /// The probe's own CPU while it read, in percent of one core.
+    cpu_pct: f64,
+    /// Members whose burst the capture heard right after it opened, and again after the
+    /// leg's hold.
+    heard: usize,
+    heard_end: usize,
+    growth: Vec<&'static str>,
+}
+
+/// The verdict of one `includes` leg: no failure, a batch of 8 within the bar, the
+/// probe's CPU within the bar at 8 members (the count the plan's bar names), every member
+/// heard at the start and at the end, no growth.
+fn s3_verdict(l: &S3Leg) -> (bool, String) {
+    let mut why = Vec::new();
+    if l.failures > 0 {
+        why.push(format!("{} activation failures", l.failures));
+    }
+    if l.n >= S3_PARALLEL && l.batch_ms > S3_ACTIVATE_BAR_MS {
+        why.push(format!(
+            "8 activate in {:.0} ms (bar {S3_ACTIVATE_BAR_MS:.0})",
+            l.batch_ms
+        ));
+    }
+    if l.n == S3_PARALLEL && l.cpu_pct > S3_CPU_BAR_PCT {
+        why.push(format!(
+            "probe cpu {:.2} % (bar {S3_CPU_BAR_PCT})",
+            l.cpu_pct
+        ));
+    }
+    let open = l.n.saturating_sub(l.failures);
+    if l.heard < open {
+        why.push(format!("{} of {} heard", l.heard, l.n));
+    }
+    if l.heard_end < open {
+        why.push(format!("{} of {} heard at the end", l.heard_end, l.n));
+    }
+    if !l.growth.is_empty() {
+        why.push(format!("grew: {}", l.growth.join(", ")));
+    }
+    (why.is_empty(), why.join("; "))
+}
+
+/// Starts `n` silent holders, each with a pipe to ask it for its burst, and waits for
+/// each one's first line.
+fn start_holders(
+    exe: &std::path::Path,
+    n: usize,
+    ms: u64,
+) -> std::result::Result<Vec<std::process::Child>, String> {
+    let mut kids = Vec::new();
+    for _ in 0..n {
+        let spawned = Command::new(exe)
+            .args(["apps", "hold", &ms.to_string()])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn();
+        match spawned {
+            Ok(c) => kids.push(c),
+            Err(_) => break,
+        }
+    }
+    if kids.len() != n || !kids.iter_mut().all(first_line) {
+        kill_all(&mut kids);
+        return Err("a holder did not start".into());
+    }
+    Ok(kids)
+}
+
+type S3Captures = Vec<(usize, dejavu_win::audio::RawCapture)>;
+
+/// Opens an include capture of each pid, at most `S3_PARALLEL` at a time, each on an MTA
+/// thread of its own. Returns the captures that opened (with their index), each one's time
+/// in ms (`None` for a failure) and the wall time of the first batch.
+fn activate_parallel(pids: &[u32]) -> (S3Captures, Vec<Option<f64>>, f64) {
+    use dejavu_win::audio::RawCapture;
+    use dejavu_win::com::MtaSend;
+    let mut caps = Vec::new();
+    let mut times: Vec<Option<f64>> = vec![None; pids.len()];
+    let mut first_batch = 0.0;
+    for (b, batch) in pids.chunks(S3_PARALLEL).enumerate() {
+        let began = std::time::Instant::now();
+        let handles: Vec<_> = batch
+            .iter()
+            .enumerate()
+            .map(|(j, &pid)| {
+                let i = b * S3_PARALLEL + j;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let h = dejavu_win::com::spawn_mta("s3-activate", move || {
+                    let t = std::time::Instant::now();
+                    let r = RawCapture::process(pid, true);
+                    // The capture is made on this MTA thread and read on the probe's
+                    // main thread, which is in the MTA too (`ComGuard::mta`).
+                    let _ = tx.send(MtaSend((r, t.elapsed().as_secs_f64() * 1000.0)));
+                });
+                (i, h, rx)
+            })
+            .collect();
+        for (i, h, rx) in handles {
+            if let Ok(MtaSend((Ok(c), ms))) = rx.recv() {
+                times[i] = Some(ms);
+                caps.push((i, c));
+            }
+            let _ = h.join();
+        }
+        if b == 0 {
+            first_batch = began.elapsed().as_secs_f64() * 1000.0;
+        }
+    }
+    (caps, times, first_batch)
+}
+
+/// Reads what one capture holds and raises its member's peak. False when the read failed.
+fn read_one(
+    capture: &mut dejavu_win::audio::RawCapture,
+    scratch: &mut Vec<dejavu_win::audio::RawPacket>,
+    peak: &mut i16,
+) -> bool {
+    scratch.clear();
+    if capture.read(scratch).is_err() {
+        return false;
+    }
+    for p in scratch.iter() {
+        if let Some(d) = &p.data {
+            let m = d.iter().map(|s| s.saturating_abs()).max().unwrap_or(0);
+            *peak = (*peak).max(m);
+        }
+    }
+    true
+}
+
+/// One burst round: asks each holder in turn for its burst, `S3_BURST_STEP_MS` apart,
+/// and reads the captures meanwhile. Returns each member's peak over the round and
+/// whether every read worked. The captures are open before the first ask, so no burst
+/// can sound before its capture listens.
+fn burst_round(
+    kids: &mut [std::process::Child],
+    caps: &mut S3Captures,
+    scratch: &mut Vec<dejavu_win::audio::RawPacket>,
+) -> (Vec<i16>, bool) {
+    use std::io::Write;
+    let n = kids.len();
+    let mut peak = vec![0i16; n];
+    let mut ok = true;
+    let mut asked = 0;
+    let began = std::time::Instant::now();
+    loop {
+        let ms = began.elapsed().as_millis() as u64;
+        if ms >= burst_round_ms(n) {
+            break;
+        }
+        if burst_due(asked, n, ms) {
+            if let Some(pipe) = kids[asked].stdin.as_mut() {
+                let _ = pipe.write_all(b"burst\n");
+                let _ = pipe.flush();
+            }
+            asked += 1;
+        }
+        for (i, c) in caps.iter_mut() {
+            ok &= read_one(c, scratch, &mut peak[*i]);
+        }
+        std::thread::sleep(Duration::from_millis(S3_TICK_MS));
+    }
+    (peak, ok)
+}
+
+fn heard_count(peak: &[i16]) -> usize {
+    peak.iter().filter(|p| **p > S3_HEARD_PEAK).count()
+}
+
+/// `apps includes <n> [secs <s>]`: one leg of the spike. In order: the holders start
+/// (silent streams), the engine's CPU is read without captures, the captures open in
+/// parallel, a burst round shows every capture hears its member, the captures are read
+/// for `s` seconds, and a second burst round shows they still hear.
+fn includes(args: &[String]) -> ExitCode {
+    use dejavu_win::audio::RawPacket;
+    use std::time::Instant;
+    let Some((n, secs)) = parse_includes(args) else {
+        eprintln!("usage: apps includes <1..16> [secs <1..1200>]");
+        return ExitCode::from(2);
+    };
+    let _com = ComGuard::mta();
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::from(1);
+    };
+    let base_secs = (secs / 4).clamp(2, 30);
+    let mut kids = match start_holders(&exe, n, (secs + base_secs + 120) * 1000) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let pids: Vec<u32> = kids.iter().map(|c| c.id()).collect();
+
+    // The engine with the n silent streams and no capture.
+    let (base0, base_at) = (engine_cpu(), Instant::now());
+    std::thread::sleep(Duration::from_secs(base_secs));
+    let base = engine_cpu_between(&base0, &engine_cpu());
+    let base_wall = base_at.elapsed().as_secs_f64().max(0.001);
+
+    let (mut caps, times, batch_ms) = activate_parallel(&pids);
+    let opened = Instant::now();
+    let failures = times.iter().filter(|t| t.is_none()).count();
+    let mut scratch: Vec<RawPacket> = Vec::new();
+    let mut idle = vec![0i16; n];
+    let (first, mut reads_ok) = burst_round(&mut kids, &mut caps, &mut scratch);
+    while opened.elapsed() < Duration::from_millis(S3_WARM_MS) {
+        for (i, c) in caps.iter_mut() {
+            reads_ok &= read_one(c, &mut scratch, &mut idle[*i]);
+        }
+        std::thread::sleep(Duration::from_millis(S3_TICK_MS));
+    }
+
+    let (u0, e0, t0) = (usage(), engine_cpu(), Instant::now());
+    let (mut read_max, mut pass_max) = (0.0f64, 0.0f64);
+    let (mut passes, mut slow_passes) = (0u64, 0u64);
+    while t0.elapsed() < Duration::from_secs(secs) {
+        let pass = Instant::now();
+        for (i, c) in caps.iter_mut() {
+            let one = Instant::now();
+            reads_ok &= read_one(c, &mut scratch, &mut idle[*i]);
+            read_max = read_max.max(one.elapsed().as_secs_f64() * 1000.0);
+        }
+        let ms = pass.elapsed().as_secs_f64() * 1000.0;
+        pass_max = pass_max.max(ms);
+        passes += 1;
+        slow_passes += u64::from(ms >= S3_PASS_SLOW_MS);
+        std::thread::sleep(Duration::from_millis(S3_TICK_MS));
+    }
+    let (end, e1) = (usage(), engine_cpu());
+    let wall = t0.elapsed().as_secs_f64().max(0.001);
+
+    let (last, last_ok) = burst_round(&mut kids, &mut caps, &mut scratch);
+    reads_ok &= last_ok;
+    drop(caps);
+    kill_all(&mut kids);
+
+    let each: Vec<f64> = times.iter().flatten().copied().collect();
+    let leg = S3Leg {
+        n,
+        failures: failures + usize::from(!reads_ok),
+        batch_ms,
+        cpu_pct: (end.cpu_s - u0.cpu_s) / wall * 100.0,
+        heard: heard_count(&first),
+        heard_end: heard_count(&last),
+        growth: growth(&u0, &end),
+    };
+    println!(
+        "S3 n={n} secs {secs} activated {}/{n} batch_ms {batch_ms:.0} each_ms median {:.0} max {:.0} slow_activation {} read_ms max {read_max:.3} pass_ms max {pass_max:.3} slow_passes {slow_passes}/{passes} probe_cpu_pct {:.3} engine_cpu_pct {} engine_base_pct {} heard {}/{n} heard_end {}/{n} handles {} -> {} threads {} -> {} private {} -> {}",
+        n - failures,
+        median(&each),
+        each.iter().copied().fold(0.0, f64::max),
+        slow_client(&each),
+        leg.cpu_pct,
+        pct_text(engine_cpu_between(&e0, &e1), wall),
+        pct_text(base, base_wall),
+        leg.heard,
+        leg.heard_end,
+        u0.handles,
+        end.handles,
+        u0.threads,
+        end.threads,
+        u0.private,
+        end.private
+    );
+    let (pass, why) = s3_verdict(&leg);
+    println!("S3 verdict n={n} pass {pass} {why}");
+    ExitCode::SUCCESS
+}
+
+/// `apps rotate <n> [count <c>]`: `c` rounds of open n in parallel, read a moment, close.
+/// The holders stay silent throughout.
+fn rotate(args: &[String]) -> ExitCode {
+    use dejavu_win::audio::RawPacket;
+    let Some((n, count)) = parse_rotate(args) else {
+        eprintln!("usage: apps rotate <1..16> [count <1..5000>]");
+        return ExitCode::from(2);
+    };
+    let _com = ComGuard::mta();
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::from(1);
+    };
+    let mut kids = match start_holders(&exe, n, 1_800_000) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let pids: Vec<u32> = kids.iter().map(|c| c.id()).collect();
+    let warm = (count / 20).clamp(1, 50);
+    let mut failures = 0;
+    let mut each_all: Vec<f64> = Vec::new();
+    let mut base = None;
+    let began = std::time::Instant::now();
+    let mut scratch: Vec<RawPacket> = Vec::new();
+    let mut peak = 0i16;
+    for round in 0..count {
+        if round == warm {
+            base = Some(usage());
+        }
+        let (mut caps, times, _) = activate_parallel(&pids);
+        failures += times.iter().filter(|t| t.is_none()).count();
+        each_all.extend(times.iter().flatten());
+        std::thread::sleep(Duration::from_millis(20));
+        for (_, c) in caps.iter_mut() {
+            if !read_one(c, &mut scratch, &mut peak) {
+                failures += 1;
+            }
+        }
+        drop(caps);
+    }
+    let end = usage();
+    kill_all(&mut kids);
+    let a = base.unwrap_or(end);
+    let grown = growth(&a, &end);
+    println!(
+        "S3 rotate n={n} rounds {count} in {:.0} s failures {failures} each_ms median {:.0} max {:.0} handles {} -> {} threads {} -> {} private {} -> {}",
+        began.elapsed().as_secs_f64(),
+        median(&each_all),
+        each_all.iter().copied().fold(0.0, f64::max),
+        a.handles,
+        end.handles,
+        a.threads,
+        end.threads,
+        a.private,
+        end.private
+    );
+    let pass = failures == 0 && grown.is_empty();
+    println!("S3 rotate verdict pass {pass} grew [{}]", grown.join(", "));
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dejavu_win::audio::RawPacket;
+
+    #[test]
+    fn s3_arguments_parse_strictly() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_includes(&a(&["8"])), Some((8, 600)));
+        assert_eq!(parse_includes(&a(&["16", "secs", "30"])), Some((16, 30)));
+        assert_eq!(parse_includes(&a(&["0"])), None);
+        assert_eq!(parse_includes(&a(&["17"])), None);
+        assert_eq!(parse_includes(&a(&["4", "secs", "0"])), None);
+        assert_eq!(parse_includes(&a(&["4", "x"])), None);
+        assert_eq!(parse_rotate(&a(&["8"])), Some((8, 1000)));
+        assert_eq!(parse_rotate(&a(&["8", "count", "5"])), Some((8, 5)));
+        assert_eq!(parse_rotate(&a(&["8", "count", "5001"])), None);
+    }
+
+    #[test]
+    fn a_holder_is_silent_until_asked_and_bursts_once_per_ask() {
+        let burst = HoldTone::burst_frames();
+        assert_eq!(burst, BURST_MS as u64 * RATE as u64 / 1000);
+        let mut tone = HoldTone::default();
+        // Never asked: silent however long it runs (the old holder burst by itself, at a
+        // fixed time after its stream's start, before any capture was open).
+        assert!((0..RATE as u64 * 2).all(|n| tone.sample(n) == 0));
+        tone.ask(1000);
+        assert!((0..1000).all(|n| tone.sample(n) == 0));
+        let loudest = (1000..1000 + burst)
+            .map(|n| tone.sample(n).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(loudest > 100 && loudest as f64 <= testutil::TONE_PEAK_DUAL + 1.0);
+        assert!((1000 + burst..1000 + 4 * burst).all(|n| tone.sample(n) == 0));
+        // A request during a burst neither cuts nor restarts it.
+        let before = tone.sample(1000 + burst / 2);
+        tone.ask(1000 + burst / 2);
+        assert_eq!(tone.sample(1000 + burst / 2), before);
+        assert_eq!(tone.sample(1000 + burst), 0);
+        // A later request plays the same burst again.
+        tone.ask(50_000);
+        assert_eq!(tone.sample(1000 + burst / 2), 0);
+        let again = (50_000..50_000 + burst)
+            .map(|n| tone.sample(n).unsigned_abs())
+            .max()
+            .unwrap();
+        assert_eq!(again, loudest);
+    }
+
+    #[test]
+    fn a_burst_round_asks_each_holder_once_in_turn_one_burst_at_a_time() {
+        // The latest a burst starts after its ask is one holder tick plus its queue, so
+        // with the step below the next burst never starts before this one ended.
+        assert!(BURST_MS as u64 + HOLD_QUEUE_MS + 2 * HOLD_TICK_MS <= S3_BURST_STEP_MS);
+        // The first round of 16 ends inside the warm-up, before usage is first read.
+        assert!(burst_round_ms(16) <= S3_WARM_MS);
+        assert_eq!(burst_round_ms(1), BURST_MS as u64 + S3_BURST_TAIL_MS);
+        for n in [1usize, 4, 8, 16] {
+            let mut asked = Vec::new();
+            let mut ms = 0;
+            while ms < burst_round_ms(n) {
+                if burst_due(asked.len(), n, ms) {
+                    asked.push(ms);
+                }
+                ms += S3_TICK_MS;
+            }
+            assert_eq!(asked.len(), n, "every holder is asked within the round");
+            for (k, at) in asked.iter().enumerate() {
+                assert!(*at >= k as u64 * S3_BURST_STEP_MS);
+            }
+            assert!(asked.windows(2).all(|w| w[1] - w[0] >= S3_BURST_STEP_MS));
+            // The round still listens long enough after the last ask.
+            let last = *asked.last().unwrap();
+            assert!(burst_round_ms(n) - last >= BURST_MS as u64 + HOLD_QUEUE_MS + 2 * HOLD_TICK_MS);
+            assert!(!burst_due(n, n, burst_round_ms(n)));
+        }
+    }
+
+    #[test]
+    fn engine_cpu_is_the_sum_over_the_same_processes_only() {
+        let a = [(10, 1.0), (20, 5.0)];
+        let b = [(20, 5.5), (10, 1.25)];
+        assert_eq!(engine_cpu_between(&a, &b), Some(0.75));
+        // An engine process that ended, started or was replaced: no reading.
+        assert_eq!(engine_cpu_between(&a, &[(10, 1.25)]), None);
+        assert_eq!(engine_cpu_between(&a, &[(10, 1.25), (30, 0.1)]), None);
+        assert_eq!(engine_cpu_between(&[(10, 1.0)], &b), None);
+        assert_eq!(engine_cpu_between(&[], &[]), None);
+        assert_eq!(pct_text(Some(0.75), 150.0), "0.500");
+        assert_eq!(pct_text(None, 150.0), "n/a");
+    }
+
+    #[test]
+    fn growth_names_what_grew_beyond_its_slack() {
+        let a = Usage {
+            handles: 1000,
+            threads: 40,
+            private: 50_000_000,
+            cpu_s: 0.0,
+        };
+        let same = Usage {
+            handles: 1003,
+            threads: 41,
+            private: 50_900_000,
+            cpu_s: 9.0,
+        };
+        assert!(growth(&a, &same).is_empty());
+        let more = Usage {
+            handles: 1100,
+            threads: 80,
+            private: 60_000_000,
+            cpu_s: 0.0,
+        };
+        assert_eq!(growth(&a, &more), ["handles", "threads", "private bytes"]);
+    }
+
+    #[test]
+    fn a_slow_client_is_one_far_above_the_median_and_above_half_a_second() {
+        assert!(!slow_client(&[40.0, 50.0, 45.0, 400.0]));
+        assert!(slow_client(&[40.0, 50.0, 45.0, 900.0]));
+        assert!(!slow_client(&[800.0, 900.0, 850.0, 950.0]));
+        assert!(!slow_client(&[]));
+        assert_eq!(median(&[3.0, 1.0, 2.0, 10.0]), 2.5);
+    }
+
+    #[test]
+    fn s3_verdict_judges_each_bar_and_names_the_failure() {
+        let good = S3Leg {
+            n: 8,
+            batch_ms: 900.0,
+            cpu_pct: 0.5,
+            heard: 8,
+            heard_end: 8,
+            ..S3Leg::default()
+        };
+        assert_eq!(s3_verdict(&good), (true, String::new()));
+        let slow = S3Leg {
+            batch_ms: 5200.0,
+            ..good.clone()
+        };
+        assert!(s3_verdict(&slow).1.contains("8 activate in 5200"));
+        let hot = S3Leg {
+            cpu_pct: 3.5,
+            ..good.clone()
+        };
+        assert!(s3_verdict(&hot).1.contains("probe cpu 3.50"));
+        let deaf = S3Leg {
+            heard: 6,
+            ..good.clone()
+        };
+        assert_eq!(s3_verdict(&deaf), (false, "6 of 8 heard".to_string()));
+        // A capture that opened and heard its member, then went deaf during the hold.
+        let went_deaf = S3Leg {
+            heard_end: 7,
+            ..good.clone()
+        };
+        assert_eq!(
+            s3_verdict(&went_deaf),
+            (false, "7 of 8 heard at the end".to_string())
+        );
+        let failed = S3Leg {
+            failures: 1,
+            heard: 7,
+            heard_end: 7,
+            ..good.clone()
+        };
+        let (pass, why) = s3_verdict(&failed);
+        assert!(!pass && why == "1 activation failures", "{why}");
+        let leaky = S3Leg {
+            growth: vec!["handles"],
+            ..good.clone()
+        };
+        assert!(s3_verdict(&leaky).1.contains("grew: handles"));
+        // Below 8 members the batch and CPU bars do not apply.
+        let few = S3Leg {
+            n: 4,
+            batch_ms: 9000.0,
+            cpu_pct: 9.0,
+            heard: 4,
+            heard_end: 4,
+            ..S3Leg::default()
+        };
+        assert!(s3_verdict(&few).0);
+        // The CPU bar is for 8 members; 16 are held to the batch bar only.
+        let many = S3Leg {
+            n: 16,
+            cpu_pct: 3.5,
+            heard: 16,
+            heard_end: 16,
+            ..good.clone()
+        };
+        assert!(s3_verdict(&many).0);
+        let many_slow = S3Leg {
+            batch_ms: 5200.0,
+            ..many.clone()
+        };
+        assert!(!s3_verdict(&many_slow).0);
+    }
 
     fn sine(hz: f64, amp: f64, frames: usize) -> Vec<i16> {
         (0..frames)
