@@ -7,6 +7,8 @@
 
 pub(crate) mod apps;
 mod chrome;
+#[cfg(test)]
+mod demo;
 mod glprobe;
 mod home;
 mod images;

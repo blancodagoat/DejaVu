@@ -337,6 +337,12 @@ impl PlayerController {
         vm.on_notice_act(move || h.run(|c| c.notice_act()));
     }
 
+    /// The day the list's "today" and "yesterday" count from (the launch stills fix it).
+    #[cfg(test)]
+    pub fn set_today(&mut self, day: NaiveDate) {
+        self.inner.borrow_mut().today = day;
+    }
+
     /// Opens clip `key` of `snap` in the player and shows the player view.
     pub fn open(&mut self, key: &str, snap: &Snapshot) {
         let opened = self.inner.borrow_mut().open(key, snap);
