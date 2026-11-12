@@ -1326,6 +1326,21 @@ const CHILD_HZ: f64 = 660.0;
 const DUAL_MEASURABLE: f64 = 0.0003;
 /// The Discord stand-in: the probe child's process name.
 const STAND_IN: &str = "dejavu-probe";
+/// A stand-in under a real Discord client's name, for the tests that read the Discord
+/// track: a capture that takes in a process kept out of track 1 writes silence, and the
+/// one exception is a Discord client on its own track, which the guard tells by the
+/// client names (`audio_math::side_track_hit`), not by a test's override. Never
+/// running on its own while these tests run: they need Discord closed.
+const DISCORD_CLIENT: &str = "DiscordPTB";
+
+/// `DISCORD_CLIENT` playing the child's marked 660 Hz tone for 3 s.
+fn discord_client_tone() -> dejavu_win::testutil::ChildProc {
+    dejavu_win::testutil::child_named(
+        DISCORD_CLIENT,
+        &["tone", "660", "3000", "long", "marked", "dual"],
+    )
+    .expect("the Discord stand-in")
+}
 
 type Shared = Arc<RwLock<Config>>;
 
@@ -1380,9 +1395,19 @@ const OURS: &str = "dejavu-ours";
 /// Our 440 Hz tone (`TONE_PEAK_DUAL` with `dual`, else `TONE_PEAK`), played for up to
 /// 60 s through WASAPI on the default output by a child under a name of its own, so a
 /// sum route takes it in as any app (see `plan_as_stranger`). Stops when dropped.
+/// It is marked (`testutil::tone_sample`): the sum writes a member only at a measured
+/// lag, and a plain sine that plays through a whole segment can never be measured.
 fn ours(dual: bool) -> dejavu_win::testutil::ChildProc {
     let hz = TONE_HZ.to_string();
-    let mut args = vec!["tone", hz.as_str(), "60000", "long", "device", "default"];
+    let mut args = vec![
+        "tone",
+        hz.as_str(),
+        "60000",
+        "long",
+        "marked",
+        "device",
+        "default",
+    ];
     if dual {
         args.push("dual");
     }
@@ -1433,7 +1458,7 @@ fn audio_discord_off_never_activates() {
     }
     let _activity = Activity::start();
     let d = dir("discord-off");
-    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let child = dejavu_win::testutil::child_tone_marked(CHILD_HZ, 3000, true).expect("child");
     let before = dejavu_win::audio::activations(TrackKind::Discord);
     let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
     let _ours = ours(true);
@@ -1464,8 +1489,8 @@ fn audio_discord_on_records_its_track() {
     }
     let _activity = Activity::start();
     let d = dir("discord-on");
-    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
-    let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = true);
+    let child = discord_client_tone();
+    let (b, failures, _, _) = audio_buffer(&d, 1, &[DISCORD_CLIENT], |c| c.discord_track = true);
     let _ours = ours(true);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
@@ -1506,7 +1531,7 @@ fn audio_discord_out_with_empty_exclude() {
     }
     let _activity = Activity::start();
     let d = dir("empty-exclude");
-    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let child = dejavu_win::testutil::child_tone_marked(CHILD_HZ, 3000, true).expect("child");
     let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| {
         c.audio_exclude = Vec::new();
         c.discord_track = false;
@@ -1538,8 +1563,8 @@ fn audio_custom_exclude_does_not_let_discord_in() {
     }
     let _activity = Activity::start();
     let d = dir("custom-exclude");
-    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
-    let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| {
+    let child = discord_client_tone();
+    let (b, failures, _, _) = audio_buffer(&d, 1, &[DISCORD_CLIENT], |c| {
         c.audio_exclude = vec!["Custom".into()];
         c.discord_track = true;
     });
@@ -1554,7 +1579,10 @@ fn audio_custom_exclude_does_not_let_discord_in() {
     drop(child);
     b.shutdown();
     assert!(k.iter().any(|x| x == "custom"), "{k:?}");
-    assert!(k.iter().any(|x| x == STAND_IN), "{k:?}");
+    assert!(
+        k.iter().any(|x| *x == DISCORD_CLIENT.to_lowercase()),
+        "{k:?}"
+    );
     let discord = stream_of(&clip, "Discord").expect("a Discord stream");
     let (m440, m660) = (tone(&clip, 0, TONE_HZ), tone(&clip, 0, CHILD_HZ));
     let d660 = tone(&clip, discord, CHILD_HZ);
@@ -1638,7 +1666,7 @@ fn audio_game_track_follows_game_pid() {
     let (b, failures, _, _) = audio_buffer(&d, 1, &["dejavu-no-such-client"], |c| {
         c.discord_track = false;
     });
-    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let child = dejavu_win::testutil::child_tone_marked(CHILD_HZ, 3000, true).expect("child");
     b.set_game_pid_for_test(child.pid);
     let _ours = ours(true);
     b.start();
@@ -1683,10 +1711,16 @@ fn audio_discord_started_mid_segment_stays_out() {
         return;
     }
     let _activity = Activity::start();
+    // The stand-in plays 5 kHz here, not the child's 660 Hz: a 10 ms window reads our
+    // own 440 Hz tone at 660 Hz wherever that tone steps or jumps in phase (measured
+    // with a stand-in that only opened a silent stream: 0.00007 in a steady window and
+    // up to 0.00023 at a step, against bars of 0.00007 and 0.00024), so the 20 dB bar
+    // sat on the measuring floor. At 5 kHz our tone and its marker leave nothing.
+    const MID_HZ: f64 = 5000.0;
     for discord_track in [false, true] {
         let d = dir(&format!("mid-segment-{discord_track}"));
         let before = dejavu_win::audio::activations(TrackKind::Discord);
-        let (b, failures, buffer_dir, _) = audio_buffer(&d, 20, &[STAND_IN], |c| {
+        let (b, failures, buffer_dir, _) = audio_buffer(&d, 20, &[DISCORD_CLIENT], |c| {
             c.discord_track = discord_track;
         });
         let ours = ours(true);
@@ -1699,7 +1733,11 @@ fn audio_discord_started_mid_segment_stays_out() {
             dejavu_win::audio::AudioLoopback::try_start(&reference_path, 0, false, true, false)
                 .expect("reference capture");
         let child_at = chrono::Local::now().naive_local();
-        let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+        let child = dejavu_win::testutil::child_named(
+            DISCORD_CLIENT,
+            &["tone", "5000", "3000", "long", "marked", "dual"],
+        )
+        .expect("the Discord stand-in");
         thread::sleep(ms(3500));
         drop(reference);
         drop(child);
@@ -1735,7 +1773,7 @@ fn audio_discord_started_mid_segment_stays_out() {
         assert!(log_text().contains(
             "audio: Discord appeared mid-segment; track 1 holds the microphone only until the next segment"
         ));
-        let reference_peak = tone_windows(&reference_path, 0, CHILD_HZ, 10)
+        let reference_peak = tone_windows(&reference_path, 0, MID_HZ, 10)
             .into_iter()
             .fold(0.0, f64::max);
         let (mut mix_peak, mut step_peak): (f64, f64) = (0.0, 0.0);
@@ -1745,7 +1783,7 @@ fn audio_discord_started_mid_segment_stays_out() {
             // 660 Hz bin: measured 0.14 to 0.19 of the 440 level there, with no stand-in
             // in the file. Such windows are held to a third of the unguarded level (a
             // leak would be about the whole of it); every other one to a tenth.
-            let w = tone_windows(clip, 0, CHILD_HZ, 10);
+            let w = tone_windows(clip, 0, MID_HZ, 10);
             let ours = tone_windows(clip, 0, TONE_HZ, 10);
             for (i, &l) in w.iter().enumerate() {
                 let near = [
@@ -1765,7 +1803,7 @@ fn audio_discord_started_mid_segment_stays_out() {
             }
         }
         println!(
-            "mid-segment ({discord_track}): reference 660 peak {reference_peak:.5}, mix 660 peak {mix_peak:.5}, at our tone's steps {step_peak:.5}"
+            "mid-segment ({discord_track}): reference 5 kHz peak {reference_peak:.5}, mix 5 kHz peak {mix_peak:.5}, at our tone's steps {step_peak:.5}"
         );
         if reference_peak < DUAL_MEASURABLE {
             println!("SKIP: the child's tone is not measurable unguarded");
@@ -1782,10 +1820,10 @@ fn audio_discord_started_mid_segment_stays_out() {
         if discord_track {
             let clip = saved.newest().unwrap();
             let discord = stream_of(clip, "Discord").expect("a Discord stream");
-            let peak = tone_windows(clip, discord, CHILD_HZ, 100)
+            let peak = tone_windows(clip, discord, MID_HZ, 100)
                 .into_iter()
                 .fold(0.0, f64::max);
-            println!("mid-segment: Discord 660 peak {peak:.5}");
+            println!("mid-segment: Discord 5 kHz peak {peak:.5}");
             assert!(
                 peak > DUAL_MEASURABLE,
                 "the next segment's Discord track holds it"
@@ -1937,14 +1975,16 @@ fn audio_two_discord_clients_stay_out() {
     }
     let _activity = Activity::start();
     let d = dir("two-clients-out");
-    let a = dejavu_win::testutil::child_named(STAND_IN_A, &["tone", "660", "3000", "dual"])
-        .expect("first client");
-    let bb = dejavu_win::testutil::child_named(STAND_IN_B, &["tone", "880", "3000", "dual"])
-        .expect("second client");
+    let a =
+        dejavu_win::testutil::child_named(STAND_IN_A, &["tone", "660", "3000", "dual", "marked"])
+            .expect("first client");
+    let bb =
+        dejavu_win::testutil::child_named(STAND_IN_B, &["tone", "880", "3000", "dual", "marked"])
+            .expect("second client");
     let (b, failures, _, _) = apps_buffer(&d, 1, &[STAND_IN_A, STAND_IN_B], |c| {
         c.discord_track = false;
     });
-    let ours = dejavu_win::testutil::child_tone(TONE_HZ, 3000, true).expect("our tone");
+    let ours = dejavu_win::testutil::child_tone_marked(TONE_HZ, 3000, true).expect("our tone");
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(2500));
@@ -2009,8 +2049,11 @@ fn audio_off_app_mid_segment_mutes_and_rotates() {
     let _activity = Activity::start();
     let d = dir("off-mid");
     let (b, failures, buffer_dir, _) = apps_buffer(&d, 20, &[], |c| c.discord_track = false);
-    let app = dejavu_win::testutil::child_named("dejavu-offapp", &["tone", "660", "3000", "dual"])
-        .expect("app");
+    let app = dejavu_win::testutil::child_named(
+        "dejavu-offapp",
+        &["tone", "660", "3000", "dual", "marked"],
+    )
+    .expect("app");
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(1000));
@@ -2149,8 +2192,13 @@ fn audio_toggle_between_plan_and_start_still_hits() {
     }
     let _activity = Activity::start();
     let d = dir("toggle-between");
-    let app = dejavu_win::testutil::child_named("dejavu-between", &["tone", "660", "3000", "dual"])
-        .expect("app");
+    // The app plays through the whole test, so the last windows are silent only
+    // because it is kept out.
+    let app = dejavu_win::testutil::child_named(
+        "dejavu-between",
+        &["tone", "660", "20000", "long", "dual", "marked"],
+    )
+    .expect("app");
     let (b, failures, _, _) = apps_buffer(&d, 2, &[], |c| c.discord_track = false);
     b.pause_after_plan_for_test(ms(1500));
     b.start();
@@ -2163,10 +2211,19 @@ fn audio_toggle_between_plan_and_start_still_hits() {
     let clip = save_one(&b, "between");
     b.shutdown();
     drop(app);
+    // Each start pauses 1.5 s after its plan, so the clip's audio is short: about
+    // 0.5 s of the first segment (the app is On and heard), a few ms of the segment
+    // planned before the toggle (closed by the guard's hit) and the 1.7 s segment that
+    // keeps the app out. The last three windows lie after the toggle.
     let levels = tone_windows(&clip, 0, 660.0, 500);
     println!("toggle between plan and start: {levels:.5?}");
+    assert!(levels.len() >= 4, "{levels:?}");
+    if levels[0] < DUAL_MEASURABLE {
+        println!("SKIP: the app's tone is not measurable before the toggle");
+        return;
+    }
     assert!(
-        levels.iter().rev().take(4).all(|l| *l < DUAL_MEASURABLE),
+        levels.iter().rev().take(3).all(|l| *l < DUAL_MEASURABLE),
         "the app is out"
     );
 }
@@ -2182,7 +2239,7 @@ fn audio_save_never_waits_on_activation() {
     let d = dir("save-activation");
     let (b, failures, _, _) = apps_buffer(&d, 1, &[STAND_IN_A], |c| c.discord_track = false);
     let kept = dejavu_win::testutil::child_idle_named(STAND_IN_A, 30_000).expect("kept out");
-    let member = dejavu_win::testutil::child_tone(TONE_HZ, 3000, true).expect("member");
+    let member = dejavu_win::testutil::child_tone_marked(TONE_HZ, 3000, true).expect("member");
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(ms(2200));
@@ -2515,7 +2572,7 @@ fn audio_discord_profile_game_pid_is_refused() {
     }
     let _activity = Activity::start();
     let d = dir("refused-game");
-    let child = dejavu_win::testutil::child_tone(CHILD_HZ, 3000, true).expect("child");
+    let child = dejavu_win::testutil::child_tone_marked(CHILD_HZ, 3000, true).expect("child");
     let before = dejavu_win::audio::activations(TrackKind::Game);
     let (b, failures, _, _) = audio_buffer(&d, 1, &[STAND_IN], |c| c.discord_track = false);
     b.set_game_pid_for_test(child.pid);

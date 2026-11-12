@@ -41,16 +41,19 @@ pub fn run(args: &[String]) -> ExitCode {
         (Some("idle"), Some(ms)) => idle(ms),
         _ => {
             eprintln!(
-                "usage: tracksspike <dir> | tone <hz> <ms> [dual] [long] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>] | idle <ms>"
+                "usage: tracksspike <dir> | tone <hz> <ms> [dual] [long] [marked] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>] | idle <ms>"
             );
             ExitCode::from(2)
         }
     }
 }
 
-/// `tone <hz> <ms> [dual] [long] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>]`: plays a sine at `TONE_PEAK`
+/// `tone <hz> <ms> [dual] [long] [marked] [device <id>] [move <id> <ms>] [wait <ms>] [lead <ms>]`: plays a sine at `TONE_PEAK`
 /// (`TONE_PEAK_DUAL` with `dual`) for `ms` (at most 3000, or 60 000 with `long`), printing `playing` first.
-/// Plain, it plays through `PlaySoundW`. With `device` (an endpoint ID, or `default`)
+/// Plain, it plays through `PlaySoundW`. With `marked` the sine carries the marker of
+/// `testutil::tone_sample` under the same peak, so a capture of it can be placed
+/// against another one while it plays steadily; it renders through WASAPI then.
+/// With `device` (an endpoint ID, or `default`)
 /// it renders through WASAPI shared mode on that output; with `move` it moves to the
 /// second output after that many ms, in one process, so a capture of this pid sees one
 /// app change devices mid-segment. With `wait` it prints `playing` at once and starts
@@ -67,6 +70,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
     };
     let mut long = false;
     let mut dual = false;
+    let mut marked = false;
     let mut device: Option<Option<String>> = None;
     let mut moved: Option<(String, u32)> = None;
     let mut wait = None;
@@ -76,6 +80,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
         match rest[i].as_str() {
             "dual" => dual = true,
             "long" => long = true,
+            "marked" => marked = true,
             "device" if i + 1 < rest.len() => {
                 i += 1;
                 device = Some((rest[i] != "default").then(|| rest[i].clone()));
@@ -117,7 +122,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
     } else {
         testutil::TONE_PEAK
     };
-    if device.is_none() && moved.is_none() && wait.is_none() && lead == 0 {
+    if device.is_none() && moved.is_none() && wait.is_none() && lead == 0 && !marked {
         let wav = testutil::sine_wav(hz, peak, ms).into_boxed_slice();
         println!("playing");
         unsafe {
@@ -160,7 +165,7 @@ fn tone(hz: &str, ms: Option<&String>, rest: &[String]) -> ExitCode {
         std::thread::sleep(std::time::Duration::from_millis(w));
     }
     let lead = std::time::Duration::from_millis(lead);
-    let r = testutil::render_sine(&legs, hz, peak, lead, &stop, &mut || {
+    let r = testutil::render_tone_legs(&legs, hz, peak, marked, lead, &stop, &mut || {
         if wait.is_none() {
             say();
         }

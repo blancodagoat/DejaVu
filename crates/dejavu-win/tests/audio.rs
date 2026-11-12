@@ -2616,6 +2616,28 @@ fn audio_sonar_chat_off_app_not_in_mix() {
     );
 }
 
+/// A third output a segment that keeps an app out may open: not the default, not Chat,
+/// one the session watcher holds whole (a device with a session nobody owns is never
+/// opened while an app is kept out) and with no virtual mixer on it (Sonar renders Chat
+/// into the headset, so the headset carries the app kept out and is rightly left out).
+fn clear_third_output(chat: &OutputDevice) -> Option<OutputDevice> {
+    let watcher = dejavu_win::sessions::SessionWatcher::start();
+    let snap = watcher.reader().first_snapshot(Duration::from_secs(2))?;
+    let mixers: Vec<String> = audio_route::VIRTUAL_MIXERS
+        .iter()
+        .filter_map(|m| apps::app_key(m))
+        .collect();
+    output_devices().into_iter().find(|d| {
+        !d.is_default
+            && d.id != chat.id
+            && snap.watched.iter().any(|w| w.eq_ignore_ascii_case(&d.id))
+            && !snap
+                .sessions
+                .iter()
+                .any(|s| s.device.eq_ignore_ascii_case(&d.id) && mixers.contains(&s.key))
+    })
+}
+
 /// The whole-device segment opens a ticked third output and mixes it in once: our tone
 /// there reads within 1.5 dB of the same tone through an endpoint capture with that
 /// device ticked (mixed twice would read about +6 dB).
@@ -2631,11 +2653,10 @@ fn audio_whole_endpoint_mixes_ticked_extra_once() {
         println!("SKIP whole extra: no Chat endpoint (no SteelSeries Sonar)");
         return;
     };
-    let Some(third) = output_devices()
-        .into_iter()
-        .find(|d| !d.is_default && d.id != chat.id)
-    else {
-        println!("SKIP whole extra: no third output device");
+    let Some(third) = clear_third_output(&chat) else {
+        println!(
+            "SKIP whole extra: no third output device that the session watcher holds whole and no virtual mixer plays on"
+        );
         return;
     };
     let key = format!("dejavu-standin-chat2-{}", std::process::id());
@@ -2905,8 +2926,12 @@ fn audio_discord_routed_device_is_not_two_tracks() {
 }
 
 /// On the exclude route track 1 hears the device too, so the device track's lag is
-/// measured against it: a tone that starts there mid-segment rises in both within the
-/// owner's 3 ms bar.
+/// measured against it: a tone that starts there mid-segment, inside a stream that is
+/// already running, rises in both within the owner's 3 ms bar. A tone that opens its
+/// stream is held to `NEW_STREAM_MS`, the bound the owner accepted for a new stream
+/// (Task 13): the device capture's stamps step a few ms after the stream opens, which
+/// starts a new stretch with no start of a sound in it, so the track stays on its
+/// stamp rule until the next sound (measured here: 7 to 12 ms off in nine runs).
 #[test]
 #[ignore = "desktop"]
 fn audio_device_track_lag_within_3_ms() {
@@ -2919,52 +2944,74 @@ fn audio_device_track_lag_within_3_ms() {
         println!("SKIP device lag: one output device");
         return;
     };
-    // An idle stand-in is the tree left out: nothing of it is heard anywhere.
-    let key = format!("dejavu-standin-lag-{}", std::process::id());
-    let idle = child_idle_named(&key, 8000).expect("idle stand-in");
-    let (p, t) = device_plan(
-        TrackOne::Exclude { root: idle.pid },
-        &[Track::mix()],
-        &other,
-        vec![key.clone()],
-    );
-    let id = other.id.clone();
-    let mut tone = None;
-    let r = record_with("device_lag.mp4", &p, 5000, 1500, || {
-        tone = Some(child_tone_on(TONE_HZ, 2500, false, Some(&id), None).expect("tone child"));
-    });
-    drop(tone);
-    drop(idle);
-    println!("device lag: {}", r.route);
-    let k = stream_titled(&r, &t.title);
-    let (mix, dev) = (peaks(&r, 0, 1), peaks(&r, k, 1));
-    let (mtop, dtop) = (
-        mix.iter().copied().fold(0.0, f64::max),
-        dev.iter().copied().fold(0.0, f64::max),
-    );
-    println!("device lag: top {mtop:.5} in track 1, {dtop:.5} on the device track");
-    if !r.route.contains(&format!("{} (device)", t.title)) || dtop < DUAL_MEASURABLE {
-        println!(
-            "SKIP device lag: the device track holds no tone: {}",
-            r.route
+    for (what, lead_ms, bar) in [
+        ("a tone inside a running stream", 800u32, SUM_BAR_MS),
+        ("a tone that opens its stream", 0, NEW_STREAM_MS),
+    ] {
+        // An idle stand-in is the tree left out: nothing of it is heard anywhere.
+        let key = format!("dejavu-standin-lag-{}", std::process::id());
+        let idle = child_idle_named(&key, 8000).expect("idle stand-in");
+        let (p, t) = device_plan(
+            TrackOne::Exclude { root: idle.pid },
+            &[Track::mix()],
+            &other,
+            vec![key.clone()],
         );
-        return;
-    }
-    if mtop < DUAL_MEASURABLE {
-        println!(
-            "SKIP device lag: track 1 does not hear {} on this route",
-            other.name
+        let id = other.id.clone();
+        let mut tone = None;
+        let r = record_with("device_lag.mp4", &p, 5000, 1500, || {
+            tone = Some(if lead_ms > 0 {
+                dejavu_win::testutil::child_tone_on_lead(TONE_HZ, 2500, &id, lead_ms)
+                    .expect("tone child")
+            } else {
+                child_tone_on(TONE_HZ, 2500, false, Some(&id), None).expect("tone child")
+            });
+        });
+        drop(tone);
+        drop(idle);
+        println!("device lag, {what}: {}", r.route);
+        let k = stream_titled(&r, &t.title);
+        let (mix, dev) = (peaks(&r, 0, 1), peaks(&r, k, 1));
+        let (mtop, dtop) = (
+            mix.iter().copied().fold(0.0, f64::max),
+            dev.iter().copied().fold(0.0, f64::max),
         );
-        return;
+        println!("device lag, {what}: top {mtop:.5} in track 1, {dtop:.5} on the device track");
+        if !r.route.contains(&format!("{} (device)", t.title)) || dtop < DUAL_MEASURABLE {
+            println!(
+                "SKIP device lag, {what}: the device track holds no tone: {}",
+                r.route
+            );
+            continue;
+        }
+        if mtop < DUAL_MEASURABLE {
+            println!(
+                "SKIP device lag, {what}: track 1 does not hear {} on this route",
+                other.name
+            );
+            continue;
+        }
+        let d = onset(&dev, 0, dtop / 2.0).expect("onset on the device track");
+        let m = onset(&mix, d.saturating_sub(100), mtop / 2.0).expect("onset in track 1");
+        println!("device lag, {what}: onset {d} ms on the device track, {m} ms in track 1");
+        // How each track rises, ms by ms from 15 ms before track 1's onset, in percent
+        // of its top (a device that faded a new stream in would cross half late).
+        let rise = |p: &[f64], top: f64| -> Vec<u32> {
+            (m.saturating_sub(15)..m + 25)
+                .map(|i| (100.0 * p.get(i).copied().unwrap_or(0.0) / top).round() as u32)
+                .collect()
+        };
+        println!("device lag, {what}: track 1 rises {:?}", rise(&mix, mtop));
+        println!(
+            "device lag, {what}: the device track rises {:?}",
+            rise(&dev, dtop)
+        );
+        assert!(
+            (m as i64 - d as i64).abs() <= bar,
+            "{what}: the device track is {} ms off track 1 (bar {bar} ms)",
+            d as i64 - m as i64
+        );
     }
-    let d = onset(&dev, 0, dtop / 2.0).expect("onset on the device track");
-    let m = onset(&mix, d.saturating_sub(100), mtop / 2.0).expect("onset in track 1");
-    println!("device lag: onset {d} ms on the device track, {m} ms in track 1");
-    assert!(
-        (m as i64 - d as i64).abs() <= SUM_BAR_MS,
-        "the device track is {} ms off track 1",
-        d as i64 - m as i64
-    );
 }
 
 /// A device ticked to be mixed in is never opened whole on the sum route: it would
@@ -3040,6 +3087,11 @@ const STAGE: (u32, u32) = (320, 180);
 
 /// A 4 s clip whose one audio track is `fixture_track_hz(0)` (440 Hz) at `TONE_PEAK`.
 fn player_clip(name: &str) -> PathBuf {
+    player_clip_at(name, TONE_PEAK)
+}
+
+/// `player_clip` with its tone at `peak`.
+fn player_clip_at(name: &str, peak: f64) -> PathBuf {
     let p = tmp(name);
     let spec = FixtureSpec {
         width: STAGE.0,
@@ -3051,7 +3103,7 @@ fn player_clip(name: &str) -> PathBuf {
         audio: true,
     };
     let extras = FixtureExtras {
-        tone_peak: Some(TONE_PEAK),
+        tone_peak: Some(peak),
         ..FixtureExtras::default()
     };
     write_fixture_ex(&p, &spec, &extras).expect("player fixture");
@@ -3149,7 +3201,10 @@ fn audio_player_audio_never_in_the_mix() {
         return;
     }
     let clip = player_clip("player_tone.mp4");
-    let child = child_tone(CHILD_HZ, 9000, true).expect("child tone");
+    // The game plays through both recordings (the plain tone ends after 3 s), marked so
+    // its track, which is written only at a measured lag, can place it.
+    let child =
+        dejavu_win::testutil::child_tone_marked(CHILD_HZ, 12_000, true).expect("child tone");
     let mut p = plan(&[Track::mix(), Track::game()], 0, false, 0, 0);
     p.route = Some(TrackOne::Endpoint);
     p.game_roots = vec![child.pid];
@@ -3238,7 +3293,12 @@ fn audio_sum_route_never_includes_dejavu() {
         return;
     }
     let _tee = ReferenceTee::on();
-    let clip = player_clip("player_sum.mp4");
+    // Two sounds at once: each at `TONE_PEAK_DUAL` (the silence rule). A member is
+    // placed against the default device, where the player is too, and a member under a
+    // louder sound scores below `LAG_MIN_SCORE` and is not written until it stands out
+    // (measured: the player at `TONE_PEAK` left the member a fifth of the energy, score
+    // 0.45, and track 1 held neither tone).
+    let clip = player_clip_at("player_sum.mp4", dejavu_win::testutil::TONE_PEAK_DUAL);
     let member = child_member(0).expect("member child");
     let live = Arc::new(LiveApps::default());
     let mut p = sum_plan(&[Track::mix(), Track::game()], vec![member.pid]);

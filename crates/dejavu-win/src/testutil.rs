@@ -700,6 +700,28 @@ pub struct SineLeg {
     pub until: Option<std::time::Duration>,
 }
 
+/// The marker of a marked tone repeats after this many frames (0.24 s, a whole number
+/// of the sweep's cycles, so it repeats without a click).
+const MARK_FRAMES: u64 = RATE as u64 * 24 / 100;
+
+/// Frame `n` of a `hz` sine, never above `peak`. Plain, it is the sine at `peak`.
+/// `marked`, the sine takes two thirds of `peak` and a sweep from 1500 to 3000 Hz that
+/// repeats every 0.24 s takes the last third: a steady sine matches itself at every
+/// period, so a capture of it alone can never be placed against another capture
+/// (`audio_math::LagJob::run` refuses it), and a sum member or an Own track that plays
+/// nothing else is never written. The sweep matches at one place only, and it sits far
+/// from the 440, 660 and 1000 Hz bins the tests measure.
+pub fn tone_sample(hz: f64, peak: f64, n: u64, marked: bool) -> i16 {
+    let t = n as f64 / RATE as f64;
+    let sine = (TAU * hz * t).sin();
+    if !marked {
+        return (sine * peak) as i16;
+    }
+    let tau = (n % MARK_FRAMES) as f64 / RATE as f64;
+    let sweep = (TAU * (1500.0 * tau + 3125.0 * tau * tau)).sin();
+    ((2.0 * sine + sweep) / 3.0 * peak) as i16
+}
+
 /// Renders a `hz` sine at `peak` through shared-mode WASAPI, leg by leg (a move from
 /// one output device to another keeps the phase), until the last leg ends or `stop` is
 /// set. The first `lead` of the stream is digital silence, so the sound starts inside a
@@ -709,6 +731,19 @@ pub fn render_sine(
     legs: &[SineLeg],
     hz: f64,
     peak: f64,
+    lead: std::time::Duration,
+    stop: &std::sync::atomic::AtomicBool,
+    started: &mut dyn FnMut(),
+) -> Result<()> {
+    render_tone_legs(legs, hz, peak, false, lead, stop, started)
+}
+
+/// `render_sine`, with the marker of `tone_sample` when `marked`.
+pub fn render_tone_legs(
+    legs: &[SineLeg],
+    hz: f64,
+    peak: f64,
+    marked: bool,
     lead: std::time::Duration,
     stop: &std::sync::atomic::AtomicBool,
     started: &mut dyn FnMut(),
@@ -762,7 +797,7 @@ pub fn render_sine(
                         let v = if n < lead {
                             0
                         } else {
-                            ((TAU * hz * (n - lead) as f64 / RATE as f64).sin() * peak) as i16
+                            tone_sample(hz, peak, n - lead, marked)
                         };
                         *data.add(2 * f) = v;
                         *data.add(2 * f + 1) = v;
@@ -990,6 +1025,24 @@ pub fn child_tone(hz: f64, ms: u32, dual: bool) -> std::result::Result<ChildProc
     spawn_probe(&args)
 }
 
+/// `child_tone` with the marker of `tone_sample`, for `ms` (at most 60 000), rendered
+/// through WASAPI on the default output: a tone the sum route, or a track placed by a
+/// measured lag, can place while it plays steadily. A plain steady sine that began
+/// before a segment did is never placed there, so it is never written.
+pub fn child_tone_marked(hz: f64, ms: u32, dual: bool) -> std::result::Result<ChildProc, String> {
+    let mut args = vec![
+        "tone".to_string(),
+        hz.to_string(),
+        ms.to_string(),
+        "long".into(),
+        "marked".into(),
+    ];
+    if dual {
+        args.push("dual".into());
+    }
+    spawn_probe(&args)
+}
+
 /// `child_tone` rendered through WASAPI shared mode: on `device` (`None`: the default
 /// output) and, with `moved`, on the second device from that many ms on. The probe's
 /// `tone <hz> <ms> [dual] [device <id>] [move <id> <ms>]`.
@@ -1042,6 +1095,25 @@ pub fn child_tone_lead(hz: f64, ms: u32, lead_ms: u32) -> std::result::Result<Ch
         "tone".to_string(),
         hz.to_string(),
         ms.to_string(),
+        "lead".to_string(),
+        lead_ms.to_string(),
+    ])
+}
+
+/// `child_tone_lead` on the output `device`: the stream opens there at once and the
+/// sine starts `lead_ms` in, inside the running stream.
+pub fn child_tone_on_lead(
+    hz: f64,
+    ms: u32,
+    device: &str,
+    lead_ms: u32,
+) -> std::result::Result<ChildProc, String> {
+    spawn_probe(&[
+        "tone".to_string(),
+        hz.to_string(),
+        ms.to_string(),
+        "device".to_string(),
+        device.to_string(),
         "lead".to_string(),
         lead_ms.to_string(),
     ])
@@ -1271,6 +1343,55 @@ pub fn pump_messages() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One lag measurement of a member that plays `marked` or plain 440 Hz from before
+    /// the capture began, 20 ms late against the reference.
+    fn steady_tone_lag(marked: bool) -> Option<dejavu_core::audio_math::Lag> {
+        use dejavu_core::audio_math::SumAssembler;
+        let frames = 24_000u64;
+        let pcm: Vec<i16> = (0..frames)
+            .flat_map(|n| {
+                let v = tone_sample(TONE_HZ, TONE_PEAK_DUAL, n + 5_000, marked);
+                [v, v]
+            })
+            .collect();
+        let mut s = SumAssembler::new(1);
+        for (k, packet) in pcm.chunks(960).enumerate() {
+            let at = (k * 480) as f64;
+            s.push_reference(at, 480, 0, Some(packet));
+            s.push_member(0, at + 960.0, 480, 0, Some(packet));
+        }
+        let jobs = s.calibration_jobs();
+        assert_eq!(jobs.len(), 1);
+        jobs[0].run()
+    }
+
+    #[test]
+    fn a_marked_tone_can_be_placed_and_a_plain_one_cannot() {
+        assert_eq!(steady_tone_lag(false), None, "a steady sine is ambiguous");
+        let lag = steady_tone_lag(true).expect("the marker gives one place");
+        assert!(lag.usable(), "{lag:?}");
+        assert!((lag.frames - 960.0).abs() < 0.5, "{lag:?}");
+    }
+
+    #[test]
+    fn a_marked_tone_stays_under_its_peak_and_keeps_two_thirds_of_the_sine() {
+        let n = RATE as u64;
+        let top = (0..n)
+            .map(|i| tone_sample(TONE_HZ, TONE_PEAK, i, true).unsigned_abs())
+            .max()
+            .unwrap();
+        assert!(f64::from(top) <= TONE_PEAK, "{top}");
+        // The 440 Hz part by projection on the sine: two thirds of the peak.
+        let (mut dot, mut norm) = (0.0f64, 0.0f64);
+        for i in 0..n {
+            let r = (TAU * TONE_HZ * i as f64 / RATE as f64).sin();
+            dot += r * f64::from(tone_sample(TONE_HZ, TONE_PEAK, i, true));
+            norm += r * r;
+        }
+        let part = dot / norm / TONE_PEAK;
+        assert!((part - 2.0 / 3.0).abs() < 0.02, "{part}");
+    }
 
     fn spec(width: u32, frames: u32) -> FixtureSpec {
         FixtureSpec {
