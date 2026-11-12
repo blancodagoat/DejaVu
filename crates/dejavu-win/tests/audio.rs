@@ -1053,32 +1053,63 @@ fn sum_plan(tracks: &[Track], members: Vec<u32>) -> AudioPlan {
     p
 }
 
-/// `record` for a sum segment, with the members' lags (ms) and whether track 1 was
+/// `record` for a sum segment; prints the members' lags (ms) and whether track 1 was
 /// held, both read just before the segment ends.
 fn record_sum(name: &str, plan: &AudioPlan, ms: u64) -> Recorded {
+    record_sum_lags(name, plan, ms).0
+}
+
+/// `record_sum`, and every lag each member showed while the segment ran, in ms, read
+/// every 50 ms (a change only; with the time in ms it was first seen). `sum_lags` is the
+/// newest stretch's lag, and a stream that ends leaves a last stretch with none, so the
+/// value at the segment's end does not say whether a member was measured.
+fn record_sum_lags(name: &str, plan: &AudioPlan, ms: u64) -> (Recorded, Vec<Vec<(u64, f64)>>) {
     let path = tmp(name);
     let _ = std::fs::remove_file(&path);
     let capture = AudioLoopback::try_start_plan(&path, plan).expect("capture starts");
     let route = capture.route().to_string();
     let tracks = capture.tracks();
-    std::thread::sleep(Duration::from_millis(ms));
-    let lags: Vec<Option<f64>> = capture
-        .sum_lags()
-        .iter()
-        .map(|l| l.map(|f| f / 48.0))
-        .collect();
+    let began = std::time::Instant::now();
+    let mut seen: Vec<Vec<(u64, f64)>> = Vec::new();
+    let lags = loop {
+        let at = began.elapsed().as_millis() as u64;
+        let lags = capture
+            .sum_lags()
+            .iter()
+            .map(|l| l.map(|f| f / 48.0))
+            .collect::<Vec<Option<f64>>>();
+        seen.resize(seen.len().max(lags.len()), Vec::new());
+        for (m, l) in lags.iter().enumerate() {
+            if let Some(l) = *l
+                && seen[m].last().is_none_or(|(_, last)| *last != l)
+            {
+                seen[m].push((at, l));
+            }
+        }
+        if at >= ms {
+            break lags;
+        }
+        std::thread::sleep(Duration::from_millis(50.min(ms - at)));
+    };
     println!(
-        "{name}: member lags {lags:.2?} ms, held {}, wants a new segment {}",
+        "{name}: member lags {lags:.2?} ms, seen (at ms, lag ms) {seen:.2?}, held {}, wants a new segment {}",
         capture.track_one_held(),
         capture.wants_new_segment()
     );
     drop(capture);
-    Recorded {
-        path,
-        route,
-        tracks,
-    }
+    (
+        Recorded {
+            path,
+            route,
+            tracks,
+        },
+        seen,
+    )
 }
+
+/// The include-against-endpoint lags measured on the two PCs run from 21.6 to 33.7 ms
+/// (spike S1, design section 7); a "measured" lag outside this is a wrong place.
+const SUM_LAG_BAND_MS: std::ops::RangeInclusive<f64> = 19.0..=37.0;
 
 /// Turns the reference tee off again when the test ends, also on a panic.
 struct ReferenceTee;
@@ -1211,9 +1242,16 @@ fn audio_sum_quiet_member_is_heard_from_the_segment_start() {
     // Both play before the segment starts.
     std::thread::sleep(Duration::from_millis(600));
     let p = sum_plan(&[Track::mix(), Track::game()], vec![quiet.pid, loud.pid]);
-    let r = record_sum("sum_quiet_member.mp4", &p, 4000);
+    let (r, lags) = record_sum_lags("sum_quiet_member.mp4", &p, 4000);
     drop(quiet);
     drop(loud);
+    // The quiet tone's marker also matches the louder tone's marker, wherever that one
+    // sits: a lag taken there (12.35 ms, measured once) is a wrong place.
+    assert!(
+        lags[0].iter().all(|(_, l)| SUM_LAG_BAND_MS.contains(l)),
+        "the quiet member was measured at {:.2?} ms",
+        lags[0]
+    );
     let windows = |stream: usize| {
         dejavu_win::mf::stream_tone_windows(&r.path, stream, 660.0, 250).expect("tone windows")
     };
@@ -1237,6 +1275,77 @@ fn audio_sum_quiet_member_is_heard_from_the_segment_start() {
             "the quiet member is missing from track 1 in window {k} ({} ms)",
             k * 250
         );
+    }
+}
+
+/// A quiet member's sound is where the endpoint has it while a louder member plays:
+/// within the owner's 3 ms once the member is measured, and within the provisional
+/// lag's reach (`SUM_PROVISIONAL_MS`) while it is not. The quiet member is the probe's
+/// `apps member 1` (a sweep 1.75 s in, then a 100 ms 660 Hz burst at 3.7 s); the
+/// louder one a steady marked 1 kHz tone at twice its peak. The burst's start is read
+/// by `tone_onset_ms`, which the louder tone does not move (proved on known offsets in
+/// `mf::tests::tone_onset_reads_a_known_offset_under_a_louder_tone`).
+#[test]
+#[ignore = "desktop"]
+fn audio_sum_quiet_member_onset_matches_the_endpoint() {
+    /// The provisional lag is at most 6.1 ms from a true one (27.65 ms against 21.6 to
+    /// 33.7 ms), plus the reading's 1 ms.
+    const SUM_PROVISIONAL_MS: f64 = 7.5;
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP sum quiet onset: no default render device");
+        return;
+    }
+    let _tee = ReferenceTee::on();
+    let loud = dejavu_win::testutil::child_tone_marked(1000.0, 9000, false).expect("loud member");
+    // The louder tone plays before the segment starts.
+    std::thread::sleep(Duration::from_millis(600));
+    let quiet = child_member(1).expect("quiet member");
+    let p = sum_plan(&[Track::mix(), Track::game()], vec![quiet.pid, loud.pid]);
+    let (r, lags) = record_sum_lags("sum_quiet_onset.mp4", &p, 6200);
+    drop(quiet);
+    drop(loud);
+    assert!(r.route.contains("sum of 2 app captures"), "{}", r.route);
+    let onset = |stream: usize| {
+        dejavu_win::mf::stream_tone_onset_ms(&r.path, stream, 660.0).expect("tone onset")
+    };
+    let (sum, endpoint) = (onset(0), onset(1));
+    println!(
+        "sum quiet onset: 660 Hz (start ms, top level) in track 1 {sum:.5?}, on the endpoint {endpoint:.5?}; lags {lags:.2?} ms; {}",
+        r.route
+    );
+    let Some((e_ms, e_top)) = endpoint.filter(|(_, top)| *top >= DUAL_MEASURABLE / 4.0) else {
+        println!("SKIP sum quiet onset: the burst is not measurable on the default device");
+        return;
+    };
+    let (s_ms, s_top) = sum.expect("the quiet member's burst in track 1");
+    assert!(
+        s_top > e_top / 2.0,
+        "the quiet member's burst is missing from track 1"
+    );
+    let off = s_ms - e_ms;
+    assert!(
+        lags[0].iter().all(|(_, l)| SUM_LAG_BAND_MS.contains(l)),
+        "the quiet member was measured at {:.2?} ms",
+        lags[0]
+    );
+    match lags[0].last() {
+        Some((_, l)) => {
+            println!("sum quiet onset: measured at {l:.2} ms, the burst is {off:.2} ms off");
+            assert!(
+                off.abs() <= SUM_BAR_MS as f64,
+                "a measured quiet member's burst is {off:.2} ms off the endpoint capture"
+            );
+        }
+        None => {
+            println!(
+                "NOT MEASURED sum quiet onset: the quiet member stayed on the provisional lag, the burst is {off:.2} ms off; the 3 ms bar was not exercised"
+            );
+            assert!(
+                off.abs() <= SUM_PROVISIONAL_MS,
+                "a provisional quiet member's burst is {off:.2} ms off the endpoint capture"
+            );
+        }
     }
 }
 

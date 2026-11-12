@@ -753,6 +753,87 @@ fn tone_blocks(samples: &[i16], channels: usize, rate: u32, hz: f64, block: usiz
         .collect()
 }
 
+/// Where a `hz` tone starts in interleaved 16-bit `samples`, in ms from the first one:
+/// the Hann-windowed Goertzel level of `hz` over 10 ms, taken every 1 ms, and the place
+/// between two steps where it first crosses half of its top level. Louder sound a few
+/// hundred Hz away does not move it, so a quiet tone's start is found under a louder
+/// one. The value is the window's start, so two captures of one sound compare by their
+/// difference. With it comes that top level (0..1 of full scale): the caller checks it
+/// against the level the tone should have, since other sound leaks a little into any
+/// bin and has a "start" too. `None` when there is no level at all or it is at half its
+/// top in the first window already. Public so a test can prove it on PCM it built.
+pub fn tone_onset_ms(samples: &[i16], channels: usize, rate: u32, hz: f64) -> Option<(f64, f64)> {
+    let channels = channels.max(1);
+    let frames: Vec<f64> = samples
+        .chunks_exact(channels)
+        .map(|f| f.iter().map(|&v| v as f64).sum::<f64>() / channels as f64)
+        .collect();
+    let (block, hop) = ((rate / 100) as usize, (rate / 1000) as usize);
+    if hop == 0 || frames.len() < block {
+        return None;
+    }
+    let window: Vec<f64> = (0..block)
+        .map(|n| 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / block as f64).cos())
+        .collect();
+    let gain: f64 = window.iter().sum();
+    let coeff = 2.0 * (std::f64::consts::TAU * hz / rate as f64).cos();
+    let levels: Vec<f64> = (0..=(frames.len() - block) / hop)
+        .map(|k| {
+            let (mut s1, mut s2) = (0.0, 0.0);
+            for (x, w) in frames[k * hop..k * hop + block].iter().zip(&window) {
+                let s0 = x * w + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+            2.0 * power.sqrt() / gain / 32768.0
+        })
+        .collect();
+    let top = levels.iter().copied().fold(0.0, f64::max);
+    if top <= 0.0 {
+        return None;
+    }
+    let k = levels.iter().position(|l| *l >= top / 2.0)?;
+    if k == 0 {
+        return None;
+    }
+    let (a, b) = (levels[k - 1], levels[k]);
+    Some(((k - 1) as f64 + (top / 2.0 - a) / (b - a), top))
+}
+
+/// `tone_onset_ms` of the `stream`-th audio stream (`trak` order), in decode order from
+/// its first sample. Test instrumentation.
+pub fn stream_tone_onset_ms(
+    path: &Path,
+    stream: usize,
+    hz: f64,
+) -> std::result::Result<Option<(f64, f64)>, String> {
+    let run = || -> Result<Option<(f64, f64)>> {
+        ensure_started()?;
+        let probe = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None)? };
+        let index = audio_stream_index(&probe, stream as u32)?;
+        drop(probe);
+        let pcm = create_audio_type(&MFAudioFormat_PCM, 0, 0, 16, 0, 0)?;
+        let reader = open_reader(path, index, Some(pcm))?;
+        let (rate, channels) = unsafe {
+            let t = reader.GetCurrentMediaType(index)?;
+            (
+                t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?,
+                t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)?.max(1) as usize,
+            )
+        };
+        let mut samples = Vec::new();
+        read_samples(&reader, index, |s, _| {
+            with_bytes(s, |b| {
+                samples.extend(b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)));
+            })?;
+            Ok(true)
+        })?;
+        Ok(tone_onset_ms(&samples, channels, rate, hz))
+    };
+    run().map_err(hr_text)
+}
+
 /// The level of `hz` (as `measure_tone_level` reads it) in each `window_ms` window of
 /// the `stream`-th audio stream (`trak` order), in decode order from its first sample.
 /// Test instrumentation.
@@ -1165,6 +1246,52 @@ pub(crate) mod tests {
         assert!((a - 327.0 / 32768.0).abs() < 0.001, "{a}");
         let loud_only = tone_amplitude(&pcm(&loud), 1, 44_100, 440.0);
         assert!(loud_only < 0.0001, "{loud_only}");
+    }
+
+    #[test]
+    fn tone_onset_reads_a_known_offset_under_a_louder_tone() {
+        // A 100 ms 660 Hz burst under a steady marked 1 kHz tone at twice its peak (the
+        // gated quiet-member sounds), in two copies whose bursts sit a known distance
+        // apart: the difference of the two onsets is that distance.
+        let with_burst = |at: usize| -> Vec<i16> {
+            (0..2 * 48_000usize)
+                .flat_map(|n| {
+                    let loud = crate::testutil::tone_sample(1000.0, 327.0, n as u64, true);
+                    let burst = if (at..at + 4_800).contains(&n) {
+                        crate::testutil::tone_sample(660.0, 163.5, n as u64, false)
+                    } else {
+                        0
+                    };
+                    [loud + burst; 2]
+                })
+                .collect()
+        };
+        let (base, top) = tone_onset_ms(&with_burst(48_000), 2, 48_000, 660.0).expect("an onset");
+        // The window starts up to 10 ms before the burst does.
+        assert!((990.0..=1000.0).contains(&base), "{base}");
+        assert!((top - 163.5 / 32768.0).abs() < 0.0005, "{top}");
+        for (frames, ms) in [
+            (0usize, 0.0),
+            (48, 1.0),
+            (144, 3.0),
+            (336, 7.0),
+            (593, 12.35),
+        ] {
+            let (moved, _) = tone_onset_ms(&with_burst(48_000 + frames), 2, 48_000, 660.0).unwrap();
+            assert!(
+                (moved - base - ms).abs() < 0.25,
+                "{ms} ms apart reads {}",
+                moved - base
+            );
+        }
+        // No burst: what the louder tone leaks into the bin is far under the burst.
+        let loud: Vec<i16> = (0..48_000u64)
+            .flat_map(|n| [crate::testutil::tone_sample(1000.0, 327.0, n, true); 2])
+            .collect();
+        let leak = tone_onset_ms(&loud, 2, 48_000, 660.0).map_or(0.0, |(_, top)| top);
+        assert!(leak < top / 10.0, "{leak}");
+        assert_eq!(tone_onset_ms(&[], 2, 48_000, 660.0), None);
+        assert_eq!(tone_onset_ms(&[0; 4_800], 2, 48_000, 660.0), None);
     }
 
     #[test]
