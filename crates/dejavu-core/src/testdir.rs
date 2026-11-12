@@ -161,6 +161,9 @@ mod tests {
 
     #[test]
     fn a_guard_removes_its_folder_on_drop() {
+        if keep() {
+            return; // the debugging switch keeps folders, so there is nothing to assert
+        }
         let p;
         {
             let d = TestDir::new("dejavu-testdir", "drop");
@@ -173,6 +176,9 @@ mod tests {
 
     #[test]
     fn a_guard_removes_its_folder_when_the_test_panics() {
+        if keep() {
+            return; // the debugging switch keeps folders, so there is nothing to assert
+        }
         let p = std::env::temp_dir().join(format!("dejavu-testdir-{}-panic", std::process::id()));
         let r = catch_unwind(AssertUnwindSafe(|| {
             let d = TestDir::at(p.clone());
@@ -186,6 +192,9 @@ mod tests {
 
     #[test]
     fn a_file_guard_removes_its_file_on_panic() {
+        if keep() {
+            return; // the debugging switch keeps folders, so there is nothing to assert
+        }
         let p =
             std::env::temp_dir().join(format!("dejavu-testdir-{}-file.txt", std::process::id()));
         let r = catch_unwind(AssertUnwindSafe(|| {
