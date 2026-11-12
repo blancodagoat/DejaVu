@@ -17,11 +17,8 @@ use dejavu_win::testutil::{FixtureCodec, write_detail_fixture, write_detail_fixt
 use dejavu_win::transcode::{Control, shrink_encode};
 use dejavu_win::verify::{Verdict, check_shrink};
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-verify-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-verify", test)
 }
 
 fn shrink(src: &Path, out: &Path, crf: u8) {

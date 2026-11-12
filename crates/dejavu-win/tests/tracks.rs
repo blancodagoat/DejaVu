@@ -4,7 +4,7 @@
 //! The `media_` tests keep the stage 4 spike A answers as regression tests. Every tone is
 //! written to a file, never played.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use dejavu_core::mp4;
@@ -29,11 +29,8 @@ fn smoke_gated_suite_links() {
     let _ = dejavu_win::paths::data_dir;
 }
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-tracks-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-tracks", test)
 }
 
 fn spec(frames: u32, fps: u32, w: u32, h: u32, fragmented: bool) -> FixtureSpec {

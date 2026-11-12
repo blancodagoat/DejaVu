@@ -462,11 +462,8 @@ mod tests {
     use crate::testutil::FileJournal;
     use dejavu_core::naming::shrink_part_path;
 
-    fn temp(test: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("dejavu-swapu-{}-{test}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn temp(test: &str) -> dejavu_core::testdir::TestDir {
+        dejavu_core::testdir::TestDir::new("dejavu-swapu", test)
     }
 
     fn rename_at(ops: &[FsOp], from: &Path, to: &Path) -> usize {

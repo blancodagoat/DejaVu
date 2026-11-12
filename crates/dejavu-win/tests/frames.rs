@@ -33,11 +33,8 @@ use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_UNSUPPORTED, IDXGIAdapter, IDXGI
 use windows::Win32::Media::MediaFoundation::{MFVideoFormat_AV1, MFVideoFormat_H264};
 use windows::core::Interface;
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-frames-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-frames", test)
 }
 
 fn spec(width: u32, height: u32, frames: u32, fps: u32, luma: u8) -> FixtureSpec {
@@ -84,7 +81,7 @@ fn assert_packed(f: &Frame) {
 #[ignore = "media"]
 fn decodes_every_frame_in_order() {
     let _com = ComGuard::mta();
-    let clip = dir("order").join("strip.mp4");
+    let clip = dir("order").until_exit().join("strip.mp4");
     let extras = FixtureExtras {
         index_strip: true,
         ..Default::default()
@@ -138,7 +135,7 @@ fn decodes_every_frame_in_order() {
 #[ignore = "media"]
 fn seeks_back_on_a_decimated_source() {
     let _com = ComGuard::mta();
-    let clip = dir("seekpace").join("strip60.mp4");
+    let clip = dir("seekpace").until_exit().join("strip60.mp4");
     let extras = FixtureExtras {
         index_strip: true,
         ..Default::default()
@@ -172,7 +169,7 @@ fn seeks_back_on_a_decimated_source() {
 #[ignore = "media"]
 fn scales_and_decimates() {
     let _com = ComGuard::mta();
-    let clip = dir("scale").join("flat.mp4");
+    let clip = dir("scale").until_exit().join("flat.mp4");
     write_fixture(&clip, &spec(1920, 1080, 120, 60, 120)).unwrap();
     let mut src = FrameSource::open(
         &clip,
@@ -217,7 +214,7 @@ fn scales_and_decimates() {
 #[ignore = "media"]
 fn software_fallback_decodes_and_scales() {
     let _com = ComGuard::mta();
-    let clip = dir("software").join("strip.mp4");
+    let clip = dir("software").until_exit().join("strip.mp4");
     let extras = FixtureExtras {
         index_strip: true,
         ..Default::default()
@@ -249,7 +246,7 @@ fn software_fallback_decodes_and_scales() {
 #[ignore = "media"]
 fn aperture_is_respected() {
     let _com = ComGuard::mta();
-    let clip = dir("aperture").join("1080.mp4");
+    let clip = dir("aperture").until_exit().join("1080.mp4");
     write_fixture(&clip, &spec(1920, 1080, 10, 30, 90)).unwrap();
     let mut src = FrameSource::open(&clip, FrameSpec::default()).unwrap();
     println!("hardware {}", src.hardware());
@@ -333,7 +330,7 @@ fn av1_source() {
         println!("SKIP: no hardware AV1 encoder and decoder");
         return;
     }
-    let clip = av1_clip(&dir("av1"));
+    let clip = av1_clip(&dir("av1").until_exit());
     let mut src = FrameSource::open(&clip, FrameSpec::default()).unwrap();
     assert!(src.hardware(), "AV1 clip did not decode on the GPU");
     assert_eq!(src.size(), (640, 360));
@@ -438,8 +435,8 @@ fn no_hw_av1_probe_and_decode() {
             av1_available(),
             "the AV1 source clip needs a hardware AV1 encoder"
         );
-        let clip = av1_clip(&dir("no-hw-av1"));
-        let h264 = dir("no-hw-av1-h264").join("h264.mp4");
+        let clip = av1_clip(&dir("no-hw-av1").until_exit());
+        let h264 = dir("no-hw-av1-h264").until_exit().join("h264.mp4");
         write_fixture(&h264, &spec(640, 360, 30, 30, 120)).unwrap();
         let (a, b) = (clip.to_string_lossy(), h264.to_string_lossy());
         rerun_without_hw_av1(

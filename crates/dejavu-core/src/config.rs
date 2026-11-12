@@ -989,10 +989,10 @@ mod tests {
         assert_eq!(build_fps_choices(239), [30, 60, 90, 120, 144, 165, 240]);
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("dejavu-config-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        d
+    fn temp_dir(name: &str) -> crate::testdir::TestDir {
+        crate::testdir::TestDir::adopt(
+            std::env::temp_dir().join(format!("dejavu-config-{name}-{}", std::process::id())),
+        )
     }
 
     #[test]

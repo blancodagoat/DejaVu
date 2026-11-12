@@ -1109,16 +1109,14 @@ mod tests {
         m.data
     }
 
-    fn dir(name: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("dejavu-mp4tracks-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn dir(name: &str) -> crate::testdir::TestDir {
+        crate::testdir::TestDir::at(
+            std::env::temp_dir().join(format!("dejavu-mp4tracks-{name}-{}", std::process::id())),
+        )
     }
 
     fn file_with(name: &str, bytes: &[u8]) -> PathBuf {
-        let p = dir(name).join("clip.mp4.part");
+        let p = dir(name).until_exit().join("clip.mp4.part");
         std::fs::write(&p, bytes).unwrap();
         p
     }

@@ -2953,7 +2953,9 @@ mod tests {
 
     #[test]
     fn app_link_reads_without_the_shell() {
-        let dir = std::env::temp_dir().join(format!("dejavu-link-{}", std::process::id()));
+        let dir = dejavu_core::testdir::TestDir::adopt(
+            std::env::temp_dir().join(format!("dejavu-link-{}", std::process::id())),
+        );
         let mut config = Config::defaults(dir.join("clips"));
         config.buffer_minutes = 15;
         let settings = Settings::new(config, dir.join("config.json"), true);
@@ -3547,6 +3549,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
+        let dir = dejavu_core::testdir::remove_at_exit(dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
@@ -4165,7 +4168,9 @@ mod tests {
     /// The profile switch log names the game as the library does.
     #[test]
     fn game_namer_names_the_game() {
-        let dir = std::env::temp_dir().join(format!("dejavu-namer-{}", std::process::id()));
+        let dir = dejavu_core::testdir::TestDir::adopt(
+            std::env::temp_dir().join(format!("dejavu-namer-{}", std::process::id())),
+        );
         let settings = Settings::new(cfg(), dir.join("config.json"), true);
         let buffer = ReplayBuffer::new(
             settings.config.clone(),

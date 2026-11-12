@@ -298,9 +298,9 @@ mod tests {
     /// counted from the stamp in its name, the moment it was set aside.
     #[test]
     fn broken_kept_from_when_it_was_set_aside() {
-        let d = std::env::temp_dir().join(format!("dejavu-leftovers-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
+        let d = dejavu_core::testdir::TestDir::at(
+            std::env::temp_dir().join(format!("dejavu-leftovers-{}", std::process::id())),
+        );
         let day = Duration::from_secs(86_400);
         let clip = |n: &str| d.join(format!("g_2026-11-06_23040{n}.mp4"));
         // Set aside just now, mtime 400 days old: kept.

@@ -35,11 +35,8 @@ const SEC: i64 = 10_000_000;
 /// The background the player clears to (`#12100e`).
 const BG: [u8; 3] = [0x12, 0x10, 0x0e];
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-player-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-player", test)
 }
 
 /// 1280x720, 60 fps, 10 s, a key every second, the frame index in the top-left strip,
@@ -48,7 +45,7 @@ fn fixture() -> &'static Path {
     static P: OnceLock<PathBuf> = OnceLock::new();
     P.get_or_init(|| {
         let _g = ComGuard::mta();
-        let p = dir("fixture").join("clip.mp4");
+        let p = dir("fixture").until_exit().join("clip.mp4");
         let spec = FixtureSpec {
             width: W,
             height: H,

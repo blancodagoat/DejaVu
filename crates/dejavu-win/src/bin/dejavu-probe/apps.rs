@@ -25,8 +25,9 @@
 //! (default 600), 8 at a time activated in parallel, read together; prints activation
 //! and read times, the probe's and the audio engine's CPU share, handle, thread and
 //! private byte growth and a verdict.
-//! `apps rotate <n> [count <c>]`: spike S3, `c` (default 1000) rounds of opening n include
-//! captures in parallel and closing them, with the same growth readings.
+//! `apps rotate <n> [count <c>] [mode capture|threads|serial|raw|leak]`: spike S3, `c` (default
+//! 1000) rounds of opening n include captures and closing them, with the same growth readings
+//! and the slope of private bytes per activation; the modes split where growth comes from.
 //! `apps routed [device <id>] [runs <r>]`: spike S8, an app that plays on a render endpoint
 //! that is not the default (SteelSeries Sonar's Chat endpoint unless `device` names one),
 //! captured by include. Per run it reads the include capture against the loopback of that
@@ -1831,21 +1832,101 @@ fn parse_includes(args: &[String]) -> Option<(usize, u64)> {
 }
 
 /// `<n 1..=16> [count <1..=5000>]`.
-fn parse_rotate(args: &[String]) -> Option<(usize, usize)> {
+fn parse_rotate(args: &[String]) -> Option<(usize, usize, RotateMode)> {
     let n: usize = args.first()?.parse().ok()?;
     if !(1..=16).contains(&n) {
         return None;
     }
-    let count = match args.get(1).map(String::as_str) {
-        None => 1000,
-        Some("count") => args
-            .get(2)?
-            .parse::<usize>()
-            .ok()
-            .filter(|c| (1..=5000).contains(c))?,
-        Some(_) => return None,
-    };
-    Some((n, count))
+    let mut count = 1000;
+    let mut mode = RotateMode::Capture;
+    let mut i = 1;
+    while i < args.len() {
+        let value = args.get(i + 1)?;
+        match args[i].as_str() {
+            "count" => {
+                count = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|c| (1..=20_000).contains(c))?
+            }
+            "mode" => {
+                mode = match value.as_str() {
+                    "capture" => RotateMode::Capture,
+                    "threads" => RotateMode::Threads,
+                    "serial" => RotateMode::Serial,
+                    "raw" => RotateMode::Raw,
+                    "leak" => RotateMode::Leak,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        i += 2;
+    }
+    Some((n, count, mode))
+}
+
+/// What one rotation round opens, to find where private bytes go (spike S3, C.5 open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotateMode {
+    /// The buffer's path: `RawCapture::process` on an MTA thread per member, 8 at a time.
+    Capture,
+    /// The same threads and channels, with no activation in them.
+    Threads,
+    /// `RawCapture::process` one after the other on the probe's own thread.
+    Serial,
+    /// No DejaVu code: `ActivateAudioInterfaceAsync`, `Initialize`, `GetService`, `Start`,
+    /// one `GetNextPacketSize`, `Stop` and release, written out here, one after the other.
+    Raw,
+    /// `Capture` that also keeps 64 bytes per activation: proves the slope sees a leak.
+    Leak,
+}
+
+/// Bytes per activation the heap of a rotation may climb by: the least-squares slope of
+/// the bytes in busy heap blocks (`heap_allocated`) after the warm-up. Measured (spike doc
+/// C.5, X4): the buffer's path -0.5 to 3.7, a raw loop with no DejaVu code 1.2, and a
+/// deliberate 64 byte leak per activation 64.0 to 66.0, so a quarter of that leak fails.
+/// A leak under 16 bytes per activation passes: the bar sits above the noise (3.7) with
+/// room to spare, and 16 bytes over 16,000 activations is 256 KB.
+const S3_SLOPE_BAR: f64 = 16.0;
+/// Busy heap bytes a reading must hold to count: the probe's own heap use (Rust's
+/// allocator and COM run on the process heap) is far above this, so a reading under it
+/// means `HeapWalk` saw nothing, and a flat line of nothing would pass any slope bar.
+const S3_HEAP_FLOOR: f64 = 65_536.0;
+/// Private bytes a rotation may gain over its run. They climb 20 to 200 bytes per
+/// activation early on and level off (a raw loop with no DejaVu code does the same) while
+/// the heap stays flat, so they are not judged by slope; this cap catches a capture or a
+/// thread kept per round (8 per round, each far above 250 bytes). Not caught: memory kept
+/// outside the heaps `HeapWalk` reads (`VirtualAlloc`, a heap that refuses `HeapLock`) at
+/// under about 250 bytes per activation, which stays under the cap over 2,000 rounds. A
+/// second-half slope test would not help: with no leak the halves swing from 7 to 215.
+const S3_ROTATE_PRIVATE_SLACK: u64 = 4 * 1_048_576;
+
+/// The least-squares slope of `y` over `x`; `None` with fewer than two distinct `x`.
+fn slope(points: &[(f64, f64)]) -> Option<f64> {
+    if points.len() < 2 {
+        return None;
+    }
+    let n = points.len() as f64;
+    let mx = points.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = points.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxx: f64 = points.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    if sxx == 0.0 {
+        return None;
+    }
+    let sxy: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    Some(sxy / sxx)
+}
+
+/// A rotation passes the slope bar only with a slope read.
+fn rotate_slope_ok(slope: Option<f64>) -> bool {
+    slope.is_some_and(|s| s < S3_SLOPE_BAR)
+}
+
+/// The heap gauge saw the heap: every reading at least `S3_HEAP_FLOOR` (a heap that could
+/// not be walked reads 0), and at least two of them.
+fn heap_gauge_ok(points: &[(f64, f64)]) -> bool {
+    points.len() >= 2 && points.iter().all(|p| p.1 >= S3_HEAP_FLOOR)
 }
 
 /// A holder's sound: silence, and one burst (`BURST_MS` at `TONE_PEAK_DUAL`) from the
@@ -2435,19 +2516,24 @@ fn includes(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `apps rotate <n> [count <c>]`: `c` rounds of open n in parallel, read a moment, close.
-/// The holders stay silent throughout.
+/// `apps rotate <n> [count <c>] [mode capture|threads|serial|raw|leak]`: `c` rounds of open n,
+/// read a moment, close. The holders stay silent throughout. Private bytes are read every
+/// `S3_SAMPLE_EVERY` rounds after the warm-up and their least-squares slope per activation
+/// is printed beside the slope of the bytes in busy heap blocks, which the verdict judges
+/// (`S3_SLOPE_BAR`); every buffer the loop fills is allocated before the first reading.
 fn rotate(args: &[String]) -> ExitCode {
     use dejavu_win::audio::RawPacket;
-    let Some((n, count)) = parse_rotate(args) else {
-        eprintln!("usage: apps rotate <1..16> [count <1..5000>]");
+    let Some((n, count, mode)) = parse_rotate(args) else {
+        eprintln!(
+            "usage: apps rotate <1..16> [count <1..20000>] [mode capture|threads|serial|raw|leak]"
+        );
         return ExitCode::from(2);
     };
     let _com = ComGuard::mta();
     let Ok(exe) = std::env::current_exe() else {
         return ExitCode::from(1);
     };
-    let mut kids = match start_holders(&exe, n, 1_800_000) {
+    let mut kids = match start_holders(&exe, n, 3_600_000) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("{e}");
@@ -2455,34 +2541,90 @@ fn rotate(args: &[String]) -> ExitCode {
         }
     };
     let pids: Vec<u32> = kids.iter().map(|c| c.id()).collect();
-    let warm = (count / 20).clamp(1, 50);
+    let warm = (count / 20).clamp(1, 200);
     let mut failures = 0;
-    let mut each_all: Vec<f64> = Vec::new();
+    let mut each_all: Vec<f64> = Vec::with_capacity(n * count);
+    let mut samples: Vec<(f64, f64)> = Vec::with_capacity(count / S3_SAMPLE_EVERY + 2);
+    let mut heap: Vec<(f64, f64)> = Vec::with_capacity(count / S3_SAMPLE_EVERY + 2);
     let mut base = None;
     let began = std::time::Instant::now();
-    let mut scratch: Vec<RawPacket> = Vec::new();
+    let mut scratch: Vec<RawPacket> = Vec::with_capacity(64);
     let mut peak = 0i16;
     for round in 0..count {
-        if round == warm {
-            base = Some(usage());
-        }
-        let (mut caps, times, _) = activate_parallel(&pids);
-        failures += times.iter().filter(|t| t.is_none()).count();
-        each_all.extend(times.iter().flatten());
-        std::thread::sleep(Duration::from_millis(20));
-        for (_, c) in caps.iter_mut() {
-            if !read_one(c, &mut scratch, &mut peak) {
-                failures += 1;
+        if round >= warm && (round - warm) % S3_SAMPLE_EVERY == 0 {
+            let u = usage();
+            samples.push(((round * n) as f64, u.private as f64));
+            heap.push(((round * n) as f64, heap_allocated() as f64));
+            if base.is_none() {
+                base = Some(u);
             }
         }
-        drop(caps);
+        match mode {
+            RotateMode::Capture | RotateMode::Serial | RotateMode::Leak => {
+                let (mut caps, times) = if mode != RotateMode::Serial {
+                    let (c, t, _) = activate_parallel(&pids);
+                    (c, t)
+                } else {
+                    activate_serial(&pids)
+                };
+                failures += times.iter().filter(|t| t.is_none()).count();
+                each_all.extend(times.iter().flatten());
+                if mode == RotateMode::Leak {
+                    for _ in 0..caps.len() {
+                        // `black_box`: an allocation nothing reads is removed at opt-level 2.
+                        std::hint::black_box(Box::leak(Box::new([0u8; 64])));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                for (_, c) in caps.iter_mut() {
+                    if !read_one(c, &mut scratch, &mut peak) {
+                        failures += 1;
+                    }
+                }
+                drop(caps);
+            }
+            RotateMode::Threads => {
+                let times = threads_only(&pids);
+                failures += times.iter().filter(|t| t.is_none()).count();
+                each_all.extend(times.iter().flatten());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            RotateMode::Raw => {
+                let mut open = Vec::with_capacity(n);
+                for &pid in &pids {
+                    let t = std::time::Instant::now();
+                    match raw::open(pid) {
+                        Ok(c) => {
+                            each_all.push(t.elapsed().as_secs_f64() * 1000.0);
+                            open.push(c);
+                        }
+                        Err(_) => failures += 1,
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                for c in &open {
+                    if !c.poll() {
+                        failures += 1;
+                    }
+                }
+                drop(open);
+            }
+        }
     }
     let end = usage();
+    samples.push(((count * n) as f64, end.private as f64));
+    heap.push(((count * n) as f64, heap_allocated() as f64));
     kill_all(&mut kids);
     let a = base.unwrap_or(end);
-    let grown = growth(&a, &end);
+    let mut grown = growth(&a, &end);
+    if end.private.saturating_sub(a.private) <= S3_ROTATE_PRIVATE_SLACK {
+        grown.retain(|g| *g != "private bytes");
+    }
+    let per = slope(&samples);
+    let per_heap = slope(&heap);
+    let mode_word = format!("{mode:?}").to_lowercase();
     println!(
-        "S3 rotate n={n} rounds {count} in {:.0} s failures {failures} each_ms median {:.0} max {:.0} handles {} -> {} threads {} -> {} private {} -> {}",
+        "S3 rotate n={n} mode {mode_word} rounds {count} in {:.0} s failures {failures} each_ms median {:.0} max {:.0} handles {} -> {} threads {} -> {} private {} -> {} slope_bytes_per_activation {} heap_slope_bytes_per_activation {} samples {}",
         began.elapsed().as_secs_f64(),
         median(&each_all),
         each_all.iter().copied().fold(0.0, f64::max),
@@ -2491,11 +2633,226 @@ fn rotate(args: &[String]) -> ExitCode {
         a.threads,
         end.threads,
         a.private,
-        end.private
+        end.private,
+        per.map_or("n/a".into(), |s| format!("{s:.1}")),
+        per_heap.map_or("n/a".into(), |s| format!("{s:.1}")),
+        samples.len()
     );
-    let pass = failures == 0 && grown.is_empty();
-    println!("S3 rotate verdict pass {pass} grew [{}]", grown.join(", "));
+    let half = samples.len() / 2;
+    let text = |s: Option<f64>| s.map_or("n/a".into(), |s| format!("{s:.1}"));
+    println!(
+        "S3 rotate halves slope first {} second {} heap first {} second {}",
+        text(slope(&samples[..half])),
+        text(slope(&samples[half..])),
+        text(slope(&heap[..half])),
+        text(slope(&heap[half..]))
+    );
+    let gauge_ok = heap_gauge_ok(&heap);
+    let slope_ok = gauge_ok && rotate_slope_ok(per_heap);
+    let pass = failures == 0 && grown.is_empty() && slope_ok;
+    let lowest = heap.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+    println!(
+        "S3 rotate verdict pass {pass} grew [{}] heap slope_ok {slope_ok}{} (bar {S3_SLOPE_BAR} bytes per activation, lowest heap reading {lowest:.0})",
+        grown.join(", "),
+        if gauge_ok { "" } else { " gauge blind" }
+    );
     ExitCode::SUCCESS
+}
+
+/// Bytes in busy blocks of every heap of this process, by `HeapWalk`: what was asked for
+/// and not freed, without the commit steps that make private bytes jump. A heap that
+/// cannot be locked is left out; with none locked it reads 0, which `heap_gauge_ok` fails.
+fn heap_allocated() -> u64 {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Memory::{
+        GetProcessHeaps, HeapLock, HeapUnlock, HeapWalk, PROCESS_HEAP_ENTRY,
+    };
+    /// `PROCESS_HEAP_ENTRY_BUSY`.
+    const BUSY: u16 = 0x0004;
+    let mut heaps = [HANDLE::default(); 64];
+    let count = unsafe { GetProcessHeaps(&mut heaps) } as usize;
+    let mut total = 0u64;
+    for &h in &heaps[..count.min(heaps.len())] {
+        if unsafe { HeapLock(h) }.is_err() {
+            continue;
+        }
+        let mut e = PROCESS_HEAP_ENTRY::default();
+        while unsafe { HeapWalk(h, &mut e) }.is_ok() {
+            if e.wFlags & BUSY != 0 {
+                total += e.cbData as u64;
+            }
+        }
+        let _ = unsafe { HeapUnlock(h) };
+    }
+    total
+}
+
+/// Rounds between two private byte readings of a rotation.
+const S3_SAMPLE_EVERY: usize = 25;
+
+/// `RawCapture::process` for each pid, one after the other on this thread.
+fn activate_serial(pids: &[u32]) -> (S3Captures, Vec<Option<f64>>) {
+    use dejavu_win::audio::RawCapture;
+    let mut caps = Vec::with_capacity(pids.len());
+    let mut times = vec![None; pids.len()];
+    for (i, &pid) in pids.iter().enumerate() {
+        let t = std::time::Instant::now();
+        if let Ok(c) = RawCapture::process(pid, true) {
+            times[i] = Some(t.elapsed().as_secs_f64() * 1000.0);
+            caps.push((i, c));
+        }
+    }
+    (caps, times)
+}
+
+/// `activate_parallel`'s threads and channels with nothing activated in them.
+fn threads_only(pids: &[u32]) -> Vec<Option<f64>> {
+    let mut times: Vec<Option<f64>> = vec![None; pids.len()];
+    for (b, batch) in pids.chunks(S3_PARALLEL).enumerate() {
+        let handles: Vec<_> = batch
+            .iter()
+            .enumerate()
+            .map(|(j, _)| {
+                let i = b * S3_PARALLEL + j;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let h = dejavu_win::com::spawn_mta("s3-activate", move || {
+                    let t = std::time::Instant::now();
+                    let _ = tx.send(t.elapsed().as_secs_f64() * 1000.0);
+                });
+                (i, h, rx)
+            })
+            .collect();
+        for (i, h, rx) in handles {
+            if let Ok(ms) = rx.recv() {
+                times[i] = Some(ms);
+            }
+            let _ = h.join();
+        }
+    }
+    times
+}
+
+/// Include process loopback written out with no DejaVu code, for the rotation's `raw`
+/// mode: is the growth ours or the system's?
+mod raw {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_SHAREMODE_SHARED, ActivateAudioInterfaceAsync,
+        IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+        IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+        WAVEFORMATEX,
+    };
+    use windows::Win32::System::Com::BLOB;
+    use windows::Win32::System::Com::IAgileObject;
+    use windows::Win32::System::Com::IAgileObject_Impl;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+    use windows::Win32::System::Variant::VT_BLOB;
+    use windows::core::{Error, HRESULT, IUnknown, Interface, Ref, Result, implement, w};
+
+    #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+    struct Done(HANDLE);
+
+    impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
+        fn ActivateCompleted(
+            &self,
+            _operation: Ref<IActivateAudioInterfaceAsyncOperation>,
+        ) -> Result<()> {
+            unsafe { SetEvent(self.0) }
+        }
+    }
+
+    impl IAgileObject_Impl for Done_Impl {}
+
+    pub struct Open {
+        client: IAudioClient,
+        capture: IAudioCaptureClient,
+    }
+
+    impl Open {
+        /// One `GetNextPacketSize`: the stream answers.
+        pub fn poll(&self) -> bool {
+            unsafe { self.capture.GetNextPacketSize() }.is_ok()
+        }
+    }
+
+    impl Drop for Open {
+        fn drop(&mut self) {
+            let _ = unsafe { self.client.Stop() };
+        }
+    }
+
+    /// Include loopback of `pid`, started.
+    pub fn open(pid: u32) -> Result<Open> {
+        // AUDIOCLIENT_ACTIVATION_PARAMS: PROCESS_LOOPBACK, pid, include tree.
+        let mut params = [0u8; 12];
+        params[0..4].copy_from_slice(&1i32.to_le_bytes());
+        params[4..8].copy_from_slice(&(pid as i32).to_le_bytes());
+        let mut variant = std::mem::ManuallyDrop::new(PROPVARIANT::default());
+        unsafe {
+            let inner = &mut *variant.Anonymous.Anonymous;
+            inner.vt = VT_BLOB;
+            inner.Anonymous.blob = BLOB {
+                cbSize: 12,
+                pBlobData: params.as_mut_ptr(),
+            };
+        }
+        let event = unsafe { CreateEventW(None, false, false, None)? };
+        // Set when the handler is forgotten on a timeout: it may still call `SetEvent`, so
+        // the event is leaked with it rather than closed under it.
+        let mut forgotten = false;
+        let result = (|| {
+            let handler: IActivateAudioInterfaceCompletionHandler = Done(event).into();
+            let operation = unsafe {
+                ActivateAudioInterfaceAsync(
+                    w!("VAD\\Process_Loopback"),
+                    &IAudioClient::IID,
+                    Some(&*variant as *const PROPVARIANT),
+                    &handler,
+                )?
+            };
+            if unsafe { WaitForSingleObject(event, 5000) } != WAIT_OBJECT_0 {
+                // Never seen in the rotations; leak rather than free under the service.
+                std::mem::forget(operation);
+                std::mem::forget(handler);
+                forgotten = true;
+                return Err(Error::from(HRESULT(0x8000_000Au32 as i32)));
+            }
+            let mut hr = HRESULT(0);
+            let mut activated: Option<IUnknown> = None;
+            unsafe { operation.GetActivateResult(&mut hr, &mut activated)? };
+            hr.ok()?;
+            let client: IAudioClient = activated
+                .ok_or_else(|| Error::from(HRESULT(0x8000_4003u32 as i32)))?
+                .cast()?;
+            let format = WAVEFORMATEX {
+                wFormatTag: 1,
+                nChannels: 2,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 192_000,
+                nBlockAlign: 4,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0x0002_0000, // AUDCLNT_STREAMFLAGS_LOOPBACK
+                    2_000_000,
+                    0,
+                    &format,
+                    None,
+                )?;
+            }
+            let capture: IAudioCaptureClient = unsafe { client.GetService()? };
+            unsafe { client.Start()? };
+            Ok(Open { client, capture })
+        })();
+        if !forgotten {
+            let _ = unsafe { CloseHandle(event) };
+        }
+        result
+    }
 }
 
 // ---- Spike S8: an app on an endpoint that is not the default (P1e) ----
@@ -2867,9 +3224,80 @@ mod tests {
         assert_eq!(parse_includes(&a(&["17"])), None);
         assert_eq!(parse_includes(&a(&["4", "secs", "0"])), None);
         assert_eq!(parse_includes(&a(&["4", "x"])), None);
-        assert_eq!(parse_rotate(&a(&["8"])), Some((8, 1000)));
-        assert_eq!(parse_rotate(&a(&["8", "count", "5"])), Some((8, 5)));
-        assert_eq!(parse_rotate(&a(&["8", "count", "5001"])), None);
+        assert_eq!(
+            parse_rotate(&a(&["8"])),
+            Some((8, 1000, RotateMode::Capture))
+        );
+        assert_eq!(
+            parse_rotate(&a(&["8", "count", "5"])),
+            Some((8, 5, RotateMode::Capture))
+        );
+        assert_eq!(
+            parse_rotate(&a(&["8", "count", "20000", "mode", "raw"])),
+            Some((8, 20000, RotateMode::Raw))
+        );
+        assert_eq!(
+            parse_rotate(&a(&["4", "mode", "threads"])),
+            Some((4, 1000, RotateMode::Threads))
+        );
+        assert_eq!(
+            parse_rotate(&a(&["4", "mode", "serial"])),
+            Some((4, 1000, RotateMode::Serial))
+        );
+        assert_eq!(
+            parse_rotate(&a(&["2", "mode", "leak"])),
+            Some((2, 1000, RotateMode::Leak))
+        );
+        assert_eq!(parse_rotate(&a(&["8", "count", "20001"])), None);
+        assert_eq!(parse_rotate(&a(&["8", "mode", "x"])), None);
+        assert_eq!(parse_rotate(&a(&["8", "count"])), None);
+    }
+
+    #[test]
+    fn growth_slope_reads_bytes_per_step_and_ignores_a_one_off_jump() {
+        // 100 bytes per activation, read every 80 activations.
+        let line: Vec<(f64, f64)> = (0..20)
+            .map(|i| (i as f64 * 80.0, 5e6 + i as f64 * 8000.0))
+            .collect();
+        assert!((slope(&line).unwrap() - 100.0).abs() < 1e-6);
+        // Flat with one heap step of 64 KB in the middle of 32,000 activations: about
+        // 3 bytes each, under the bar.
+        let step: Vec<(f64, f64)> = (0..40)
+            .map(|i| (i as f64 * 800.0, 5e6 + if i >= 20 { 65536.0 } else { 0.0 }))
+            .collect();
+        assert!(slope(&step).unwrap() < S3_SLOPE_BAR / 4.0);
+        assert_eq!(slope(&line[..1]), None);
+        assert_eq!(slope(&[(1.0, 2.0), (1.0, 3.0)]), None);
+    }
+
+    #[test]
+    fn rotate_verdict_fails_a_slope_of_the_size_spike_s3_found() {
+        assert!(rotate_slope_ok(Some(0.0)));
+        assert!(rotate_slope_ok(Some(S3_SLOPE_BAR - 0.5)));
+        // The buffer's path measured at most 3.7; the 64 byte leak control 64 to 66.
+        assert!(rotate_slope_ok(Some(3.7)));
+        assert!(!rotate_slope_ok(Some(S3_SLOPE_BAR)));
+        assert!(!rotate_slope_ok(Some(64.0)));
+        // C.5's first reading: 60 to 190 bytes per activation.
+        assert!(!rotate_slope_ok(Some(60.0)));
+        assert!(!rotate_slope_ok(Some(190.0)));
+        assert!(!rotate_slope_ok(None));
+    }
+
+    #[test]
+    fn a_blind_heap_gauge_fails_the_rotation() {
+        let seen: Vec<(f64, f64)> = (0..10).map(|i| (i as f64 * 200.0, 2e6)).collect();
+        assert!(heap_gauge_ok(&seen));
+        // Every heap refused HeapLock: flat zeros, a slope of 0 that must not pass.
+        let blind: Vec<(f64, f64)> = (0..10).map(|i| (i as f64 * 200.0, 0.0)).collect();
+        assert_eq!(slope(&blind), Some(0.0));
+        assert!(!heap_gauge_ok(&blind));
+        // One reading that saw nothing is enough to distrust the line.
+        let mut one = seen.clone();
+        one[4].1 = 0.0;
+        assert!(!heap_gauge_ok(&one));
+        assert!(!heap_gauge_ok(&seen[..1]));
+        assert!(!heap_gauge_ok(&[]));
     }
 
     #[test]

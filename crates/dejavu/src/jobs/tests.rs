@@ -214,14 +214,11 @@ struct Rig {
     fake: Fake,
     core: Core,
     rx: Receiver<Msg>,
-    dir: PathBuf,
+    dir: dejavu_core::testdir::TestDir,
 }
 
-fn temp(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-jobs-{}-{test}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    d
+fn temp(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-jobs", test)
 }
 
 /// `shrinkSince` an hour before `NOW_MS`.
@@ -255,7 +252,7 @@ fn rig_with(test: &str, on: bool) -> Rig {
         hw_av1: AtomicU8::new(HW_UNKNOWN),
     });
     let (prefs, trusted) = prefs::load(&prefs_path);
-    let root = dir.clone();
+    let root = dir.to_path_buf();
     let mut core = Core::new(
         Box::new(fake.clone()),
         shared,
@@ -820,7 +817,7 @@ fn first_start_writes_shrink_since_once() {
 }
 
 /// The service on its own thread with a fake machine whose gate always runs.
-fn service(test: &str) -> (JobService, Fake, PathBuf, PathBuf) {
+fn service(test: &str) -> (JobService, Fake, PathBuf, dejavu_core::testdir::TestDir) {
     let dir = temp(test);
     let prefs_path = write_prefs(&dir, true);
     let fake = Fake::default();
@@ -831,7 +828,7 @@ fn service(test: &str) -> (JobService, Fake, PathBuf, PathBuf) {
     }
     let p = dir.join("game_2026-11-06_110000.mp4");
     fake.add(&p, 100_000_000, NOW_MS - 45 * MIN);
-    let root = dir.clone();
+    let root = dir.to_path_buf();
     let j = JobService::start_with(
         Box::new(fake.clone()),
         prefs_path,
@@ -955,7 +952,7 @@ fn service_reports_through_its_methods() {
         )),
         "{seen:?}"
     );
-    let _ = (p, dir.clone());
+    let _ = (p, dir.to_path_buf());
     let _ = fs::remove_dir_all(&dir);
 }
 

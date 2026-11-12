@@ -3626,9 +3626,9 @@ mod tests {
 
     #[test]
     fn the_apps_writer_tries_a_failed_write_again() {
-        let dir = std::env::temp_dir().join(format!("dejavu-p9-retry-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = dejavu_core::testdir::TestDir::at(
+            std::env::temp_dir().join(format!("dejavu-p9-retry-{}", std::process::id())),
+        );
         // A file where the data directory should be: every write fails.
         let blocked = dir.join("blocked");
         fs::write(&blocked, b"x").unwrap();
@@ -3704,11 +3704,11 @@ mod tests {
 
     #[test]
     fn the_apps_writer_writes_the_newest_map_and_flushes() {
-        let dir = std::env::temp_dir().join(format!("dejavu-p9-writer-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = dejavu_core::testdir::TestDir::at(
+            std::env::temp_dir().join(format!("dejavu-p9-writer-{}", std::process::id())),
+        );
         let w = Arc::new(AppsWriter::default());
-        let d = Arc::new(RwLock::new(dir.clone()));
+        let d = Arc::new(RwLock::new(dir.to_path_buf()));
         let worker = {
             let (w, d) = (Arc::clone(&w), Arc::clone(&d));
             thread::spawn(move || w.run(&d))

@@ -121,11 +121,10 @@ pub fn save_trusted(path: &Path, p: &Prefs, trusted: bool) -> Result<(), String>
 mod tests {
     use super::*;
 
-    fn dir(test: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("dejavu-prefs-{}-{test}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn dir(test: &str) -> crate::testdir::TestDir {
+        crate::testdir::TestDir::at(
+            std::env::temp_dir().join(format!("dejavu-prefs-{}-{test}", std::process::id())),
+        )
     }
 
     fn at(s: &str) -> NaiveDateTime {

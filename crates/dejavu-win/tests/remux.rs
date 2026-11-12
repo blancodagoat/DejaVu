@@ -17,11 +17,8 @@ use dejavu_win::testutil::{
     FixtureCodec, FixtureExtras, FixtureSpec, fixture_track_hz, write_fixture, write_fixture_ex,
 };
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-remux-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-remux", test)
 }
 
 fn spec(width: u32, height: u32, audio: bool) -> FixtureSpec {

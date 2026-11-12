@@ -376,7 +376,9 @@ fn decode_garbage_is_err() {
     assert!(decode(b"").is_err());
     assert!(decode(b"this is not an image at all").is_err());
     assert!(decode(b"\xff\xd8\xff\xe0 truncated").is_err());
-    let dir = std::env::temp_dir().join(format!("dejavu-imaging-{}", std::process::id()));
+    let dir = dejavu_core::testdir::TestDir::at(
+        std::env::temp_dir().join(format!("dejavu-imaging-{}", std::process::id())),
+    );
     std::fs::create_dir_all(&dir).unwrap();
     let txt = dir.join("not-an-image.jpg");
     std::fs::write(&txt, "hello").unwrap();

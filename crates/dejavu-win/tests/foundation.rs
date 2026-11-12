@@ -85,9 +85,9 @@ fn quarantine_is_sibling() {
 #[test]
 #[ignore = "desktop"]
 fn shadowed_dlls_do_not_break_pin() {
-    let dir = std::env::temp_dir().join(format!("dejavu-pin-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dejavu_core::testdir::TestDir::at(
+        std::env::temp_dir().join(format!("dejavu-pin-{}", std::process::id())),
+    );
     let exe = dir.join("dejavu-probe.exe");
     std::fs::copy(env!("CARGO_BIN_EXE_dejavu-probe"), &exe).unwrap();
     let decoy = Path::new(r"C:\Windows\System32\version.dll");

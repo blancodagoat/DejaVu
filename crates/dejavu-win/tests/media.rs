@@ -19,7 +19,9 @@ use dejavu_win::testutil::{
 use windows::Win32::Media::MediaFoundation::MFVideoFormat_H264;
 
 fn tmp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dejavu-media-{}", std::process::id()));
+    let dir = dejavu_core::testdir::remove_at_exit(
+        std::env::temp_dir().join(format!("dejavu-media-{}", std::process::id())),
+    );
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }

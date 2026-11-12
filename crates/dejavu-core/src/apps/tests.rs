@@ -9,11 +9,8 @@ const CONFIG_15: &str = "{\r\n  \"bufferMinutes\": 5,\r\n  \"quality\": \"High\"
 
 const DISCORD_KEYS: [&str; 4] = ["discord", "discordcanary", "discordptb", "vesktop"];
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-apps-{}-{test}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> crate::testdir::TestDir {
+    crate::testdir::TestDir::new("dejavu-apps", test)
 }
 
 fn cfg(exclude: &[&str], discord_track: bool) -> Config {

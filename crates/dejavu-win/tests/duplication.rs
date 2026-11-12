@@ -2,7 +2,6 @@
 //! `engine` mode's duplication sub-test). Run with
 //! `cargo test -p dejavu-win --test duplication -- --ignored --test-threads=1`.
 
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,11 +12,8 @@ use dejavu_win::engine::{CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::mf;
 use dejavu_win::native::primary_monitor;
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-dup-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-dup", test)
 }
 
 type Errors = Arc<Mutex<Vec<String>>>;

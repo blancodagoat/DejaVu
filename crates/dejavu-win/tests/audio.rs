@@ -13,7 +13,9 @@ use dejavu_win::mf::{audio_duration_100ns, measure_tone_level};
 use dejavu_win::testutil::{DeviceTone, TONE_HZ, Tone};
 
 fn tmp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dejavu-audio-{}", std::process::id()));
+    let dir = dejavu_core::testdir::remove_at_exit(
+        std::env::temp_dir().join(format!("dejavu-audio-{}", std::process::id())),
+    );
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }
@@ -1607,7 +1609,9 @@ const DISCORD_STAND_IN: &str = "DiscordPTB";
 fn log_file() -> &'static std::path::Path {
     static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("dejavu-audio-log-{}.txt", std::process::id()));
+        let p = dejavu_core::testdir::remove_at_exit(
+            std::env::temp_dir().join(format!("dejavu-audio-log-{}.txt", std::process::id())),
+        );
         let _ = std::fs::remove_file(&p);
         dejavu_core::log::init(p.clone());
         p
@@ -3567,4 +3571,275 @@ fn audio_sum_route_never_includes_dejavu() {
     }
     assert!(s440 < e440 / 10.0, "the player is in track 1 (20 dB)");
     assert!(s1k > e1k / 2.0, "the member is missing from track 1");
+}
+
+// ---- Stage 4 gate spikes (P13): S4 and S11 ----
+
+/// The S4 bars (design section 5), in ms: an Own track against an endpoint, an exclude
+/// and a sum track 1.
+const S4_BARS_MS: [(&str, i64); 3] = [("endpoint", 15), ("exclude", 10), ("sum", 5)];
+/// Runs per route (design section 5: 10 runs per app).
+const S4_RUNS: usize = 10;
+/// How many of a route's runs must be measured for the route to count as measured.
+const S4_MEASURED_MIN: usize = 8;
+
+/// Where the sound whose onset is at `at` in the app's own track starts in track 1
+/// (1 ms peaks): the first window from 100 ms before `at` over half the level track 1
+/// holds 20 to 80 ms after it. `None` when track 1 was already that loud in the 200 ms
+/// before (another sound on the PC), so the onset cannot be told.
+fn s4_onset_near(one: &[f64], at: usize) -> Option<usize> {
+    let mut after: Vec<f64> = one.get(at + 20..at + 80)?.to_vec();
+    after.sort_by(f64::total_cmp);
+    let level = after[after.len() / 2];
+    let from = at.checked_sub(100)?;
+    let base = one[from.saturating_sub(200)..from]
+        .iter()
+        .copied()
+        .fold(0.0, f64::max);
+    if level <= 0.0 || base > level / 2.0 {
+        return None;
+    }
+    onset(one, from, level / 2.0)
+}
+
+/// One S4 run on `route`: a stand-in app set to Own plays the member sounds inside its
+/// running stream (a sweep 1.5 s in, a 1 kHz tone from 3.6 s), and track 1 records it
+/// on that route. Track 1's onset minus the own track's, in ms, for the sweep (the
+/// first sound the track's lag is measured on) and the tone. `None`: not measurable.
+fn s4_run(route: &str, i: usize) -> Option<(i64, i64)> {
+    let name = own_name(&format!("s4-{route}"));
+    let app = child_named(&name, &["apps", "member", "0"]).expect("the app");
+    let idle = (route == "exclude").then(|| child_idle(12_000).expect("idle child"));
+    let (p, keys) = own_route();
+    let key = key_of(&name);
+    let mut a = routed(&[Track::mix(), Track::app(&key, "probe")], &p, keys);
+    a.route = Some(match (route, &idle) {
+        ("endpoint", _) => TrackOne::Endpoint,
+        ("exclude", Some(idle)) => TrackOne::Exclude { root: idle.pid },
+        _ => TrackOne::Sum {
+            members: vec![app.pid],
+        },
+    });
+    // No planned label: the capture names the route it really took.
+    a.route_label = String::new();
+    a.apps = vec![own_entry(
+        Track::app(&key, "probe"),
+        &[app.pid],
+        std::slice::from_ref(&key),
+        &p,
+    )];
+    let r = record_with(&format!("s4_{route}_{i}.mp4"), &a, 6200, 0, || {});
+    drop(app);
+    drop(idle);
+    let took = match route {
+        "endpoint" => "full system mix",
+        "exclude" => "system mix excluding pid",
+        _ => "sum of 1 app capture",
+    };
+    assert!(
+        r.route.contains(took),
+        "S4 {route} run {i} recorded on another route: {}",
+        r.route
+    );
+    let (one, own) = (peaks(&r, 0, 1), peaks(&r, 1, 1));
+    let top = own.iter().copied().fold(0.0, f64::max);
+    if top < DUAL_MEASURABLE {
+        println!(
+            "S4 {route} run {i}: NOT MEASURED, the own track holds no sound ({})",
+            r.route
+        );
+        return None;
+    }
+    let Some((sweep, tone)) = two_onsets(&own) else {
+        println!("S4 {route} run {i}: NOT MEASURED, no sweep and tone in the own track");
+        return None;
+    };
+    let (Some(s1), Some(t1)) = (s4_onset_near(&one, sweep), s4_onset_near(&one, tone)) else {
+        println!("S4 {route} run {i}: NOT MEASURED, track 1 is not quiet around the onsets");
+        return None;
+    };
+    let d = (s1 as i64 - sweep as i64, t1 as i64 - tone as i64);
+    println!(
+        "S4 {route} run {i}: sweep {:+} ms, tone {:+} ms (track 1 minus own); {}",
+        d.0, d.1, r.route
+    );
+    Some(d)
+}
+
+/// Spike S4 (design section 5; plan P13): an Own track against track 1 on each route,
+/// 10 runs per route. Bars, on the tone (a sound inside a stream whose lag is measured):
+/// within 15 ms of an endpoint track 1, 10 ms of an exclude track 1, 5 ms of a sum
+/// track 1. The sweep is the first sound of the stream, written at the provisional lag
+/// when its measurement is late, so it is held to the owner's provisional bar
+/// (`PLANNED_NEW_STREAM_MS`). A route with fewer than 8 measured runs fails as not
+/// measured. Every route runs before any is judged.
+#[test]
+#[ignore = "desktop"]
+fn apps_s4_own_track_alignment_per_route() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP apps_s4_own_track_alignment_per_route: no default render device");
+        return;
+    }
+    let mut fails = Vec::new();
+    for (route, bar) in S4_BARS_MS {
+        let runs: Vec<(i64, i64)> = (0..S4_RUNS).filter_map(|i| s4_run(route, i)).collect();
+        let sweep = runs.iter().map(|d| d.0.abs()).max().unwrap_or(0);
+        let tone = runs.iter().map(|d| d.1.abs()).max().unwrap_or(0);
+        println!(
+            "S4 verdict {route}: measured {}/{S4_RUNS}, tone worst {tone} ms (bar {bar}), sweep worst {sweep} ms (bar {PLANNED_NEW_STREAM_MS}), runs {runs:?}",
+            runs.len()
+        );
+        if runs.len() < S4_MEASURED_MIN {
+            fails.push(format!(
+                "{route}: NOT MEASURED, {} of {S4_RUNS} runs",
+                runs.len()
+            ));
+        }
+        if tone > bar {
+            fails.push(format!(
+                "{route}: the tone is {tone} ms off track 1 (bar {bar} ms)"
+            ));
+        }
+        if sweep > PLANNED_NEW_STREAM_MS {
+            fails.push(format!(
+                "{route}: the sweep is {sweep} ms off track 1 (bar {PLANNED_NEW_STREAM_MS} ms)"
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "S4 bars failed: {fails:#?}");
+}
+
+/// The S4 onset reader on known input: a track 1 whose sound starts 7 ms after and
+/// 4 ms before the own track's reads +7 and -4, and one that is already loud before
+/// the onset reads nothing.
+#[test]
+fn s4_onset_reader_reads_a_known_shift() {
+    let track = |onset: usize, before: f64| -> Vec<f64> {
+        (0..3000)
+            .map(|i| if i >= onset { 0.005 } else { before })
+            .collect()
+    };
+    assert_eq!(s4_onset_near(&track(1507, 0.0), 1500), Some(1507));
+    assert_eq!(s4_onset_near(&track(1496, 0.0), 1500), Some(1496));
+    assert_eq!(s4_onset_near(&track(1500, 0.0001), 1500), Some(1500));
+    assert_eq!(s4_onset_near(&track(1500, 0.004), 1500), None);
+    // Too close to either end of the file to judge.
+    assert_eq!(s4_onset_near(&track(50, 0.0), 50), None);
+    assert_eq!(s4_onset_near(&track(2990, 0.0), 2990), None);
+}
+
+/// The S11 hole reader on known input: a 3 ms and a 2 ms hole in a steady tone are two
+/// runs, the longest 3 ms; a steady tone has none.
+#[test]
+fn s11_hole_reader_finds_a_known_hole() {
+    let mut p = vec![0.005; 10_000];
+    assert_eq!(s11_holes(&p, 2000, 9000), (0, 0));
+    p[4000..4003].fill(0.0);
+    p[6000..6002].fill(0.0003);
+    assert_eq!(s11_holes(&p, 2000, 9000), (3, 2));
+    // A hole outside the judged range is not counted.
+    p[100..200].fill(0.0);
+    assert_eq!(s11_holes(&p, 2000, 9000), (3, 2));
+    assert_eq!(s11_holes(&p, 2000, 20_000), (3, 2));
+}
+
+/// Seconds the S11 soak records. The gated pass holds 60 s; the design's bar is 30
+/// minutes, which is `DEJAVU_S11_SECS=1800`.
+fn s11_secs() -> u64 {
+    std::env::var("DEJAVU_S11_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60)
+}
+
+/// One S11 segment: under the 60 s a tone child can play.
+const S11_SEGMENT_MS: u64 = 55_000;
+
+/// The longest run of 1 ms windows of `p[from..to]` under a tenth of the range's median
+/// peak, and how many such runs there are. The marked tone never falls under a fifth
+/// of its peak in a 1 ms window, so a low window is missing sound.
+fn s11_holes(p: &[f64], from: usize, to: usize) -> (usize, usize) {
+    let to = to.min(p.len());
+    let range = &p[from.min(to)..to];
+    let mut sorted = range.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let floor = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0) / 10.0;
+    let (mut longest, mut runs, mut run) = (0, 0, 0);
+    for v in range {
+        if *v < floor {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            runs += usize::from(run > 0);
+            run = 0;
+        }
+    }
+    (longest, runs + usize::from(run > 0))
+}
+
+/// Spike S11 (design section 5; plan P13): the sum route with three apps over
+/// `DEJAVU_S11_SECS` seconds (default 60; the bar's 30 minutes is 1800), in segments of
+/// up to 55 s as the buffer rotates them. One member plays a marked 660 Hz tone the
+/// whole segment, one plays the member sounds and then ends its stream (its device
+/// runs dry), one never opens a stream. Bar: track 1 has no hole over 2 ms while the
+/// first member plays (read as 1 ms peaks of the saved file: three low windows in a
+/// row). The default output only; the HDMI monitor leg needs the owner to switch the
+/// default device.
+#[test]
+#[ignore = "desktop"]
+fn apps_s11_sum_soak_has_no_holes() {
+    let _com = ComGuard::mta();
+    if !has_default_render() {
+        println!("SKIP apps_s11_sum_soak_has_no_holes: no default render device");
+        return;
+    }
+    let total_ms = s11_secs() * 1000;
+    let mut done = 0;
+    let mut fails = Vec::new();
+    let mut segment = 0;
+    while done < total_ms {
+        let ms = S11_SEGMENT_MS.min(total_ms - done).max(10_000);
+        let steady =
+            dejavu_win::testutil::child_tone_marked(CHILD_HZ, 60_000, true).expect("steady member");
+        let ends = child_member(1).expect("member that ends its stream");
+        let dry = child_idle(60_000).expect("member with no stream");
+        let p = sum_plan(&[Track::mix()], vec![steady.pid, ends.pid, dry.pid]);
+        let (r, lags) = record_sum_lags(&format!("s11_{segment}.mp4"), &p, ms);
+        drop((steady, ends, dry));
+        let one = peaks(&r, 0, 1);
+        let top = one.iter().copied().fold(0.0, f64::max);
+        if top < DUAL_MEASURABLE {
+            println!("SKIP apps_s11_sum_soak_has_no_holes: the tone is not measurable in track 1");
+            return;
+        }
+        // From 2 s in (the steady member is placed by then) to 1 s before the end.
+        let (from, to) = (2000, one.len().saturating_sub(1000));
+        let (longest, runs) = s11_holes(&one, from, to);
+        println!(
+            "S11 segment {segment}: {} ms recorded, {} ms judged, low runs {runs}, longest {longest} ms, steady member measured {} times; {}",
+            one.len(),
+            to.saturating_sub(from),
+            lags.first().map_or(0, Vec::len),
+            r.route
+        );
+        if to <= from + 5000 {
+            fails.push(format!(
+                "segment {segment}: NOT MEASURED, {} ms recorded",
+                one.len()
+            ));
+        }
+        if longest > 2 {
+            fails.push(format!(
+                "segment {segment}: a hole of {longest} ms in track 1 while a member played"
+            ));
+        }
+        done += ms;
+        segment += 1;
+    }
+    println!(
+        "S11 verdict: {segment} segments, {} s, fails {fails:?}",
+        done / 1000
+    );
+    assert!(fails.is_empty(), "S11 bars failed: {fails:#?}");
 }

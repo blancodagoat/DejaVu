@@ -32,7 +32,9 @@ use windows::core::HSTRING;
 fn log_file() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
-        let p = std::env::temp_dir().join(format!("dejavu-encode-log-{}.txt", std::process::id()));
+        let p = dejavu_core::testdir::remove_at_exit(
+            std::env::temp_dir().join(format!("dejavu-encode-log-{}.txt", std::process::id())),
+        );
         let _ = std::fs::remove_file(&p);
         log::init(p.clone());
         p
@@ -46,11 +48,8 @@ fn log_count(needle: &str) -> usize {
         .count()
 }
 
-fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("dejavu-encode-{}-{test}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn dir(test: &str) -> dejavu_core::testdir::TestDir {
+    dejavu_core::testdir::TestDir::new("dejavu-encode", test)
 }
 
 fn gpu() -> Option<GpuDevice> {
@@ -109,7 +108,7 @@ fn encodes_solid_gray_texture() {
     let Some(gpu) = gpu() else { return };
     let tex = texture(&gpu, 640, 360, 0x80);
     let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::H264).unwrap();
-    let out = dir("gray").join("a.mp4");
+    let out = dir("gray").until_exit().join("a.mp4");
     let frames = encode(&mut sink, &tex, 90, 166_666, &out);
     assert!(frames >= 60, "frames_in_segment {frames}");
     let p = probe_video(&out, 30).unwrap();
@@ -128,7 +127,7 @@ fn odd_size_scales() {
     let Some(gpu) = gpu() else { return };
     let tex = texture(&gpu, 641, 361, 0x80);
     let mut sink = Sink::new(&gpu, 641, 361, 60, 70, Codec::H264).unwrap();
-    let out = dir("odd").join("a.mp4");
+    let out = dir("odd").until_exit().join("a.mp4");
     encode(&mut sink, &tex, 30, frame_ticks(60), &out);
     assert!(probe_video(&out, 30).unwrap().frames > 0);
 }
@@ -140,7 +139,7 @@ fn pool_exhaustion_is_silent() {
     let Some(gpu) = gpu() else { return };
     let tex = texture(&gpu, 3840, 2160, 0x80);
     let mut sink = Sink::new(&gpu, 3840, 2160, 60, 70, Codec::H264).unwrap();
-    let out = dir("pool").join("a.mp4");
+    let out = dir("pool").until_exit().join("a.mp4");
     let frames = encode(&mut sink, &tex, 300, frame_ticks(60), &out);
     let drops = 300 - frames;
     if drops == 0 {
@@ -161,7 +160,7 @@ fn av1_when_available() {
     let Some(gpu) = gpu() else { return };
     let tex = texture(&gpu, 640, 360, 0x80);
     let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::Av1).unwrap();
-    let out = dir("av1").join("a.mp4");
+    let out = dir("av1").until_exit().join("a.mp4");
     encode(&mut sink, &tex, 60, frame_ticks(60), &out);
     assert_eq!(sink.codec(), Codec::Av1);
     assert!(probe_video(&out, 30).unwrap().frames > 0);
@@ -174,7 +173,8 @@ fn prints_rate_control() {
     let Some(gpu) = gpu() else { return };
     let codec = pick_codec(av1_available(), av1_rejected());
     let mut sink = Sink::new(&gpu, 640, 360, 60, 70, codec).unwrap();
-    sink.create_writer(&dir("rate").join("a.mp4")).unwrap();
+    sink.create_writer(&dir("rate").until_exit().join("a.mp4"))
+        .unwrap();
     println!("codec {:?}", sink.codec());
     println!(
         "{}",
@@ -198,7 +198,8 @@ fn rate_control_is_read_back() {
     let codec = pick_codec(av1_available(), av1_rejected());
     let mut sink = Sink::new(&gpu, 640, 360, 60, 85, codec).unwrap();
     let before = log_count("rate control: ");
-    sink.create_writer(&dir("readback").join("a.mp4")).unwrap();
+    sink.create_writer(&dir("readback").until_exit().join("a.mp4"))
+        .unwrap();
     let rc = sink.rate_control();
     let line = rate_control_line(sink.codec(), rc, bitrate_for(85), 85);
     println!("{line}");
@@ -207,7 +208,8 @@ fn rate_control_is_read_back() {
     assert_eq!(log_count("rate control: "), before + 1, "one line per sink");
     assert!(log_count(&line) >= 1, "the line is the one logged");
     // A second writer on the same sink (a segment rotation) logs nothing.
-    sink.create_writer(&dir("readback").join("b.mp4")).unwrap();
+    sink.create_writer(&dir("readback").until_exit().join("b.mp4"))
+        .unwrap();
     Sink::finalize(sink.take_writer().unwrap());
     assert_eq!(log_count("rate control: "), before + 1);
     if rc == RateControl::Quality {
@@ -895,7 +897,7 @@ fn a_failed_av1_self_test_means_h264() {
     // A sink made for AV1 before the verdict switches at its first writer.
     let tex = texture(&gpu, 640, 360, 0x80);
     let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::Av1).unwrap();
-    let out = dir("selftest-fail").join("a.mp4");
+    let out = dir("selftest-fail").until_exit().join("a.mp4");
     encode(&mut sink, &tex, 30, frame_ticks(60), &out);
     assert_eq!(sink.codec(), Codec::H264);
     assert!(probe_video(&out, 10).unwrap().frames > 0);
