@@ -666,6 +666,12 @@ fn launch_stills() {
         );
         assert!(p != BG && p != BORDER, "card {n} shows a poster, got {p:?}");
     }
+    let rows = st.ui.global::<LibraryVm>().get_rows();
+    let newest = slint::Model::row_data(&rows, 1).unwrap();
+    assert!(
+        slint::Model::row_data(&newest.cards, 0).unwrap().is_new,
+        "the newest card carries New"
+    );
     let cards = st.cards(&demo, SCALE);
     s.put(
         "home",
@@ -796,9 +802,20 @@ fn launch_stills() {
     let img = frame(&set.ui);
     s.put("settings", &img, None, None, vec![]);
     let svm = set.ui.global::<SettingsVm>();
+    // The Audio heading stays in view with the Discord control under it.
     let y = (set.ui.get_settings_audio_y() + 32.0).max(0.0);
     svm.set_viewport_y(-y);
     let img = frame(&set.ui);
+    let (dy, vis) = (
+        set.ui.get_settings_discord_y(),
+        set.ui.get_settings_visible_height(),
+    );
+    assert!(
+        dy >= y && dy + 90.0 <= y + vis,
+        "Discord row in view (row {dy}, scroll {y}, visible {vis})"
+    );
+    // Off by default, and the one Discord control is the switch (no client rows listed).
+    assert!(!set.ui.global::<SettingsVm>().get_audio().discord_own);
     assert!(
         set.ui.get_settings_audio_y() > 300.0,
         "Audio is below Recording"
