@@ -801,3 +801,84 @@ fn dev_s1_sum_matches_endpoint() {
     }
     assert!(failures.is_empty(), "S1 bars failed: {failures:#?}");
 }
+
+// ---- Spike S3: many include captures at once (P1d) ----
+
+/// Seconds each `includes` leg is held. The gated pass holds each for 30 s, so the whole
+/// test stays near five minutes; the plan's bar is 10 minutes per count, which is
+/// `DEJAVU_S3_SECS=600` (about 45 minutes in all).
+fn s3_secs() -> String {
+    std::env::var("DEJAVU_S3_SECS").unwrap_or_else(|_| "30".into())
+}
+
+/// Spike S3 (plan P1d, there named `apps_s3_concurrent_includes`): 1, 4, 8 and 16 include
+/// captures of quiet child apps, each held for `DEJAVU_S3_SECS` seconds (default 30) with
+/// 8 activated in parallel, then 1,000 open-and-close rounds of 8. Bars: no activation
+/// failure, 8 active within 5 s, every capture hears its app's burst right after it
+/// opened and again after the hold, the probe's CPU at most 3 % of a core at 8, no growth
+/// in handles, threads or private bytes. The CPU reading is the probe's own share on the
+/// PC it runs on; it does not settle the plan's bar, which is for a 4500U core. Every
+/// burst is `TONE_PEAK_DUAL`, one at a time, asked for by the probe once the captures
+/// are open. The growth limit is 5 % plus a slack (1 MB of private bytes): it catches a
+/// capture or a thread that is never released, not the 60 to 190 bytes per activation the
+/// spike measured over rotations (spike doc C.5, open). Named `dev_*`: it plays on the
+/// default endpoint (nextest `audio` group).
+#[test]
+#[ignore = "desktop"]
+fn dev_s3_concurrent_includes() {
+    if !session_is_active() {
+        println!("SKIP dev_s3_concurrent_includes: no active desktop session");
+        return;
+    }
+    let secs = s3_secs();
+    let mut failures = Vec::new();
+    for n in [1, 4, 8, 16] {
+        let (text, status) = probe_apps(&["includes", &n.to_string()[..], "secs", &secs]);
+        let verdict = text
+            .lines()
+            .find(|l| l.starts_with(&format!("S3 verdict n={n} ")));
+        match verdict {
+            Some(v) if v.contains("pass true") => {}
+            Some(v) => failures.push(v.to_string()),
+            None => failures.push(format!("n={n}: no verdict (exit {status:?})")),
+        }
+    }
+    let (text, status) = probe_apps(&["rotate", "8", "count", "1000"]);
+    match text.lines().find(|l| l.starts_with("S3 rotate verdict ")) {
+        Some(v) if v.contains("pass true") => {}
+        Some(v) => failures.push(v.to_string()),
+        None => failures.push(format!("rotate: no verdict (exit {status:?})")),
+    }
+    assert!(failures.is_empty(), "S3 bars failed: {failures:#?}");
+}
+
+// ---- Spike S8: an app on its own Sonar endpoint (P1e) ----
+
+/// Spike S8 (plan P1e, there named `apps_s8_include_on_routed_endpoint`): a child renders
+/// on SteelSeries Sonar's Chat endpoint by id (not the default device) and is captured by
+/// include; its onset, with the lag measured on its sweep taken off, is read against the
+/// loopback of the Chat endpoint (what an endpoint track 1 would hold of it) over 10
+/// clean runs. Bars: the app is heard every run, and every onset is within S4's 15 ms.
+/// The 10 ms and 5 ms counts and whether the default endpoint also holds the sound are
+/// printed. Prints `SKIP` without a Chat endpoint, and then did not exercise its path.
+/// Named `dev_*`: it plays on a render endpoint (nextest `audio` group).
+#[test]
+#[ignore = "desktop"]
+fn dev_s8_include_on_routed_endpoint() {
+    if !session_is_active() {
+        println!("SKIP dev_s8_include_on_routed_endpoint: no active desktop session");
+        return;
+    }
+    let (text, status) = probe_apps(&["routed", "runs", "10"]);
+    let verdict = text.lines().find(|l| l.starts_with("S8 verdict "));
+    match verdict {
+        Some(v) if v.starts_with("S8 verdict SKIP") => {
+            println!("SKIP dev_s8_include_on_routed_endpoint: {v}");
+        }
+        Some(v) => assert!(
+            v.contains("pass true"),
+            "S8 bars failed: {v} (exit {status:?})"
+        ),
+        None => panic!("S8: no verdict (exit {status:?})"),
+    }
+}

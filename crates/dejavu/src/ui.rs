@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
+use dejavu_core::apps::{AppState, DiscordState};
+use dejavu_core::audio_devices::DeviceChoice;
 use dejavu_core::config::{self, Config, GameProfileCfg, HdrPref, Quality};
 use dejavu_core::exit::{ExitReason, names_the_game};
 use dejavu_core::hotkey::HotkeyBinding;
@@ -557,6 +559,12 @@ impl App {
         self.settings.read()
     }
 
+    /// What the App audio submenu and the Audio page are built from: the watcher's
+    /// snapshot and the app map, both copies behind leaf locks. Never enumerates.
+    fn apps_input(&self, with_status: bool) -> window::apps::AppsInput {
+        apps_input(&self.buffer, with_status)
+    }
+
     /// The live save-hotkey registration.
     fn keys(&self) -> AppKeys<'_> {
         AppKeys(&self.hotkeys)
@@ -586,7 +594,7 @@ impl App {
     /// A Choice or Toggle pick (1.4 order: set, restart where marked, then save). The
     /// restart is synchronous and bounded by two engine ops.
     fn apply_setting(&self, cmd: &Command) {
-        if setting_change(&self.settings, &self.keys(), cmd) {
+        if setting_or_app_audio(&self.settings, &self.keys(), &self.buffer, cmd) {
             self.buffer.restart();
         }
     }
@@ -997,9 +1005,30 @@ impl AppLink {
         jobs::global()
     }
 
+    /// What the Audio page shows: the watcher's snapshot, the app map, how `apps.json`
+    /// was read and the fail-closed line. Copies only; never enumerates or waits.
+    pub(crate) fn apps_input(&self) -> window::apps::AppsInput {
+        apps_input(&self.buffer, true)
+    }
+
     /// Runs `cmd` on the shell thread, as the tray menu would (`run_command`).
     pub(crate) fn run(&self, cmd: Command, owner: Option<isize>) {
         post(move || run_command(cmd, owner));
+    }
+}
+
+fn apps_input(buffer: &ReplayBuffer, with_status: bool) -> window::apps::AppsInput {
+    window::apps::AppsInput {
+        snapshot: buffer.apps_snapshot(),
+        map: buffer.app_map(),
+        loaded: buffer.apps_loaded(),
+        // A `try_lock` of the buffer's state: never waits behind an engine op.
+        status: if with_status {
+            buffer.track_one_status()
+        } else {
+            None
+        },
+        game: last_game_key(),
     }
 }
 
@@ -1561,6 +1590,8 @@ const ID_START_WITH_WINDOWS: u32 = 7;
 const ID_RESTART_ADMIN: u32 = 8;
 const ID_CHECK_UPDATES: u32 = 9;
 const ID_OPEN_WINDOW: u32 = 11;
+/// The App audio submenu's `More...`: the Audio page.
+const ID_APPS_MORE: u32 = 12;
 const ID_TOGGLE: u32 = 20;
 const ID_BUFFER: u32 = 100;
 const ID_QUALITY: u32 = 200;
@@ -1571,6 +1602,10 @@ const ID_CAPTURE_AUTO: u32 = 999;
 const ID_CAPTURE: u32 = 1000;
 /// Room for every display plus the windows.
 const CAPTURE_IDS: u32 = 4096;
+/// The App audio submenu's picks, by index into the open menu's list.
+const ID_APP: u32 = 6000;
+/// Room for the tray's apps and the Discord control, each with up to three states.
+const APP_IDS: u32 = 64;
 /// 1.4 listed the first 12 windows.
 pub(crate) const CAPTURE_WINDOWS: usize = 12;
 
@@ -1591,17 +1626,15 @@ pub(crate) fn quality_label(q: Quality) -> String {
 pub(crate) enum Toggle {
     SystemAudio,
     Microphone,
-    KeepDiscordOut,
     AppAudioOnly,
     SaveSound,
     UpdateNotify,
 }
 
 impl Toggle {
-    pub(crate) const ALL: [Toggle; 6] = [
+    pub(crate) const ALL: [Toggle; 5] = [
         Toggle::SystemAudio,
         Toggle::Microphone,
-        Toggle::KeepDiscordOut,
         Toggle::AppAudioOnly,
         Toggle::SaveSound,
         Toggle::UpdateNotify,
@@ -1611,7 +1644,6 @@ impl Toggle {
         match self {
             Toggle::SystemAudio => "System audio",
             Toggle::Microphone => "Microphone",
-            Toggle::KeepDiscordOut => "Keep Discord out of clips",
             Toggle::AppAudioOnly => "Captured app audio only",
             Toggle::SaveSound => "Save sound",
             Toggle::UpdateNotify => "Notify about new versions",
@@ -1622,7 +1654,6 @@ impl Toggle {
         match self {
             Toggle::SystemAudio => c.system_audio,
             Toggle::Microphone => c.microphone,
-            Toggle::KeepDiscordOut => !c.audio_exclude.is_empty(),
             Toggle::AppAudioOnly => c.app_audio_only,
             Toggle::SaveSound => c.save_sound,
             Toggle::UpdateNotify => c.update_notify,
@@ -1633,19 +1664,6 @@ impl Toggle {
         match self {
             Toggle::SystemAudio => c.system_audio = v,
             Toggle::Microphone => c.microphone = v,
-            // The simple path to the audioExclude list: on resets a hand-customized list
-            // to a fresh copy of the Discord defaults; the config key remains the place
-            // for custom exclusions.
-            Toggle::KeepDiscordOut => {
-                c.audio_exclude = if v {
-                    config::DEFAULT_AUDIO_EXCLUDE
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            }
             // Include-mode loopback for a window target: the clean answer to virtual
             // mixers re-rendering the mic into an exclude-mode mix.
             Toggle::AppAudioOnly => c.app_audio_only = v,
@@ -1687,9 +1705,22 @@ pub(crate) enum Command {
     CaptureDisplay(String),
     /// Records one window until restart; never saved. Not a menu item (id 0).
     CaptureWindow(isize),
-    /// Ticks or unticks one extra output device by endpoint ID (`extraAudioDevices`).
+    /// One extra output device's choice by endpoint ID: off, in track 1
+    /// (`extraAudioDevices`) or its own track (`extraAudioTracks`). Restarts the buffer.
     /// The settings page's only; not a menu item (id 0).
-    ExtraDevice(String),
+    DeviceChoice(String, DeviceChoice),
+    /// The one Discord control (`Record Discord on its own track`): the buffer writes
+    /// it to `apps.json`, never to `config.json`, and nothing restarts. Not a menu item
+    /// (id 0): the tray's App audio picks resolve to it.
+    Discord(DiscordState),
+    /// One app's state by app key; `apps.json` only, no restart. Not a menu item (id 0).
+    AppState(String, AppState),
+    /// Pins or unpins one app; `apps.json` only, no restart. Not a menu item (id 0).
+    AppPinned(String, bool),
+    /// An index into the App audio submenu's current picks.
+    AppPick(usize),
+    /// The App audio submenu's `More...`: the window's Audio settings.
+    AppAudioMore,
     /// Sets one game's profile (`id` is a game id as the Games rows hold it). `None`
     /// follows the global setting; never a copy of it. The policy thread picks the
     /// change up, so no restart. The settings page's only; not a menu item (id 0).
@@ -1729,13 +1760,18 @@ impl Command {
             Command::Backend(b) => at(ID_BACKEND, position(&BACKENDS, b)),
             Command::Indicator(s) => at(ID_INDICATOR, position(&INDICATOR_CHOICES, s)),
             Command::CaptureAuto => ID_CAPTURE_AUTO,
+            Command::AppAudioMore => ID_APPS_MORE,
+            Command::AppPick(i) => at(ID_APP, u32::try_from(*i).ok().filter(|&i| i < APP_IDS)),
             Command::Capture(i) => at(
                 ID_CAPTURE,
                 u32::try_from(*i).ok().filter(|&i| i < CAPTURE_IDS),
             ),
             Command::CaptureDisplay(_)
             | Command::CaptureWindow(_)
-            | Command::ExtraDevice(_)
+            | Command::DeviceChoice(..)
+            | Command::Discord(_)
+            | Command::AppState(..)
+            | Command::AppPinned(..)
             | Command::SetProfile { .. }
             | Command::ClearProfile(_) => 0,
         }
@@ -1759,6 +1795,8 @@ impl Command {
             ID_RESTART_ADMIN => Command::RestartAsAdmin,
             ID_CHECK_UPDATES => Command::CheckUpdates,
             ID_CAPTURE_AUTO => Command::CaptureAuto,
+            ID_APPS_MORE => Command::AppAudioMore,
+            ID_APP..=u32::MAX => Command::AppPick(pick(ID_APP, APP_IDS as usize)?),
             ID_TOGGLE..ID_BUFFER => {
                 Command::Toggle(Toggle::ALL[pick(ID_TOGGLE, Toggle::ALL.len())?])
             }
@@ -1787,6 +1825,8 @@ enum Entry {
     Choice(String, Vec<(Command, String)>),
     /// The capture submenu, refilled on each open.
     Capture,
+    /// The App audio submenu, built from the session watcher's snapshot.
+    Apps,
 }
 
 /// Which tray menu a right-click builds.
@@ -1836,6 +1876,7 @@ fn menu_entries(c: &Config, running: bool) -> Vec<Entry> {
         Entry::Item(Command::Save, format!("Save now\t{}", c.save_hotkey)),
         Entry::Item(Command::Pause, pause_label(running).to_string()),
         Entry::Sep,
+        Entry::Apps,
         Entry::Item(Command::OpenFolder, "Open clips folder".into()),
         Entry::Item(Command::Exit, "Exit".into()),
     ]
@@ -1896,7 +1937,7 @@ fn full_menu_entries(c: &Config, fps: &[u32], running: bool, elevated: bool) -> 
         ),
         toggle(Toggle::SystemAudio),
         toggle(Toggle::Microphone),
-        toggle(Toggle::KeepDiscordOut),
+        Entry::Apps,
         toggle(Toggle::AppAudioOnly),
         toggle(Toggle::SaveSound),
         Entry::Choice(
@@ -1942,10 +1983,13 @@ fn setting_checked(cmd: &Command, c: &Config) -> Option<bool> {
         Command::Fps(f) => c.fps == *f,
         Command::Backend(b) => c.capture_backend == *b,
         Command::Indicator(s) => indicator_choice(c.show_indicator, &c.indicator_style) == *s,
-        Command::ExtraDevice(id) => c
-            .extra_audio_devices
-            .iter()
-            .any(|x| dejavu_core::audio_devices::same_id(x, id)),
+        Command::DeviceChoice(id, to) => {
+            dejavu_core::audio_devices::device_choice(
+                &c.extra_audio_devices,
+                &c.extra_audio_tracks,
+                id,
+            ) == *to
+        }
         _ => return None,
     })
 }
@@ -1980,11 +2024,22 @@ pub(crate) fn apply(cmd: &Command, c: &mut Config) -> bool {
             false
         }
         // As 1.5's tray: saved, then the buffer restarts so the next segment opens it.
-        Command::ExtraDevice(id) => {
-            c.extra_audio_devices =
-                dejavu_core::audio_devices::toggle_device(&c.extra_audio_devices, id);
-            true
+        // `Track` past the cap leaves both lists as they were.
+        Command::DeviceChoice(id, to) => {
+            let (mixed, tracks) = dejavu_core::audio_devices::set_device_choice(
+                &c.extra_audio_devices,
+                &c.extra_audio_tracks,
+                id,
+                *to,
+            );
+            let changed = mixed != c.extra_audio_devices || tracks != c.extra_audio_tracks;
+            c.extra_audio_devices = mixed;
+            c.extra_audio_tracks = tracks;
+            changed
         }
+        // App audio lives in apps.json, through the buffer: the config is not touched
+        // and nothing restarts (`app_audio_change`).
+        Command::Discord(_) | Command::AppState(..) | Command::AppPinned(..) => false,
         // No restart: the policy thread reads the config at its next poll and switches
         // the running recording itself (debounced).
         Command::SetProfile {
@@ -2141,6 +2196,55 @@ fn setting_change(settings: &Settings, keys: &dyn Registrar, cmd: &Command) -> b
     let restart = edit(settings, keys, |c| apply(cmd, c));
     settings.persist();
     restart
+}
+
+/// What the App audio commands need from the buffer (`ReplayBuffer`, or a fake in
+/// tests). Each call returns at once; the buffer writes `apps.json` on its own worker.
+pub(crate) trait AppAudio {
+    fn set_app_state(&self, key: &str, to: AppState) -> bool;
+    fn set_discord(&self, to: DiscordState);
+    fn set_app_pinned(&self, key: &str, pinned: bool);
+}
+
+impl AppAudio for ReplayBuffer {
+    fn set_app_state(&self, key: &str, to: AppState) -> bool {
+        ReplayBuffer::set_app_state(self, key, to)
+    }
+    fn set_discord(&self, to: DiscordState) {
+        ReplayBuffer::set_discord(self, to)
+    }
+    fn set_app_pinned(&self, key: &str, pinned: bool) {
+        ReplayBuffer::set_app_pinned(self, key, pinned)
+    }
+}
+
+/// Hands an App audio command to the buffer. False for any other command, which is a
+/// config setting.
+fn app_audio_change(audio: &dyn AppAudio, cmd: &Command) -> bool {
+    match cmd {
+        Command::Discord(to) => audio.set_discord(*to),
+        Command::AppState(key, to) => {
+            audio.set_app_state(key, *to);
+        }
+        Command::AppPinned(key, pinned) => audio.set_app_pinned(key, *pinned),
+        _ => return false,
+    }
+    true
+}
+
+/// A settings pick from the tray or the window: App audio goes to the buffer and never
+/// touches `config.json`; anything else is `setting_change`. True when the buffer must
+/// restart.
+fn setting_or_app_audio(
+    settings: &Settings,
+    keys: &dyn Registrar,
+    audio: &dyn AppAudio,
+    cmd: &Command,
+) -> bool {
+    if app_audio_change(audio, cmd) {
+        return false;
+    }
+    setting_change(settings, keys, cmd)
 }
 
 /// A folder the picker returned: a non-blank path is saved. True when it was.
@@ -2308,6 +2412,8 @@ thread_local! {
     static OPEN_MENU: RefCell<Option<OpenMenu>> = const { RefCell::new(None) };
     /// The capture entries of the menu last picked from: `Capture(i)` indexes them.
     static CAPTURE_PICKED: RefCell<Vec<CaptureEntry>> = const { RefCell::new(Vec::new()) };
+    /// The App audio commands of the menu last picked from: `AppPick(i)` indexes them.
+    static APP_PICKED: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
 }
 
 fn wide(s: &str) -> HSTRING {
@@ -2344,8 +2450,10 @@ fn build_menu(
     fps: &[u32],
     running: bool,
     elevated: bool,
-) -> Option<(HMENU, HMENU)> {
+    apps: &[window::apps::TrayApp],
+) -> Option<(HMENU, HMENU, Vec<Command>)> {
     let entries = tray_entries(shape, c, fps, running, elevated);
+    let mut picks = Vec::new();
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let mut capture = HMENU::default();
@@ -2367,13 +2475,66 @@ fn build_menu(
                     capture = sub;
                     append_submenu(menu, sub, "Capture");
                 }
+                Entry::Apps => {
+                    let Ok(sub) = CreatePopupMenu() else { continue };
+                    append_apps(sub, apps, shape, &mut picks);
+                    append_submenu(menu, sub, "App audio");
+                }
             }
         }
         // The default item is drawn bold: the window, which a double-click also opens,
         // or Save replay, as in 1.4, when there is no window.
         let _ = SetMenuDefaultItem(menu, shape.default_id(), 0);
-        Some((menu, capture))
+        Some((menu, capture, picks))
     }
+}
+
+/// Fills the App audio submenu: one submenu per app with its states as radio items
+/// (checked here: the menu is built fresh on each open), a greyed note line, then
+/// `More...` when the window is there to show the rest. `picks` collects the commands
+/// in `AppPick` order.
+fn append_apps(
+    menu: HMENU,
+    apps: &[window::apps::TrayApp],
+    shape: MenuShape,
+    picks: &mut Vec<Command>,
+) {
+    for app in apps {
+        let Ok(sub) = (unsafe { CreatePopupMenu() }) else {
+            continue;
+        };
+        for (cmd, label, checked) in &app.choices {
+            let i = picks.len();
+            let id = Command::AppPick(i).id(&[]);
+            if id == 0 {
+                break;
+            }
+            picks.push(cmd.clone());
+            append_item(sub, id, label, true);
+            if *checked {
+                unsafe {
+                    CheckMenuItem(sub, id, (MF_BYCOMMAND | MF_CHECKED).0);
+                }
+            }
+        }
+        if let Some(note) = &app.note {
+            unsafe {
+                let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &wide(note));
+            }
+        }
+        append_submenu(menu, sub, &menu_text(&app.label));
+    }
+    if shape == MenuShape::Quick {
+        unsafe {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        append_item(menu, ID_APPS_MORE, "More\u{2026}", false);
+    }
+}
+
+/// A title as a menu label: `&` would underline the next letter.
+fn menu_text(s: &str) -> String {
+    s.replace('&', "&&")
 }
 
 /// Refills the capture submenu: displays and windows come and go.
@@ -2526,14 +2687,25 @@ fn set_startup_check(r: autostart::Reading) {
 fn show_menu(hwnd: HWND) {
     let Some(app) = app() else { return };
     let shape = menu_shape();
+    // From the watcher's snapshot, never by enumerating sessions here.
+    let apps = {
+        let input = app.apps_input(false);
+        let c = app.cfg().clone();
+        let sum = dejavu_core::audio_route::SUM_ROUTE_VERIFIED;
+        window::apps::tray_apps(
+            &window::apps::page(&input, &c, sum, &Default::default()),
+            sum,
+        )
+    };
     let built = build_menu(
         shape,
         &app.cfg(),
         &app.fps_choices,
         RUNNING.with(Cell::get),
         elevation::is_elevated(),
+        &apps,
     );
-    let Some((menu, capture)) = built else {
+    let Some((menu, capture, picks)) = built else {
         return;
     };
     OPEN_MENU.with(|m| {
@@ -2573,6 +2745,8 @@ fn show_menu(hwnd: HWND) {
     };
     // The capture submenu's entries, for a `Capture(i)` pick.
     CAPTURE_PICKED.with(|c| *c.borrow_mut() = open.map(|o| o.entries).unwrap_or_default());
+    // The App audio picks, for an `AppPick(i)` pick.
+    APP_PICKED.with(|a| *a.borrow_mut() = picks);
     run_command(cmd, Some(hwnd.0 as isize));
 }
 
@@ -2602,6 +2776,10 @@ fn dispatch(cmd: Command, owner: Option<isize>) {
             Some(CaptureEntry::Display(device, _)) => Command::CaptureDisplay(device),
             Some(CaptureEntry::Window(h, _)) => Command::CaptureWindow(h),
             _ => return,
+        },
+        Command::AppPick(i) => match APP_PICKED.with(|a| a.borrow().get(i).cloned()) {
+            Some(cmd) => cmd,
+            None => return,
         },
         cmd => cmd,
     };
@@ -2637,7 +2815,12 @@ fn dispatch(cmd: Command, owner: Option<isize>) {
             // monitor left it on the primary, read as "no dot".
             with_indicator(|i| i.set_target_device(native::window_display_device(h)));
         }
-        Command::Capture(_) => {}
+        Command::Capture(_) | Command::AppPick(_) => {}
+        Command::AppAudioMore => {
+            if !window::unavailable() {
+                window::request_open(OpenTarget::SettingsAudio);
+            }
+        }
         setting => {
             app.apply_setting(&setting);
             if matches!(setting, Command::Indicator(_)) {
@@ -2846,6 +3029,7 @@ mod tests {
                 Entry::Sep => "-".into(),
                 Entry::Choice(l, _) => format!("{l} >"),
                 Entry::Capture => "Capture >".into(),
+                Entry::Apps => "App audio >".into(),
             })
             .collect()
     }
@@ -2861,6 +3045,7 @@ mod tests {
                 "Save now\tAlt+F10",
                 "Pause buffering",
                 "-",
+                "App audio >",
                 "Open clips folder",
                 "Exit",
             ]
@@ -2868,8 +3053,9 @@ mod tests {
         assert!(matches!(&entries[0], Entry::Item(Command::OpenWindow, _)));
         assert!(matches!(&entries[1], Entry::Item(Command::Save, _)));
         assert!(matches!(&entries[2], Entry::Item(Command::Pause, _)));
-        assert!(matches!(&entries[4], Entry::Item(Command::OpenFolder, _)));
-        assert!(matches!(&entries[5], Entry::Item(Command::Exit, _)));
+        assert!(matches!(&entries[4], Entry::Apps));
+        assert!(matches!(&entries[5], Entry::Item(Command::OpenFolder, _)));
+        assert!(matches!(&entries[6], Entry::Item(Command::Exit, _)));
         assert_eq!(labels(&menu_entries(&c, false))[2], "Resume buffering");
         // The hotkey shown is the configured one.
         let mut other = cfg();
@@ -2919,7 +3105,7 @@ mod tests {
                 "Capture method >",
                 "System audio",
                 "Microphone",
-                "Keep Discord out of clips",
+                "App audio >",
                 "Captured app audio only",
                 "Save sound",
                 "Corner indicator >",
@@ -3004,6 +3190,9 @@ mod tests {
             Command::CaptureAuto,
             Command::Capture(0),
             Command::Capture(11),
+            Command::AppAudioMore,
+            Command::AppPick(0),
+            Command::AppPick(APP_IDS as usize - 1),
         ]);
         let mut ids: Vec<u32> = cmds.iter().map(|c| c.id(&FPS)).collect();
         for (cmd, id) in cmds.iter().zip(&ids) {
@@ -3016,6 +3205,18 @@ mod tests {
         assert_eq!(Command::from_id(u32::MAX, &FPS), None);
         // An fps index past the choices is not a command.
         assert_eq!(Command::from_id(Command::Fps(30).id(&FPS) + 4, &FPS), None);
+        // Nor is an App audio pick past the room.
+        assert_eq!(Command::AppPick(APP_IDS as usize).id(&FPS), 0);
+        assert_eq!(Command::from_id(ID_APP + APP_IDS, &FPS), None);
+        // The App audio commands themselves are never menu ids.
+        for c in [
+            Command::Discord(DiscordState::Own),
+            Command::AppState("spotify".into(), AppState::Off),
+            Command::AppPinned("spotify".into(), true),
+            Command::DeviceChoice("{d}".into(), DeviceChoice::Mix),
+        ] {
+            assert_eq!(c.id(&FPS), 0, "{c:?}");
+        }
     }
 
     #[test]
@@ -3055,7 +3256,6 @@ mod tests {
         for t in [
             Toggle::SystemAudio,
             Toggle::Microphone,
-            Toggle::KeepDiscordOut,
             Toggle::AppAudioOnly,
         ] {
             let before = t.get(&c);
@@ -3079,15 +3279,205 @@ mod tests {
     }
 
     #[test]
-    fn discord_toggle_resets_a_custom_list_to_the_defaults() {
+    fn keep_discord_out_is_gone() {
+        // No toggle and no menu entry with the old label, in either menu.
+        assert!(
+            Toggle::ALL
+                .iter()
+                .all(|t| t.label() != "Keep Discord out of clips")
+        );
+        assert!(
+            Toggle::ALL
+                .iter()
+                .all(|t| !format!("{t:?}").to_lowercase().contains("discord"))
+        );
+        let c = cfg();
+        for entries in [
+            menu_entries(&c, true),
+            full_menu_entries(&c, &FPS, true, false),
+        ] {
+            assert!(
+                labels(&entries)
+                    .iter()
+                    .all(|l| !l.to_lowercase().contains("discord")),
+                "{:?}",
+                labels(&entries)
+            );
+        }
+        // Nothing in this crate writes audioExclude any more.
+        let src = include_str!("ui.rs");
+        let writes = ["audio_", "exclude ="].concat();
+        assert!(!src.contains(&writes));
+        let settings = include_str!("window/settings.rs");
+        assert!(!settings.contains(&writes));
+    }
+
+    /// The App audio commands' recorder: what the buffer was asked to do.
+    #[derive(Default)]
+    struct FakeAudio {
+        calls: StdMutex<Vec<String>>,
+    }
+
+    impl AppAudio for FakeAudio {
+        fn set_app_state(&self, key: &str, to: AppState) -> bool {
+            lock(&self.calls).push(format!("state {key} {to:?}"));
+            true
+        }
+        fn set_discord(&self, to: DiscordState) {
+            lock(&self.calls).push(format!("discord {to:?}"));
+        }
+        fn set_app_pinned(&self, key: &str, pinned: bool) {
+            lock(&self.calls).push(format!("pin {key} {pinned}"));
+        }
+    }
+
+    fn app_audio_commands() -> [Command; 4] {
+        [
+            Command::Discord(DiscordState::Own),
+            Command::AppState("spotify".into(), AppState::Off),
+            Command::AppState("chrome".into(), AppState::Own),
+            Command::AppPinned("chrome".into(), true),
+        ]
+    }
+
+    #[test]
+    fn app_toggle_requests_no_restart() {
         let mut c = cfg();
-        c.audio_exclude = vec!["Custom".into()];
-        assert!(Toggle::KeepDiscordOut.get(&c));
-        apply(&Command::Toggle(Toggle::KeepDiscordOut), &mut c);
-        assert!(c.audio_exclude.is_empty());
-        assert!(!Toggle::KeepDiscordOut.get(&c));
-        apply(&Command::Toggle(Toggle::KeepDiscordOut), &mut c);
-        assert_eq!(c.audio_exclude, config::DEFAULT_AUDIO_EXCLUDE);
+        let before = c.clone();
+        for cmd in app_audio_commands() {
+            assert!(!apply(&cmd, &mut c), "{cmd:?}");
+        }
+        assert_eq!(c, before, "the config is not touched");
+        let audio = FakeAudio::default();
+        let path = temp_config("no-restart");
+        let store = Settings::new(cfg(), path.clone(), true);
+        let keys = FakeKeys::default();
+        for cmd in app_audio_commands() {
+            assert!(
+                !setting_or_app_audio(&store, &keys, &audio, &cmd),
+                "{cmd:?}"
+            );
+        }
+        assert_eq!(
+            *lock(&audio.calls),
+            [
+                "discord Own",
+                "state spotify Off",
+                "state chrome Own",
+                "pin chrome true"
+            ]
+        );
+        // A config setting still goes the config way.
+        assert!(setting_or_app_audio(
+            &store,
+            &keys,
+            &audio,
+            &Command::Quality(Quality::Low)
+        ));
+        assert_eq!(lock(&audio.calls).len(), 4);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn toggles_never_touch_config_json() {
+        let path = temp_config("app-audio");
+        let mut user = cfg();
+        user.audio_exclude.push("Spotify.exe".into());
+        user.discord_track = false;
+        config::save(&user, &path);
+        let original = std::fs::read(&path).unwrap();
+        // Untrusted too: a re-read would be the first step of a config write.
+        for trusted in [true, false] {
+            let store = Settings::new(user.clone(), path.clone(), trusted);
+            let keys = FakeKeys::default();
+            let audio = FakeAudio::default();
+            for cmd in app_audio_commands() {
+                setting_or_app_audio(&store, &keys, &audio, &cmd);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), original, "trusted {trusted}");
+            assert_eq!(*store.read(), user);
+            assert!(lock(&keys.calls).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn discord_control_writes_apps_json_only() {
+        let path = temp_config("discord-apps");
+        let dir = path.parent().unwrap().to_path_buf();
+        let user = cfg();
+        config::save(&user, &path);
+        let original = std::fs::read(&path).unwrap();
+        let store = Settings::new(user.clone(), path.clone(), true);
+        let buffer = ReplayBuffer::new(
+            store.config.clone(),
+            dir.join("buffer"),
+            SEGMENT_SECONDS,
+            Arc::new(|_: String| {}),
+        );
+        // apps.json goes to the temp dir, never the live %APPDATA%\DejaVu.
+        let apps_dir = dir.join("data");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        buffer.set_data_dir_for_test(apps_dir.clone());
+        let keys = FakeKeys::default();
+        assert!(!setting_or_app_audio(
+            &store,
+            &keys,
+            &buffer,
+            &Command::Discord(DiscordState::Own)
+        ));
+        assert_eq!(buffer.app_map().discord, DiscordState::Own);
+        // The shutdown flushes the apps writer.
+        buffer.shutdown();
+        let written = std::fs::read_to_string(apps_dir.join(dejavu_core::apps::APPS_FILE)).unwrap();
+        let map = dejavu_core::apps::parse(&written).unwrap();
+        assert_eq!(map.discord, DiscordState::Own, "{written}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "discordTrack untouched"
+        );
+        assert!(!store.read().discord_track);
+        drop(buffer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn device_choice_round_trips() {
+        let mut c = cfg();
+        let pick = |c: &mut Config, id: &str, to: DeviceChoice| {
+            apply(&Command::DeviceChoice(id.into(), to), c)
+        };
+        assert!(pick(&mut c, "{chat}", DeviceChoice::Mix));
+        assert_eq!(
+            (c.extra_audio_devices.clone(), c.extra_audio_tracks.clone()),
+            (vec!["{chat}".to_string()], vec![])
+        );
+        assert_eq!(
+            setting_checked(
+                &Command::DeviceChoice("{CHAT}".into(), DeviceChoice::Mix),
+                &c
+            ),
+            Some(true)
+        );
+        assert!(pick(&mut c, "{CHAT}", DeviceChoice::Track));
+        assert_eq!(
+            (c.extra_audio_devices.clone(), c.extra_audio_tracks.clone()),
+            (vec![], vec!["{CHAT}".to_string()])
+        );
+        assert!(pick(&mut c, "{media}", DeviceChoice::Track));
+        // The cap: a third own track is refused and nothing restarts.
+        assert!(!pick(&mut c, "{aux}", DeviceChoice::Track));
+        assert_eq!(c.extra_audio_tracks, ["{CHAT}", "{media}"]);
+        assert!(c.extra_audio_devices.is_empty());
+        assert!(pick(&mut c, "{chat}", DeviceChoice::Off));
+        assert_eq!(c.extra_audio_tracks, ["{media}"]);
+        // The same choice again changes nothing and restarts nothing.
+        assert!(!pick(&mut c, "{media}", DeviceChoice::Track));
+        // Through JSON and back.
+        let back = reparsed(&c);
+        assert_eq!(back.extra_audio_tracks, ["{media}"]);
+        assert!(back.extra_audio_devices.is_empty());
     }
 
     #[test]
@@ -3514,10 +3904,49 @@ mod tests {
     #[test]
     #[ignore = "desktop"]
     fn builds_the_native_quick_menu() {
-        let (menu, capture) = build_menu(MenuShape::Quick, &cfg(), &FPS, true, false).unwrap();
+        // Two apps and the Discord control, as the snapshot would give them.
+        let apps = vec![
+            window::apps::TrayApp {
+                label: "Spotify & Co".into(),
+                choices: vec![
+                    (
+                        Command::AppState("spotify".into(), AppState::Off),
+                        "Off".into(),
+                        false,
+                    ),
+                    (
+                        Command::AppState("spotify".into(), AppState::Mix),
+                        "Mix".into(),
+                        true,
+                    ),
+                    (
+                        Command::AppState("spotify".into(), AppState::Own),
+                        "Own track".into(),
+                        false,
+                    ),
+                ],
+                note: Some(window::apps::NO_SLOT.into()),
+            },
+            window::apps::TrayApp {
+                label: "Discord".into(),
+                choices: vec![
+                    (Command::Discord(DiscordState::Off), "Off".into(), true),
+                    (
+                        Command::Discord(DiscordState::Own),
+                        "Own track".into(),
+                        false,
+                    ),
+                ],
+                note: None,
+            },
+        ];
+        let (menu, capture, picks) =
+            build_menu(MenuShape::Quick, &cfg(), &FPS, true, false, &apps).unwrap();
+        assert_eq!(picks.len(), 5);
+        assert_eq!(picks[4], Command::Discord(DiscordState::Own));
         unsafe {
             assert!(capture.is_invalid());
-            assert_eq!(GetMenuItemCount(Some(menu)), 6);
+            assert_eq!(GetMenuItemCount(Some(menu)), 7);
             // Open DejaVu is the bold default.
             assert_eq!(
                 GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
@@ -3525,15 +3954,41 @@ mod tests {
             );
             assert_eq!(item(menu, 0).1, "Open DejaVu");
             assert_eq!(item(menu, 1).1, "Save now\tAlt+F10");
+            assert_eq!(item(menu, 4).1, "App audio");
             assert_eq!(
-                item(menu, 4),
+                item(menu, 5),
                 (ID_OPEN_FOLDER, "Open clips folder".to_string(), false)
             );
-            assert_eq!(item(menu, 5), (ID_EXIT, "Exit".to_string(), false));
-            // No submenus: capture and every setting live in the window now.
-            for pos in 0..6 {
+            assert_eq!(item(menu, 6), (ID_EXIT, "Exit".to_string(), false));
+            // App audio is the one submenu: capture and every setting live in the window.
+            for pos in [0, 1, 2, 3, 5, 6] {
                 assert!(GetSubMenu(menu, pos).is_invalid(), "{pos}");
             }
+            let audio = GetSubMenu(menu, 4);
+            // Two apps, a separator, More...
+            assert_eq!(GetMenuItemCount(Some(audio)), 4);
+            assert_eq!(item(audio, 0).1, "Spotify && Co");
+            assert_eq!(
+                item(audio, 3),
+                (ID_APPS_MORE, "More\u{2026}".to_string(), false)
+            );
+            let spotify = GetSubMenu(audio, 0);
+            assert_eq!(
+                GetMenuItemCount(Some(spotify)),
+                4,
+                "three states and the note"
+            );
+            let (id, label, radio) = item(spotify, 1);
+            assert_eq!((label.as_str(), radio), ("Mix", true));
+            assert_eq!(Command::from_id(id, &FPS), Some(Command::AppPick(1)));
+            assert_eq!(
+                windows::Win32::UI::WindowsAndMessaging::GetMenuState(spotify, id, MF_BYCOMMAND)
+                    & MF_CHECKED.0,
+                MF_CHECKED.0
+            );
+            assert_eq!(item(spotify, 3).1, window::apps::NO_SLOT);
+            let discord = GetSubMenu(audio, 1);
+            assert_eq!(GetMenuItemCount(Some(discord)), 2, "Off and Own track only");
             let _ = DestroyMenu(menu);
         }
     }
@@ -3541,7 +3996,8 @@ mod tests {
     #[test]
     #[ignore = "desktop"]
     fn builds_the_native_menu_and_the_capture_submenu() {
-        let (menu, capture) = build_menu(MenuShape::Full, &cfg(), &FPS, true, false).unwrap();
+        let (menu, capture, _) =
+            build_menu(MenuShape::Full, &cfg(), &FPS, true, false, &[]).unwrap();
         unsafe {
             // One native item per entry; the entry list itself is pinned by the label test.
             let entries = full_menu_entries(&cfg(), &FPS, true, false).len() as i32;

@@ -368,6 +368,17 @@ fn unmeasured_member_lag(calibrate: bool, vad: bool, mix_vad: bool) -> f64 {
     }
 }
 
+/// A side track's assembler: member `i` is written at `lags[i]` (frames, from
+/// `unmeasured_member_lag`) wherever it has no measured lag, every stretch of it, so
+/// no sound is dropped while one is unmeasured (owner answer A, 2026-11-12).
+fn side_assembler(lags: &[f64]) -> am::SumAssembler {
+    let mut asm = am::SumAssembler::new(lags.len());
+    for (i, &frames) in lags.iter().enumerate() {
+        asm.set_member_provisional(i, frames);
+    }
+    asm
+}
+
 /// Titles already logged as having no slot this session.
 static NO_SLOT_REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -2169,7 +2180,8 @@ impl SumState {
 /// placed on track 1's timeline like sum members and summed (`am::SumAssembler`), with
 /// track 1's system capture as the reference. Written `GUARD_HOLD` behind the mix, so a
 /// lag measured on a sound places that same sound, and a live mute (`SideMute`) closes
-/// what was captured under it. Pump thread only.
+/// what was captured under it. Every stretch of a member with no measured lag is
+/// written at that member's `unmeasured_member_lag` (`side_assembler`). Pump thread only.
 struct OwnTrack {
     asm: am::SumAssembler,
     /// `caps[i]` is the assembler's member `i`.
@@ -2179,9 +2191,6 @@ struct OwnTrack {
     /// A member is recorded as a routed device whole: an endpoint, which can carry
     /// DejaVu's player (`own_hears_player`).
     routed: bool,
-    /// The lag each member is written at while it is not measured
-    /// (`unmeasured_member_lag`); `None`: not written before it is.
-    fixed: Vec<Option<f64>>,
     /// The members are measured against the reference (`own_calibrates`).
     calibrate: bool,
     /// Keys whose entry in `LiveApps::muted` silences the track.
@@ -2205,9 +2214,9 @@ struct OwnTrack {
 }
 
 impl OwnTrack {
-    /// Reads every member, takes the lag results, hands out the measurements that can
-    /// run now and places an unmeasured member by its fixed lag. A routed member whose
-    /// device now carries an app kept out falls silent for the segment.
+    /// Reads every member, takes the lag results and hands out the measurements that can
+    /// run now. A routed member whose device now carries an app kept out falls silent
+    /// for the segment.
     fn tick(&mut self, title: &str, written: i64, timeline: f64) {
         self.check_devices(title, written, false);
         for (i, c) in self.caps.iter_mut().enumerate() {
@@ -2223,7 +2232,6 @@ impl OwnTrack {
                 }
             }
         }
-        self.place_unmeasured();
     }
 
     /// The keep-out check of every member recorded as a device whole (`apply_own_step`),
@@ -2267,7 +2275,7 @@ impl OwnTrack {
         }
     }
 
-    /// A lag worker's result for member `i`. A measurement that replaces the stamp rule's
+    /// A lag worker's result for member `i`. A measurement that replaces the unmeasured
     /// lag after part of the stretch was written at it moves the write position once,
     /// so that stretch skips or repeats the step there: logged with its size.
     fn take_lag(&mut self, title: &str, i: usize, lag: Option<am::Lag>) {
@@ -2278,22 +2286,9 @@ impl OwnTrack {
         if let Some(step) = self.asm.set_lag(i, l) {
             let pid = self.caps.get(i).map_or(0, |c| c.pid);
             log::write(&format!(
-                "{title} track: pid {pid} measured {:.1} ms from its stamp rule while it was being written (one skip or repeat there)",
+                "{title} track: pid {pid} measured {:.1} ms from its unmeasured place while it was being written (one skip or repeat there)",
                 step * 1000.0 / RATE as f64
             ));
-        }
-    }
-
-    /// Places every member with a fixed lag that has no lag yet by that lag. The
-    /// stretch still asks for a measurement (`SumAssembler::place_fixed`): on a track
-    /// that calibrates, the first sound the reference holds too replaces the fixed
-    /// value before that sound is written, since a stamp rule alone is up to 14 ms off
-    /// (spike A7) and the bar is 3 ms.
-    fn place_unmeasured(&mut self) {
-        for (i, fixed) in self.fixed.iter().enumerate() {
-            if let Some(frames) = *fixed {
-                self.asm.place_fixed(i, frames);
-            }
         }
     }
 
@@ -3072,12 +3067,13 @@ impl AudioLoopback {
                 },
                 (_, SideJob::Own(roots, keys, at)) => {
                     let calibrate = own_calibrates(t.kind, plan.route.as_ref(), reference);
-                    let (mut caps, mut guards, mut fixed) = (Vec::new(), Vec::new(), Vec::new());
+                    let (mut caps, mut guards, mut unmeasured) =
+                        (Vec::new(), Vec::new(), Vec::new());
                     let mut failed = None;
                     for (root, j) in roots.iter().copied().zip(at) {
                         match opened[j].take() {
                             Some(Opened::Own(Ok(c))) => {
-                                fixed.push(Some(unmeasured_member_lag(calibrate, c.vad, mix_vad)));
+                                unmeasured.push(unmeasured_member_lag(calibrate, c.vad, mix_vad));
                                 guards.push(c.guard);
                                 caps.push(SumCap {
                                     pid: root,
@@ -3111,11 +3107,10 @@ impl AudioLoopback {
                         side_roots.push(roots);
                         let routed = guards.iter().any(Option::is_some);
                         let own = OwnTrack {
-                            asm: am::SumAssembler::new(caps.len()),
+                            asm: side_assembler(&unmeasured),
                             caps,
                             guards,
                             routed,
-                            fixed,
                             calibrate,
                             keys,
                             hit: side_roots.len() - 1,
@@ -3161,7 +3156,9 @@ impl AudioLoopback {
                                 }
                                 side_roots.push(Vec::new());
                                 let own = OwnTrack {
-                                    asm: am::SumAssembler::new(1),
+                                    asm: side_assembler(&[unmeasured_member_lag(
+                                        calibrate, false, mix_vad,
+                                    )]),
                                     caps: vec![SumCap {
                                         pid: 0,
                                         client: c.client,
@@ -3170,9 +3167,6 @@ impl AudioLoopback {
                                     }],
                                     guards: vec![c.guard],
                                     routed: false,
-                                    fixed: vec![Some(unmeasured_member_lag(
-                                        calibrate, false, mix_vad,
-                                    ))],
                                     calibrate,
                                     keys: Vec::new(),
                                     hit: side_roots.len() - 1,
@@ -4772,7 +4766,6 @@ impl Pump {
                     Err(_) => break,
                 }
             }
-            o.place_unmeasured();
         }
     }
 }
@@ -4978,6 +4971,19 @@ impl RawCapture {
     /// Loopback of the default render endpoint: the endpoint mix.
     pub fn endpoint() -> Result<RawCapture> {
         let client = activate_default(eRender)?;
+        RawCapture::begin(
+            client,
+            am::AUDCLNT_STREAMFLAGS_LOOPBACK
+                | am::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | am::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        )
+    }
+
+    /// Loopback of the render endpoint with this id (a device that is not the default,
+    /// such as an app's own Sonar endpoint): what that device is asked to play.
+    pub fn device(id: &str) -> Result<RawCapture> {
+        let device = unsafe { enumerator()?.GetDevice(&HSTRING::from(id))? };
+        let client = activate_device(&device)?;
         RawCapture::begin(
             client,
             am::AUDCLNT_STREAMFLAGS_LOOPBACK
@@ -6703,6 +6709,32 @@ mod tests {
                 fixed_member_lag(vad, mix)
             );
         }
+    }
+
+    #[test]
+    fn a_side_track_writes_every_unmeasured_stretch_of_each_member() {
+        // Member 0 at 0, member 1 at 480 frames. Member 1's stamps step 10 ms before
+        // anything is placed: both of its stretches are written at its own value.
+        let mut asm = side_assembler(&[0.0, 480.0]);
+        let packet: Vec<i16> = vec![1_000; 960];
+        for k in 0..10i64 {
+            asm.push_member(0, (480 * k) as f64, 480, 0, Some(&packet));
+            asm.push_member(1, (480 * k + 480) as f64, 480, 0, Some(&packet));
+        }
+        for k in 10..20i64 {
+            asm.push_member(1, (480 * k + 960) as f64, 480, 0, Some(&packet));
+        }
+        let mut out = Vec::new();
+        asm.take(9_600, &mut out);
+        assert_eq!(out.len(), 19_200);
+        // Member 1's first stretch sums with member 0 over 0..4 800, its second stretch
+        // starts 480 frames later (5 280).
+        assert!(out[..2 * 4_800].iter().all(|v| *v == 2_000), "both members");
+        assert!(out[2 * 4_800..2 * 5_280].iter().all(|v| *v == 0));
+        assert!(
+            out[2 * 5_280..].iter().all(|v| *v == 1_000),
+            "the newer stretch"
+        );
     }
 
     #[test]

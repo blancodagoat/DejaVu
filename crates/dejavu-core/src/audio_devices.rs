@@ -195,14 +195,8 @@ pub struct DeviceRow {
 }
 
 /// What the settings page shows: every active output (the default first, then in
-/// Windows' order), then ticked devices that are not connected now, as 1.5's tray
-/// submenu lists them. A ticked row is `Mix`: the settings page offers no device track
-/// yet (`device_rows_with_choice`).
-pub fn device_rows(active: &[OutputDevice], ticked: &[String]) -> Vec<DeviceRow> {
-    rows_of(active, ticked, &[])
-}
-
-/// `device_rows` with each device's one choice: `tracks` (`extraAudioTracks`) wins
+/// Windows' order), then listed devices that are not connected now, as 1.5's tray
+/// submenu lists them, each with its one choice: `tracks` (`extraAudioTracks`) wins
 /// over `mixed` (`extraAudioDevices`), as `config::mixed_devices` reads them.
 pub fn device_rows_with_choice(
     active: &[OutputDevice],
@@ -338,17 +332,6 @@ pub fn device_track_skip(
 /// lag can be measured against track 1's capture.
 pub fn device_track_in_track_one(main: MainHears) -> bool {
     main == MainHears::EveryDeviceMinusExcluded
-}
-
-/// Ticks or unticks `id`. Unticking removes every spelling of it.
-pub fn toggle_device(ticked: &[String], id: &str) -> Vec<String> {
-    if contains(ticked, id) {
-        ticked.iter().filter(|x| !same_id(x, id)).cloned().collect()
-    } else {
-        let mut out = ticked.to_vec();
-        out.push(id.to_string());
-        out
-    }
 }
 
 #[cfg(test)]
@@ -541,7 +524,7 @@ mod tests {
                 is_default: true,
             },
         ];
-        let rows = device_rows(&active, &v(&["{CHAT}", "{gone}"]));
+        let rows = device_rows_with_choice(&active, &v(&["{CHAT}", "{gone}"]), &[]);
         let got: Vec<_> = rows
             .iter()
             .map(|r| (r.name.as_str(), r.is_default, r.ticked, r.disconnected))
@@ -555,12 +538,6 @@ mod tests {
             ]
         );
         assert_eq!(rows[2].id, "{gone}");
-    }
-
-    #[test]
-    fn toggling_adds_and_removes_every_spelling() {
-        assert_eq!(toggle_device(&v(&["{a}"]), "{b}"), v(&["{a}", "{b}"]));
-        assert_eq!(toggle_device(&v(&["{a}", "{B}"]), "{b}"), v(&["{a}"]));
     }
 
     #[test]
@@ -634,10 +611,10 @@ mod tests {
                 ("Disconnected device", DeviceChoice::Track, true, true),
             ]
         );
-        // The old list keeps working for its callers: a ticked row is Mix.
-        let old = device_rows(&active, &v(&["{chat}"]));
-        assert_eq!(old[1].choice, DeviceChoice::Mix);
-        assert_eq!(old[2].choice, DeviceChoice::Off);
+        // Only the mixed list: a listed row is Mix, an unlisted one Off.
+        let mixed_only = device_rows_with_choice(&active, &v(&["{chat}"]), &[]);
+        assert_eq!(mixed_only[1].choice, DeviceChoice::Mix);
+        assert_eq!(mixed_only[2].choice, DeviceChoice::Off);
     }
 
     #[test]
