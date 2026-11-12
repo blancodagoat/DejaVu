@@ -1015,6 +1015,13 @@ const SUM_LEAD_FRAMES: i64 = RATE as i64 / 100;
 /// lost. After the wait, what the member holds is all there is (a short sound whose
 /// stream ended).
 const SUM_LATE_FRAMES: i64 = RATE as i64 / 4;
+/// The furthest a stretch's first measurement may sit from the stamp rule's or the
+/// provisional value it is written at until then (20 ms); one further off is taken as
+/// no match. Those values are at most about 14 ms off (spike A7; include captures
+/// against the endpoint 21.6 to 33.7 ms around a provisional 27.65 ms). A device's
+/// stream start matched at -79 ms with a usable score (0.61) where the same device
+/// measures -26 to -31 ms (gated device track), and that onset was written 40 ms off.
+const LAG_TRUST_FRAMES: f64 = RATE as f64 * 20.0 / 1000.0;
 /// A sample this loud (left channel) counts as sound for picking a stretch to measure on.
 /// Low (-78 dB of full scale): a capture hands over an app's sound after its volume, and
 /// a member below this bar would never be measured, so never written. The gated tones
@@ -1136,11 +1143,13 @@ impl SumMember {
     /// best first place, and a recheck that skipped it (the reference's first packet
     /// after an idle stretch arrives once a member already handed over an onset) left
     /// a member with only that onset never measured, so never written. The recheck
-    /// then follows the first measurement.
+    /// then follows the first measurement. A stretch on a stamp rule's value
+    /// (`place_fixed`) is not measured either: a recheck that moved it to its newest
+    /// packet, past its onset, left a device track's tone on the rule, 7 ms off (gated).
     fn recheck(&mut self, from: i64) {
         if let Some(e) = self.newest() {
             e.want = true;
-            if e.lag.is_none() {
+            if e.lag.is_none() || e.fixed {
                 e.again_from = Some(e.again_from.map_or(from, |a| a.max(from)));
             } else {
                 e.cal_from = e.cal_from.max(from);
@@ -1421,18 +1430,22 @@ impl SumAssembler {
             Some((id, _)) => m.epochs.iter_mut().find(|e| e.id == id),
             None => m.epochs.back_mut(),
         }?;
+        // A rule's or the provisional value this stretch is written at until measured.
+        let old = match e.lag {
+            Some(old) if e.fixed => Some(old),
+            None => provisional,
+            Some(_) => None,
+        };
+        let trusted = |l: &Lag| old.is_none_or(|o| (l.frames - o).abs() <= LAG_TRUST_FRAMES);
         match lag {
             // A lag is a place inside the search; anything else (not finite, or further
-            // off than a measurement can find) is no match.
-            Some(l) if l.usable() && l.frames.abs() <= SUM_LAG_SEARCH_FRAMES as f64 => {
-                // A rule's or the provisional value some of this stretch was written
-                // at: the timeline position of its first frame held is behind what was
-                // handed out.
-                let old = match e.lag {
-                    Some(old) if e.fixed => Some(old),
-                    None => provisional,
-                    Some(_) => None,
-                };
+            // off than a measurement can find, or than an unmeasured stretch's value can
+            // be) is no match.
+            Some(l)
+                if l.usable() && l.frames.abs() <= SUM_LAG_SEARCH_FRAMES as f64 && trusted(&l) =>
+            {
+                // Some of this stretch was written at `old`: the timeline position of
+                // its first frame held is behind what was handed out.
                 let step = old.filter(|_| e.sounded).and_then(|old| {
                     let first = e.from.max(held).saturating_sub(old.round() as i64);
                     (first < emitted).then_some(l.frames - old)
@@ -3006,6 +3019,85 @@ mod tests {
         late.take(30_000, &mut out);
         let step = late.set_lag(0, jobs[0].run().expect("a lag on the onset"));
         assert!(step.is_some_and(|f| (f - 432.0).abs() < 0.5), "{step:?}");
+    }
+
+    #[test]
+    fn sum_assembler_recheck_keeps_a_fixed_stretch_on_its_held_onset() {
+        // Gated (device track): a stretch on its stamp rule took every recheck as one of
+        // a measured lag and moved where it looked for sound to the newest packet, past
+        // the onset it held; on a steady tone nothing after the onset matches, so it
+        // stayed 7 ms off on the rule.
+        let n = RATE as usize;
+        // 100 ms of sound from 0.5 s, silence after it.
+        let a = sum_noise(11, n, |f| !(24_000..28_800).contains(&f));
+        let mut s = SumAssembler::new(1);
+        feed(
+            &mut |at, fr, fl, d| s.push_reference(at, fr, fl, d),
+            &a,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a,
+            0,
+            432.0,
+            480,
+            0.0,
+        );
+        s.place_fixed(0, 0.0);
+        // A reference discontinuity after the sound asks the member for a new lag.
+        s.push_reference(n as f64, 480, DATA_DISCONTINUITY, Some(&a[..960]));
+        assert!(s.wants_lag(0));
+        let jobs = s.calibration_jobs();
+        assert_eq!(
+            jobs.len(),
+            1,
+            "the stretch is measured on the onset it holds"
+        );
+        let lag = jobs[0].run().expect("a lag on the onset");
+        assert_eq!(s.set_lag(0, lag), None);
+        assert!((s.lags()[0].unwrap() - 432.0).abs() < 0.5, "{:?}", s.lags());
+    }
+
+    #[test]
+    fn sum_assembler_refuses_a_first_measurement_far_from_its_unmeasured_value() {
+        let a = sum_noise(12, 4_800, |_| false);
+        let far = |frames: f64| Lag {
+            frames,
+            score: 0.61,
+        };
+        // On a stamp rule: 40 ms off it is no match, 20 ms is taken.
+        let mut s = SumAssembler::new(1);
+        feed(
+            &mut |at, fr, fl, d| s.push_member(0, at, fr, fl, d),
+            &a,
+            0,
+            0.0,
+            480,
+            0.0,
+        );
+        s.place_fixed(0, -1_824.0);
+        assert_eq!(s.set_lag(0, far(-1_824.0 - 1_920.0)), None);
+        assert_eq!(s.lags(), [Some(-1_824.0)]);
+        assert!(s.wants_lag(0));
+        s.set_lag(0, far(-1_824.0 + LAG_TRUST_FRAMES));
+        assert_eq!(s.lags(), [Some(-1_824.0 + LAG_TRUST_FRAMES)]);
+        assert!(!s.wants_lag(0));
+        // Once measured, a recheck may move it anywhere inside the search.
+        s.push_member(0, 4_800.0 + 72.0, 480, 0, Some(&a[..960]));
+        s.set_lag(0, far(2_000.0));
+        assert_eq!(s.lags(), [Some(2_000.0)]);
+        // At the provisional lag: the same bound around it.
+        let mut p = SumAssembler::new(1);
+        p.set_provisional(1_327.0);
+        p.push_member(0, 0.0, 480, 0, Some(&a[..960]));
+        p.set_lag(0, far(1_327.0 + 1_921.0));
+        assert_eq!(p.lags(), [None]);
+        p.set_lag(0, far(1_327.0 - 900.0));
+        assert_eq!(p.lags(), [Some(427.0)]);
     }
 
     #[test]
