@@ -358,8 +358,10 @@ pub(crate) struct Inner {
     // Bumped by every change of `apps` (`change_map`, `set_data_dir_for_test`): the
     // cycle thread holds a toggle's ask until it stops moving (`MapSettle`).
     map_gen: AtomicU64,
-    // The map the running segment's audio was planned with. A toggle's ask is dropped
-    // when the map is back to it (`ask_step`). Leaf lock.
+    // The map the running segment's audio was planned with, recorded when the plan is
+    // made (not once its devices are up), and None while no segment's audio runs. A
+    // toggle's ask is dropped when the map is back to it (`ask_step`). Leaf lock: read
+    // by cloning, never held while another lock is taken.
     planned_map: RwLock<Option<AppMap>>,
     // True while no `apps.json` was ever written: the map follows `discordTrack`
     // (`follow_discord_track`) until the first change writes the file.
@@ -1871,6 +1873,10 @@ impl ReplayBuffer {
             };
 
             let (plan, planned_map) = self.audio_plan_map(window);
+            // The new segment's map, for the cycle thread's toggle asks, from the moment
+            // it is planned: a toggle back to the old segment's map while the devices
+            // start (seconds, off the cycle thread) must still rotate.
+            write(&self.inner.planned_map, Some(planned_map));
             let pause = self.inner.plan_pause_ms.load(Ordering::SeqCst);
             if pause > 0 {
                 thread::sleep(Duration::from_millis(pause));
@@ -1888,6 +1894,7 @@ impl ReplayBuffer {
                 if !self.running() {
                     drop(st);
                     drop(audio);
+                    write(&self.inner.planned_map, None);
                     return;
                 }
                 if st.paths.as_ref().map(|p| &p.audio) != Some(&path) {
@@ -1897,6 +1904,10 @@ impl ReplayBuffer {
                     continue;
                 }
                 let stale = std::mem::replace(&mut st.current_audio, audio.map(MtaSend));
+                if st.current_audio.is_none() {
+                    // No audio was started from that plan: no map to drop asks against.
+                    write(&self.inner.planned_map, None);
+                }
                 let warn = st.current_audio.is_none() && !st.audio_warned;
                 if warn {
                     st.audio_warned = true;
@@ -1906,8 +1917,6 @@ impl ReplayBuffer {
                 drop(stale);
                 warn
             };
-            // The running segment's map, for the cycle thread's toggle asks.
-            write(&self.inner.planned_map, Some(planned_map));
 
             // Every segment start, on purpose: audio bug reports are unreadable without
             // knowing which route each session actually used.
@@ -1918,6 +1927,7 @@ impl ReplayBuffer {
             }
             return;
         }
+        write(&self.inner.planned_map, None);
         log::write("audio: gave up after restart churn");
     }
 
@@ -2501,6 +2511,7 @@ impl ReplayBuffer {
             self.timer(TimerCmd::Disarm);
             let engine = st.engine.take();
             let audio = st.current_audio.take();
+            write(&self.inner.planned_map, None);
             let frames = engine.as_ref().map_or(0, |e| e.frames_in_segment());
             (engine, audio, st.paths.clone(), frames)
         };
@@ -2890,9 +2901,12 @@ fn timer_loop(rx: mpsc::Receiver<TimerCmd>, inner: Weak<Inner>, period: Duration
                     && !guard_hit
                     && b.running()
                     && b.inner.live.rotate_wanted.load(Ordering::SeqCst);
+                // Two locals: the leaf lock is released (cloned) before `app_map` takes
+                // the config and apps locks.
                 let planned_matches = asked && {
                     let planned = read(&b.inner.planned_map);
-                    planned.is_some_and(|p| p == b.app_map())
+                    let current = b.app_map();
+                    planned.is_some_and(|p| p == current)
                 };
                 let toggled = match ask_step(asked, planned_matches, gap_ok, settled) {
                     AskStep::Idle | AskStep::Wait => false,
@@ -3276,11 +3290,14 @@ mod tests {
     use super::*;
 
     /// A toy cycle thread: polls every `GUARD_POLL`, toggles at the given times (ms)
-    /// to the given state, and a rotation's plan reads the map at once. Returns the
-    /// early rotations (ms) and the map the last segment was planned with.
+    /// to the given state, and timed rotations at `timed` (ms). Every plan, early or
+    /// timed, drops the asks from before it and records its map at once, as
+    /// `start_audio` does, though its devices take seconds to start after that.
+    /// Returns the early rotations (ms) and the map the last segment was planned with.
     fn simulate_asks(
         planned: AppState,
         toggles: &[(u64, AppState)],
+        timed: &[u64],
         until_ms: u64,
     ) -> (Vec<u64>, AppState) {
         let t0 = Instant::now();
@@ -3303,7 +3320,11 @@ mod tests {
                 generation += 1;
                 asked = true;
             }
-            if ms % GUARD_POLL.as_millis() as u64 == 0 {
+            if timed.contains(&ms) {
+                asked = false;
+                planned_state = now_state;
+            }
+            if ms % GUARD_POLL.as_millis() as u64 == 0 && !timed.contains(&ms) {
                 let gap_ok =
                     last_early.is_none_or(|t| ms - t >= EARLY_ROTATION_GAP.as_millis() as u64);
                 let settled = settle.settled(generation, at(ms));
@@ -3336,7 +3357,7 @@ mod tests {
                 (i * 200, to)
             })
             .collect();
-        let (rot, planned) = simulate_asks(AppState::Own, &toggles, 15_000);
+        let (rot, planned) = simulate_asks(AppState::Own, &toggles, &[], 15_000);
         assert_eq!(rot.len(), 1, "{rot:?}");
         assert_eq!(planned, AppState::Mix, "planned from the map they end with");
         assert!(
@@ -3357,13 +3378,13 @@ mod tests {
                 (i * 200, to)
             })
             .collect();
-        let (rot, _) = simulate_asks(AppState::Own, &toggles, 15_000);
+        let (rot, _) = simulate_asks(AppState::Own, &toggles, &[], 15_000);
         assert!(rot.is_empty(), "{rot:?}");
     }
 
     #[test]
     fn one_toggle_rotates_once_soon() {
-        let (rot, planned) = simulate_asks(AppState::Mix, &[(100, AppState::Own)], 15_000);
+        let (rot, planned) = simulate_asks(AppState::Mix, &[(100, AppState::Own)], &[], 15_000);
         assert_eq!(rot.len(), 1, "{rot:?}");
         assert!(rot[0] <= 100 + 500 + 250, "{rot:?}");
         assert_eq!(planned, AppState::Own);
@@ -3376,6 +3397,7 @@ mod tests {
         let (rot, _) = simulate_asks(
             AppState::Mix,
             &[(0, AppState::Own), (1500, AppState::Mix)],
+            &[],
             20_000,
         );
         assert_eq!(rot.len(), 2, "{rot:?}");
@@ -3387,6 +3409,30 @@ mod tests {
             rot[1] - rot[0] <= EARLY_ROTATION_GAP.as_millis() as u64 + 250,
             "{rot:?}"
         );
+    }
+
+    #[test]
+    fn a_toggle_back_while_a_new_segment_starts_still_rotates() {
+        // Own was planned. A toggle to Mix, then a timed rotation plans Mix before the
+        // ask settles. While that segment's devices start, the user goes back to Own:
+        // the running segment holds Mix, so the ask must rotate, not be dropped as if
+        // the old Own segment were still the one running.
+        let (rot, planned) = simulate_asks(
+            AppState::Own,
+            &[(0, AppState::Mix), (400, AppState::Own)],
+            &[200],
+            15_000,
+        );
+        assert_eq!(rot.len(), 1, "{rot:?}");
+        assert!(rot[0] >= 400 + 500 && rot[0] <= 400 + 500 + 250, "{rot:?}");
+        assert_eq!(planned, AppState::Own);
+    }
+
+    #[test]
+    fn a_timed_rotation_answers_the_asks_before_it() {
+        let (rot, planned) = simulate_asks(AppState::Own, &[(0, AppState::Mix)], &[200], 15_000);
+        assert!(rot.is_empty(), "{rot:?}");
+        assert_eq!(planned, AppState::Mix);
     }
 
     #[test]
