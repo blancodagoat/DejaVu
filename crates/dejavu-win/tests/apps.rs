@@ -851,3 +851,34 @@ fn dev_s3_concurrent_includes() {
     }
     assert!(failures.is_empty(), "S3 bars failed: {failures:#?}");
 }
+
+// ---- Spike S8: an app on its own Sonar endpoint (P1e) ----
+
+/// Spike S8 (plan P1e, there named `apps_s8_include_on_routed_endpoint`): a child renders
+/// on SteelSeries Sonar's Chat endpoint by id (not the default device) and is captured by
+/// include; its onset, with the lag measured on its sweep taken off, is read against the
+/// loopback of the Chat endpoint (what an endpoint track 1 would hold of it) over 10
+/// clean runs. Bars: the app is heard every run, and every onset is within S4's 15 ms.
+/// The 10 ms and 5 ms counts and whether the default endpoint also holds the sound are
+/// printed. Prints `SKIP` without a Chat endpoint, and then did not exercise its path.
+/// Named `dev_*`: it plays on a render endpoint (nextest `audio` group).
+#[test]
+#[ignore = "desktop"]
+fn dev_s8_include_on_routed_endpoint() {
+    if !session_is_active() {
+        println!("SKIP dev_s8_include_on_routed_endpoint: no active desktop session");
+        return;
+    }
+    let (text, status) = probe_apps(&["routed", "runs", "10"]);
+    let verdict = text.lines().find(|l| l.starts_with("S8 verdict "));
+    match verdict {
+        Some(v) if v.starts_with("S8 verdict SKIP") => {
+            println!("SKIP dev_s8_include_on_routed_endpoint: {v}");
+        }
+        Some(v) => assert!(
+            v.contains("pass true"),
+            "S8 bars failed: {v} (exit {status:?})"
+        ),
+        None => panic!("S8: no verdict (exit {status:?})"),
+    }
+}

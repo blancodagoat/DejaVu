@@ -4986,6 +4986,19 @@ impl RawCapture {
         )
     }
 
+    /// Loopback of the render endpoint with this id (a device that is not the default,
+    /// such as an app's own Sonar endpoint): what that device is asked to play.
+    pub fn device(id: &str) -> Result<RawCapture> {
+        let device = unsafe { enumerator()?.GetDevice(&HSTRING::from(id))? };
+        let client = activate_device(&device)?;
+        RawCapture::begin(
+            client,
+            am::AUDCLNT_STREAMFLAGS_LOOPBACK
+                | am::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | am::AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        )
+    }
+
     fn begin(client: IAudioClient, flags: u32) -> Result<RawCapture> {
         let capture = initialize_capture(&client, flags)?;
         unsafe { client.Start()? };

@@ -27,6 +27,11 @@
 //! private byte growth and a verdict.
 //! `apps rotate <n> [count <c>]`: spike S3, `c` (default 1000) rounds of opening n include
 //! captures in parallel and closing them, with the same growth readings.
+//! `apps routed [device <id>] [runs <r>]`: spike S8, an app that plays on a render endpoint
+//! that is not the default (SteelSeries Sonar's Chat endpoint unless `device` names one),
+//! captured by include. Per run it reads the include capture against the loopback of that
+//! endpoint and prints the onset difference, raw, with the default stamp lag taken off and
+//! calibrated on the sweep, and a verdict. `apps member <k> device <id>` is its helper.
 //! `apps hold <ms>` is their helper: a silent stream for `ms` that plays one burst for
 //! each line on its stdin and ends when stdin closes.
 
@@ -61,6 +66,7 @@ pub fn run(args: &[String]) -> ExitCode {
         Some("prove") => prove(),
         Some("includes") => includes(&args[1..]),
         Some("rotate") => rotate(&args[1..]),
+        Some("routed") => routed(&args[1..]),
         Some("hold") => match args.get(1).and_then(|m| m.parse::<u64>().ok()) {
             Some(ms) => hold_child(ms),
             None => {
@@ -69,9 +75,15 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         },
         Some("member") => match args.get(1).and_then(|k| k.parse::<usize>().ok()) {
-            Some(k) if k < 8 => member_child(k),
+            Some(k) if k < 8 => match member_device(&args[2..]) {
+                Some(device) => member_child(k, device),
+                None => {
+                    eprintln!("usage: apps member <0..7> [device <id>]");
+                    ExitCode::from(2)
+                }
+            },
             _ => {
-                eprintln!("usage: apps member <0..7>");
+                eprintln!("usage: apps member <0..7> [device <id>]");
                 ExitCode::from(2)
             }
         },
@@ -651,7 +663,7 @@ fn member_sample(plan: &MemberPlan, n: u64) -> i16 {
 
 /// `apps member <k>`: renders member `k`'s stream on the default output through WASAPI
 /// shared mode, printing `playing` once the stream runs.
-fn member_child(k: usize) -> ExitCode {
+fn member_child(k: usize, device_id: Option<String>) -> ExitCode {
     use dejavu_core::audio_math::{
         AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, waveformatex,
     };
@@ -668,7 +680,10 @@ fn member_child(k: usize) -> ExitCode {
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let device = match &device_id {
+                Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id.as_str()))?,
+                None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?,
+            };
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -720,6 +735,16 @@ fn member_child(k: usize) -> ExitCode {
             eprintln!("member: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+/// The optional `device <id>` after `apps member <k>`: `Some(None)` for none, `Some(Some(id))`
+/// for one, `None` for anything else.
+fn member_device(rest: &[String]) -> Option<Option<String>> {
+    match rest {
+        [] => Some(None),
+        [word, id] if word == "device" && !id.is_empty() => Some(Some(id.clone())),
+        _ => None,
     }
 }
 
@@ -2473,10 +2498,336 @@ fn rotate(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+// ---- Spike S8: an app on an endpoint that is not the default (P1e) ----
+
+/// S4's bound for an Own track against an endpoint track 1 (design section 5): 15 ms. The
+/// exclude route's 10 ms and the sum route's 5 ms are counted and printed beside it.
+const S8_BAR_MS: f64 = 15.0;
+const S8_TIGHTER_MS: [f64; 2] = [10.0, 5.0];
+/// The include capture's stamp lag the buffer writes side tracks at before one is measured
+/// (`VAD_STAMP_LAG_FRAMES` in `audio.rs`, 38 ms).
+const S8_DEFAULT_LAG_MS: f64 = 38.0;
+/// A burst counts as heard above this peak (as S3).
+const S8_HEARD_PEAK: i16 = 20;
+
+/// `[device <id>] [runs <1..20>]`: the endpoint (`None`: the Chat endpoint) and the number
+/// of runs (default 10, S4's count).
+fn parse_routed(args: &[String]) -> Option<(Option<String>, usize)> {
+    let mut device = None;
+    let mut runs = 10;
+    let mut i = 0;
+    while i < args.len() {
+        match (args[i].as_str(), args.get(i + 1)) {
+            ("device", Some(id)) if !id.is_empty() => device = Some(id.clone()),
+            ("runs", Some(r)) => runs = r.parse::<usize>().ok().filter(|r| (1..=20).contains(r))?,
+            _ => return None,
+        }
+        i += 2;
+    }
+    Some((device, runs))
+}
+
+/// One run of `routed`: the include capture of the app against the loopback of the endpoint
+/// the app plays on.
+#[derive(Debug, Clone, Default)]
+struct S8Run {
+    /// The include capture holds the app's burst.
+    heard: bool,
+    /// The include onset minus the endpoint loopback's, in ms: by the stamps, with the
+    /// default stamp lag taken off, and with the lag measured on the sweep taken off.
+    raw_ms: Option<f64>,
+    default_lag_ms: Option<f64>,
+    calibrated_ms: Option<f64>,
+    /// The measured lag (ms) and its match score.
+    lag: Option<(f64, f64)>,
+    /// The default endpoint's loopback also holds the burst (the mixer re-renders it
+    /// there), a finding that is not judged.
+    on_default: bool,
+    disturbed: Option<String>,
+}
+
+/// The verdict over the clean runs: every run heard, every calibrated onset read, and
+/// every calibrated onset within `S8_BAR_MS`. A disturbed run is not judged; fewer than
+/// `want` clean runs is a failure, not a pass.
+fn s8_verdict(runs: &[S8Run], want: usize) -> (bool, String) {
+    let clean: Vec<&S8Run> = runs.iter().filter(|r| r.disturbed.is_none()).collect();
+    let mut why = Vec::new();
+    if clean.len() < want {
+        why.push(format!("{} of {want} clean runs", clean.len()));
+    }
+    let deaf = clean.iter().filter(|r| !r.heard).count();
+    if deaf > 0 {
+        why.push(format!("{deaf} runs did not hear the app"));
+    }
+    let unread = clean
+        .iter()
+        .filter(|r| r.heard && r.calibrated_ms.is_none())
+        .count();
+    if unread > 0 {
+        why.push(format!("{unread} runs without a usable calibration"));
+    }
+    let out = clean
+        .iter()
+        .filter_map(|r| r.calibrated_ms)
+        .filter(|d| d.abs() > S8_BAR_MS)
+        .count();
+    if out > 0 {
+        why.push(format!("{out} runs beyond {S8_BAR_MS} ms"));
+    }
+    (why.is_empty(), why.join("; "))
+}
+
+/// The id and name of SteelSeries Sonar's Chat endpoint: the render endpoint that is not
+/// the default and whose name says Chat.
+fn chat_endpoint() -> Option<(String, String)> {
+    output_devices()
+        .into_iter()
+        .find(|d| !d.is_default && d.name.to_lowercase().contains("chat"))
+        .map(|d| (d.id, d.name))
+}
+
+/// One run: the member child (`apps member 1 device <id>`: a sweep, then a 660 Hz burst)
+/// plays on `device`; its include capture, the loopback of `device` and the default
+/// endpoint's loopback are read against one QPC origin.
+fn routed_run(exe: &std::path::Path, device: &str) -> std::result::Result<S8Run, String> {
+    use dejavu_win::audio::{RawCapture, RawPacket, qpc_seconds};
+    let origin = qpc_seconds();
+    let mut chat = RawCapture::device(device).map_err(|e| format!("device capture: {e}"))?;
+    let mut default = RawCapture::endpoint().map_err(|e| format!("endpoint: {e}"))?;
+    let args = [
+        "apps".to_string(),
+        "member".to_string(),
+        "1".to_string(),
+        "device".to_string(),
+        device.to_string(),
+    ];
+    let mut child = spawn_piped(exe, &args).ok_or("the child did not start")?;
+    if !first_line(&mut child) {
+        kill_all(std::slice::from_mut(&mut child));
+        return Err("the child did not report".into());
+    }
+    let mut include = match RawCapture::process(child.id(), true) {
+        Ok(c) => c,
+        Err(e) => {
+            kill_all(std::slice::from_mut(&mut child));
+            return Err(format!("include: {e}"));
+        }
+    };
+    let (mut c_p, mut d_p, mut i_p): (Vec<RawPacket>, Vec<RawPacket>, Vec<RawPacket>) =
+        (Vec::new(), Vec::new(), Vec::new());
+    let until = std::time::Instant::now() + Duration::from_millis(LISTEN_MS);
+    let mut failed = None;
+    while std::time::Instant::now() < until && failed.is_none() {
+        let mut step = || -> Result<()> {
+            chat.read(&mut c_p)?;
+            default.read(&mut d_p)?;
+            include.read(&mut i_p)
+        };
+        if let Err(e) = step() {
+            failed = Some(format!("read: {e}"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let len = ((qpc_seconds() - origin) * RATE as f64) as usize + RATE / 10;
+    drop(include);
+    drop(default);
+    drop(chat);
+    kill_all(std::slice::from_mut(&mut child));
+    if let Some(f) = failed {
+        return Err(f);
+    }
+    let hz = member_plan(1).hz;
+    let (c, _) = place(&c_p, origin, len);
+    let (d, _) = place(&d_p, origin, len);
+    let (inc, _) = place(&i_p, origin, len);
+    let (c_m, i_m) = (left(&c), left(&inc));
+    let peak = i_m.iter().map(|v| v.saturating_abs()).max().unwrap_or(0);
+    let own = onset_first(&i_m, hz).map(|o| o.round() as usize);
+    let at = |t: &[i16]| own.and_then(|o| onset_near(t, hz, o));
+    let ref_onset = at(&c_m);
+    let diff = |a: Option<f64>| match (a, ref_onset) {
+        (Some(a), Some(e)) => Some(ms(a - e)),
+        _ => None,
+    };
+    let raw = diff(at(&i_m));
+    let lag = calibrate(&c_m, &i_m);
+    let calibrated = lag.and_then(|l| {
+        let (shifted, _) = place(&i_p, origin + l.frames / RATE as f64, len);
+        diff(at(&left(&shifted)))
+    });
+    let mut run = S8Run {
+        heard: peak > S8_HEARD_PEAK && own.is_some(),
+        raw_ms: raw,
+        default_lag_ms: raw.map(|r| r - S8_DEFAULT_LAG_MS),
+        calibrated_ms: calibrated,
+        lag: lag.map(|l| (ms(l.frames), l.score)),
+        on_default: onset_first(&left(&d), hz).is_some(),
+        disturbed: None,
+    };
+    // The loopback of the routed device is the reference; its own cuts or steps would make
+    // the difference meaningless.
+    let steps = c_p
+        .windows(2)
+        .filter(|w| {
+            dejavu_core::audio_math::stamp_step(w[0].at, w[0].frames, w[1].at).abs() >= STEADY_STEP
+        })
+        .count();
+    let cuts = c_p
+        .iter()
+        .skip(1)
+        .filter(|p| p.flags & DATA_DISCONTINUITY != 0)
+        .count();
+    if steps + cuts > 0 {
+        run.disturbed = Some(format!(
+            "device loopback steps {steps}, discontinuities {cuts}"
+        ));
+    }
+    Ok(run)
+}
+
+fn s8_fmt(v: Option<f64>) -> String {
+    v.map_or("-".into(), |v| format!("{v:+.1}"))
+}
+
+/// `apps routed [device <id>] [runs <r>]`: spike S8. Prints `S8 run` lines and an
+/// `S8 verdict` line; `S8 verdict SKIP` when there is no Chat endpoint and no `device`.
+fn routed(args: &[String]) -> ExitCode {
+    let Some((device, runs)) = parse_routed(args) else {
+        eprintln!("usage: apps routed [device <id>] [runs <1..20>]");
+        return ExitCode::from(2);
+    };
+    let _com = ComGuard::mta();
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::from(1);
+    };
+    let (id, name) = match device {
+        Some(id) => (id, "(named)".to_string()),
+        None => match chat_endpoint() {
+            Some(c) => c,
+            None => {
+                println!(
+                    "S8 verdict SKIP: no Sonar Chat endpoint (no non-default output named Chat)"
+                );
+                return ExitCode::SUCCESS;
+            }
+        },
+    };
+    println!("S8 endpoint {name} ({id})");
+    let mut all: Vec<S8Run> = Vec::new();
+    let mut attempts = 0;
+    let clean = |all: &[S8Run]| all.iter().filter(|r| r.disturbed.is_none()).count();
+    while clean(&all) < runs && attempts < runs * 2 {
+        attempts += 1;
+        std::thread::sleep(Duration::from_millis(300));
+        match routed_run(&exe, &id) {
+            Ok(r) => {
+                println!(
+                    "S8 run {attempts} heard {} raw {} default-lag {} calibrated {} lag {} on-default {}{}",
+                    r.heard,
+                    s8_fmt(r.raw_ms),
+                    s8_fmt(r.default_lag_ms),
+                    s8_fmt(r.calibrated_ms),
+                    r.lag
+                        .map_or("-".into(), |(l, s)| format!("{l:+.1} ms score {s:.2}")),
+                    r.on_default,
+                    r.disturbed
+                        .as_ref()
+                        .map_or(String::new(), |d| format!(" DISTURBED {d}")),
+                );
+                all.push(r);
+            }
+            Err(e) => println!("S8 run {attempts} NOT MEASURED: {e}"),
+        }
+    }
+    let (pass, why) = s8_verdict(&all, runs);
+    let reads: Vec<f64> = all
+        .iter()
+        .filter(|r| r.disturbed.is_none())
+        .filter_map(|r| r.calibrated_ms)
+        .collect();
+    let within = |bar: f64| reads.iter().filter(|d| d.abs() <= bar).count();
+    println!(
+        "S8 verdict {name}: clean {} of {runs}; calibrated within {S8_BAR_MS} ms {}, {} ms {}, {} ms {}; on default endpoint {} runs; pass {pass}{}",
+        clean(&all),
+        within(S8_BAR_MS),
+        S8_TIGHTER_MS[0],
+        within(S8_TIGHTER_MS[0]),
+        S8_TIGHTER_MS[1],
+        within(S8_TIGHTER_MS[1]),
+        all.iter().filter(|r| r.on_default).count(),
+        if why.is_empty() {
+            String::new()
+        } else {
+            format!(" ({why})")
+        }
+    );
+    if pass {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dejavu_win::audio::RawPacket;
+
+    #[test]
+    fn s8_arguments_parse_strictly() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_routed(&a(&[])), Some((None, 10)));
+        assert_eq!(
+            parse_routed(&a(&["device", "{0.0.0}.x", "runs", "3"])),
+            Some((Some("{0.0.0}.x".to_string()), 3))
+        );
+        assert_eq!(parse_routed(&a(&["runs", "0"])), None);
+        assert_eq!(parse_routed(&a(&["runs", "21"])), None);
+        assert_eq!(parse_routed(&a(&["device"])), None);
+        assert_eq!(parse_routed(&a(&["x", "1"])), None);
+        assert_eq!(member_device(&a(&[])), Some(None));
+        assert_eq!(
+            member_device(&a(&["device", "id"])),
+            Some(Some("id".into()))
+        );
+        assert_eq!(member_device(&a(&["device"])), None);
+        assert_eq!(member_device(&a(&["id"])), None);
+    }
+
+    #[test]
+    fn s8_verdict_needs_every_run_heard_read_and_within_the_bar() {
+        let good = |ms: f64| S8Run {
+            heard: true,
+            calibrated_ms: Some(ms),
+            ..S8Run::default()
+        };
+        let ok: Vec<S8Run> = (0..10).map(|i| good(i as f64 - 5.0)).collect();
+        assert_eq!(s8_verdict(&ok, 10), (true, String::new()));
+        let mut far = ok.clone();
+        far[3] = good(15.5);
+        assert_eq!(s8_verdict(&far, 10), (false, "1 runs beyond 15 ms".into()));
+        let mut early = ok.clone();
+        early[0] = good(-16.0);
+        assert!(!s8_verdict(&early, 10).0);
+        let mut deaf = ok.clone();
+        deaf[1] = S8Run::default();
+        assert!(s8_verdict(&deaf, 10).1.contains("1 runs did not hear"));
+        let mut unread = ok.clone();
+        unread[2].calibrated_ms = None;
+        assert!(
+            s8_verdict(&unread, 10)
+                .1
+                .contains("without a usable calibration")
+        );
+        // A disturbed run is not judged but does not count as a clean one.
+        let mut disturbed = ok.clone();
+        disturbed[4].disturbed = Some("x".into());
+        assert_eq!(
+            s8_verdict(&disturbed, 10),
+            (false, "9 of 10 clean runs".into())
+        );
+        assert!(s8_verdict(&[], 10).1.contains("0 of 10 clean runs"));
+    }
 
     #[test]
     fn s3_arguments_parse_strictly() {
