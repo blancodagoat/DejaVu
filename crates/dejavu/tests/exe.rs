@@ -1417,12 +1417,20 @@ fn player_live_capture() {
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SetWindowPos,
     };
     let mut home = TestHome::new("player-capture");
     let clip = player_fixture(&home);
     let open = clip.to_string_lossy().to_string();
-    let Some(pid) = start(&mut home, &[("DEJAVU_TEST_OPEN", open.as_str())]) else {
+    let Some(pid) = start(
+        &mut home,
+        &[
+            ("DEJAVU_TEST_OPEN", open.as_str()),
+            // The window is out of screen captures by design (owner answer C4); the
+            // control pass makes it capturable so the pixels can be read back.
+            ("DEJAVU_TEST_AFFINITY", "none"),
+        ],
+    ) else {
         return;
     };
     let app = wait_app_window(pid, secs(5))
@@ -1434,14 +1442,15 @@ fn player_live_capture() {
     let mut before = RECT::default();
     unsafe {
         GetWindowRect(h, &mut before).unwrap();
+        // Topmost (not activated) so no other window can sit over the pixels read back.
         SetWindowPos(
             h,
-            None,
+            Some(HWND_TOPMOST),
             40,
             40,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE,
         )
         .unwrap();
     }
@@ -1492,12 +1501,12 @@ fn player_live_capture() {
         ReleaseDC(None, screen);
         let _ = SetWindowPos(
             h,
-            None,
+            Some(HWND_NOTOPMOST),
             before.left,
             before.top,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
     for p in bgra.chunks_mut(4) {
@@ -1671,6 +1680,67 @@ fn quit_and_wait(home: &mut TestHome) {
     );
 }
 
+/// Why this desktop's foreground window cannot be taken by the app under test (it belongs
+/// to an elevated process, whose token a non-elevated test cannot even open), or None when
+/// it can, or the foreground is the app's own.
+fn foreground_out_of_reach(app_pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == app_pid {
+            return None;
+        }
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return Some(format!("process {pid} cannot be opened, so it is elevated"));
+        };
+        let mut token = Default::default();
+        let verdict = if OpenProcessToken(proc, TOKEN_QUERY, &mut token).is_err() {
+            Some(format!(
+                "process {pid} has a token this test cannot open, so it is elevated"
+            ))
+        } else {
+            let mut e = TOKEN_ELEVATION::default();
+            let mut n = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut e as *mut TOKEN_ELEVATION).cast()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut n,
+            );
+            let _ = CloseHandle(token);
+            (ok.is_ok() && e.TokenIsElevated != 0).then(|| format!("process {pid} is elevated"))
+        };
+        let _ = CloseHandle(proc);
+        verdict
+    }
+}
+
+/// A second launch the user makes (Explorer, a shortcut) comes with the right to take the
+/// foreground; one a background test process spawns does not, and Windows then refuses the
+/// running instance's takeover whenever another app (a terminal) holds the foreground. A
+/// synthetic Alt tap makes this process eligible, then it hands the right on to any process.
+fn allow_foreground_takeover() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MENU, keybd_event,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    unsafe {
+        keybd_event(VK_MENU.0 as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
 /// A second launch shows the window and brings it to the foreground, titled DejaVu.
 /// The one test that takes the foreground: it quits as soon as the check is done.
 #[test]
@@ -1682,6 +1752,7 @@ fn second_launch_opens_the_window() {
     let Some(pid) = start(&mut home, &[]) else {
         return;
     };
+    allow_foreground_takeover();
     assert!(home.second_launch().success());
     let app = wait_app_window(pid, secs(3));
     let end = Instant::now() + secs(3);
@@ -1698,6 +1769,17 @@ fn second_launch_opens_the_window() {
     let log = home.log();
     let app = app.unwrap_or_else(|| panic!("no window after a second launch:\n{log}"));
     assert_eq!(app.title, "DejaVu");
+    if !foreground && let Some(why) = foreground_out_of_reach(pid) {
+        // Not a verdict on the product: Windows does not let a non-elevated process take
+        // the foreground from this window, and the test cannot change who holds it.
+        println!(
+            "SKIP: the foreground was not takeable ({why}); the foreground path was not exercised"
+        );
+        assert!(quit);
+        assert!(home.wait_exit(secs(10)).is_some());
+        home.assert_run_value_unchanged();
+        return;
+    }
     assert!(
         foreground,
         "the window is not the foreground window: {app:?}"
