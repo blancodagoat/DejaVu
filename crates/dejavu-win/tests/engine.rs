@@ -11,6 +11,7 @@ use dejavu_win::com::ComGuard;
 use dejavu_win::engine::{self, CaptureEngine, CaptureFormat, EngineOptions, Target};
 use dejavu_win::native::primary_monitor;
 use dejavu_win::remux;
+use dejavu_win::testutil;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -54,6 +55,11 @@ struct Activity(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
 
 impl Activity {
     fn start() -> Activity {
+        Activity::start_sized(64)
+    }
+
+    /// A moving window of `size` pixels a side.
+    fn start_sized(size: i32) -> Activity {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let t = thread::spawn(move || unsafe {
@@ -64,8 +70,8 @@ impl Activity {
                 WS_POPUP | WS_VISIBLE,
                 0,
                 0,
-                64,
-                64,
+                size,
+                size,
                 None,
                 None,
                 None,
@@ -481,4 +487,50 @@ fn first_good_av1_segment_verifies_the_session() {
         "{:?}",
         errors.lock().unwrap()
     );
+}
+
+/// Frame loss in saves (release blocker): a long busy segment recorded at 60 fps (65 s,
+/// longer than the 60 s segments the investigation lost 82 frames in) saves with every
+/// video sample and key of its fragments, each as long as it was, and decodes without
+/// an error in a strict software decoder (libdav1d for AV1, ffmpeg's h264 for H.264).
+/// `DEJAVU_TEST_SEGMENT_SECONDS` sets the length.
+#[test]
+#[ignore = "desktop"]
+fn a_long_busy_segment_saves_every_frame() {
+    let _com = ComGuard::mta();
+    let Some((engine, errors)) = engine(60, 70) else {
+        return;
+    };
+    let codec = engine.codec();
+    let _activity = Activity::start_sized(480);
+    let d = dir("long");
+    let seg = d.join("vid_long.mp4");
+    let seconds = std::env::var("DEJAVU_TEST_SEGMENT_SECONDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(65);
+    engine.start(&seg).unwrap();
+    thread::sleep(Duration::from_secs(seconds));
+    engine.stop();
+    drop(engine);
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "engine reported errors: {:?}",
+        errors.lock().unwrap()
+    );
+    if let Ok(keep) = std::env::var("DEJAVU_TEST_KEEP_DIR") {
+        let _ = std::fs::copy(&seg, PathBuf::from(keep).join("vid_long.mp4"));
+    }
+    let (off, back) = testutil::reader_time_error(&seg);
+    println!("{codec:?}: the reader mis-times {off} samples, {back} go backwards");
+    let decoder = match codec {
+        dejavu_core::capture_math::Codec::Av1 => "libdav1d",
+        dejavu_core::capture_math::Codec::H264 => "h264",
+    };
+    let clip = d.join("clip.mp4");
+    remux::concat(std::slice::from_ref(&seg), &clip).unwrap();
+    match testutil::check_save_frames(std::slice::from_ref(&seg), &clip, decoder) {
+        Ok(s) => println!("{codec:?}: {s}"),
+        Err(e) => panic!("{codec:?}: {e}"),
+    }
 }

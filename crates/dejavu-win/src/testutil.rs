@@ -77,6 +77,29 @@ pub struct FixtureExtras {
     /// Peak amplitude of the tones in 16-bit units (default 8000). A test that plays the
     /// file through the speakers passes `TONE_PEAK`.
     pub tone_peak: Option<f64>,
+    /// Frames the encoder is told to make keys (`CODECAPI_AVEncVideoForceKeyFrame`, as
+    /// the engine forces them), on top of the GOP's.
+    pub force_keys: Vec<u32>,
+    /// Paints the scrolling detail pattern instead of flat luma (see
+    /// `write_detail_fixture`).
+    pub detail: bool,
+    /// Times frames as a capture does: each up to 3 ms off its slot, every 37th frame
+    /// missing, each lasting until the next, all from `start_100ns`.
+    pub capture_timing: bool,
+    /// Time of the first frame (and of the audio's start), in 100 ns.
+    pub start_100ns: i64,
+}
+
+/// Time of frame `i` of a fixture with `extras`, at `ft` per frame.
+fn fixture_frame_time(extras: &FixtureExtras, i: i64, ft: i64) -> i64 {
+    if !extras.capture_timing {
+        return extras.start_100ns + i * ft;
+    }
+    // Skip every 37th slot: frame i lands in slot i + i / 36.
+    let slot = i + i / 36;
+    let jitter = (hash(slot as u32, 0, 0x7155) % 60_001) as i64 - 30_000;
+    let jitter = if slot == 0 { 0 } else { jitter };
+    extras.start_100ns + slot * ft + jitter
 }
 
 /// Length of one `audio_marks` block, in 48 kHz samples (100 ms).
@@ -152,7 +175,13 @@ pub fn write_fixture_ex(
     if extras.codec == FixtureCodec::Av1 && !crate::engine::av1_available() {
         return Err("no AV1 encoder".into());
     }
-    write(path, spec, extras, None, 1_000_000).map_err(hr_text)?;
+    if extras.detail {
+        let detail = Detail::new(spec.width as usize, spec.height as usize);
+        let paint = |frame: &mut [u8], i: u32| detail.paint(frame, i);
+        write(path, spec, extras, Some(&paint), bitrate_for(85)).map_err(hr_text)?;
+    } else {
+        write(path, spec, extras, None, 1_000_000).map_err(hr_text)?;
+    }
     let titles = extras.effective_titles(extras.tracks(spec));
     if !titles.is_empty() {
         let patch = dejavu_core::mp4_tracks::TrackPatch {
@@ -408,6 +437,19 @@ fn set_gop(writer: &IMFSinkWriter, stream: u32, frames: u32) -> Result<()> {
     }
 }
 
+/// Tells the encoder behind `stream` to make the next frame a key, as the engine does.
+fn force_key(writer: &IMFSinkWriter, stream: u32) -> Result<()> {
+    unsafe {
+        let mut raw = std::ptr::null_mut();
+        writer.GetServiceForStream(stream, &GUID::zeroed(), &ICodecAPI::IID, &mut raw)?;
+        if raw.is_null() {
+            return Err(windows::core::Error::new(E_INVALIDARG, "no ICodecAPI"));
+        }
+        let api = ICodecAPI::from_raw(raw);
+        api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32))
+    }
+}
+
 fn video_type(subtype: &GUID, spec: &FixtureSpec) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
@@ -509,8 +551,12 @@ fn write(
             buffer.SetCurrentLength(frame.len() as u32)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime(i * ft)?;
-            sample.SetSampleDuration(ft)?;
+            let at = fixture_frame_time(extras, i, ft);
+            sample.SetSampleTime(at)?;
+            sample.SetSampleDuration(fixture_frame_time(extras, i + 1, ft) - at)?;
+            if extras.force_keys.contains(&(i as u32)) {
+                force_key(&writer, vs)?;
+            }
             writer.WriteSample(vs, &sample)?;
 
             for &(a, track, hz) in &audio {
@@ -535,7 +581,7 @@ fn write(
                     a,
                     Some(&pcm),
                     pcm.len() as u32,
-                    start,
+                    extras.start_100ns + start,
                     to_ticks(to) - start,
                 )?;
             }
@@ -1338,6 +1384,120 @@ pub fn pump_messages() {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// Of a fragmented file's video samples, how many Media Foundation's reader times more
+/// than 1 ms off their `trun` time (on the reader's timeline through the first sample)
+/// and how many it times no later than the one before: the reader error a save routes
+/// around. Panics when the file does not read.
+pub fn reader_time_error(p: &Path) -> (usize, usize) {
+    let k = dejavu_core::mp4::fragment_keys_path(p).expect("fragments");
+    let read = crate::mf::video_sample_times(p).expect("reader");
+    let base = match (read.first(), k.frames.first()) {
+        (Some(r), Some(f)) => r.0 - f.pts_100ns,
+        _ => 0,
+    };
+    let off = read
+        .iter()
+        .zip(&k.frames)
+        .filter(|(r, f)| (r.0 - f.pts_100ns - base).abs() > 10_000)
+        .count()
+        + read.len().abs_diff(k.frames.len());
+    let back = read.windows(2).filter(|w| w[1].0 <= w[0].0).count();
+    (off, back)
+}
+
+/// What `ffmpeg -v error` prints decoding every frame of `clip` with `decoder`; `None`
+/// when ffmpeg is missing or lacks the decoder.
+pub fn decode_errors(clip: &Path, decoder: &str) -> Option<String> {
+    let list = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-decoders"])
+        .output()
+        .ok()?;
+    let listed = String::from_utf8_lossy(&list.stdout)
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some(decoder));
+    if !listed {
+        return None;
+    }
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-c:v", decoder, "-i"])
+        .arg(clip)
+        .args(["-fps_mode", "passthrough", "-f", "null", "-"])
+        .output()
+        .ok()?;
+    // The null muxer's own complaint about two frames rounding onto one tick of its
+    // frame-rate time base (capture-timed frames sit up to 3 ms off their slot) says
+    // nothing about the decode.
+    let mut text: String = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| !l.contains("non monotonically increasing dts to muxer"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    if !out.status.success() {
+        text.push_str(&format!("(ffmpeg exit {:?})", out.status.code()));
+    }
+    Some(text.trim().to_string())
+}
+
+/// Checks that `clip`, saved from the fragmented `inputs` (oldest first), holds every
+/// video sample and key of their `trun` boxes, each sample lasting what it lasted in
+/// its input (within 1 ms; the step from one input to the next is the save's), and
+/// decodes without an error in `decoder` (skipped, and said so in the returned text,
+/// when ffmpeg lacks it). `Ok` holds a summary line.
+pub fn check_save_frames(
+    inputs: &[std::path::PathBuf],
+    clip: &Path,
+    decoder: &str,
+) -> std::result::Result<String, String> {
+    let mut want_steps: Vec<Option<i64>> = Vec::new();
+    let (mut want_n, mut want_keys) = (0usize, 0usize);
+    for p in inputs {
+        let k = dejavu_core::mp4::fragment_keys_path(p).map_err(|e| e.to_string())?;
+        if !want_steps.is_empty() || want_n > 0 {
+            want_steps.push(None);
+        }
+        want_steps.extend(
+            k.frames
+                .windows(2)
+                .map(|w| Some(w[1].pts_100ns - w[0].pts_100ns)),
+        );
+        want_n += k.frames.len();
+        want_keys += k.frames.iter().filter(|f| f.key).count();
+    }
+    let tracks = dejavu_core::mp4::read_tracks_path(clip).map_err(|e| e.to_string())?;
+    let v = tracks
+        .iter()
+        .find(|t| &t.handler == b"vide")
+        .ok_or("no video track")?;
+    let n = v.samples.len();
+    let keys = v.samples.iter().filter(|s| s.key).count();
+    if n != want_n || keys != want_keys {
+        return Err(format!(
+            "{n} of {want_n} video samples, {keys} of {want_keys} keys"
+        ));
+    }
+    let scale = v.timescale.max(1) as i64;
+    for (i, (w, want)) in v.samples.windows(2).zip(&want_steps).enumerate() {
+        let got = (w[1].dts - w[0].dts) * 10_000_000 / scale;
+        if let Some(want) = want
+            && (got - want).abs() > 10_000
+        {
+            return Err(format!(
+                "sample {} lasts {got} (100 ns) in the clip, {want} in its segment",
+                i
+            ));
+        }
+    }
+    let decoded = match decode_errors(clip, decoder) {
+        Some(e) if e.is_empty() => format!("{decoder} decodes it cleanly"),
+        Some(e) => return Err(format!("{decoder} says:\n{e}")),
+        None => format!("SKIP: ffmpeg without {decoder}, decode not checked"),
+    };
+    Ok(format!(
+        "{n} video samples, {keys} keys, timescale {scale}; {decoded}"
+    ))
 }
 
 #[cfg(test)]

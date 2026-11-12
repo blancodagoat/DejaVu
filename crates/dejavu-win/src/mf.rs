@@ -877,17 +877,29 @@ pub fn stream_tone_windows(
 pub fn scan_keyframes(path: &Path) -> std::result::Result<(i64, Vec<i64>), String> {
     let run = || -> Result<(i64, Vec<i64>)> {
         let reader = open_reader(path, FIRST_VIDEO, None)?;
-        let (mut end, mut keys) = (0i64, Vec::new());
+        let (mut end, mut keys, mut read) = (0i64, Vec::new(), 0usize);
+        let mut first = None;
         read_samples(&reader, FIRST_VIDEO, |s, ts| {
+            first.get_or_insert(ts);
             end = end.max(ts + unsafe { s.GetSampleDuration() }.unwrap_or(0));
             if unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0 {
                 keys.push(ts);
             }
+            read += 1;
             Ok(true)
         })?;
-        // Media Foundation flags a false clean point in fragmented files; the
-        // fragments' own flags win where they parse.
+        // Media Foundation flags a false clean point in fragmented files and mis-times
+        // a fragment whose key is not its first sample; the fragments' own flags and
+        // times win where they parse.
         if let Ok(k) = dejavu_core::mp4::fragment_keys_path(path) {
+            if let (Some(t0), Some(f0)) = (first, k.frames.first())
+                && read == k.frames.len()
+            {
+                // On the reader's timeline, through the first sample.
+                let shift = t0 - f0.pts_100ns;
+                let keys = k.keys_100ns.iter().map(|t| t + shift).collect();
+                return Ok((k.end_100ns + shift, keys));
+            }
             keys.retain(|&t| k.is_key(t, true));
             keys.extend(k.keys_100ns.iter().copied());
         }
@@ -922,6 +934,22 @@ pub fn audio_sample_times(path: &Path) -> std::result::Result<Vec<i64>, String> 
         let mut times = Vec::new();
         read_samples(&reader, FIRST_AUDIO, |_, ts| {
             times.push(ts);
+            Ok(true)
+        })?;
+        Ok(times)
+    };
+    run().map_err(hr_text)
+}
+
+/// The first video stream's native samples as Media Foundation's reader reports them:
+/// `(time, clean point)` in decode order. For tests and diagnostics.
+pub fn video_sample_times(path: &Path) -> std::result::Result<Vec<(i64, bool)>, String> {
+    let run = || -> Result<Vec<(i64, bool)>> {
+        let reader = open_reader(path, FIRST_VIDEO, None)?;
+        let mut times = Vec::new();
+        read_samples(&reader, FIRST_VIDEO, |s, ts| {
+            let key = unsafe { s.GetUINT32(&MFSampleExtension_CleanPoint) }.unwrap_or(0) != 0;
+            times.push((ts, key));
             Ok(true)
         })?;
         Ok(times)
