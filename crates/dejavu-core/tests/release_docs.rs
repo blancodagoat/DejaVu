@@ -574,6 +574,7 @@ fn readme_drops_1_4_only_text() {
         "160 mb",
         "~8 mb",
         "a third smaller",
+        "own player is sound on your pc",
         "wiped on a clean exit",
         "no third-party components",
         "every setting lives in the tray menu",
@@ -792,6 +793,7 @@ fn notes_exist_for_the_final_being_prepared() {
         "160 mb",
         "~8 mb",
         "a third smaller",
+        "own player is sound on your pc",
     ] {
         assert!(!lower.contains(banned), "{rel} has {banned}");
     }
