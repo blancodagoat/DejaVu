@@ -19,6 +19,7 @@ mod status;
 #[cfg(test)]
 mod testkit;
 mod trim;
+mod viewer;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -164,6 +165,8 @@ thread_local! {
     static HOME: RefCell<Option<home::HomeView>> = const { RefCell::new(None) };
     /// The player view, made with the window.
     static PLAYER: RefCell<Option<player::PlayerController>> = const { RefCell::new(None) };
+    /// The screenshot viewer, made with the window.
+    static VIEWER: RefCell<Option<viewer::ViewerController>> = const { RefCell::new(None) };
     /// The settings page, made with the window.
     static SETTINGS: RefCell<Option<settings::SettingsView>> = const { RefCell::new(None) };
     /// The library's latest snapshot, for opening a clip by path.
@@ -409,6 +412,7 @@ fn show(target: OpenTarget) -> Result<(), String> {
         });
         wire_title_bar(&made);
         PLAYER.with(|p| *p.borrow_mut() = Some(player::PlayerController::new(&made)));
+        VIEWER.with(|v| *v.borrow_mut() = Some(viewer::ViewerController::new(&made)));
         start_home(&made);
         start_settings(&made);
         start_status();
@@ -523,7 +527,10 @@ fn wire_title_bar(ui: &AppWindow) {
         }
     });
     // Back, Esc and Alt+Left all end here (app.slint `leave-view`).
-    ui.on_back_clicked(|| with_player(player::PlayerController::leave));
+    ui.on_back_clicked(|| {
+        with_player(player::PlayerController::leave);
+        with_viewer(viewer::ViewerController::leave);
+    });
     ui.on_save_clicked(|| {
         if let Some(link) = crate::ui::link() {
             link.request_save();
@@ -715,6 +722,7 @@ fn with_settings(f: impl FnOnce(&settings::SettingsView)) {
 /// was playing is let go first.
 pub(crate) fn show_settings() {
     with_player(player::PlayerController::leave);
+    with_viewer(viewer::ViewerController::leave);
     with_settings(settings::SettingsView::opened);
     let scroll = SCROLL_TO_SHRINK.with(|s| s.replace(false));
     let audio = SCROLL_TO_AUDIO.with(|s| s.replace(false));
@@ -748,7 +756,15 @@ fn library_event(ev: crate::library::LibEvent) {
         LAST_SNAP.with(|s| *s.borrow_mut() = Some(snap.clone()));
         with_settings(|s| s.set_games(&snap.games));
     }
-    with_player(|p| p.on_lib_event(&ev));
+    with_viewer(|v| v.on_lib_event(&ev));
+    // The player lists, steps through and plays clips only.
+    let clip_ev = match &ev {
+        crate::library::LibEvent::Snapshot(snap) => {
+            crate::library::LibEvent::Snapshot(clips_only(snap))
+        }
+        other => other.clone(),
+    };
+    with_player(|p| p.on_lib_event(&clip_ev));
     let is_snap = matches!(ev, crate::library::LibEvent::Snapshot(_));
     with_home(|h| h.on_event(ev));
     if is_snap && let Some(key) = PENDING_CLIP.with(|p| p.borrow_mut().take()) {
@@ -768,18 +784,46 @@ pub(crate) fn open_clip(path: &std::path::Path) {
 
 fn open_key(key: &str) {
     let snap = LAST_SNAP.with(|s| s.borrow().clone());
-    let listed = snap.as_ref().is_some_and(|s| {
+    let listed = snap.as_ref().and_then(|s| {
         s.clips
             .iter()
-            .any(|c| dejavu_core::library_store::clip_key(&c.file_name) == key)
+            .find(|c| dejavu_core::library_store::clip_key(&c.file_name) == key)
+            .map(|c| c.shot)
     });
-    match snap {
-        Some(snap) if listed => {
-            with_player(|p| p.open(key, &snap));
+    match (snap, listed) {
+        (Some(snap), Some(true)) => {
+            with_player(player::PlayerController::leave);
+            with_viewer(|v| v.open(key, &snap));
+        }
+        (Some(snap), Some(false)) => {
+            with_viewer(viewer::ViewerController::leave);
+            let clips = clips_only(&snap);
+            with_player(|p| p.open(key, &clips));
             player::test_hooks::opened();
         }
         _ => PENDING_CLIP.with(|p| *p.borrow_mut() = Some(key.to_string())),
     }
+}
+
+/// `snap` without its screenshots: the same `Arc` when it has none.
+fn clips_only(snap: &Arc<crate::library::Snapshot>) -> Arc<crate::library::Snapshot> {
+    if !snap.clips.iter().any(|c| c.shot) {
+        return snap.clone();
+    }
+    let mut s = crate::library::Snapshot::clone(snap);
+    s.clips.retain(|c| !c.shot);
+    Arc::new(s)
+}
+
+/// Main thread. Skipped when the view is busy (a re-entrant call from inside it).
+fn with_viewer(f: impl FnOnce(&mut viewer::ViewerController)) {
+    VIEWER.with(|v| {
+        if let Ok(mut v) = v.try_borrow_mut()
+            && let Some(view) = v.as_mut()
+        {
+            f(view);
+        }
+    });
 }
 
 /// Main thread. Skipped when the view is busy (a re-entrant call from inside it).
@@ -855,6 +899,7 @@ fn home_hidden() {
     // A hidden window plays nothing: the player lets the clip go and the next open
     // starts at home.
     with_player(player::PlayerController::window_hidden);
+    with_viewer(viewer::ViewerController::window_hidden);
     if let Some(ui) = current_window()
         && ui.get_view() == 2
     {

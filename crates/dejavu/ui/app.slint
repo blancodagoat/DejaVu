@@ -9,6 +9,7 @@ import { Home, HomeRow, ClipCard } from "home.slint";
 import { PlayerView, ListRow, ListMetrics } from "player.slint";
 import { SettingsPage, CaptureOption, RecordingSettings, AudioSettings, AudioDevice, SavingSettings, StartupSettings, GameSetting } from "settings.slint";
 import { AppAudioRow } from "apps.slint";
+import { ImageViewer } from "viewer.slint";
 
 export { Theme, StatusState, GameItem, HomeRow, ClipCard, ListRow, ListMetrics, CaptureOption, RecordingSettings, AudioSettings, AudioDevice, AppAudioRow, SavingSettings, StartupSettings, GameSetting }
 
@@ -181,6 +182,29 @@ export global PlayerVm {
     callback notice-act;
 }
 
+// What the screenshot viewer shows and what it asks for. Only window/viewer.rs writes
+// it, on the Slint thread. The names follow ImageViewer's.
+export global ViewerVm {
+    in-out property <string> title;
+    in-out property <string> meta;
+    in-out property <image> picture;
+    in-out property <bool> has-picture;
+    in-out property <bool> starred;
+    in-out property <string> position-text;
+    in-out property <bool> has-prev;
+    in-out property <bool> has-next;
+    in-out property <int> confirm-delete;
+    in-out property <string> notice;
+    in-out property <int> notice-kind;
+    in-out property <string> error-text;
+    callback next(int);
+    callback star;
+    callback delete;
+    callback confirm(bool);
+    callback reveal;
+    callback copy;
+}
+
 // The title bar's hit-test geometry in logical px, window coordinates. Every rect
 // spans the bar's full height; a width of 0 means the control is absent.
 export struct CaptionGeom {
@@ -222,8 +246,8 @@ export component AppWindow inherits Window {
     in property <string> crumb;
     // The back pill names where Back goes: the home filter's title.
     in property <string> back-label: LibraryVm.title;
-    // 0 home, 1 player, 2 settings. Home is only hidden, never destroyed, so its scroll
-    // position survives a trip to the player and back.
+    // 0 home, 1 player, 2 settings, 3 screenshot viewer. Home is only hidden, never
+    // destroyed, so its scroll position survives a trip to the player and back.
     in-out property <int> view;
     out property <bool> search-focused: home.search-focused;
     out property <bool> grid-focused: home.grid-focused;
@@ -287,6 +311,8 @@ export component AppWindow inherits Window {
     changed view => {
         if (root.view == 1) {
             player.focus-keys();
+        } else if (root.view == 3) {
+            viewer.focus-keys();
         } else if (root.view == 2) {
             settings.focus-start();
         } else if (root.view != 0) {
@@ -307,6 +333,10 @@ export component AppWindow inherits Window {
 
     public function focus-player() {
         player.focus-keys();
+    }
+
+    public function focus-viewer() {
+        viewer.focus-keys();
     }
 
     public function start-rename() {
@@ -340,8 +370,8 @@ export component AppWindow inherits Window {
             status-detail: root.status-detail;
             status-state: root.status-state;
             // The player's bar drops game and codec, as in the owner's mockup.
-            game-text: root.view == 1 ? "" : root.game-text;
-            codec-text: root.view == 1 ? "" : root.codec-text;
+            game-text: root.view == 1 || root.view == 3 ? "" : root.game-text;
+            codec-text: root.view == 1 || root.view == 3 ? "" : root.codec-text;
             save-label: root.save-label;
             keys: root.keys;
             jobs-text: root.jobs-text;
@@ -502,6 +532,44 @@ export component AppWindow inherits Window {
                         back => { root.leave-view(); }
                     }
                     }
+                }
+            }
+            viewer := ImageViewer {
+                visible: root.view == 3;
+                width: body.width;
+                height: body.height;
+                title: ViewerVm.title;
+                meta: ViewerVm.meta;
+                picture: ViewerVm.picture;
+                has-picture: ViewerVm.has-picture;
+                starred: ViewerVm.starred;
+                position-text: ViewerVm.position-text;
+                has-prev: ViewerVm.has-prev;
+                has-next: ViewerVm.has-next;
+                confirm-delete: ViewerVm.confirm-delete;
+                notice: ViewerVm.notice;
+                notice-kind: ViewerVm.notice-kind;
+                error-text: ViewerVm.error-text;
+                back => {
+                    root.leave-view();
+                }
+                next(d) => {
+                    ViewerVm.next(d);
+                }
+                star => {
+                    ViewerVm.star();
+                }
+                delete => {
+                    ViewerVm.delete();
+                }
+                confirm(yes) => {
+                    ViewerVm.confirm(yes);
+                }
+                reveal => {
+                    ViewerVm.reveal();
+                }
+                copy => {
+                    ViewerVm.copy();
                 }
             }
             player := PlayerView {

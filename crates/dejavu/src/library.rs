@@ -19,6 +19,10 @@
 //! it copies; the worker records the result (the title with ` (trim)`, the game, the
 //! thumbnails queued first) when the thread reports back.
 //!
+//! Screenshots (`<game>_<stamp>.png`, from the screenshot hotkey) are listed with the
+//! clips (`ClipRecord::shot`) for one `metadata` call each: no media read, no media cache
+//! entry, no thumbnails and no jobs. The window decodes the PNG itself as the poster.
+//!
 //! The worker is never joined. A thumbnail being written at exit dies with the process;
 //! its `*.jpg.part` is swept by the next scan.
 
@@ -34,7 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, NaiveDateTime};
-use dejavu_core::library::{ClipRecord, display_game_fallback, game_counts, parse_clip_name};
+use dejavu_core::library::{ClipRecord, display_game_fallback, game_counts, parse_library_name};
 use dejavu_core::library_store::{
     self, Index, MediaEntry, ThumbState, clip_key, game_id, pick_game_name, thumb_id,
 };
@@ -791,7 +795,8 @@ impl Worker {
         let mut offers = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !naming::is_clip(&path) {
+            let shot = dejavu_core::shot::is_screenshot(&path);
+            if !shot && !naming::is_clip(&path) {
                 continue;
             }
             let Ok(meta) = fs::metadata(&path) else {
@@ -809,8 +814,28 @@ impl Worker {
             let modified_ms = mtime.map_or(0, unix_ms);
             let modified = mtime.map_or_else(|| local(UNIX_EPOCH), local);
 
-            let parsed = parse_clip_name(&name);
+            let parsed = parse_library_name(&name);
             let when = parsed.stamp.unwrap_or(modified);
+
+            if shot {
+                records.push(ClipRecord {
+                    file_name: name.clone(),
+                    path,
+                    size,
+                    modified,
+                    when,
+                    game: String::new(),
+                    duration_100ns: None,
+                    width: 0,
+                    height: 0,
+                    fps_milli: 0,
+                    title: None,
+                    starred: false,
+                    shot: true,
+                });
+                present.insert(name);
+                continue;
+            }
 
             let cached = self
                 .index
@@ -851,6 +876,7 @@ impl Worker {
                 fps_milli: media.fps_milli,
                 title: None,
                 starred: false,
+                shot: false,
             });
             if let Some(r) = records.last() {
                 offers.push((r.path.clone(), size, modified_ms));
@@ -1151,7 +1177,7 @@ fn deletable_name<'a>(path: &'a Path, root: &Path) -> Result<&'a str, String> {
         || path
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        || !naming::is_clip(path)
+        || !(naming::is_clip(path) || dejavu_core::shot::is_screenshot(path))
     {
         return Err(refuse());
     }
@@ -1578,6 +1604,73 @@ mod tests {
 
     fn names(s: &Snapshot) -> Vec<&str> {
         s.clips.iter().map(|c| c.file_name.as_str()).collect()
+    }
+
+    #[test]
+    fn scan_lists_screenshots_without_media_or_thumbnails() {
+        let tmp = TempDir::new("shots");
+        let root = tmp.sub("clips");
+        put_clip(&root, "eldenring_2026-11-05_224512.mp4");
+        fs::write(root.join("eldenring_2026-11-05_230000.png"), b"png").unwrap();
+        fs::write(root.join("eldenring_2026-11-05_230000_2.PNG"), b"png2").unwrap();
+        fs::write(root.join("valorant_2026-11-04_101010.png"), b"p").unwrap();
+        fs::write(root.join("valorant_2026-11-06_101010.png.part"), b"half").unwrap();
+        fs::write(root.join("holiday.png"), b"x").unwrap();
+        fs::create_dir(root.join("folder.png")).unwrap();
+        let r = rig(&tmp, root.clone(), true);
+
+        let s = snapshot(&r.events);
+        assert_eq!(
+            names(&s),
+            [
+                "holiday.png",
+                "eldenring_2026-11-05_230000.png",
+                "eldenring_2026-11-05_230000_2.PNG",
+                "eldenring_2026-11-05_224512.mp4",
+                "valorant_2026-11-04_101010.png",
+            ],
+            "newest first (a foreign name by its mtime), no part file, no folder"
+        );
+        let by = |n: &str| s.clips.iter().find(|c| c.file_name == n).unwrap();
+        let shot = by("eldenring_2026-11-05_230000.png");
+        assert!(shot.shot && shot.duration_100ns.is_none());
+        assert_eq!(shot.size, 3);
+        assert_eq!(
+            shot.game, "eldenring",
+            "named like a clip, grouped like one"
+        );
+        assert_eq!(by("holiday.png").game, "unknown");
+        assert!(!by("eldenring_2026-11-05_224512.mp4").shot);
+        // One game row counts the clip and both of its screenshots.
+        let er = s.games.iter().find(|g| g.key == "eldenring").unwrap();
+        assert_eq!(er.count, 3);
+        assert!(s.thumbs.keys().all(|k| k.ends_with(".mp4")));
+
+        // No media entry and no thumbnail ever: only the clip's is made.
+        let idx = index_on_disk(&r.paths);
+        assert!(
+            idx.media.keys().all(|k| k.ends_with(".mp4")),
+            "{:?}",
+            idx.media.keys()
+        );
+        assert_eq!(
+            r.thumbs.recv_timeout(WAIT).unwrap(),
+            "eldenring_2026-11-05_224512.mp4"
+        );
+        assert!(r.thumbs.recv_timeout(Duration::from_millis(300)).is_err());
+
+        // Stars stick by file name, as for clips.
+        r.lib
+            .set_star("valorant_2026-11-04_101010.png".into(), true);
+        let s = snapshot(&r.events);
+        assert!(by_name(&s, "valorant_2026-11-04_101010.png").starred);
+        r.lib.rescan();
+        let s = snapshot(&r.events);
+        assert!(by_name(&s, "valorant_2026-11-04_101010.png").starred);
+    }
+
+    fn by_name<'a>(s: &'a Snapshot, n: &str) -> &'a ClipRecord {
+        s.clips.iter().find(|c| c.file_name == n).unwrap()
     }
 
     #[test]

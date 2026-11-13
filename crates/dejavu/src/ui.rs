@@ -980,6 +980,10 @@ impl App {
                     if app.cfg().save_sound {
                         chime::success();
                     }
+                    // The library lists it now, not at the next scan; only a channel send.
+                    if let Some(lib) = library::global() {
+                        lib.rescan();
+                    }
                     let text = file_name(&path);
                     post(move || {
                         LAST_SAVED.with(|l| *l.borrow_mut() = Some(path));

@@ -2162,6 +2162,7 @@ mod tests {
             width: 2560,
             height: 1440,
             fps_milli: 120_000,
+            shot: false,
             title: title.map(str::to_string),
             starred: false,
         };

@@ -24,7 +24,7 @@
 
 You do not have to wait for the buffer to fill: press the key ninety seconds after launch and you get a ninety-second clip.
 
-Press <kbd>Alt</kbd>+<kbd>F11</kbd> for a screenshot instead: the current frame lands next to your clips as `eldenring_2026-08-11_224513.png`, with the same chime and balloon.
+Press <kbd>Alt</kbd>+<kbd>F11</kbd> for a screenshot instead: the current frame lands next to your clips as `eldenring_2026-08-11_224513.png`, with the same chime and balloon. It shows in the window next to your clips; open it to view, copy, star or delete it.
 
 Open the window from the tray to browse your clips. It has four pages: Clips, Starred, Games and Settings.
 
