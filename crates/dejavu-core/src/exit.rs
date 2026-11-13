@@ -34,8 +34,9 @@ impl ExitReason {
 
 /// Whether the exit saves the buffer. `reason` is `None` when the loop ended without
 /// anyone asking it to (a failed `GetMessage`): not an orderly exit. Nothing buffered
-/// means nothing to save. A save already in flight is the clip: it holds the same
-/// segments, and the engine has not restarted since it began.
+/// means nothing to save. A save already in flight is the clip for what it picked;
+/// since 2.0 it resumes recording before its remux, so `shutdown` waits for it and then
+/// asks again, with `save_in_flight` false, for what was recorded after its pick.
 pub fn emergency_save_wanted(
     reason: Option<ExitReason>,
     buffered: bool,

@@ -509,10 +509,48 @@ pub fn enough_space(available: u64, need: u64) -> bool {
     available >= need.saturating_add(64 << 20)
 }
 
+/// The slowest disk `recording_headroom` assumes the remux runs at.
+const REMUX_SLOW_BYTES_PER_SEC: u64 = 10 << 20;
+/// The shortest remux `recording_headroom` assumes.
+const REMUX_MIN_SECS: u64 = 30;
+
+/// What the engine writes while a save stitches `need` bytes of buffer spanning
+/// `buffered_secs`: since 2.0 recording goes on during the remux, and the segments the
+/// save pinned cannot be pruned to make room. The rate is the buffer's own; the remux
+/// time a generous guess (a disk copying at only 10 MB/s, and never under 30 s).
+pub fn recording_headroom(need: u64, buffered_secs: u64) -> u64 {
+    let rate = need / buffered_secs.max(1);
+    let remux_secs = (need / REMUX_SLOW_BYTES_PER_SEC).max(REMUX_MIN_SECS);
+    rate.saturating_mul(remux_secs)
+}
+
+/// `enough_space` for a save that keeps recording while it stitches.
+pub fn enough_space_recording(available: u64, need: u64, buffered_secs: u64) -> bool {
+    enough_space(
+        available,
+        need.saturating_add(recording_headroom(need, buffered_secs)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{Duration, NaiveDate};
+
+    #[test]
+    fn a_recording_save_keeps_room_for_what_the_engine_writes_meanwhile() {
+        const MB: u64 = 1 << 20;
+        // 600 MB over 120 s is 5 MB/s; a 60 s remux at 10 MB/s writes 300 MB meanwhile.
+        assert_eq!(recording_headroom(600 * MB, 120), 300 * MB);
+        // A small buffer still keeps 30 s of its rate.
+        assert_eq!(recording_headroom(20 * MB, 10), 60 * MB);
+        assert_eq!(recording_headroom(0, 0), 0);
+        assert!(enough_space(600 * MB + 64 * MB, 600 * MB));
+        assert!(!enough_space_recording(600 * MB + 64 * MB, 600 * MB, 120));
+        assert!(enough_space_recording(964 * MB, 600 * MB, 120));
+        assert!(!enough_space_recording(963 * MB, 600 * MB, 120));
+        assert!(enough_space_recording(u64::MAX, u64::MAX, 0));
+    }
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)

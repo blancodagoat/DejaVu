@@ -6,6 +6,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use chrono::NaiveDateTime;
+
+use crate::naming::prune_victims;
+
 /// Pin counts keyed by file name (lowercase): one buffer directory, and Windows names
 /// are case-insensitive.
 #[derive(Debug, Default)]
@@ -50,6 +54,23 @@ impl SegmentPins {
     pub fn unpinned(&self, victims: Vec<PathBuf>) -> Vec<PathBuf> {
         victims.into_iter().filter(|v| !self.is_pinned(v)).collect()
     }
+
+    /// The pinned names (lowercase), sorted. For tests and the log.
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<_> = self.counts.keys().cloned().collect();
+        v.sort();
+        v
+    }
+}
+
+/// What a prune deletes: `prune_victims` without the segments a save in flight pinned.
+pub fn prune_victims_pinned(
+    segs: &[(PathBuf, NaiveDateTime)],
+    keep: usize,
+    span_secs: i64,
+    pins: &SegmentPins,
+) -> Vec<PathBuf> {
+    pins.unpinned(prune_victims(segs, keep, span_secs))
 }
 
 #[cfg(test)]
@@ -95,6 +116,35 @@ mod tests {
         let mut pins = SegmentPins::default();
         pins.pin(&[p("seg_A.mp4")]);
         assert!(pins.is_pinned(Path::new(r"c:\BUF\SEG_a.MP4")));
+    }
+
+    #[test]
+    fn a_prune_spares_pinned_segments_and_takes_the_rest() {
+        let t = |s: u32| {
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 13)
+                .unwrap()
+                .and_hms_opt(12, 0, s)
+                .unwrap()
+        };
+        let segs: Vec<_> = (0..6)
+            .map(|i| (p(&format!("seg_{i}.mp4")), t(i * 2)))
+            .collect();
+        let mut pins = SegmentPins::default();
+        // Nothing pinned: the two oldest go.
+        assert_eq!(
+            prune_victims_pinned(&segs, 4, 0, &pins),
+            vec![p("seg_1.mp4"), p("seg_0.mp4")]
+        );
+        // A save picked the oldest three: only its unpinned victim goes.
+        pins.pin(&[p("seg_0.mp4"), p("seg_1.mp4"), p("seg_2.mp4")]);
+        assert_eq!(
+            prune_victims_pinned(&segs, 4, 0, &pins),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            prune_victims_pinned(&segs, 0, 0, &pins),
+            vec![p("seg_5.mp4"), p("seg_4.mp4"), p("seg_3.mp4")]
+        );
     }
 
     #[test]
