@@ -173,22 +173,34 @@ impl Index {
     }
 
     /// The rename, else the detected name, else the known-games name or the fallback for
-    /// the key part of `id` (`known_games::display_name`).
+    /// the key part of `id` (`known_games::display_name`). An exe-backed id also takes
+    /// the bare key's rename and detected name (each after its own): clips with no id
+    /// join it (`clip_game`), so a name given to them before must not vanish.
     pub fn game_name(&self, id: &str) -> String {
-        let entry = self.games.get(id);
-        entry
-            .and_then(|g| g.rename.clone())
-            .or_else(|| entry.and_then(|g| g.detected.clone()))
+        let (own, bare) = self.entries(id);
+        own.and_then(|g| g.rename.clone())
+            .or_else(|| bare.and_then(|g| g.rename.clone()))
+            .or_else(|| own.and_then(|g| g.detected.clone()))
+            .or_else(|| bare.and_then(|g| g.detected.clone()))
             .unwrap_or_else(|| known_games::display_name(key_part(id)))
     }
 
-    /// The name `id` has without the user's rename: detected, else the known-games name or
-    /// the fallback.
+    /// The name `id` has without the user's rename: detected (its own, then the bare
+    /// key's), else the known-games name or the fallback.
     pub fn detected_name(&self, id: &str) -> String {
-        self.games
-            .get(id)
-            .and_then(|g| g.detected.clone())
+        let (own, bare) = self.entries(id);
+        own.and_then(|g| g.detected.clone())
+            .or_else(|| bare.and_then(|g| g.detected.clone()))
             .unwrap_or_else(|| known_games::display_name(key_part(id)))
+    }
+
+    /// `id`'s entry and, for an exe-backed id, its bare key's.
+    fn entries(&self, id: &str) -> (Option<&GameEntry>, Option<&GameEntry>) {
+        let bare = id
+            .contains('|')
+            .then(|| self.games.get(key_part(id)))
+            .flatten();
+        (self.games.get(id), bare)
     }
 
     /// Each process-name key's display name, for the title bar's detected game. Several
@@ -777,6 +789,25 @@ mod tests {
         assert_eq!(names["fsd"], "Deep Rock Galactic");
         assert_eq!(names["eldenring"], "Elden Ring");
         assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn an_exe_game_keeps_the_name_its_bare_key_had() {
+        let mut i = Index::default();
+        // Named while its clips had no exe (1.x clips, a rename in the sidebar).
+        i.note_detected("cs2", Some("Counter-Strike 2".into()), None, None);
+        let exe = game_id("cs2", Some(r"D:\Steam\cs2.exe"));
+        i.note_detected(&exe, None, Some(r"D:\Steam\cs2.exe".into()), None);
+        assert_eq!(i.game_name(&exe), "Counter-Strike 2");
+        assert_eq!(i.detected_name(&exe), "Counter-Strike 2");
+        i.rename_game("cs2", Some("CS".into()));
+        assert_eq!(
+            i.game_name(&exe),
+            "CS",
+            "the bare key's rename carries over"
+        );
+        i.rename_game(&exe, Some("Counter-Strike".into()));
+        assert_eq!(i.game_name(&exe), "Counter-Strike", "its own rename wins");
     }
 
     #[test]
