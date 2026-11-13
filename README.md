@@ -24,6 +24,8 @@
 
 You do not have to wait for the buffer to fill: press the key ninety seconds after launch and you get a ninety-second clip.
 
+Press <kbd>Alt</kbd>+<kbd>F11</kbd> for a screenshot instead: the current frame lands next to your clips as `eldenring_2026-08-11_224513.png`, with the same chime and balloon.
+
 Open the window from the tray to browse your clips. It has four pages: Clips, Starred, Games and Settings.
 
 **Get it:** `DejaVu-Setup-<version>.exe` from the [latest release](https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest). Setup installs for your user only, needs no administrator rights and puts DejaVu in `%LOCALAPPDATA%\Programs\DejaVu`.
@@ -44,6 +46,7 @@ Run the 2.0 setup. It asks before it closes a running DejaVu, and it never kills
 - Per-game profiles for frame rate and quality.
 - HDR for a game whose profile turns it on.
 - A clean picture. The window, the hotkey dialog and the corner indicator are never in a clip.
+- A screenshot hotkey (<kbd>Alt</kbd>+<kbd>F11</kbd>, or None to turn it off) saves the current frame as a PNG in the clips folder.
 - Shrink for new clips only. Clips you saved before are left as they are.
 
 ---
@@ -92,14 +95,14 @@ Sound timing is measured against the video, not assumed:
 
 ## What you can change
 
-Everything is in the window under Settings, and the tray menu has the actions you use mid-game: Open DejaVu, Save now, Pause buffering, App audio, Open clips folder and Exit.
+Everything is in the window under Settings, and the tray menu has the actions you use mid-game: Open DejaVu, Save now, Save screenshot, Pause buffering, App audio, Open clips folder and Exit.
 
 | Section | Options |
 |---|---|
 | Recording | Buffer length, quality, frame rate, capture target (Auto follows your game, any monitor, or one window), and the capture method |
 | Audio | System audio, microphone (off by default), Discord on its own track (off by default), captured app audio only, and the per-app list |
 | Apps | Which apps are Off, Mix or Own, and which extra outputs to record |
-| Saving | The save hotkey, the save sound, the corner indicator, the replays folder, and shrinking clips while the PC is idle |
+| Saving | The save hotkey, the screenshot hotkey, the save sound, the corner indicator, the replays folder, and shrinking clips while the PC is idle |
 | Startup and updates | Start with Windows, notify about new versions (off by default), check for updates |
 | Administrator | Restart as administrator, for games whose anti-cheat takes the hotkey away |
 | Games | Frame rate, quality and HDR per game |
@@ -108,6 +111,10 @@ Everything is in the window under Settings, and the tray menu has the actions yo
 > **Yellow border on Windows 10?** Windows draws it around anything that is being captured, and
 > it has no setting for it. Switch *Capture method* to Desktop Duplication in Settings, Recording.
 > It records whole displays rather than single windows and draws no border.
+
+> **Numpad keys:** a hotkey can use the numpad (NumPad0 to NumPad9, Multiply, Add, Subtract,
+> Decimal, Divide). With NumLock off, the numpad sends Home, End, the arrows and the other
+> navigation keys instead, so a NumPad hotkey only fires with NumLock on.
 
 > **Admin games:** if the hotkey stops working while a game with anti-cheat has focus, use
 > *Restart as administrator* once. That is a Windows rule: a normal process does not

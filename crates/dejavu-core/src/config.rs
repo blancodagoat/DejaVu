@@ -108,6 +108,8 @@ pub struct Config {
     pub record_hdr: bool,
     /// Per-game overrides keyed by game id (`library_store::game_id`, see `profile_key`).
     pub game_profiles: BTreeMap<String, GameProfileCfg>,
+    /// The screenshot hotkey; `None` is off. Never the save hotkey.
+    pub screenshot_hotkey: Option<HotkeyBinding>,
     /// Every key this version does not model (1.4's `clipCapGB`, keys from later
     /// versions), kept as read so a rewrite never drops them.
     pub other_keys: Map<String, Value>,
@@ -115,7 +117,7 @@ pub struct Config {
 
 /// The keys `to_json` writes: 1.5's in its order, then 2.0's. Anything else in the file
 /// is `other_keys`.
-const KNOWN_KEYS: [&str; 20] = [
+const KNOWN_KEYS: [&str; 21] = [
     "bufferMinutes",
     "quality",
     "fps",
@@ -136,7 +138,11 @@ const KNOWN_KEYS: [&str; 20] = [
     "extraAudioTracks",
     "recordHdr",
     "gameProfiles",
+    "screenshotHotkey",
 ];
+
+/// What `screenshotHotkey` holds when the screenshot hotkey is off.
+pub const HOTKEY_OFF: &str = "None";
 
 impl Config {
     pub fn defaults(default_save_root: PathBuf) -> Config {
@@ -164,6 +170,7 @@ impl Config {
             extra_audio_tracks: Vec::new(),
             record_hdr: true,
             game_profiles: BTreeMap::new(),
+            screenshot_hotkey: Some(HotkeyBinding::DEFAULT_SCREENSHOT),
             other_keys: Map::new(),
         }
     }
@@ -578,6 +585,7 @@ fn parse_object(
     c.extra_audio_tracks = tracks;
     c.record_hdr = k.bool_lenient("recordHdr").unwrap_or(true);
     c.game_profiles = parse_profiles(k);
+    c.screenshot_hotkey = parse_screenshot_hotkey(k.get("screenshotHotkey"), c.save_hotkey);
 
     c.other_keys =
         k.0.iter()
@@ -603,6 +611,24 @@ fn parse_object(
     Ok((c, rewrite))
 }
 
+/// `screenshotHotkey`: a binding, or `"None"` (any case) for off. Missing, wrong-typed
+/// or unparsable is the default; one equal to the save hotkey is off, so the save
+/// hotkey always wins.
+fn parse_screenshot_hotkey(v: Option<&Value>, save: HotkeyBinding) -> Option<HotkeyBinding> {
+    let picked = match v.and_then(Value::as_str) {
+        Some(s) if s.trim().eq_ignore_ascii_case(HOTKEY_OFF) => None,
+        Some(s) => Some(HotkeyBinding::parse(s).unwrap_or(HotkeyBinding::DEFAULT_SCREENSHOT)),
+        None => Some(HotkeyBinding::DEFAULT_SCREENSHOT),
+    };
+    if picked == Some(save) {
+        crate::log::write(&format!(
+            "config: screenshotHotkey {save} is the save hotkey; screenshots are off"
+        ));
+        return None;
+    }
+    picked
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigFile<'a> {
@@ -626,6 +652,7 @@ struct ConfigFile<'a> {
     extra_audio_tracks: &'a [String],
     record_hdr: bool,
     game_profiles: BTreeMap<&'a str, ProfileFile>,
+    screenshot_hotkey: String,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -672,6 +699,9 @@ pub fn to_json(c: &Config) -> String {
                 (id.as_str(), file)
             })
             .collect(),
+        screenshot_hotkey: c
+            .screenshot_hotkey
+            .map_or_else(|| HOTKEY_OFF.to_string(), |b| b.to_string()),
         // Never a known key twice, whatever a caller put in the stash.
         other: c
             .other_keys
@@ -1231,6 +1261,61 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_hotkey_reads_writes_and_never_takes_the_save_hotkey() {
+        // A 1.x file has no key: the default, and no rewrite.
+        let (c, r) = p(FULL);
+        assert_eq!(c.screenshot_hotkey, Some(HotkeyBinding::DEFAULT_SCREENSHOT));
+        assert!(!r);
+        assert!(!c.other_keys.contains_key("screenshotHotkey"));
+        let shot = |v: Value| p(&set("screenshotHotkey", v));
+        assert_eq!(
+            shot(json!("Ctrl+NumPad5")).0.screenshot_hotkey,
+            HotkeyBinding::parse("Ctrl+NumPad5")
+        );
+        for off in ["None", "none", " NONE "] {
+            let (c, r) = shot(json!(off));
+            assert_eq!((c.screenshot_hotkey, r), (None, false), "{off:?}");
+        }
+        // Unparsable or wrong-typed: the default, never a rewrite.
+        for bad in [
+            json!("Ctrl+Bogus"),
+            json!(7),
+            json!(null),
+            json!(["Alt+F11"]),
+        ] {
+            let (c, r) = shot(bad.clone());
+            assert_eq!(
+                (c.screenshot_hotkey, r),
+                (Some(HotkeyBinding::DEFAULT_SCREENSHOT), false),
+                "{bad}"
+            );
+        }
+        // The save hotkey's combination turns screenshots off.
+        assert_eq!(shot(json!("Alt+F10")).0.screenshot_hotkey, None);
+        let both = edit(|m| {
+            m.insert("saveHotkey".into(), json!("Alt+F11"));
+        });
+        assert_eq!(p(&both).0.screenshot_hotkey, None);
+        assert_eq!(
+            p(&both).0.save_hotkey,
+            HotkeyBinding::DEFAULT_SCREENSHOT,
+            "the save hotkey wins"
+        );
+
+        // Written after the 2.0 keys, as the binding or "None", and read back.
+        let mut c = Config::defaults(root());
+        let j = to_json(&c);
+        assert!(j.contains("\"screenshotHotkey\": \"Alt+F11\""), "{j}");
+        assert!(j.find("\"gameProfiles\"").unwrap() < j.find("\"screenshotHotkey\"").unwrap());
+        c.screenshot_hotkey = None;
+        let j = to_json(&c);
+        assert!(j.contains("\"screenshotHotkey\": \"None\""), "{j}");
+        assert_eq!(p(&j), (c.clone(), false));
+        c.screenshot_hotkey = HotkeyBinding::parse("Shift+Divide");
+        assert_eq!(p(&to_json(&c)), (c, false));
+    }
+
+    #[test]
     fn discord_migration() {
         let with = |ex: Value, track: Option<Value>| {
             edit(|o| {
@@ -1528,14 +1613,15 @@ mod tests {
     fn stage4_keys_order_and_round_trip() {
         let mut c = Config::defaults(root());
         let j = to_json(&c);
-        assert_eq!(KNOWN_KEYS.len(), 20);
+        assert_eq!(KNOWN_KEYS.len(), 21);
         assert_eq!(
             KNOWN_KEYS[16..],
             [
                 "discordTrack",
                 "extraAudioTracks",
                 "recordHdr",
-                "gameProfiles"
+                "gameProfiles",
+                "screenshotHotkey"
             ]
         );
         let pos: Vec<usize> = KNOWN_KEYS

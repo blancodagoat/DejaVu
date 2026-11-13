@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dejavu_core::apps::{AppState, DiscordState};
 use dejavu_core::audio_devices::DeviceChoice;
@@ -65,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCSTR, PCWSTR, Result, w};
 
-use crate::hotkeys::{HotkeyThread, Signal};
+use crate::hotkeys::{HotkeyThread, Press, Signal};
 use crate::indicator::Indicator;
 use crate::jobs::{self, JobService};
 use crate::library::{self, Library, LibraryPaths, RootWatch};
@@ -86,6 +86,8 @@ const TRAY_ID: u32 = 1;
 const ID_EXIT: u32 = 1;
 const ID_SAVE: u32 = 2;
 const ID_PAUSE: u32 = 3;
+/// How long a screenshot pressed during a save waits for the engine to come back.
+const SHOT_WAIT_FOR_SAVE: Duration = Duration::from_secs(5);
 const WATCHDOG: Duration = Duration::from_secs(10);
 /// The pulse that re-syncs the pause UI with the buffer's real state.
 const PULSE_TIMER: usize = 1;
@@ -500,6 +502,8 @@ pub struct App {
     fps_choices: Arc<Vec<u32>>,
     buffer: ReplayBuffer,
     saving: Arc<AtomicBool>,
+    /// A screenshot is being taken; a press meanwhile is ignored.
+    shooting: Arc<AtomicBool>,
     hotkeys: Arc<Mutex<Option<HotkeyThread>>>,
     /// The opt-in background update check; dropped (stopped, not joined) at exit.
     notifier: Arc<Mutex<Option<Notifier>>>,
@@ -549,6 +553,7 @@ impl App {
             fps_choices: Arc::new(config::build_fps_choices(native::max_display_refresh())),
             buffer,
             saving: Arc::new(AtomicBool::new(false)),
+            shooting: Arc::new(AtomicBool::new(false)),
             hotkeys: Arc::new(Mutex::new(None)),
             notifier: Arc::new(Mutex::new(None)),
             first_run,
@@ -591,6 +596,30 @@ impl App {
         self.cfg().save_hotkey
     }
 
+    /// The screenshot hotkey; `None` is off.
+    pub(crate) fn screenshot_hotkey(&self) -> Option<HotkeyBinding> {
+        self.cfg().screenshot_hotkey
+    }
+
+    /// `suspend_hotkey` for the screenshot hotkey's dialog.
+    pub(crate) fn suspend_screenshot_hotkey(&self, armed: bool) {
+        let keys = self.keys();
+        if armed {
+            keys.register_shot(None);
+        } else {
+            keys.register_shot(self.cfg().screenshot_hotkey);
+        }
+    }
+
+    /// Sets the screenshot hotkey (`None` turns it off): registered first, saved only
+    /// when Windows took it. `Err` says why it was refused.
+    pub(crate) fn rebind_screenshot(
+        &self,
+        candidate: Option<HotkeyBinding>,
+    ) -> std::result::Result<(), String> {
+        rebind_shot(&self.settings, &self.keys(), candidate)
+    }
+
     /// A Choice or Toggle pick (1.4 order: set, restart where marked, then save). The
     /// restart is synchronous and bounded by two engine ops.
     fn apply_setting(&self, cmd: &Command) {
@@ -614,7 +643,10 @@ impl App {
         let me = self.clone();
         let (hotkeys, hotkey_ok) = HotkeyThread::spawn(
             binding,
-            Box::new(move || me.request_save()),
+            Box::new(move |press| match press {
+                Press::Save => me.request_save(),
+                Press::Screenshot => me.request_screenshot(),
+            }),
             Box::new(|signal| match signal {
                 // A second launch opens the window (queued while the loop starts).
                 // Without a window this session, 1.4's balloon is all there is.
@@ -635,6 +667,8 @@ impl App {
         if let Some(instance) = INSTANCE.get() {
             instance.listen(hotkeys.hwnd());
         }
+        let shot = self.cfg().screenshot_hotkey;
+        let shot_ok = shot.is_none_or(|b| hotkeys.register_screenshot(Some(b)));
         *lock(&self.hotkeys) = Some(hotkeys);
 
         // The config lock is released before any window call.
@@ -734,6 +768,16 @@ impl App {
                     "{binding} is taken by another app. Edit {} to rebind.",
                     paths::config_path().display()
                 ),
+                Icon::Warning,
+            );
+        }
+        if let (false, Some(b)) = (shot_ok, shot) {
+            log::write(&format!(
+                "screenshot hotkey {b} could not be registered; another app holds it"
+            ));
+            balloon(
+                "Screenshot hotkey unavailable",
+                &format!("{b} is taken by another app. Change it in Settings."),
                 Icon::Warning,
             );
         }
@@ -860,6 +904,82 @@ impl App {
                         chime::failure();
                     }
                     failure_balloon("Save failed", &msg, Icon::Error);
+                }
+            }
+        });
+    }
+
+    /// Saves the newest recorded frame as a PNG in the clips folder, on a worker.
+    /// Callable from any thread; a press while one is being taken is ignored. As in
+    /// `request_save`, nothing here blocks, logs or snapshots processes before the
+    /// worker exists. Without a recorded frame (paused, given up) it logs and does
+    /// nothing; a press during a save waits on the worker for the engine to return.
+    pub fn request_screenshot(&self) {
+        if self
+            .shooting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let reset = SavingReset(self.shooting.clone());
+        let source = save_name_source(native::foreground_pid(), std::process::id());
+        let app = self.clone();
+        spawn_mta("DejaVu screenshot", move || {
+            let _reset = reset;
+            log::write("screenshot requested");
+            let started = Instant::now();
+            let frame = loop {
+                match app.buffer.snapshot() {
+                    Ok(f) => break Ok(f),
+                    Err(e)
+                        if app.buffer.saves_in_flight() > 0
+                            && started.elapsed() < SHOT_WAIT_FOR_SAVE =>
+                    {
+                        let _ = e;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => break Err(e),
+                }
+            };
+            let frame = match frame {
+                Ok(f) => f,
+                Err(e) => {
+                    log::write(&format!("screenshot: no frame ({e})"));
+                    return;
+                }
+            };
+            let name = match source {
+                NameSource::Foreground(pid) => native::app_name(pid),
+                NameSource::LastGame => last_game_key().unwrap_or_else(|| UNKNOWN.to_string()),
+            };
+            let root = app.cfg().save_root.clone();
+            let result = catch_unwind(AssertUnwindSafe(|| write_screenshot(&frame, &root, &name)))
+                .unwrap_or_else(|payload| Err(payload_text(&*payload).to_string()));
+            match result {
+                Ok(path) => {
+                    log::write(&format!(
+                        "saved screenshot {} ({}x{}, {} ms)",
+                        file_name(&path),
+                        frame.width,
+                        frame.height,
+                        started.elapsed().as_millis()
+                    ));
+                    if app.cfg().save_sound {
+                        chime::success();
+                    }
+                    let text = file_name(&path);
+                    post(move || {
+                        LAST_SAVED.with(|l| *l.borrow_mut() = Some(path));
+                        show_balloon("Screenshot saved", &text, Icon::None);
+                    });
+                }
+                Err(msg) => {
+                    log::write(&format!("screenshot failed: {msg}"));
+                    if app.cfg().save_sound {
+                        chime::failure();
+                    }
+                    failure_balloon("Screenshot failed", &msg, Icon::Error);
                 }
             }
         });
@@ -1084,6 +1204,28 @@ fn expand_env(s: &str) -> String {
         }
         String::from_utf16_lossy(&buf[..written as usize - 1])
     }
+}
+
+/// Encodes `frame` and writes it as `<name>_<stamp>.png` in `root` through a part file,
+/// so a half-written screenshot never sits under a real name.
+fn write_screenshot(
+    frame: &dejavu_win::imaging::Rgba,
+    root: &Path,
+    name: &str,
+) -> std::result::Result<PathBuf, String> {
+    let png = dejavu_win::imaging::encode_png(frame)?;
+    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let now = chrono::Local::now().naive_local();
+    let path = dejavu_core::shot::screenshot_path(root, name, now, &|p| p.exists());
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let written = std::fs::write(&part, &png).and_then(|_| std::fs::rename(&part, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(path)
 }
 
 fn file_name(path: &Path) -> String {
@@ -1522,6 +1664,20 @@ fn reveal_last_saved() {
     if !path.is_file() {
         return;
     }
+    // A screenshot opens in the default image viewer; a clip is shown in its folder.
+    if dejavu_core::shot::is_screenshot(&path) {
+        unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &HSTRING::from(path.as_os_str()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        return;
+    }
     shellops::reveal(&path);
 }
 
@@ -1592,6 +1748,9 @@ const ID_CHECK_UPDATES: u32 = 9;
 const ID_OPEN_WINDOW: u32 = 11;
 /// The App audio submenu's `More...`: the Audio page.
 const ID_APPS_MORE: u32 = 12;
+const ID_SCREENSHOT: u32 = 13;
+const ID_CHANGE_SHOT_HOTKEY: u32 = 14;
+const ID_SHOT_HOTKEY_OFF: u32 = 15;
 const ID_TOGGLE: u32 = 20;
 const ID_BUFFER: u32 = 100;
 const ID_QUALITY: u32 = 200;
@@ -1684,6 +1843,12 @@ pub(crate) enum Command {
     OpenWindow,
     Exit,
     Save,
+    /// The screenshot hotkey's action, from the tray.
+    Screenshot,
+    /// Settings: the screenshot hotkey's dialog.
+    ChangeScreenshotHotkey,
+    /// Settings: turns the screenshot hotkey off.
+    ScreenshotHotkeyOff,
     Pause,
     OpenFolder,
     ChangeFolder,
@@ -1746,6 +1911,9 @@ impl Command {
             Command::OpenWindow => ID_OPEN_WINDOW,
             Command::Exit => ID_EXIT,
             Command::Save => ID_SAVE,
+            Command::Screenshot => ID_SCREENSHOT,
+            Command::ChangeScreenshotHotkey => ID_CHANGE_SHOT_HOTKEY,
+            Command::ScreenshotHotkeyOff => ID_SHOT_HOTKEY_OFF,
             Command::Pause => ID_PAUSE,
             Command::OpenFolder => ID_OPEN_FOLDER,
             Command::ChangeFolder => ID_CHANGE_FOLDER,
@@ -1787,6 +1955,9 @@ impl Command {
             ID_OPEN_WINDOW => Command::OpenWindow,
             ID_EXIT => Command::Exit,
             ID_SAVE => Command::Save,
+            ID_SCREENSHOT => Command::Screenshot,
+            ID_CHANGE_SHOT_HOTKEY => Command::ChangeScreenshotHotkey,
+            ID_SHOT_HOTKEY_OFF => Command::ScreenshotHotkeyOff,
             ID_PAUSE => Command::Pause,
             ID_OPEN_FOLDER => Command::OpenFolder,
             ID_CHANGE_FOLDER => Command::ChangeFolder,
@@ -1868,12 +2039,21 @@ fn pause_label(running: bool) -> &'static str {
     }
 }
 
+/// The tray's screenshot item, with its hotkey when one is set.
+fn screenshot_label(c: &Config) -> String {
+    match c.screenshot_hotkey {
+        Some(b) => format!("Save screenshot\t{b}"),
+        None => "Save screenshot".into(),
+    }
+}
+
 /// The quick-actions tray menu. The ids of the items it dropped stay reserved: Settings
 /// and the fallback menu still run those commands.
 fn menu_entries(c: &Config, running: bool) -> Vec<Entry> {
     vec![
         Entry::Item(Command::OpenWindow, "Open DejaVu".into()),
         Entry::Item(Command::Save, format!("Save now\t{}", c.save_hotkey)),
+        Entry::Item(Command::Screenshot, screenshot_label(c)),
         Entry::Item(Command::Pause, pause_label(running).to_string()),
         Entry::Sep,
         Entry::Apps,
@@ -2131,6 +2311,8 @@ trait Registrar {
     /// Replaces the registration with `b`; false when Windows refused it.
     fn register(&self, b: HotkeyBinding) -> bool;
     fn unregister(&self);
+    /// Replaces the screenshot hotkey's registration; `None` releases it.
+    fn register_shot(&self, b: Option<HotkeyBinding>) -> bool;
 }
 
 /// The app's hotkey thread; before it exists nothing registers.
@@ -2146,17 +2328,35 @@ impl Registrar for AppKeys<'_> {
             h.unregister();
         }
     }
+
+    fn register_shot(&self, b: Option<HotkeyBinding>) -> bool {
+        lock(self.0)
+            .as_ref()
+            .is_some_and(|h| h.register_screenshot(b))
+    }
 }
 
 /// Re-reads an untrusted config. When the user's file holds another hotkey than the
 /// stand-in that was registered at startup, that one is registered now; if Windows
 /// refuses it the old one stays, so the app is never left without a working hotkey.
 fn reread(settings: &Settings, keys: &dyn Registrar) {
-    let before = settings.read().save_hotkey;
+    let (before, shot_before) = {
+        let c = settings.read();
+        (c.save_hotkey, c.screenshot_hotkey)
+    };
     if !settings.reconcile() {
         return;
     }
-    let now = settings.read().save_hotkey;
+    let (now, shot_now) = {
+        let c = settings.read();
+        (c.save_hotkey, c.screenshot_hotkey)
+    };
+    let shot_changed = shot_now != shot_before;
+    // Both share one window, so a file that swaps the two combinations only works
+    // with the old screenshot hotkey released before the save hotkey moves.
+    if shot_changed {
+        keys.register_shot(None);
+    }
     if now != before {
         keys.unregister();
         if !keys.register(now) {
@@ -2165,6 +2365,17 @@ fn reread(settings: &Settings, keys: &dyn Registrar) {
             ));
             keys.register(before);
         }
+    }
+    if shot_changed && !keys.register_shot(shot_now) {
+        log::write("the screenshot hotkey from config.json could not be registered");
+        // The save hotkey may now hold the old combination: then screenshots go off.
+        let kept = if keys.register_shot(shot_before) {
+            shot_before
+        } else {
+            keys.register_shot(None);
+            None
+        };
+        settings.update(|c| c.screenshot_hotkey = kept);
     }
 }
 
@@ -2180,6 +2391,12 @@ fn edit<R>(settings: &Settings, keys: &dyn Registrar, f: impl FnOnce(&mut Config
 fn rebind(settings: &Settings, keys: &dyn Registrar, candidate: HotkeyBinding) -> bool {
     // Re-read first: the "old" binding below must be the one actually registered.
     reread(settings, keys);
+    if let Some(why) =
+        dejavu_core::shot::save_conflict(candidate, settings.read().screenshot_hotkey)
+    {
+        log::write(&format!("save hotkey not changed: {why}"));
+        return false;
+    }
     keys.unregister();
     if keys.register(candidate) {
         settings.update(|c| c.save_hotkey = candidate);
@@ -2188,6 +2405,37 @@ fn rebind(settings: &Settings, keys: &dyn Registrar, candidate: HotkeyBinding) -
     }
     keys.register(settings.read().save_hotkey);
     false
+}
+
+/// `rebind` for the screenshot hotkey; `None` turns it off. The save hotkey's
+/// combination is refused before anything is touched; a combination Windows refuses
+/// puts the old one back. Saved only on success, never over an unreadable config.
+fn rebind_shot(
+    settings: &Settings,
+    keys: &dyn Registrar,
+    candidate: Option<HotkeyBinding>,
+) -> std::result::Result<(), String> {
+    reread(settings, keys);
+    let (save, old) = {
+        let c = settings.read();
+        (c.save_hotkey, c.screenshot_hotkey)
+    };
+    if let Some(why) = candidate.and_then(|b| dejavu_core::shot::screenshot_conflict(save, b)) {
+        log::write(&format!("screenshot hotkey not changed: {why}"));
+        return Err(why);
+    }
+    if !keys.register_shot(candidate) {
+        keys.register_shot(old);
+        let why = match candidate {
+            Some(b) => format!("{b} is taken by another app."),
+            None => "the hotkey thread is not running.".into(),
+        };
+        log::write(&format!("screenshot hotkey not changed: {why}"));
+        return Err(why);
+    }
+    settings.update(|c| c.screenshot_hotkey = candidate);
+    settings.persist();
+    Ok(())
 }
 
 /// A Choice or Toggle pick on the settings: applied (after a re-read if untrusted) and
@@ -2786,6 +3034,11 @@ fn dispatch(cmd: Command, owner: Option<isize>) {
     match cmd {
         Command::OpenWindow => open_window(hwnd),
         Command::Save => app.request_save(),
+        Command::Screenshot => app.request_screenshot(),
+        Command::ChangeScreenshotHotkey => hotkey_dialog::show_screenshot_owned(&app, dialog_owner),
+        Command::ScreenshotHotkeyOff => {
+            let _ = app.rebind_screenshot(None);
+        }
         Command::Pause => toggle_pause(),
         Command::Exit => {
             note_exit(ExitReason::TrayExit);
@@ -3045,6 +3298,7 @@ mod tests {
             [
                 "Open DejaVu",
                 "Save now\tAlt+F10",
+                "Save screenshot\tAlt+F11",
                 "Pause buffering",
                 "-",
                 "App audio >",
@@ -3054,11 +3308,22 @@ mod tests {
         );
         assert!(matches!(&entries[0], Entry::Item(Command::OpenWindow, _)));
         assert!(matches!(&entries[1], Entry::Item(Command::Save, _)));
-        assert!(matches!(&entries[2], Entry::Item(Command::Pause, _)));
-        assert!(matches!(&entries[4], Entry::Apps));
-        assert!(matches!(&entries[5], Entry::Item(Command::OpenFolder, _)));
-        assert!(matches!(&entries[6], Entry::Item(Command::Exit, _)));
-        assert_eq!(labels(&menu_entries(&c, false))[2], "Resume buffering");
+        assert!(matches!(&entries[2], Entry::Item(Command::Screenshot, _)));
+        assert!(matches!(&entries[3], Entry::Item(Command::Pause, _)));
+        assert!(matches!(&entries[5], Entry::Apps));
+        assert!(matches!(&entries[6], Entry::Item(Command::OpenFolder, _)));
+        assert!(matches!(&entries[7], Entry::Item(Command::Exit, _)));
+        assert_eq!(labels(&menu_entries(&c, false))[3], "Resume buffering");
+        let mut off = cfg();
+        off.screenshot_hotkey = None;
+        assert_eq!(labels(&menu_entries(&off, true))[2], "Save screenshot");
+        for cmd in [
+            Command::Screenshot,
+            Command::ChangeScreenshotHotkey,
+            Command::ScreenshotHotkeyOff,
+        ] {
+            assert_eq!(Command::from_id(cmd.id(&FPS), &FPS), Some(cmd));
+        }
         // The hotkey shown is the configured one.
         let mut other = cfg();
         other.save_hotkey = HotkeyBinding::parse("Ctrl+Shift+S").unwrap();
@@ -3615,13 +3880,15 @@ mod tests {
     struct FakeKeys {
         taken: Vec<HotkeyBinding>,
         registered: StdMutex<Option<HotkeyBinding>>,
+        shot: StdMutex<Option<HotkeyBinding>>,
         calls: StdMutex<Vec<String>>,
     }
 
     impl Registrar for FakeKeys {
         fn register(&self, b: HotkeyBinding) -> bool {
             lock(&self.calls).push(format!("register {b}"));
-            let ok = !self.taken.contains(&b);
+            // One window: Windows refuses a combination its other id already holds.
+            let ok = !self.taken.contains(&b) && *lock(&self.shot) != Some(b);
             *lock(&self.registered) = ok.then_some(b);
             ok
         }
@@ -3629,6 +3896,110 @@ mod tests {
             lock(&self.calls).push("unregister".into());
             *lock(&self.registered) = None;
         }
+        fn register_shot(&self, b: Option<HotkeyBinding>) -> bool {
+            let shown = b.map_or_else(|| "off".to_string(), |b| b.to_string());
+            lock(&self.calls).push(format!("shot {shown}"));
+            let ok =
+                b.is_none_or(|b| !self.taken.contains(&b) && *lock(&self.registered) != Some(b));
+            *lock(&self.shot) = if ok { b } else { None };
+            ok
+        }
+    }
+
+    #[test]
+    fn the_screenshot_hotkey_rebinds_refuses_and_turns_off() {
+        let path = temp_config("rebind-shot");
+        config::save(&cfg(), &path);
+        let original = std::fs::read(&path).unwrap();
+        let keys = FakeKeys {
+            taken: vec![binding("Win+G")],
+            ..Default::default()
+        };
+        let store = Settings::new(cfg(), path.clone(), true);
+
+        // The save hotkey's combination: refused before anything is touched.
+        let why = rebind_shot(&store, &keys, Some(HotkeyBinding::DEFAULT_SAVE)).unwrap_err();
+        assert_eq!(why, "Alt+F10 is the save hotkey.");
+        assert!(lock(&keys.calls).is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // Taken by another app: the old one goes back, nothing is saved.
+        let why = rebind_shot(&store, &keys, Some(binding("Win+G"))).unwrap_err();
+        assert_eq!(why, "Win+G is taken by another app.");
+        assert_eq!(*lock(&keys.calls), ["shot Win+G", "shot Alt+F11"]);
+        assert_eq!(*lock(&keys.shot), Some(HotkeyBinding::DEFAULT_SCREENSHOT));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // A numpad key: registered and saved.
+        lock(&keys.calls).clear();
+        rebind_shot(&store, &keys, Some(binding("Ctrl+NumPad1"))).unwrap();
+        assert_eq!(*lock(&keys.calls), ["shot Ctrl+NumPad1"]);
+        assert_eq!(
+            store.read().screenshot_hotkey,
+            Some(binding("Ctrl+NumPad1"))
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("\"screenshotHotkey\": \"Ctrl+NumPad1\""),
+            "{saved}"
+        );
+
+        // Off: released and saved as "None".
+        rebind_shot(&store, &keys, None).unwrap();
+        assert_eq!(*lock(&keys.shot), None);
+        assert_eq!(store.read().screenshot_hotkey, None);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"screenshotHotkey\": \"None\""), "{saved}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_save_hotkey_never_takes_the_screenshot_hotkey() {
+        let path = temp_config("rebind-save-vs-shot");
+        config::save(&cfg(), &path);
+        let original = std::fs::read(&path).unwrap();
+        let keys = FakeKeys::default();
+        let store = Settings::new(cfg(), path.clone(), true);
+        assert!(!rebind(&store, &keys, HotkeyBinding::DEFAULT_SCREENSHOT));
+        assert!(lock(&keys.calls).is_empty(), "nothing unregistered");
+        assert_eq!(store.read().save_hotkey, HotkeyBinding::DEFAULT_SAVE);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // With screenshots off the combination is free.
+        rebind_shot(&store, &keys, None).unwrap();
+        assert!(rebind(&store, &keys, HotkeyBinding::DEFAULT_SCREENSHOT));
+        assert_eq!(store.read().save_hotkey, HotkeyBinding::DEFAULT_SCREENSHOT);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_screenshot_is_written_named_like_a_clip() {
+        let d = dejavu_core::testdir::TestDir::new("dejavu-ui", "screenshot-write");
+        let root = d.join("clips");
+        let frame = dejavu_win::imaging::Rgba {
+            width: 3,
+            height: 2,
+            pixels: [10u8, 20, 30, 255].repeat(6),
+        };
+        let _com = ComGuard::mta();
+        let a = write_screenshot(&frame, &root, "Valorant").unwrap();
+        let b = write_screenshot(&frame, &root, "Valorant").unwrap();
+        let name = file_name(&a);
+        assert!(
+            name.starts_with("Valorant_") && name.ends_with(".png"),
+            "{name}"
+        );
+        assert_ne!(
+            a, b,
+            "a second screenshot in the same second never overwrites"
+        );
+        let back = dejavu_win::imaging::decode_file(&a).unwrap();
+        assert_eq!(back, frame);
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 
     fn binding(text: &str) -> HotkeyBinding {
@@ -3867,6 +4238,31 @@ mod tests {
         edit(&store, &keys, |c| c.fps = 30);
         assert!(lock(&keys.calls).is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_reread_that_swaps_the_two_hotkeys_registers_both() {
+        let d = dejavu_core::testdir::TestDir::new("dejavu-ui", "reread-swap");
+        let path = d.join("config.json");
+        let mut user = cfg();
+        user.save_hotkey = binding("Ctrl+F9");
+        user.screenshot_hotkey = Some(HotkeyBinding::DEFAULT_SAVE);
+        config::save(&user, &path);
+        // The defaults were registered at startup.
+        let keys = FakeKeys {
+            registered: StdMutex::new(Some(HotkeyBinding::DEFAULT_SAVE)),
+            shot: StdMutex::new(Some(HotkeyBinding::DEFAULT_SCREENSHOT)),
+            ..Default::default()
+        };
+        let store = Settings::new(cfg(), path.clone(), false);
+        edit(&store, &keys, |c| c.quality = Quality::Low);
+        assert_eq!(*lock(&keys.registered), Some(binding("Ctrl+F9")));
+        assert_eq!(*lock(&keys.shot), Some(HotkeyBinding::DEFAULT_SAVE));
+        let c = store.read().clone();
+        assert_eq!(
+            (c.save_hotkey, c.screenshot_hotkey),
+            (binding("Ctrl+F9"), Some(HotkeyBinding::DEFAULT_SAVE))
+        );
     }
 
     #[test]

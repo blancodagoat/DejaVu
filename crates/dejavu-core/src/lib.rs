@@ -33,6 +33,7 @@ pub mod profiles;
 pub mod remux_plan;
 pub mod selftidy;
 pub mod shell;
+pub mod shot;
 pub mod shrink_store;
 pub mod size_policy;
 pub mod testdir;

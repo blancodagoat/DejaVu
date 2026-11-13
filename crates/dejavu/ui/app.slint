@@ -53,6 +53,8 @@ export global SettingsVm {
     callback check-updates;
     callback toggle-startup;
     callback change-hotkey;
+    callback change-shot-hotkey;
+    callback shot-hotkey-off;
     callback restart-admin;
     callback open-folder;
     callback change-folder;
@@ -487,6 +489,8 @@ export component AppWindow inherits Window {
                         check-updates => { SettingsVm.check-updates(); }
                         toggle-startup => { SettingsVm.toggle-startup(); }
                         change-hotkey => { SettingsVm.change-hotkey(); }
+                        change-shot-hotkey => { SettingsVm.change-shot-hotkey(); }
+                        shot-hotkey-off => { SettingsVm.shot-hotkey-off(); }
                         restart-admin => { SettingsVm.restart-admin(); }
                         open-folder => { SettingsVm.open-folder(); }
                         change-folder => { SettingsVm.change-folder(); }

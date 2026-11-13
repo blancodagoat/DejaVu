@@ -1,4 +1,5 @@
-//! The global save hotkey and the single-instance signals (port of HotkeyWindow.cs).
+//! The global save and screenshot hotkeys and the single-instance signals (port of
+//! HotkeyWindow.cs; the screenshot hotkey is new in 2.0).
 //!
 //! Deviation 1: the window lives on its own thread, `DejaVu hotkeys`, so a busy shell
 //! thread (an open tray menu, a modal folder picker, a settings restart) can never delay
@@ -32,10 +33,34 @@ pub const WM_APP_QUIT: u32 = WM_APP + 18;
 const WM_APP_REGISTER: u32 = WM_APP + 20;
 const WM_APP_UNREGISTER: u32 = WM_APP + 21;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 22;
+/// `register_screenshot` from another thread: wParam = fsModifiers, lParam = virtual key.
+const WM_APP_REGISTER_SHOT: u32 = WM_APP + 23;
+const WM_APP_UNREGISTER_SHOT: u32 = WM_APP + 24;
 
-/// The one hotkey id (1.4's `HotkeyId.Save`).
+/// 1.4's `HotkeyId.Save`.
 const SAVE_ID: i32 = 1;
+/// The screenshot hotkey (2.0).
+const SHOT_ID: i32 = 2;
 const JOIN_WAIT: Duration = Duration::from_secs(2);
+
+/// Which hotkey was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Press {
+    Save,
+    Screenshot,
+}
+
+impl Press {
+    /// `WM_HOTKEY`'s wParam is the id the key was registered under. Anything but the
+    /// screenshot id is a save, as every press was in 1.x.
+    fn from_id(id: usize) -> Press {
+        if id == SHOT_ID as usize {
+            Press::Screenshot
+        } else {
+            Press::Save
+        }
+    }
+}
 
 /// What a later launch or an outside manager asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +70,7 @@ pub enum Signal {
 }
 
 struct Handlers {
-    on_press: Box<dyn Fn() + Send>,
+    on_press: Box<dyn Fn(Press) + Send>,
     on_signal: Box<dyn Fn(Signal) + Send>,
 }
 
@@ -67,7 +92,7 @@ impl HotkeyThread {
     /// succeeded (false for an invalid binding or one another app holds).
     pub fn spawn(
         b: HotkeyBinding,
-        on_press: Box<dyn Fn() + Send>,
+        on_press: Box<dyn Fn(Press) + Send>,
         on_signal: Box<dyn Fn(Signal) + Send>,
     ) -> (HotkeyThread, bool) {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<(isize, bool)>(1);
@@ -125,6 +150,33 @@ impl HotkeyThread {
         r.0 != 0
     }
 
+    /// Replaces the screenshot hotkey's registration with `b`; `None` only releases it.
+    /// Blocks until the hotkey thread answered; false when Windows refused `b`.
+    pub fn register_screenshot(&self, b: Option<HotkeyBinding>) -> bool {
+        if self.hwnd == 0 {
+            return false;
+        }
+        let hwnd = HWND(self.hwnd as *mut _);
+        let Some(b) = b else {
+            unsafe {
+                SendMessageW(hwnd, WM_APP_UNREGISTER_SHOT, None, None);
+            }
+            return true;
+        };
+        if !b.is_valid() {
+            return false;
+        }
+        let r = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_APP_REGISTER_SHOT,
+                Some(WPARAM(b.modifiers() as usize)),
+                Some(LPARAM(b.key as isize)),
+            )
+        };
+        r.0 != 0
+    }
+
     /// Releases the registration. Blocks until the hotkey thread answered.
     pub fn unregister(&self) {
         if self.hwnd == 0 {
@@ -162,7 +214,7 @@ fn run(b: HotkeyBinding, handlers: Handlers, ready: mpsc::SyncSender<(isize, boo
         return;
     };
     HANDLERS.with(|h| *h.borrow_mut() = Some(handlers));
-    let ok = b.is_valid() && register_now(hwnd, b.modifiers(), b.key);
+    let ok = b.is_valid() && register_now(hwnd, SAVE_ID, b.modifiers(), b.key);
     let _ = ready.send((hwnd.0 as isize, ok));
 
     let mut msg = MSG::default();
@@ -209,10 +261,10 @@ fn create_window() -> Option<HWND> {
     }
 }
 
-fn register_now(hwnd: HWND, modifiers: u32, vk: u32) -> bool {
+fn register_now(hwnd: HWND, id: i32, modifiers: u32, vk: u32) -> bool {
     unsafe {
-        let _ = UnregisterHotKey(Some(hwnd), SAVE_ID);
-        RegisterHotKey(Some(hwnd), SAVE_ID, HOT_KEY_MODIFIERS(modifiers), vk).is_ok()
+        let _ = UnregisterHotKey(Some(hwnd), id);
+        RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(modifiers), vk).is_ok()
     }
 }
 
@@ -226,7 +278,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
-            with_handlers(|h| (h.on_press)());
+            let press = Press::from_id(wparam.0);
+            with_handlers(|h| (h.on_press)(press));
             LRESULT(0)
         }
         WM_APP_SHOW_SETTINGS => {
@@ -237,7 +290,18 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             with_handlers(|h| (h.on_signal)(Signal::Quit));
             LRESULT(0)
         }
-        WM_APP_REGISTER => LRESULT(register_now(hwnd, wparam.0 as u32, lparam.0 as u32) as isize),
+        WM_APP_REGISTER => {
+            LRESULT(register_now(hwnd, SAVE_ID, wparam.0 as u32, lparam.0 as u32) as isize)
+        }
+        WM_APP_REGISTER_SHOT => {
+            LRESULT(register_now(hwnd, SHOT_ID, wparam.0 as u32, lparam.0 as u32) as isize)
+        }
+        WM_APP_UNREGISTER_SHOT => {
+            unsafe {
+                let _ = UnregisterHotKey(Some(hwnd), SHOT_ID);
+            }
+            LRESULT(0)
+        }
         WM_APP_UNREGISTER => {
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), SAVE_ID);
@@ -247,6 +311,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         WM_APP_SHUTDOWN => {
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), SAVE_ID);
+                let _ = UnregisterHotKey(Some(hwnd), SHOT_ID);
                 let _ = DestroyWindow(hwnd);
                 PostQuitMessage(0);
             }
@@ -283,6 +348,18 @@ mod tests {
         shift: true,
         win: false,
     };
+    const RARE_SHOT: HotkeyBinding = HotkeyBinding {
+        key: 0x86, // F23
+        ..RARE
+    };
+
+    #[test]
+    fn a_press_names_its_hotkey_by_id() {
+        assert_eq!(Press::from_id(SAVE_ID as usize), Press::Save);
+        assert_eq!(Press::from_id(SHOT_ID as usize), Press::Screenshot);
+        // An id this window never registered is a save, as every press was in 1.x.
+        assert_eq!(Press::from_id(0), Press::Save);
+    }
 
     fn post(hwnd: isize, msg: u32, wparam: usize) {
         unsafe {
@@ -300,10 +377,12 @@ mod tests {
     #[test]
     fn invalid_binding_is_refused() {
         let invalid = HotkeyBinding { key: 0x12, ..RARE }; // a bare modifier
-        let (t, ok) = HotkeyThread::spawn(invalid, Box::new(|| {}), Box::new(|_| {}));
+        let (t, ok) = HotkeyThread::spawn(invalid, Box::new(|_| {}), Box::new(|_| {}));
         assert!(!ok);
         assert_ne!(t.hwnd(), 0);
         assert!(!t.register(invalid));
+        assert!(!t.register_screenshot(Some(invalid)));
+        assert!(t.register_screenshot(None), "turning it off always works");
         t.shutdown();
     }
 
@@ -314,9 +393,11 @@ mod tests {
         let (e1, e2) = (events.clone(), events.clone());
         let (t, ok) = HotkeyThread::spawn(
             RARE,
-            Box::new(move || {
+            Box::new(move |press| {
                 let on_hotkey_thread = std::thread::current().name() == Some("DejaVu hotkeys");
-                e1.lock().unwrap().push(format!("press {on_hotkey_thread}"));
+                e1.lock()
+                    .unwrap()
+                    .push(format!("{press:?} {on_hotkey_thread}"));
             }),
             Box::new(move |s| e2.lock().unwrap().push(format!("{s:?}"))),
         );
@@ -328,18 +409,24 @@ mod tests {
         let hwnd = t.hwnd();
         // WM_HOTKEY as the system would deliver it.
         post(hwnd, WM_HOTKEY, SAVE_ID as usize);
+        post(hwnd, WM_HOTKEY, SHOT_ID as usize);
         post(hwnd, WM_APP_SHOW_SETTINGS, 0);
         post(hwnd, WM_APP_QUIT, 0);
-        wait_for(&events, 3);
+        wait_for(&events, 4);
         assert_eq!(
             *events.lock().unwrap(),
-            ["press true", "ShowSettings", "Quit"]
+            ["Save true", "Screenshot true", "ShowSettings", "Quit"]
         );
 
         // Cross-thread register/unregister go through the window and answer.
         assert!(t.register(RARE));
         t.unregister();
         assert!(t.register(RARE));
+        // The screenshot hotkey is its own registration: the save's combination is
+        // refused while the save holds it, and another one registers beside it.
+        assert!(!t.register_screenshot(Some(RARE)));
+        assert!(t.register_screenshot(Some(RARE_SHOT)));
+        assert!(t.register(RARE), "the save hotkey kept its registration");
 
         let start = Instant::now();
         t.shutdown();
@@ -352,8 +439,9 @@ mod tests {
         );
 
         // The registration was released: a fresh thread can take it again.
-        let (t2, ok2) = HotkeyThread::spawn(RARE, Box::new(|| {}), Box::new(|_| {}));
+        let (t2, ok2) = HotkeyThread::spawn(RARE, Box::new(|_| {}), Box::new(|_| {}));
         assert!(ok2);
+        assert!(t2.register_screenshot(Some(RARE_SHOT)));
         t2.shutdown();
     }
 }

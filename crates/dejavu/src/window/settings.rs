@@ -801,6 +801,8 @@ impl SettingsView {
         vm.on_check_updates(simple(Command::CheckUpdates));
         vm.on_toggle_startup(simple(Command::StartWithWindows));
         vm.on_change_hotkey(simple(Command::ChangeHotkey));
+        vm.on_change_shot_hotkey(simple(Command::ChangeScreenshotHotkey));
+        vm.on_shot_hotkey_off(simple(Command::ScreenshotHotkeyOff));
         vm.on_restart_admin(simple(Command::RestartAsAdmin));
         vm.on_open_folder(simple(Command::OpenFolder));
         vm.on_change_folder(simple(Command::ChangeFolder));
@@ -1122,6 +1124,12 @@ impl Inner {
         let choice = indicator_choice(c.show_indicator, &c.indicator_style);
         vm.set_saving(SavingSettings {
             keys: strings(c.save_hotkey.to_string().split('+').map(str::to_owned)),
+            shot_keys: strings(c.screenshot_hotkey.iter().flat_map(|b| {
+                b.to_string()
+                    .split('+')
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })),
             save_sound: Toggle::SaveSound.get(c),
             indicator: INDICATOR_CHOICES
                 .iter()
@@ -1625,7 +1633,7 @@ mod tests {
         // Tab order: every control in visual order, the games in between.
         let mut order = Vec::new();
         let mut games = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..50 {
             key(w, Key::Tab);
             let id = r.ui.get_settings_focus_id();
             if id != 0 {
@@ -1645,7 +1653,9 @@ mod tests {
             order,
             (1..=9)
                 .chain([24, 25])
-                .chain(10..=14)
+                // The screenshot hotkey's Change and Turn off sit after the save hotkey.
+                .chain([10, 26, 27])
+                .chain(11..=14)
                 .chain([21])
                 .chain(15..=18)
                 .chain([20])
