@@ -822,6 +822,18 @@ impl App {
                     LAST_SAVED.with(|l| *l.borrow_mut() = newest);
                     show_balloon(title, &text, Icon::Info);
                 });
+                // Like a save: the library lists the clip now, not at its next scan (an
+                // open Clips page showed it only after a rescan). Without a library yet,
+                // its first scan finds the file.
+                let clips: Vec<PathBuf> =
+                    saved.clips().into_iter().map(Path::to_path_buf).collect();
+                if let (Some(lib), Some(first)) = (library::global(), clips.first()) {
+                    let key = first
+                        .file_name()
+                        .map(|n| dejavu_core::library::parse_clip_name(&n.to_string_lossy()).game)
+                        .unwrap_or_default();
+                    lib.note_saved(clips, key, None);
+                }
             } else if timed_out {
                 failure_balloon(
                     "Recovery skipped",
