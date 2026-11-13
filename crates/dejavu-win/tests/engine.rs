@@ -169,6 +169,13 @@ fn rotate_finalizes_with_frames() {
     assert!(rotated > 30, "rotate finalized with frames: got {rotated}");
     assert!(len(&p1) > 8_000, "segment 1: {} bytes", len(&p1));
     assert!(len(&p2) > 8_000, "segment 2: {} bytes", len(&p2));
+    // Stamped like DejaVu.exe's segments (the test manifest, build.rs), so the save
+    // below reads them through the app's reader path (`reader_mistime_fixture` in
+    // tests/remux.rs).
+    for p in [&p1, &p2] {
+        let v = testutil::mf_writer_version(p).expect("MF writer uuid box");
+        assert!(v.starts_with("10.0."), "{} writer stamp {v}", p.display());
+    }
     remux::concat(&[p1, p2], &merged).unwrap();
     assert!(
         len(&merged) > 12_000,

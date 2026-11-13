@@ -46,6 +46,15 @@ fn app_name_of_pid() {
     assert_eq!(app_name(std::process::id()), stem().to_lowercase());
 }
 
+/// build.rs embeds tests/test.manifest into every integration test binary, so this
+/// process is shown Windows 10.0 like DejaVu.exe (without it: 6.2). Media Foundation
+/// stamps that into each MP4 it writes, and the gated suites rely on it (see
+/// `reader_mistime_fixture` in tests/remux.rs).
+#[test]
+fn test_binary_has_the_app_compatibility_manifest() {
+    assert_eq!(dejavu_win::testutil::process_windows_version(), (10, 0));
+}
+
 #[test]
 fn null_window_is_not_a_window() {
     assert!(!is_window(0));

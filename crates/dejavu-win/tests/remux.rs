@@ -991,8 +991,9 @@ fn media_save_keeps_every_frame_when_the_reader_mistimes_fragments() {
 /// each fragment that holds a key at the key's `tfra` time, so a fragment whose key is
 /// not its first sample runs ahead, and at fragment 25 the times step back by 268 ms.
 /// It does so only for files whose Media Foundation writer box names Windows 10
-/// (`10.0.x`), which `DejaVu.exe` writes thanks to its manifest; a test binary has no
-/// manifest, writes `6.2.9200`, and its own segments read right. Before the fix the
+/// (`10.0.x`), which `DejaVu.exe` writes thanks to its manifest; a binary without one
+/// writes `6.2.9200` and reads right. The test binaries carry the same compatibility
+/// section (build.rs), so their own segments are stamped 10.0 too. Before the fix the
 /// save kept 414 of the 426 frames and libdav1d failed every frame up to the next key.
 fn reader_mistime_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reader-mistime.mp4")
