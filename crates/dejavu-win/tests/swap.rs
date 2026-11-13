@@ -50,7 +50,9 @@ fn fixtures() -> &'static (PathBuf, PathBuf) {
     static F: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
     F.get_or_init(|| {
         let _g = ComGuard::mta();
-        let d = dir("fixtures");
+        // The fixtures outlive this closure (the static hands them to every test), so the
+        // folder goes at process exit, not when `d` drops here.
+        let d = dir("fixtures").until_exit();
         let src = d.join("src.mp4");
         write_detail_fixture(&src, 640, 360, 30, 3, 1).unwrap();
         let out = d.join("shrunk.mp4");

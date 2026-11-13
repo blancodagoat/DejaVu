@@ -1994,8 +1994,12 @@ mod tests {
         );
         save_png("settings-licenses-whole", &img);
         // Strips of at most 9000 rows, each cut on a row of one colour (between lines).
+        // Only the page right of the rail counts: the rail's 1 px border (rail.slint, 200 px
+        // wide) runs down every row, so a whole-width row is never one colour.
+        let rail = (200.0 * SCALE) as u32;
         let row_plain = |y: u32| {
-            let row = &img.pixels[(y * img.width * 4) as usize..((y + 1) * img.width * 4) as usize];
+            let row = &img.pixels
+                [((y * img.width + rail) * 4) as usize..((y + 1) * img.width * 4) as usize];
             row.as_chunks::<4>().0.iter().all(|p| p[..3] == row[..3])
         };
         let mut text = String::new();

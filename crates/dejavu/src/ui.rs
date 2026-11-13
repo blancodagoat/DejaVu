@@ -4345,7 +4345,7 @@ mod tests {
         assert_eq!(picks[4], Command::Discord(DiscordState::Own));
         unsafe {
             assert!(capture.is_invalid());
-            assert_eq!(GetMenuItemCount(Some(menu)), 7);
+            assert_eq!(GetMenuItemCount(Some(menu)), 8);
             // Open DejaVu is the bold default.
             assert_eq!(
                 GetMenuDefaultItem(menu, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)),
@@ -4353,17 +4353,21 @@ mod tests {
             );
             assert_eq!(item(menu, 0).1, "Open DejaVu");
             assert_eq!(item(menu, 1).1, "Save now\tAlt+F10");
-            assert_eq!(item(menu, 4).1, "App audio");
             assert_eq!(
-                item(menu, 5),
+                item(menu, 2),
+                (ID_SCREENSHOT, "Save screenshot	Alt+F11".to_string(), false)
+            );
+            assert_eq!(item(menu, 5).1, "App audio");
+            assert_eq!(
+                item(menu, 6),
                 (ID_OPEN_FOLDER, "Open clips folder".to_string(), false)
             );
-            assert_eq!(item(menu, 6), (ID_EXIT, "Exit".to_string(), false));
+            assert_eq!(item(menu, 7), (ID_EXIT, "Exit".to_string(), false));
             // App audio is the one submenu: capture and every setting live in the window.
-            for pos in [0, 1, 2, 3, 5, 6] {
+            for pos in [0, 1, 2, 3, 4, 6, 7] {
                 assert!(GetSubMenu(menu, pos).is_invalid(), "{pos}");
             }
-            let audio = GetSubMenu(menu, 4);
+            let audio = GetSubMenu(menu, 5);
             // Two apps, a separator, More...
             assert_eq!(GetMenuItemCount(Some(audio)), 4);
             assert_eq!(item(audio, 0).1, "Spotify && Co");

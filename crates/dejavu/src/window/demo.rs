@@ -876,7 +876,10 @@ fn readme_screenshot() {
 #[test]
 #[ignore = "footage"]
 fn the_manifest_becomes_a_library() {
-    let footage = footage_dir().expect("DEJAVU_DEMO_FOOTAGE names the footage folder");
+    let Some(footage) = footage_dir() else {
+        println!("SKIP: DEJAVU_DEMO_FOOTAGE is not set (the footage folder)");
+        return;
+    };
     assert!(
         Demo::has_footage(&footage),
         "no manifest in {}",
