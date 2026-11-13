@@ -19,7 +19,9 @@ desktop = { max-threads = 1 }
 # show-settings and quit events), its own save hotkey and its own Win32 desktop
 # (`own_desktop` in tests/exe.rs), so they run side by side. Each still runs a capture and
 # an encoder session of its own.
-exe = { max-threads = 4 }
+# Two at a time: four exe copies beside the other groups ran the PC out of memory overnight
+# (2026-11-13, with a CI build and editor tooling also resident on a 32 GB PC).
+exe = { max-threads = 2 }
 # Screen capture (WGC or desktop duplication) of the shared display, plus the Activity
 # windows that keep it changing.
 capture = { max-threads = 1 }
@@ -33,6 +35,9 @@ encoder = { max-threads = 1 }
 # drivers allow 8 encode sessions at once; this also keeps the CPU load near the old
 # three-lane pass, which the timing tests were tuned against.
 media = { max-threads = 2 }
+# Every test no group above names. Without it those ran unbounded under test-threads = 256,
+# each in its own process, which is what used up the memory on the 2026-11-13 run.
+free = { max-threads = 4 }
 
 [profile.gated]
 default-filter = '''
@@ -53,7 +58,7 @@ failure-output = "immediate-final"
 slow-timeout = { period = "120s" }
 # More slots than tests: a test waiting for its group holds a slot, so with fewer slots a
 # queue of desktop tests would block every other group. The groups bound the real
-# concurrency (at most 6 grouped tests plus a few free ones).
+# concurrency (at most 13 tests at once: 9 in the named groups, 4 in `free`).
 test-threads = 256
 
 [profile.gated.junit]
@@ -197,3 +202,8 @@ test-group = "audio"
 [[profile.gated.overrides]]
 filter = 'binary_id(dejavu-win::apps)'
 test-group = "apps"
+
+# Last, so it only catches tests no earlier override put in a group (the first match wins).
+[[profile.gated.overrides]]
+filter = 'all()'
+test-group = "free"
