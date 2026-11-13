@@ -1714,7 +1714,7 @@ mod tests {
         assert!(vm.get_disk_low());
         assert_eq!(vm.get_disk_line(), "679 MB · 6.1 GB free, saves may fail");
         assert!(
-            count(&img, WARNING, 20, 600, 190, 660) > 20,
+            count(&img, WARNING, 20, 560, 190, 640) > 20,
             "the bar warns"
         );
     }

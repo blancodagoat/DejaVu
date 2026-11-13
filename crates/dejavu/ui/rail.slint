@@ -238,30 +238,55 @@ export component Rail {
                 overflow: elide;
             }
         }
-        // Under the disk block: a quiet link to the developer's Ko-fi page.
+        // Under the disk block: the developer's Ko-fi page, as a small accent button with a
+        // heart so it reads as an ask, not as one more line of status. Tinted at rest,
+        // filled on hover.
         Rectangle {
-            height: 28px;
-            kofi := Text {
-                x: 10px;
-                height: parent.height;
-                text: "Support DejaVu on Ko-fi";
-                font-family: Theme.font-text;
-                font-size: Theme.small;
-                color: kofi-touch.has-hover ? Theme.accent : Theme.dim;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-            kofi-touch := TouchArea {
-                x: kofi.x;
-                width: kofi.preferred-width;
-                mouse-cursor: pointer;
-                accessible-role: button;
-                accessible-label: "Support DejaVu on Ko-fi";
-                accessible-action-default => {
-                    root.pick(4, "");
+            height: 8px + 32px;
+            kofi := Rectangle {
+                x: 0;
+                y: 8px;
+                width: parent.width;
+                height: 32px;
+                border-radius: Theme.r-control;
+                border-width: 1px;
+                border-color: Theme.accent;
+                background: kofi-touch.pressed ? Theme.accent.darker(0.15)
+                    : kofi-touch.has-hover ? Theme.accent : Theme.accent.with-alpha(0.14);
+                animate background { duration: Theme.quick; }
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 7px;
+                    Path {
+                        width: 13px;
+                        height: 12px;
+                        y: (32px - 12px) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 22;
+                        fill: kofi-touch.has-hover ? Theme.on-accent : Theme.accent;
+                        commands: "M12 21.6L10.3 20C4.2 14.5 0 10.7 0 6.1 0 2.6 2.7 0 6.1 0 8.1 0 10 0.9 12 2.4 14 0.9 15.9 0 17.9 0 21.3 0 24 2.6 24 6.1 24 10.7 19.8 14.5 13.7 20Z";
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: "Support DejaVu";
+                        font-family: Theme.font-text;
+                        font-size: Theme.small;
+                        font-weight: Theme.semibold;
+                        color: kofi-touch.has-hover ? Theme.on-accent : Theme.accent;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
                 }
-                clicked => {
-                    root.pick(4, "");
+                kofi-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    accessible-role: button;
+                    accessible-label: "Support DejaVu on Ko-fi";
+                    accessible-action-default => {
+                        root.pick(4, "");
+                    }
+                    clicked => {
+                        root.pick(4, "");
+                    }
                 }
             }
         }
