@@ -888,6 +888,136 @@ fn exit_saves_the_buffer_as_an_emergency_clip() {
     );
 }
 
+/// The `vid_` stamps in the buffer, oldest first.
+fn video_stamps(buffer_dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = files(buffer_dir)
+        .into_iter()
+        .filter_map(|n| {
+            n.strip_prefix("vid_")
+                .and_then(|s| s.strip_suffix(".mp4"))
+                .map(str::to_owned)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Waits for the next rotation (a new `vid_` file: the next writer is open) and
+/// returns the stamp of the segment it rotated out, whose finalize and join are now in
+/// flight on the finalize worker.
+fn wait_for_rotation(buffer_dir: &Path) -> String {
+    let live = video_stamps(buffer_dir);
+    let old = live.last().cloned().expect("a live vid_ file");
+    let end = Instant::now() + secs(6);
+    while Instant::now() < end {
+        if video_stamps(buffer_dir).iter().any(|s| *s > old) {
+            return old;
+        }
+        thread::sleep(ms(2));
+    }
+    panic!("no rotation within 6 s");
+}
+
+/// Every segment a save made right after a rotation should hold, the rotated-out one
+/// included (it was finalizing or joining while the save listed the buffer), and a
+/// clip as long as the buffer up to the stop.
+fn holds_the_rotated_out_segment(
+    saved: &dejavu_win::remux::Saved,
+    stamp: &str,
+    from: Option<Instant>,
+) {
+    let want = format!("seg_{stamp}.mp4");
+    let segs: Vec<String> = saved
+        .runs
+        .iter()
+        .flat_map(|r| r.segments.iter())
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        segs.contains(&want),
+        "the rotated-out {want} is missing from the clip: {segs:?}"
+    );
+    // A save's own stop and start leave a gap, so only the first save's clip spans
+    // the buffer without one.
+    let Some(from) = from else {
+        return;
+    };
+    let clip = saved.newest().expect("a clip");
+    let got = length(clip);
+    // The buffer started at `from`; the clip ends at the stop. A missing segment costs
+    // a whole segment (2 s); the first frame and the stop's own tail cost well under one.
+    let span = from.elapsed().as_nanos() as i64 / 100;
+    println!("clip {} ms, buffered {} ms", got / 10_000, span / 10_000);
+    assert!(
+        got >= span - 15_000_000,
+        "clip {} ms for {} ms buffered",
+        got / 10_000,
+        span / 10_000
+    );
+}
+
+/// A save pressed just after a rotation: the rotated-out segment finalizes and joins on
+/// its own worker, and the save must wait for it rather than list the buffer without
+/// it (a clip a whole segment short just before its end).
+#[test]
+#[ignore = "desktop"]
+fn a_save_right_after_a_rotation_keeps_the_rotated_out_segment() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("rotate-save");
+    // Ten minutes of window: every segment since the start is inside it.
+    let (b, failures, buffer_dir) = buffer(&d, 2);
+    b.start();
+    let from = Instant::now();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(3));
+    for round in 0..3 {
+        let stamp = wait_for_rotation(&buffer_dir);
+        let saved = b.save("rotatetest").expect("save");
+        println!("round {round}: rotated out {stamp}");
+        holds_the_rotated_out_segment(&saved, &stamp, (round == 0).then_some(from));
+        assert!(b.running(), "buffering resumes after a save");
+        thread::sleep(secs(1));
+    }
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+    b.shutdown();
+}
+
+/// The exit's emergency save, the same way: the rotated-out segment is in the clip.
+#[test]
+#[ignore = "desktop"]
+fn an_exit_right_after_a_rotation_keeps_the_rotated_out_segment() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("rotate-exit");
+    let (b, failures, buffer_dir) = buffer(&d, 2);
+    b.start();
+    let from = Instant::now();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(3));
+    let stamp = wait_for_rotation(&buffer_dir);
+    let saved = b
+        .shutdown_saving(Some(ExitReason::TrayExit), "rotateexit")
+        .expect("an exit with a buffer saves it");
+    holds_the_rotated_out_segment(&saved, &stamp, Some(from));
+    assert_eq!(files(&buffer_dir), Vec::<String>::new());
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+}
+
 #[test]
 #[ignore = "desktop"]
 fn a_paused_buffer_still_saves_on_exit() {

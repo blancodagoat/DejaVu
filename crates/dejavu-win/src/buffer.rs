@@ -69,6 +69,55 @@ fn engine_op_wait(deadline: Instant, now: Instant) -> Duration {
         .saturating_sub(ENGINE_OP_TIMEOUT)
 }
 
+/// How long a stop may take in all before it stops waiting for rotated-out segments
+/// still finalizing or joining: one second inside the engine op that runs it, so the
+/// stop never outlasts the op and is never abandoned for it.
+const STOP_BUDGET: Duration = ENGINE_OP_TIMEOUT.saturating_sub(Duration::from_secs(1));
+
+/// How long a stop that has run for `elapsed` still waits for rotated-out segments.
+fn finalize_wait(elapsed: Duration) -> Duration {
+    STOP_BUDGET.saturating_sub(elapsed)
+}
+
+/// Rotated-out segments whose finalize and join still run on their finalize worker. A
+/// stop waits for them: a save lists only joined `seg_` files, and one listed before
+/// the join lost a whole segment just before the clip's end.
+#[derive(Default)]
+struct InFlight {
+    n: Mutex<usize>,
+    idle: Condvar,
+}
+
+/// One rotated-out segment in [`InFlight`]; dropped once its join is done, or with a
+/// callback the engine never ran.
+struct InFlightTicket(Arc<InFlight>);
+
+impl InFlight {
+    fn enter(self: &Arc<Self>) -> InFlightTicket {
+        *lock(&self.n) += 1;
+        InFlightTicket(self.clone())
+    }
+
+    /// Waits up to `limit` for every ticket to drop; false when some are still out.
+    fn wait_idle(&self, limit: Duration) -> bool {
+        let n = lock(&self.n);
+        let (n, _) = self
+            .idle
+            .wait_timeout_while(n, limit, |n| *n > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *n == 0
+    }
+}
+
+impl Drop for InFlightTicket {
+    fn drop(&mut self) {
+        let mut n = lock(&self.0.n);
+        *n = n.saturating_sub(1);
+        drop(n);
+        self.0.idle.notify_all();
+    }
+}
+
 /// Quarantined buffers exist for diagnosis, not as a permanent archive.
 const QUARANTINE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -310,6 +359,8 @@ pub(crate) struct Inner {
     // engine stopped, and a restart may still be starting an engine.
     saves: Mutex<Holds>,
     saves_done: Condvar,
+    // Rotated-out segments still finalizing or joining; a stop waits for them.
+    finalizing: Arc<InFlight>,
     // Serializes every engine restart with saves and with each other. Taken before
     // `state`, never after it, and never held across a callback.
     engine_op: Mutex<()>,
@@ -855,6 +906,7 @@ impl ReplayBuffer {
             closed: AtomicBool::new(false),
             saves: Mutex::new(Holds::default()),
             saves_done: Condvar::new(),
+            finalizing: Arc::default(),
             engine_op: Mutex::new(()),
             active: RwLock::new(active),
             wanted: RwLock::new(None),
@@ -2532,6 +2584,7 @@ impl ReplayBuffer {
     }
 
     fn stop_core(&self) {
+        let started = Instant::now();
         let (engine, audio, paths, frames) = {
             let mut st = self.state();
             if !self.running() {
@@ -2568,6 +2621,18 @@ impl ReplayBuffer {
                 try_delete(&p.video);
                 try_delete(&p.audio);
             }
+        }
+
+        // A rotation just before this stop left its segment finalizing and joining on
+        // the finalize worker; a save that listed the buffer now would miss it. No new
+        // rotation can start (`running` is off), and none of this thread's locks are
+        // held: the worker takes the sink and state locks on its way.
+        if !self
+            .inner
+            .finalizing
+            .wait_idle(finalize_wait(started.elapsed()))
+        {
+            log::write("stop: a rotated-out segment is still finalizing; going on without it");
         }
 
         drop(engine);
@@ -2653,10 +2718,15 @@ impl ReplayBuffer {
                 let slot = Arc::new(Mutex::new(st.current_audio.take()));
                 let me = self.clone();
                 let handed = slot.clone();
+                // Under the state lock, which `stop_core` takes to end the run: a stop
+                // either sees this ticket or comes before the rotation.
+                let ticket = self.inner.finalizing.enter();
                 let rotate = st.engine.as_ref().map(|e| {
                     e.rotate(
                         &next.video,
                         Box::new(move |frames| {
+                            // Dropped at the end, after the join.
+                            let _ticket = ticket;
                             let audio = lock(&handed).take();
                             me.on_segment_finalized(&old, audio, frames)
                         }),
@@ -3796,6 +3866,47 @@ mod tests {
         assert!(hdr_poisoned(&format!("rotate: {HDR_POISON_TAG}writer: x")));
         assert!(!hdr_poisoned("rotate: writer: x"));
         assert!(!hdr_poisoned("capture size changed to 10x10"));
+    }
+
+    #[test]
+    fn a_stop_waits_for_finalizes_inside_its_engine_op() {
+        assert!(STOP_BUDGET < ENGINE_OP_TIMEOUT);
+        assert_eq!(finalize_wait(Duration::ZERO), STOP_BUDGET);
+        assert_eq!(
+            finalize_wait(Duration::from_millis(300)),
+            STOP_BUDGET - Duration::from_millis(300)
+        );
+        assert_eq!(finalize_wait(ENGINE_OP_TIMEOUT), Duration::ZERO);
+    }
+
+    #[test]
+    fn in_flight_waits_for_every_ticket_and_gives_up_in_time() {
+        let f = Arc::new(InFlight::default());
+        assert!(f.wait_idle(Duration::ZERO), "nothing out");
+        let a = f.enter();
+        let b = f.enter();
+        let t = Instant::now();
+        assert!(!f.wait_idle(Duration::from_millis(50)), "two out");
+        assert!(t.elapsed() >= Duration::from_millis(50));
+        drop(a);
+        assert!(!f.wait_idle(Duration::ZERO), "one still out");
+        let late = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(b);
+        });
+        assert!(
+            f.wait_idle(Duration::from_secs(5)),
+            "woken by the last drop"
+        );
+        late.join().unwrap();
+        // A ticket dropped by a panicking worker counts too.
+        let c = f.enter();
+        let _ = thread::spawn(move || {
+            let _c = c;
+            panic!("finalize worker");
+        })
+        .join();
+        assert!(f.wait_idle(Duration::ZERO));
     }
 
     #[test]
