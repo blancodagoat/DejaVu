@@ -147,12 +147,28 @@ impl Index {
         self.trusted
     }
 
-    /// The clip's `game_id`, else the process-name key parsed from its file name.
+    /// The clip's `game_id`, else the process-name key parsed from its file name. A clip
+    /// with no `game_id` (saved by 1.x, recovered after a crash, copied in) joins the one
+    /// game saved under that key with an exe, so "cs2" clips don't list as a second game
+    /// ("Cs2") beside "Counter-Strike 2". Two exes under one key stay apart: which one
+    /// the clip came from is unknown.
     pub fn clip_game(&self, file: &str) -> String {
-        self.clips
+        if let Some(id) = self
+            .clips
             .get(&clip_key(file))
             .and_then(|m| m.game_id.clone())
-            .unwrap_or_else(|| parse_clip_name(file).game)
+        {
+            return id;
+        }
+        let key = parse_clip_name(file).game;
+        let mut with_exe = self
+            .games
+            .keys()
+            .filter(|id| id.contains('|') && key_part(id) == key);
+        match (with_exe.next(), with_exe.next()) {
+            (Some(id), None) => id.clone(),
+            _ => key,
+        }
     }
 
     /// The rename, else the detected name, else the fallback for the key part of `id`.
@@ -795,6 +811,27 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_without_an_id_joins_the_one_game_under_its_key() {
+        let mut i = Index::default();
+        let cs = game_id("cs2", Some(r"D:\Steam\cs2.exe"));
+        i.note_detected(&cs, Some("Counter-Strike 2".into()), None, None);
+        i.assign_game("cs2_2026-11-13_140936.mp4", &cs);
+        // Saved by 1.x, recovered after a crash or copied in: no game_id.
+        for f in [
+            "cs2_2026-11-01_100000.mp4",
+            "cs2_2026-11-13_141000_emergency.mp4",
+        ] {
+            assert_eq!(i.clip_game(f), cs, "{f}");
+            assert_eq!(i.game_name(&i.clip_game(f)), "Counter-Strike 2", "{f}");
+        }
+        // A key no exe was ever saved under keeps its fallback.
+        assert_eq!(
+            i.game_name(&i.clip_game("valorant_2026-11-01_100000.mp4")),
+            "Valorant"
+        );
+    }
+
+    #[test]
     fn game_ids_and_per_clip_identity() {
         assert_eq!(game_id("valorant", None), "valorant");
         assert_eq!(
@@ -828,6 +865,8 @@ mod tests {
             i.clip_game("deep_rock_2026-11-05_183310_emergency.mp4"),
             "deep_rock"
         ); // no hook: key fallback
+        // Two exes under "game": a clip with no id can't pick one.
+        assert_eq!(i.clip_game("game_2026-11-07_100000.mp4"), "game");
         assert_eq!(i.clip_game("My video.mp4"), "unknown");
         // A user rename applies to one game only.
         i.rename_game(&a, Some("Alpha Remastered".into()));
