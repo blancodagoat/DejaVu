@@ -28,11 +28,11 @@ use dejavu_core::exit::{ExitReason, emergency_save_wanted};
 use dejavu_core::hdr_math::AdvancedColor;
 use dejavu_core::log;
 use dejavu_core::naming::{
-    SegmentPaths, emergency_clip_path, emergency_clip_paths, enough_space, parse_segment_start,
-    path_too_long, prune_keep, prune_span_secs, prune_victims, segment_halves, segment_paths,
+    SegmentPaths, emergency_clip_path, emergency_clip_paths, enough_space, enough_space_recording,
+    parse_segment_start, path_too_long, prune_keep, prune_span_secs, segment_halves, segment_paths,
     select_segments, tracks_sidecar, unique_clip_path, unique_clip_paths,
 };
-use dejavu_core::segment_pins::SegmentPins;
+use dejavu_core::segment_pins::{SegmentPins, prune_victims_pinned};
 use dejavu_core::tracks::{self, AppTrackWant, TrackInputs, TrackKind, TrackSet, plan_tracks};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
@@ -321,9 +321,13 @@ pub(crate) struct Inner {
     // One save's stitch at a time: two saves in flight never pick the same clip name.
     // Taken with no other lock held, and only by a save past its engine stop.
     remux_serial: Mutex<()>,
-    // `pause_before_remux_for_test`: each save sleeps this long after it resumed the
-    // engine and before it stitches.
-    remux_pause_ms: AtomicU64,
+    // `hold_remux_for_test`: while held, each save waits after it resumed the engine
+    // and before it stitches. Leaf lock.
+    remux_gate: Mutex<RemuxGate>,
+    remux_gate_cv: Condvar,
+    // The newest stamp a save picked at: what an exit during that save's remux still
+    // has to save is what was recorded after it. Leaf lock.
+    last_pick: Mutex<Option<NaiveDateTime>>,
     // What the running engine was started with; the title bar reads it, never `state`.
     active: RwLock<StartParams>,
     // The policy's wish for the next start; `None` is the global config.
@@ -797,10 +801,34 @@ impl Drop for SaveGuard {
 }
 
 /// The segments one save stitches, oldest first, pinned against `prune` until it drops:
-/// on every path out of the save, an error or a panic's unwind included.
+/// on every path out of the save, an error or a panic's unwind included. `stamp` is the
+/// pick's moment (the press, give or take the finalize), which names the clip.
 struct Picked {
     inner: Arc<Inner>,
     segments: Vec<PathBuf>,
+    stamp: NaiveDateTime,
+}
+
+/// `hold_remux_for_test`'s gate.
+#[derive(Default)]
+struct RemuxGate {
+    held: bool,
+    waiting: usize,
+}
+
+/// The longest a save waits at a test's remux gate: a forgotten hold never wedges it.
+const REMUX_GATE_CAP: Duration = Duration::from_secs(30);
+
+/// `hold_remux_for_test`'s hold; dropping it lets the waiting saves stitch.
+pub struct RemuxHold {
+    inner: Arc<Inner>,
+}
+
+impl Drop for RemuxHold {
+    fn drop(&mut self) {
+        lock(&self.inner.remux_gate).held = false;
+        self.inner.remux_gate_cv.notify_all();
+    }
 }
 
 impl Drop for Picked {
@@ -882,7 +910,9 @@ impl ReplayBuffer {
             engine_op: Mutex::new(()),
             pins: Mutex::new(SegmentPins::default()),
             remux_serial: Mutex::new(()),
-            remux_pause_ms: AtomicU64::new(0),
+            remux_gate: Mutex::new(RemuxGate::default()),
+            remux_gate_cv: Condvar::new(),
+            last_pick: Mutex::new(None),
             active: RwLock::new(active),
             wanted: RwLock::new(None),
             game_pid: AtomicU32::new(0),
@@ -2018,59 +2048,97 @@ impl ReplayBuffer {
                     "save: waited {waited_ms} ms for an engine restart"
                 ));
             }
-            log::write("save: stopping the engine");
+            log::write(&format!("save: stopping the engine ({app_name})"));
             let was_running = self.running();
             self.stop();
             let finalize_ms = clock.elapsed().as_millis();
             // After the stop: the in-flight segment is a joined `seg_` (video and audio
             // in one file) by now, so pinning it pins its audio as well.
-            let picked = self.pick();
+            let picked = self.pick(None);
+            {
+                let mut last = lock(&self.inner.last_pick);
+                *last = Some(last.map_or(picked.stamp, |t| t.max(picked.stamp)));
+            }
             // A start that fails (or times out) only logs and reports; the clip below
             // is written either way.
-            if was_running {
-                log::write("save: resuming the engine");
+            let resume_ms = was_running.then(|| {
+                log::write(&format!("save: resuming the engine ({app_name})"));
                 self.resume();
-            }
-            let resume_ms = clock.elapsed().as_millis() - finalize_ms;
+                clock.elapsed().as_millis() - finalize_ms
+            });
             (picked, finalize_ms, resume_ms)
         };
-        let pause = self.inner.remux_pause_ms.load(Ordering::SeqCst);
-        if pause > 0 {
-            thread::sleep(Duration::from_millis(pause));
-        }
+        self.remux_gate();
         // `picked` is dropped (its pins released) on the way out, a panic's unwind too.
-        self.save_segments(
-            app_name,
-            false,
-            &clock,
-            finalize_ms,
-            Some(resume_ms),
-            &picked,
-        )
+        self.save_segments(app_name, false, &clock, finalize_ms, resume_ms, &picked)
+    }
+
+    /// Waits while a test holds the remux (`hold_remux_for_test`), at most
+    /// `REMUX_GATE_CAP`. Returns at once otherwise.
+    fn remux_gate(&self) {
+        let mut g = lock(&self.inner.remux_gate);
+        if !g.held {
+            return;
+        }
+        g.waiting += 1;
+        let end = Instant::now() + REMUX_GATE_CAP;
+        while g.held {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            g = self
+                .inner
+                .remux_gate_cv
+                .wait_timeout(g, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        g.waiting -= 1;
     }
 
     /// The segments a save started now stitches, pinned until the result drops. The
     /// listing and the pin happen under the pins lock, the one `prune` lists and
     /// deletes under, so no prune deletes a segment between the two.
-    fn pick(&self) -> Picked {
+    /// With `since`, only the segments that started at or after it: what was recorded
+    /// after an earlier pick.
+    fn pick(&self, since: Option<NaiveDateTime>) -> Picked {
         let buffer_minutes = self.config().buffer_minutes;
         let mut pins = lock(&self.inner.pins);
-        let segments = self.window_segments_for(buffer_minutes);
+        let stamp = now();
+        let mut segments = self.window_segments_for(buffer_minutes);
+        if let Some(since) = since {
+            segments.retain(|p| parse_segment_start(p).is_some_and(|s| s >= since));
+        }
         pins.pin(&segments);
         drop(pins);
         Picked {
             inner: self.inner.clone(),
             segments,
+            stamp,
         }
     }
 
-    /// Makes each save sleep `d` between resuming the engine and its remux (zero: off),
-    /// so a test can watch what runs meanwhile.
+    /// Holds every save between its engine resume and its remux until the hold drops
+    /// (each waits at most 30 s), so a test can watch what runs meanwhile.
     #[doc(hidden)]
-    pub fn pause_before_remux_for_test(&self, d: Duration) {
-        self.inner
-            .remux_pause_ms
-            .store(d.as_millis() as u64, Ordering::SeqCst);
+    pub fn hold_remux_for_test(&self) -> RemuxHold {
+        lock(&self.inner.remux_gate).held = true;
+        RemuxHold {
+            inner: self.inner.clone(),
+        }
+    }
+
+    /// How many saves wait at the test's remux gate: resumed, pinned, not stitching.
+    #[doc(hidden)]
+    pub fn saves_at_remux_gate_for_test(&self) -> usize {
+        lock(&self.inner.remux_gate).waiting
+    }
+
+    /// The names of the segments saves in flight have pinned, lowercase and sorted.
+    #[doc(hidden)]
+    pub fn pinned_for_test(&self) -> Vec<String> {
+        lock(&self.inner.pins).names()
     }
 
     /// Runs a prune that keeps nothing but what saves in flight have pinned, as a
@@ -2103,13 +2171,30 @@ impl ReplayBuffer {
         fs::create_dir_all(&save_root).map_err(|e| e.to_string())?;
 
         // The remux needs roughly the buffer's size again; failing up front with a real
-        // message beats a bare 0x80070070 halfway through the write.
+        // message beats a bare 0x80070070 halfway through the write. A save that resumed
+        // recording also keeps room for what the engine writes during the remux, its
+        // own segments pinned and so not pruned to make room.
+        let seg_secs = self.inner.segment_seconds as u64;
+        let buffered_secs = match (
+            segments.first().and_then(|p| parse_segment_start(p)),
+            segments.last().and_then(|p| parse_segment_start(p)),
+        ) {
+            (Some(a), Some(b)) => (b - a).num_seconds().max(0) as u64 + seg_secs,
+            _ => seg_secs,
+        };
+        let room = |available: u64, need: u64| {
+            if resume_ms.is_some() {
+                enough_space_recording(available, need, buffered_secs)
+            } else {
+                enough_space(available, need)
+            }
+        };
         if let Some((root, available)) = free_space(&save_root)
             && let Some(need) = segments
                 .iter()
                 .map(|p| fs::metadata(p).map(|m| m.len()).ok())
                 .sum::<Option<u64>>()
-            && !enough_space(available, need)
+            && !room(available, need)
         {
             return Err(format!(
                 "Not enough free space on {root} \u{2014} the clip needs about {} MB.",
@@ -2118,7 +2203,7 @@ impl ReplayBuffer {
         }
 
         let exists = |p: &Path| p.exists();
-        let stamp = now();
+        let stamp = picked.stamp;
         let output = if emergency {
             emergency_clip_path(&save_root, app_name, stamp, &exists)
         } else {
@@ -2147,7 +2232,7 @@ impl ReplayBuffer {
         // save makes is finalize plus resume; the remux runs while recording goes on.
         let resume = resume_ms.map_or(String::new(), |r| format!("resume {r} ms, "));
         log::write(&format!(
-            "save: {} segments, {} clip(s), finalize {finalize_ms} ms, {resume}remux {} ms",
+            "save: {} segments, {} clip(s), finalize {finalize_ms} ms, {resume}remux {} ms ({app_name})",
             segments.len(),
             saved.runs.len(),
             clock.elapsed().as_millis() - remux_start
@@ -2298,24 +2383,13 @@ impl ReplayBuffer {
         let _ = lock(&self.inner.timer).send(TimerCmd::Quit);
 
         // Picked (and pinned) here, after the stop, as a save picks.
-        let picked = own.as_ref().map(|_| self.pick());
+        let picked = own.as_ref().map(|_| self.pick(None));
         let buffered = picked.as_ref().is_some_and(|p| !p.segments.is_empty());
-        let emergency = match (own, picked) {
+        let mut emergency = match (own, picked) {
             (Some(guard), Some(picked)) if emergency_save_wanted(reason, buffered, in_flight) => {
                 let label = reason.map_or("", ExitReason::label);
                 log::write(&format!("emergency save requested ({label})"));
-                let (tx, rx) = mpsc::channel();
-                let me = self.clone();
-                let name = app_name.to_string();
-                spawn_mta("DejaVu emergency save", move || {
-                    let _guard = guard;
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        me.save_segments(&name, true, &clock, finalize_ms, None, &picked)
-                    }))
-                    .unwrap_or_else(|p| Err(payload_text(&*p)));
-                    let _ = tx.send(result);
-                });
-                Some(rx)
+                Some(self.spawn_emergency(picked, Some(guard), app_name, clock, finalize_ms))
             }
             // Nothing to save: release the guard (and the pins) now, or the wait below
             // would wait on it until the budget runs out.
@@ -2349,9 +2423,35 @@ impl ReplayBuffer {
             return None;
         }
 
+        // A save was writing when the exit began. Since 2.0 it resumed recording before
+        // its remux, so what was recorded after its pick (finalized by the stop above)
+        // is in no clip yet: it is saved as the emergency clip an exit without a save in
+        // flight would write, by the same rule (`emergency_save_wanted`).
+        let mut after_save: Option<Vec<PathBuf>> = None;
+        if in_flight && emergency.is_none() {
+            let since = *lock(&self.inner.last_pick);
+            if let Some(since) = since {
+                let picked = self.pick(Some(since));
+                if emergency_save_wanted(reason, !picked.segments.is_empty(), false) {
+                    let label = reason.map_or("", ExitReason::label);
+                    log::write(&format!(
+                        "emergency save requested ({label}): {} segment(s) recorded during a save",
+                        picked.segments.len()
+                    ));
+                    after_save = Some(picked.segments.clone());
+                    emergency =
+                        Some(self.spawn_emergency(picked, None, app_name, clock, finalize_ms));
+                }
+            }
+        }
+
         // The segments of a run that could not be written stay for startup recovery.
         let mut keep: Vec<PathBuf> = Vec::new();
-        let clip = match emergency.map(|rx| rx.try_recv()) {
+        let result = emergency.map(|rx| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| ())
+        });
+        let clip = match result {
             Some(Ok(Ok(saved))) => {
                 for path in saved.clips() {
                     let mb = fs::metadata(path).map(|m| m.len()).unwrap_or(0) / 1024 / 1024;
@@ -2372,15 +2472,23 @@ impl ReplayBuffer {
                 }
                 Some(saved)
             }
-            Some(Ok(Err(msg))) => {
-                log::write(&format!("emergency save failed: {msg}"));
-                log::write("shutdown: leaving the buffer for recovery");
-                return None;
-            }
-            Some(Err(_)) => {
-                log::write("emergency save failed: (no result)");
-                log::write("shutdown: leaving the buffer for recovery");
-                return None;
+            Some(failed) => {
+                match failed {
+                    Ok(Err(msg)) => log::write(&format!("emergency save failed: {msg}")),
+                    _ => log::write("emergency save failed: (no result in time)"),
+                }
+                // After a save: the rest is in that save's clip already, and only what
+                // was recorded since is left for recovery.
+                let Some(own) = after_save else {
+                    log::write("shutdown: leaving the buffer for recovery");
+                    return None;
+                };
+                log::write(&format!(
+                    "shutdown: leaving {} segment(s) recorded during a save for recovery",
+                    own.len()
+                ));
+                keep = own;
+                None
             }
             None => None,
         };
@@ -2396,6 +2504,30 @@ impl ReplayBuffer {
             }
         }
         clip
+    }
+
+    /// Runs the emergency save of `picked` on its own worker; the result comes on the
+    /// channel. `guard` is the save registration `shutdown` waits for, when it took one.
+    fn spawn_emergency(
+        &self,
+        picked: Picked,
+        guard: Option<SaveGuard>,
+        app_name: &str,
+        clock: Instant,
+        finalize_ms: u128,
+    ) -> mpsc::Receiver<Result<Saved, String>> {
+        let (tx, rx) = mpsc::channel();
+        let me = self.clone();
+        let name = app_name.to_string();
+        spawn_mta("DejaVu emergency save", move || {
+            let _guard = guard;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                me.save_segments(&name, true, &clock, finalize_ms, None, &picked)
+            }))
+            .unwrap_or_else(|p| Err(payload_text(&*p)));
+            let _ = tx.send(result);
+        });
+        rx
     }
 
     /// The segments a save started now would stitch, oldest first, for a window of
@@ -2968,11 +3100,8 @@ impl ReplayBuffer {
         // Listed, filtered and deleted under the pins lock: a save picking meanwhile
         // waits for these deletes, and then lists what is left.
         let pins = lock(&self.inner.pins);
-        let victims = pins.unpinned(prune_victims(
-            &list_segments(&self.inner.buffer_dir),
-            keep,
-            span,
-        ));
+        let victims =
+            prune_victims_pinned(&list_segments(&self.inner.buffer_dir), keep, span, &pins);
         for victim in victims {
             try_delete(&victim);
             try_delete(&tracks_sidecar(&victim));
