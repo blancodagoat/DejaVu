@@ -32,6 +32,7 @@ use dejavu_core::naming::{
     path_too_long, prune_keep, prune_span_secs, prune_victims, segment_halves, segment_paths,
     select_segments, tracks_sidecar, unique_clip_path, unique_clip_paths,
 };
+use dejavu_core::segment_pins::SegmentPins;
 use dejavu_core::tracks::{self, AppTrackWant, TrackInputs, TrackKind, TrackSet, plan_tracks};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::core::HSTRING;
@@ -313,6 +314,16 @@ pub(crate) struct Inner {
     // Serializes every engine restart with saves and with each other. Taken before
     // `state`, never after it, and never held across a callback.
     engine_op: Mutex<()>,
+    // The segments saves in flight still read (`Picked`): `prune` skips them. Leaf
+    // lock: held across one listing and its deletes (file calls only, no other lock,
+    // no callback), so a pick and a prune never interleave.
+    pins: Mutex<SegmentPins>,
+    // One save's stitch at a time: two saves in flight never pick the same clip name.
+    // Taken with no other lock held, and only by a save past its engine stop.
+    remux_serial: Mutex<()>,
+    // `pause_before_remux_for_test`: each save sleeps this long after it resumed the
+    // engine and before it stitches.
+    remux_pause_ms: AtomicU64,
     // What the running engine was started with; the title bar reads it, never `state`.
     active: RwLock<StartParams>,
     // The policy's wish for the next start; `None` is the global config.
@@ -785,6 +796,19 @@ impl Drop for SaveGuard {
     }
 }
 
+/// The segments one save stitches, oldest first, pinned against `prune` until it drops:
+/// on every path out of the save, an error or a panic's unwind included.
+struct Picked {
+    inner: Arc<Inner>,
+    segments: Vec<PathBuf>,
+}
+
+impl Drop for Picked {
+    fn drop(&mut self) {
+        lock(&self.inner.pins).unpin(&self.segments);
+    }
+}
+
 /// `hold_engine_op_for_test`'s hold: `engine_op` taken and a save registered, as a save
 /// in flight has them. Dropping it releases both, the lock first.
 pub struct EngineOpGuard {
@@ -856,6 +880,9 @@ impl ReplayBuffer {
             saves: Mutex::new(Holds::default()),
             saves_done: Condvar::new(),
             engine_op: Mutex::new(()),
+            pins: Mutex::new(SegmentPins::default()),
+            remux_serial: Mutex::new(()),
+            remux_pause_ms: AtomicU64::new(0),
             active: RwLock::new(active),
             wanted: RwLock::new(None),
             game_pid: AtomicU32::new(0),
@@ -1962,21 +1989,28 @@ impl ReplayBuffer {
         log::write("audio: gave up after restart churn");
     }
 
-    /// Finalizes the in-flight segment, stitches everything inside the window into MP4s
-    /// under the save root, and resumes buffering. One clip per run of one capture
-    /// format, oldest first (a format change mid-buffer never drops footage); one run is
-    /// one clip, as in 1.4. Blocking: call it on an MTA worker, never the UI thread. The
-    /// clips are named after `app_name`. `Ok` holds at least one written clip.
+    /// Finalizes the in-flight segment, picks everything inside the window, resumes
+    /// buffering, and then stitches the picked segments into MP4s under the save root
+    /// while recording goes on. One clip per run of one capture format, oldest first (a
+    /// format change mid-buffer never drops footage); one run is one clip, as in 1.4.
+    /// Blocking: call it on an MTA worker, never the UI thread. The clips are named
+    /// after `app_name`. `Ok` holds at least one written clip.
     pub fn save(&self, app_name: &str) -> Result<Saved, String> {
         let Some(_save) = self.hold_save() else {
             return Err("DejaVu is shutting down.".into());
         };
-        // `engine_op` around the stop and around the start, not across the remux: a
-        // restart asked for meanwhile (a settings change on the UI thread) must not
-        // wait for the disk. A buffer stopped by this save is not running, so such a
-        // restart stops nothing, and the start below uses the newest settings.
+        // A deliberate change from 1.x (owner, 2026-11-13): 1.5 kept the engine stopped
+        // for the whole remux, about 3.5 s of a real session unrecorded per save. Here
+        // only the finalize and the restart are a gap: the engine resumes as soon as
+        // the clip's segments are picked and pinned, and they are stitched after.
+        //
+        // `engine_op` is held for the stop, the pick and the start, never across the
+        // remux: a restart asked for meanwhile (a settings change on the UI thread)
+        // waits for the engine only, never for the disk, and finds a running engine to
+        // restart. A pause that landed since the stop keeps the buffer stopped
+        // (`resume`), and a shutdown that began meanwhile starts nothing (`start_core`).
         let clock = Instant::now();
-        let (was_running, finalize_ms) = {
+        let (picked, finalize_ms, resume_ms) = {
             let _op = self.inner.engine_op();
             let waited_ms = clock.elapsed().as_millis();
             if waited_ms >= 100 {
@@ -1987,14 +2021,63 @@ impl ReplayBuffer {
             log::write("save: stopping the engine");
             let was_running = self.running();
             self.stop();
-            (was_running, clock.elapsed().as_millis())
+            let finalize_ms = clock.elapsed().as_millis();
+            // After the stop: the in-flight segment is a joined `seg_` (video and audio
+            // in one file) by now, so pinning it pins its audio as well.
+            let picked = self.pick();
+            // A start that fails (or times out) only logs and reports; the clip below
+            // is written either way.
+            if was_running {
+                log::write("save: resuming the engine");
+                self.resume();
+            }
+            let resume_ms = clock.elapsed().as_millis() - finalize_ms;
+            (picked, finalize_ms, resume_ms)
         };
-        let result = self.save_segments(app_name, false, &clock, finalize_ms);
-        if was_running {
-            let _op = self.inner.engine_op();
-            self.resume();
+        let pause = self.inner.remux_pause_ms.load(Ordering::SeqCst);
+        if pause > 0 {
+            thread::sleep(Duration::from_millis(pause));
         }
-        result
+        // `picked` is dropped (its pins released) on the way out, a panic's unwind too.
+        self.save_segments(
+            app_name,
+            false,
+            &clock,
+            finalize_ms,
+            Some(resume_ms),
+            &picked,
+        )
+    }
+
+    /// The segments a save started now stitches, pinned until the result drops. The
+    /// listing and the pin happen under the pins lock, the one `prune` lists and
+    /// deletes under, so no prune deletes a segment between the two.
+    fn pick(&self) -> Picked {
+        let buffer_minutes = self.config().buffer_minutes;
+        let mut pins = lock(&self.inner.pins);
+        let segments = self.window_segments_for(buffer_minutes);
+        pins.pin(&segments);
+        drop(pins);
+        Picked {
+            inner: self.inner.clone(),
+            segments,
+        }
+    }
+
+    /// Makes each save sleep `d` between resuming the engine and its remux (zero: off),
+    /// so a test can watch what runs meanwhile.
+    #[doc(hidden)]
+    pub fn pause_before_remux_for_test(&self, d: Duration) {
+        self.inner
+            .remux_pause_ms
+            .store(d.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// Runs a prune that keeps nothing but what saves in flight have pinned, as a
+    /// shrunk window or a long run of new segments would. For tests.
+    #[doc(hidden)]
+    pub fn prune_all_for_test(&self) {
+        self.prune_with(0, 0);
     }
 
     fn save_segments(
@@ -2003,12 +2086,19 @@ impl ReplayBuffer {
         emergency: bool,
         clock: &Instant,
         finalize_ms: u128,
+        resume_ms: Option<u128>,
+        picked: &Picked,
     ) -> Result<Saved, String> {
-        let save_root = self.config().save_root.clone();
-        let segments = self.window_segments();
+        let segments = &picked.segments;
         if segments.is_empty() {
             return Err("Nothing buffered yet.".into());
         }
+        // A second save in flight (the UI ignores a press during a save; a caller that
+        // does not still gets clips that never share a name) waits here for the first
+        // one's clip, so its free-space check and its names see that clip. Its pins
+        // already keep its own segments.
+        let _serial = lock(&self.inner.remux_serial);
+        let save_root = self.config().save_root.clone();
 
         fs::create_dir_all(&save_root).map_err(|e| e.to_string())?;
 
@@ -2051,11 +2141,13 @@ impl ReplayBuffer {
                 unique_clip_paths(&save_root, app_name, stamp, runs, &exists)
             }
         };
-        let saved = remux::concat_runs(&segments, &names)?;
+        let saved = remux::concat_runs(segments, &names)?;
         // A field report of a slow save is unreadable without this split: a slow
-        // finalize is the encoder draining, a slow remux is disk.
+        // finalize is the encoder draining, a slow remux is disk. The recording gap a
+        // save makes is finalize plus resume; the remux runs while recording goes on.
+        let resume = resume_ms.map_or(String::new(), |r| format!("resume {r} ms, "));
         log::write(&format!(
-            "save: {} segments, {} clip(s), finalize {finalize_ms} ms, remux {} ms",
+            "save: {} segments, {} clip(s), finalize {finalize_ms} ms, {resume}remux {} ms",
             segments.len(),
             saved.runs.len(),
             clock.elapsed().as_millis() - remux_start
@@ -2205,9 +2297,11 @@ impl ReplayBuffer {
         }
         let _ = lock(&self.inner.timer).send(TimerCmd::Quit);
 
-        let buffered = own.is_some() && !self.window_segments().is_empty();
-        let emergency = match own {
-            Some(guard) if emergency_save_wanted(reason, buffered, in_flight) => {
+        // Picked (and pinned) here, after the stop, as a save picks.
+        let picked = own.as_ref().map(|_| self.pick());
+        let buffered = picked.as_ref().is_some_and(|p| !p.segments.is_empty());
+        let emergency = match (own, picked) {
+            (Some(guard), Some(picked)) if emergency_save_wanted(reason, buffered, in_flight) => {
                 let label = reason.map_or("", ExitReason::label);
                 log::write(&format!("emergency save requested ({label})"));
                 let (tx, rx) = mpsc::channel();
@@ -2216,15 +2310,15 @@ impl ReplayBuffer {
                 spawn_mta("DejaVu emergency save", move || {
                     let _guard = guard;
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        me.save_segments(&name, true, &clock, finalize_ms)
+                        me.save_segments(&name, true, &clock, finalize_ms, None, &picked)
                     }))
                     .unwrap_or_else(|p| Err(payload_text(&*p)));
                     let _ = tx.send(result);
                 });
                 Some(rx)
             }
-            // Nothing to save: release the guard now, or the wait below would wait on
-            // it until the budget runs out.
+            // Nothing to save: release the guard (and the pins) now, or the wait below
+            // would wait on it until the budget runs out.
             other => {
                 drop(other);
                 None
@@ -2304,9 +2398,9 @@ impl ReplayBuffer {
         clip
     }
 
-    /// The segments a save started now would stitch, oldest first.
-    fn window_segments(&self) -> Vec<PathBuf> {
-        let buffer_minutes = self.config().buffer_minutes;
+    /// The segments a save started now would stitch, oldest first, for a window of
+    /// `buffer_minutes`. Takes no lock: `pick` calls it under the pins lock.
+    fn window_segments_for(&self, buffer_minutes: u32) -> Vec<PathBuf> {
         select_segments(
             &list_segments(&self.inner.buffer_dir),
             now(),
@@ -2859,11 +2953,27 @@ impl ReplayBuffer {
     /// entire buffer in one sweep. Segments within the window of the newest one are
     /// kept whatever the count says, so segments cut short by an early rotation never
     /// shrink the buffer.
+    ///
+    /// A segment a save in flight still stitches (`Picked`) is skipped, whatever the
+    /// count: recording goes on during a save's remux, so new segments arrive, and a
+    /// shrunk window prunes, while it reads.
     fn prune(&self) {
         let buffer_minutes = self.config().buffer_minutes;
         let keep = prune_keep(buffer_minutes, self.inner.segment_seconds);
         let span = prune_span_secs(buffer_minutes, self.inner.segment_seconds);
-        for victim in prune_victims(&list_segments(&self.inner.buffer_dir), keep, span) {
+        self.prune_with(keep, span);
+    }
+
+    fn prune_with(&self, keep: usize, span: i64) {
+        // Listed, filtered and deleted under the pins lock: a save picking meanwhile
+        // waits for these deletes, and then lists what is left.
+        let pins = lock(&self.inner.pins);
+        let victims = pins.unpinned(prune_victims(
+            &list_segments(&self.inner.buffer_dir),
+            keep,
+            span,
+        ));
+        for victim in victims {
             try_delete(&victim);
             try_delete(&tracks_sidecar(&victim));
             // Kept by a join that could not finish, or left by a crash between deletes.

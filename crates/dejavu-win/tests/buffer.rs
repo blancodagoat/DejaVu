@@ -493,6 +493,104 @@ fn smoke_save() {
     assert!(!b.running());
 }
 
+/// The first number after `key ` in `line` (`finalize 120 ms` gives 120).
+fn ms_after(line: &str, key: &str) -> Option<u64> {
+    let at = line.find(&format!("{key} "))? + key.len() + 1;
+    line[at..].split(' ').next()?.parse().ok()
+}
+
+/// Since 2.0 a save keeps recording (a deliberate change from 1.5, which paused for the
+/// whole remux): the engine resumes right after the pick, new segments arrive while
+/// the clip waits to be stitched, and a prune that runs meanwhile spares every segment
+/// the save picked, which it releases once the clip is written.
+#[test]
+#[ignore = "desktop"]
+fn a_save_keeps_recording_and_its_segments_survive_a_prune() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("save-recording");
+    let (b, failures, buffer_dir) = buffer(&d, 2);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(7));
+    assert!(segments(&buffer_dir).len() >= 2);
+
+    b.pause_before_remux_for_test(secs(5));
+    let mark = log_text().len();
+    let saver = b.clone();
+    let save = thread::spawn(move || {
+        let _com = ComGuard::mta();
+        saver.save("keeprec")
+    });
+    // Listed the moment the save logs its resume, before the new engine starts: the
+    // picked set, exactly.
+    assert!(
+        wait_for(secs(10), || log_text()
+            .get(mark..)
+            .is_some_and(|t| t.contains("save: resuming the engine"))),
+        "the save never resumed the engine"
+    );
+    let picked = segments(&buffer_dir);
+    assert!(picked.len() >= 2, "picked {}", picked.len());
+    assert!(
+        wait_for(secs(4), || segments(&buffer_dir)
+            .iter()
+            .any(|p| !picked.contains(p))),
+        "no new segment while the save waited to stitch: recording did not go on"
+    );
+    assert!(b.running(), "recording during the save");
+    assert!(!save.is_finished(), "the save is still waiting to stitch");
+
+    // A prune that keeps nothing it may delete, mid-save.
+    b.prune_all_for_test();
+    let gone: Vec<_> = picked.iter().filter(|p| !p.exists()).collect();
+    assert!(gone.is_empty(), "a prune deleted picked segments: {gone:?}");
+    let fresh: Vec<_> = segments(&buffer_dir)
+        .into_iter()
+        .filter(|p| !picked.contains(p))
+        .collect();
+    assert!(fresh.is_empty(), "unpinned segments survived: {fresh:?}");
+
+    let saved = save.join().unwrap().expect("save");
+    let out = saved.newest().expect("a clip").to_path_buf();
+    let probe = dejavu_win::mf::probe_video(&out, 3).expect("probe");
+    assert!(probe.frames > 0);
+    assert!(
+        length(&out) >= 40_000_000,
+        "the clip holds the picked footage: {} ms",
+        length(&out) / 10_000
+    );
+
+    // Released with the clip written: the same prune now takes them.
+    b.prune_all_for_test();
+    let kept: Vec<_> = picked.iter().filter(|p| p.exists()).collect();
+    assert!(kept.is_empty(), "pins outlived the save: {kept:?}");
+
+    let text = log_text()[mark..].to_string();
+    let line = text
+        .lines()
+        .find(|l| l.contains(" segments, ") && l.contains("finalize "))
+        .expect("the save's timing line");
+    let finalize = ms_after(line, "finalize").expect("finalize ms");
+    let resume = ms_after(line, "resume").expect("resume ms");
+    let remux = ms_after(line, "remux").expect("remux ms");
+    println!(
+        "recording gap {} ms (finalize {finalize} + resume {resume}); remux {remux} ms ran while recording",
+        finalize + resume
+    );
+    assert!(b.running(), "still recording after the save");
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+    b.pause_before_remux_for_test(Duration::ZERO);
+    b.shutdown();
+}
+
 /// The screenshot hotkey's path while a save runs: no screenshot waits for the save
 /// (a press during the save's engine stop fails fast instead), and the save takes no
 /// longer than one without screenshots.

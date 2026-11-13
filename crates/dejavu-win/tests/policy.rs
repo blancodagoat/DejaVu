@@ -472,6 +472,22 @@ fn audio_save_requested_during_policy_restart() {
         restarted_at < stop_at,
         "the save stopped the engine inside the restart: {text}"
     );
+    // Since 2.0 the save resumes the engine before its remux: stop, resume, a fresh
+    // engine, and only then the clip's timing line.
+    let resume_at = stop_at
+        + text[stop_at..]
+            .find("save: resuming the engine")
+            .expect("the save resumed the engine");
+    let resumed_at = resume_at
+        + text[resume_at..]
+            .find("buffering started")
+            .expect("the resume started an engine");
+    let timing_at = text.find(" segments, ").expect("the save's timing line");
+    assert!(
+        resumed_at < timing_at,
+        "the engine restarted only after the remux: {text}"
+    );
+    assert!(text[timing_at..].contains("resume "), "{text}");
     assert!(
         save_done.duration_since(requested) < RESTART_WORST_CASE + secs(6),
         "the save took {:?}",
