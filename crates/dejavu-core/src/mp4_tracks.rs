@@ -446,6 +446,7 @@ fn same_media(old: &[u8], new: &[u8]) -> Result<(), String> {
                 && x.asc == y.asc
                 && x.av1c == y.av1c
                 && x.samples == y.samples
+                && x.ctts == y.ctts
         });
     if same {
         Ok(())

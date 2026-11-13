@@ -154,7 +154,8 @@ fn sample_hash(f: &mut File, t: &TrackTable) -> Result<u64, String> {
 }
 
 /// Where a track's first sample is presented on the movie timeline, in 100 ns: its
-/// first dts, plus leading empty edits, minus the first media edit's `media_time`.
+/// first dts and composition offset, plus leading empty edits, minus the first media
+/// edit's `media_time`.
 fn track_start_100ns(t: &TrackTable, movie_ts: u32) -> i64 {
     let ts = t.timescale.max(1) as i128;
     let mut empty: i128 = 0;
@@ -166,7 +167,10 @@ fn track_start_100ns(t: &TrackTable, movie_ts: u32) -> i64 {
         }
         empty += e.segment_duration as i128;
     }
-    let first = t.samples.first().map_or(0, |s| s.dts) as i128;
+    let first = t
+        .samples
+        .first()
+        .map_or(0, |s| s.dts + t.first_composition()) as i128;
     let empty = empty * TICKS as i128 / movie_ts.max(1) as i128;
     (empty + (first - media_time) * TICKS as i128 / ts) as i64
 }
@@ -413,6 +417,12 @@ mod tests {
             track_start_100ns(&track(48_000, primed), 1000),
             -1024 * 10_000_000 / 48_000
         );
+        // A late start written as a constant composition offset (a 10.0 MF writer).
+        let offset = TrackTable {
+            ctts: vec![(1, 4800)],
+            ..track(48_000, Vec::new())
+        };
+        assert_eq!(track_start_100ns(&offset, 1000), 1_000_000);
         // An empty edit in a 90 kHz movie timescale.
         let wide = vec![Edit {
             segment_duration: 9000,
