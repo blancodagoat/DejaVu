@@ -231,7 +231,12 @@ impl Host for System {
 /// A string Run value (REG_SZ, or REG_EXPAND_SZ expanded, as .NET's `GetValue` reads
 /// it), up to its first NUL. `None` when it is missing, another type, or unreadable.
 fn read_run_value(name: &str) -> Option<String> {
-    let key = HSTRING::from(RUN_KEY);
+    read_hkcu_string(RUN_KEY, name)
+}
+
+/// A string value under `HKCU\<key>`, read as `read_run_value` reads the Run value.
+pub(crate) fn read_hkcu_string(key: &str, name: &str) -> Option<String> {
+    let key = HSTRING::from(key);
     let name = HSTRING::from(name);
     unsafe {
         // The value can change between the size query and the read; retry a few times.

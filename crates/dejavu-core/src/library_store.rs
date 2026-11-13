@@ -6,7 +6,8 @@
 //! a transient read error gives an untrusted index that `save` refuses, and a corrupt or
 //! newer file is set aside as `library.json.bad-<stamp>` before a fresh one is started.
 
-use crate::library::{display_game_fallback, parse_clip_name};
+use crate::known_games;
+use crate::library::parse_clip_name;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -171,21 +172,23 @@ impl Index {
         }
     }
 
-    /// The rename, else the detected name, else the fallback for the key part of `id`.
+    /// The rename, else the detected name, else the known-games name or the fallback for
+    /// the key part of `id` (`known_games::display_name`).
     pub fn game_name(&self, id: &str) -> String {
         let entry = self.games.get(id);
         entry
             .and_then(|g| g.rename.clone())
             .or_else(|| entry.and_then(|g| g.detected.clone()))
-            .unwrap_or_else(|| display_game_fallback(key_part(id)))
+            .unwrap_or_else(|| known_games::display_name(key_part(id)))
     }
 
-    /// The name `id` has without the user's rename: detected, else the fallback.
+    /// The name `id` has without the user's rename: detected, else the known-games name or
+    /// the fallback.
     pub fn detected_name(&self, id: &str) -> String {
         self.games
             .get(id)
             .and_then(|g| g.detected.clone())
-            .unwrap_or_else(|| display_game_fallback(key_part(id)))
+            .unwrap_or_else(|| known_games::display_name(key_part(id)))
     }
 
     /// Each process-name key's display name, for the title bar's detected game. Several
@@ -322,7 +325,7 @@ pub fn game_id(key: &str, exe: Option<&str>) -> String {
 }
 
 /// The process-name key of a game id.
-fn key_part(id: &str) -> &str {
+pub fn key_part(id: &str) -> &str {
     id.split_once('|').map_or(id, |(k, _)| k)
 }
 
@@ -774,6 +777,34 @@ mod tests {
         assert_eq!(names["fsd"], "Deep Rock Galactic");
         assert_eq!(names["eldenring"], "Elden Ring");
         assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn known_games_name_a_game_only_when_nothing_better_is_known() {
+        let mut i = Index::default();
+        // No entry, a bare key with no name, and an exe id with no name read.
+        assert_eq!(i.game_name("cs2"), "Counter-Strike 2");
+        i.note_detected("dota2", None, None, None);
+        assert_eq!(i.game_name("dota2"), "Dota 2");
+        let exe_id = game_id("r5apex", Some(r"C:\G\r5apex.exe"));
+        i.note_detected(&exe_id, None, None, None);
+        assert_eq!(i.game_name(&exe_id), "Apex Legends");
+        assert_eq!(i.detected_name(&exe_id), "Apex Legends");
+        // The exe's own name wins over the table, and a rename over both.
+        i.note_detected("cs2", Some("Counter-Strike 2 Beta".into()), None, None);
+        assert_eq!(i.game_name("cs2"), "Counter-Strike 2 Beta");
+        i.rename_game("cs2", Some("CS".into()));
+        assert_eq!(i.game_name("cs2"), "CS");
+        assert_eq!(i.detected_name("cs2"), "Counter-Strike 2 Beta");
+        // The table never fills `detected`: a later exe read still lands.
+        assert_eq!(i.games["dota2"].detected, None);
+        i.note_detected("dota2", Some("Dota 2 Reborn".into()), None, None);
+        assert_eq!(i.game_name("dota2"), "Dota 2 Reborn");
+        // Unknown keys keep the fallback.
+        assert_eq!(i.game_name("fsd"), "Fsd");
+        let names = i.names_by_key();
+        assert_eq!(names["r5apex"], "Apex Legends");
+        assert_eq!(names["cs2"], "CS");
     }
 
     #[test]

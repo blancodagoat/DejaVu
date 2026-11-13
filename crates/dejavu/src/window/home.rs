@@ -355,7 +355,7 @@ impl HomeView {
                     names
                         .get(k)
                         .cloned()
-                        .unwrap_or_else(|| lib::display_game_fallback(k))
+                        .unwrap_or_else(|| dejavu_core::known_games::display_name(k))
                 };
                 self.apply(&snap, &name, chrono::Local::now().naive_local());
             }
@@ -536,7 +536,7 @@ impl Inner {
         self.names
             .get(key)
             .cloned()
-            .unwrap_or_else(|| lib::display_game_fallback(key))
+            .unwrap_or_else(|| dejavu_core::known_games::display_name(key))
     }
 
     fn path_of(&self, key: &str) -> Option<PathBuf> {
@@ -739,7 +739,7 @@ impl Inner {
             names
                 .get(k)
                 .cloned()
-                .unwrap_or_else(|| lib::display_game_fallback(k))
+                .unwrap_or_else(|| dejavu_core::known_games::display_name(k))
         };
         let visible = lib::visible(&snap.clips, &self.filter, &self.query, &name);
         let groups = lib::group_by_day(&snap.clips, &visible, self.now.date());

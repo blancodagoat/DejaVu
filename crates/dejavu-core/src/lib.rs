@@ -18,6 +18,7 @@ pub mod idle;
 pub mod image_math;
 pub mod issue;
 pub mod job_proto;
+pub mod known_games;
 pub mod library;
 pub mod library_store;
 pub mod log;

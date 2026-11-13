@@ -34,7 +34,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, NaiveDateTime};
-use dejavu_core::library::{ClipRecord, display_game_fallback, game_counts, parse_clip_name};
+use dejavu_core::known_games;
+use dejavu_core::library::{ClipRecord, game_counts, parse_clip_name};
 use dejavu_core::library_store::{
     self, Index, MediaEntry, ThumbState, clip_key, game_id, pick_game_name, thumb_id,
 };
@@ -169,6 +170,7 @@ pub enum LibEvent {
 type Listener = Arc<dyn Fn(LibEvent) + Send + Sync>;
 type SaveRoot = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 type ThumbFn = Box<dyn Fn(&Path, &ThumbPaths) -> Result<(), String> + Send>;
+type LocateFn = Box<dyn Fn(&str) -> Option<PathBuf> + Send>;
 /// Recycles (`false`) or permanently deletes (`true`) one file, on the file ops STA.
 pub(crate) type FileOpFn = Arc<dyn Fn(&Path, bool) -> Result<(), RecycleError> + Send + Sync>;
 /// Writes `src` from `start_key` to `out` into the new file `dst` (`remux::trim`).
@@ -222,6 +224,8 @@ type Names = Arc<RwLock<HashMap<String, String>>>;
 struct Hooks {
     thumbs: ThumbFn,
     game_info: Box<dyn Fn(&Path) -> GameInfo + Send>,
+    /// Where a known game's exe is installed on this PC (`known_games::locate_exe`).
+    locate: LocateFn,
     file_op: FileOpFn,
     trim: TrimFn,
 }
@@ -231,6 +235,10 @@ impl Hooks {
         Hooks {
             thumbs: Box::new(|clip, out| thumbs::generate(clip, out, THUMB_DEADLINE)),
             game_info: Box::new(gameinfo::read),
+            locate: Box::new(|key| {
+                let env = |v: &str| std::env::var(v).ok();
+                known_games::locate_exe(key, steam_root().as_deref(), &env)
+            }),
             file_op: Arc::new(|path, permanently| {
                 if permanently {
                     shellops::delete_permanently(path).map_err(RecycleError::Failed)
@@ -241,6 +249,13 @@ impl Hooks {
             trim: Arc::new(remux::trim),
         }
     }
+}
+
+/// The Steam install folder, from `HKCU\Software\Valve\Steam` `SteamPath`.
+fn steam_root() -> Option<PathBuf> {
+    let path = crate::autostart::read_hkcu_string(r"Software\Valve\Steam", "SteamPath")?;
+    let path = path.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
 static GLOBAL: OnceLock<Library> = OnceLock::new();
@@ -284,6 +299,7 @@ impl Library {
             thumbs_unsaved_since: None,
             file_ops: None,
             trimming: HashSet::new(),
+            icon_tried: HashSet::new(),
         };
         spawn_mta("DejaVu library", move || worker.run(rx));
         Library {
@@ -365,7 +381,7 @@ impl Library {
         names
             .get(key)
             .cloned()
-            .unwrap_or_else(|| display_game_fallback(key))
+            .unwrap_or_else(|| known_games::display_name(key))
     }
 
     /// Events go to `f` on the worker thread; `None` stops them.
@@ -416,6 +432,8 @@ struct Worker {
     file_ops: Option<FileOps>,
     /// Sources whose trim is writing.
     trimming: HashSet<PathBuf>,
+    /// Game ids this run already looked for an installed exe for, found or not.
+    icon_tried: HashSet<String>,
 }
 
 impl Worker {
@@ -717,7 +735,45 @@ impl Worker {
                 self.index.note_detected(&id, name, exe_text, icon);
             }
         }
+        self.fill_known_icons();
         self.persist("save the library");
+    }
+
+    /// Gives each game of the listed clips that has no icon yet, and is in
+    /// `known_games`, the icon of its exe installed on this PC (`hooks.locate`). One look
+    /// per game id a run, found or not; a game found nowhere keeps its letter. Only the
+    /// icon is filled: the name stays rename, then the exe's own name, then the table.
+    fn fill_known_icons(&mut self) {
+        let mut ids: Vec<String> = self
+            .records
+            .iter()
+            .map(|r| self.index.clip_game(&r.file_name))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        ids.sort();
+        for id in ids {
+            if self.index.games.get(&id).is_some_and(|g| g.icon.is_some())
+                || self.icon_tried.contains(&id)
+            {
+                continue;
+            }
+            let key = library_store::key_part(&id).to_owned();
+            if known_games::find(&key).is_none() {
+                continue;
+            }
+            self.icon_tried.insert(id.clone());
+            let Some(exe) = (self.hooks.locate)(&key) else {
+                continue;
+            };
+            let Some(icon) = (self.hooks.game_info)(&exe).icon else {
+                continue;
+            };
+            if let Some(rel) = self.write_icon(&id, &icon) {
+                log::write(&format!("game icon for {key} read from {}", exe.display()));
+                self.index.note_detected(&id, None, None, Some(rel));
+            }
+        }
     }
 
     /// Writes the game's icon as `icons\<16 hex>.png`; the path relative to the index dir.
@@ -877,6 +933,7 @@ impl Worker {
         self.queue.retain(|j| present_keys.contains(&j.key));
         self.index
             .mark_present(&present, unix_ms(SystemTime::now()));
+        self.fill_known_icons();
         if self.index != before || self.thumbs_unsaved_since.is_some() {
             self.persist("save the library");
         }
@@ -1475,6 +1532,7 @@ mod tests {
                     icon: None,
                 }
             }),
+            locate: Box::new(|_| None),
             file_op: Arc::new(|_, _| Err(RecycleError::Failed("no file ops here".into()))),
             // A copy stands in for the remux: the new file is a real clip for the scan.
             trim: Arc::new(|src, start, out, dst| {
@@ -2021,6 +2079,78 @@ mod tests {
         assert_eq!(s.games[0].key, "valorant");
         assert_eq!(s.games[0].name, "Valorant");
         assert_eq!(s.games[0].icon, None);
+    }
+
+    #[test]
+    fn a_known_game_without_an_exe_gets_its_name_and_the_installed_icon() {
+        use dejavu_core::testdir::TestDir;
+        let tmp = TempDir::new("known");
+        let root = tmp.sub("clips");
+        put_clip(&root, "cs2_2026-11-05_211903.mp4");
+        put_clip(&root, "dota2_2026-11-05_211904.mp4");
+        put_clip(&root, "fsd_2026-11-05_211905.mp4");
+        // A fake Steam install: CS2 in a second library, Dota 2 not installed.
+        let steam_tmp = TestDir::new("dejavu-library-steam", "known");
+        let steam = steam_tmp.path().join("Steam");
+        let lib2 = steam_tmp.path().join("Lib");
+        fs::create_dir_all(steam.join("steamapps")).unwrap();
+        fs::write(
+            steam.join(r"steamapps\libraryfolders.vdf"),
+            format!(
+                "\"libraryfolders\" {{ \"1\" {{ \"path\" \"{}\" }} }}",
+                lib2.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(lib2.join("steamapps")).unwrap();
+        fs::write(
+            lib2.join(r"steamapps\appmanifest_730.acf"),
+            "\"AppState\" { \"installdir\" \"Counter-Strike Global Offensive\" }",
+        )
+        .unwrap();
+        let exe = lib2.join(r"steamapps\common\Counter-Strike Global Offensive\game\bin\win64");
+        fs::create_dir_all(&exe).unwrap();
+        fs::write(exe.join("cs2.exe"), b"MZ").unwrap();
+
+        let (mut hooks, thumbs) = fakes(true);
+        let looked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = looked.clone();
+        hooks.locate = Box::new(move |key| {
+            lock(&seen).push(key.to_owned());
+            let no_env = |_: &str| -> Option<String> { None };
+            known_games::locate_exe(key, Some(&steam), &no_env)
+        });
+        hooks.game_info = Box::new(|exe| GameInfo {
+            // The table's name stays: the icon is all that is taken from the found exe.
+            file_description: Some("Not used".into()),
+            product_name: None,
+            icon: exe.ends_with("cs2.exe").then(|| Rgba {
+                width: 2,
+                height: 2,
+                pixels: vec![255; 16],
+            }),
+        });
+        let r = rig_hooks(paths_in(&tmp), root, hooks, thumbs);
+        let s = snapshot(&r.events);
+        let row = |k: &str| s.games.iter().find(|g| g.key == k).unwrap().clone();
+        assert_eq!(row("cs2").name, "Counter-Strike 2");
+        let icon = row("cs2").icon.expect("the installed exe's icon");
+        assert!(icon.is_file(), "{}", icon.display());
+        assert_eq!(row("dota2").name, "Dota 2");
+        assert_eq!(row("dota2").icon, None, "not installed: the letter stays");
+        assert_eq!(row("fsd").name, "Fsd");
+        assert_eq!(row("fsd").icon, None);
+        assert_eq!(r.lib.game_name_for_key("cs2"), "Counter-Strike 2");
+        let idx = index_on_disk(&r.paths);
+        assert_eq!(idx.games["cs2"].detected, None, "the table never fills it");
+        assert!(idx.games["cs2"].icon.is_some());
+
+        // A rescan looks for nothing again: one look per game a run.
+        r.lib.rescan();
+        snapshot(&r.events);
+        let mut looked = lock(&looked).clone();
+        looked.sort();
+        assert_eq!(looked, ["cs2", "dota2"]);
     }
 
     #[test]

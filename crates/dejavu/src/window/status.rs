@@ -215,7 +215,7 @@ fn read(link: &AppLink) -> StatusVm {
         key.as_deref(),
         |k| {
             crate::library::global().map_or_else(
-                || dejavu_core::library::display_game_fallback(k),
+                || dejavu_core::known_games::display_name(k),
                 |lib| lib.game_name_for_key(k),
             )
         },

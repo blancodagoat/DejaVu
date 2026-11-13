@@ -544,7 +544,7 @@ impl App {
         // The profile switch log names the game as the library does.
         buffer.set_game_namer(Some(Arc::new(|key: &str| {
             library::global().map_or_else(
-                || dejavu_core::library::display_game_fallback(key),
+                || dejavu_core::known_games::display_name(key),
                 |lib| lib.game_name_for_key(key),
             )
         })));

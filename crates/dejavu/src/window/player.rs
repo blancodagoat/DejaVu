@@ -660,7 +660,7 @@ impl Inner {
         self.names
             .get(key)
             .cloned()
-            .unwrap_or_else(|| lib::display_game_fallback(key))
+            .unwrap_or_else(|| dejavu_core::known_games::display_name(key))
     }
 
     fn set_snap(&mut self, snap: Arc<Snapshot>) {
