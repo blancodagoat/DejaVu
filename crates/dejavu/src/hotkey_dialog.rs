@@ -1,7 +1,7 @@
 //! The one dialog in the app: click the field, press the new save-hotkey combination
 //! (port of HotkeyDialog.cs, HotkeyBox.cs, `TrayContext.ShowHotkeyDialog` and the
 //! palette and font parts of Theme.cs). A successful registration applies at once; a
-//! refused key reverts on the spot.
+//! refused key reverts on the spot. The screenshot hotkey (2.0) opens the same dialog.
 //!
 //! Everything here runs on the shell thread: both windows belong to it, and the state
 //! below is thread-local.
@@ -72,18 +72,24 @@ const DIALOG_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS
 const DIALOG_EX_STYLE: WINDOW_EX_STYLE =
     WINDOW_EX_STYLE(WS_EX_DLGMODALFRAME.0 | WS_EX_CONTROLPARENT.0);
 
-/// What the dialog drives: the app's save hotkey (`ShowHotkeyDialog`'s two callbacks).
+/// What the dialog drives: the app's save hotkey (`ShowHotkeyDialog`'s two callbacks),
+/// or its screenshot hotkey.
 trait Host {
-    fn binding(&self) -> HotkeyBinding;
+    /// `None`: the hotkey is off (the screenshot hotkey only).
+    fn binding(&self) -> Option<HotkeyBinding>;
+    fn title(&self) -> &'static str {
+        "Save hotkey"
+    }
     /// `RecordingChanged`: true releases the registration, false registers it again.
     fn suspend(&self, armed: bool);
-    /// `Recorded`: false when Windows refused the candidate (the field reverts).
+    /// `Recorded`: false when Windows refused the candidate, or it is the other
+    /// hotkey's combination (the field reverts).
     fn rebind(&self, candidate: HotkeyBinding) -> bool;
 }
 
 impl Host for App {
-    fn binding(&self) -> HotkeyBinding {
-        self.save_hotkey()
+    fn binding(&self) -> Option<HotkeyBinding> {
+        Some(self.save_hotkey())
     }
 
     fn suspend(&self, armed: bool) {
@@ -95,12 +101,33 @@ impl Host for App {
     }
 }
 
+/// The screenshot hotkey's side of the dialog.
+struct Screenshot(App);
+
+impl Host for Screenshot {
+    fn binding(&self) -> Option<HotkeyBinding> {
+        self.0.screenshot_hotkey()
+    }
+
+    fn title(&self) -> &'static str {
+        "Screenshot hotkey"
+    }
+
+    fn suspend(&self, armed: bool) {
+        self.0.suspend_screenshot_hotkey(armed);
+    }
+
+    fn rebind(&self, candidate: HotkeyBinding) -> bool {
+        self.0.rebind_screenshot(Some(candidate)).is_ok()
+    }
+}
+
 /// The open dialog. Handles are `isize`: `HWND`, `HFONT` and `HICON` are not `Send`.
 struct Dialog {
     host: Rc<dyn Host>,
     hwnd: isize,
     field: isize,
-    binding: HotkeyBinding,
+    binding: Option<HotkeyBinding>,
     /// HotkeyBox `recording`.
     armed: bool,
     dpi: u32,
@@ -117,6 +144,15 @@ thread_local! {
 /// With an `owner` window the dialog is owned by it and centered on it; without one it
 /// is owned by the hidden shell window and centered on the screen under the cursor.
 pub fn show_owned(app: &App, owner: Option<isize>) {
+    show(Rc::new(app.clone()), owner);
+}
+
+/// `show_owned` for the screenshot hotkey.
+pub fn show_screenshot_owned(app: &App, owner: Option<isize>) {
+    show(Rc::new(Screenshot(app.clone())), owner);
+}
+
+fn show(host: Rc<dyn Host>, owner: Option<isize>) {
     let existing = DIALOG.with(|d| d.borrow().as_ref().map(|d| d.hwnd));
     if let Some(hwnd) = existing {
         let hwnd = HWND(hwnd as *mut _);
@@ -131,7 +167,7 @@ pub fn show_owned(app: &App, owner: Option<isize>) {
     let owner = owner
         .map(|h| HWND(h as *mut _))
         .filter(|&h| unsafe { IsWindow(Some(h)) }.as_bool());
-    if let Err(e) = create(Rc::new(app.clone()), owner) {
+    if let Err(e) = create(host, owner) {
         log::write(&format!("hotkey dialog failed: {e}"));
     }
 }
@@ -183,7 +219,7 @@ fn create(host: Rc<dyn Host>, owner: Option<HWND>) -> windows::core::Result<()> 
         let hwnd = CreateWindowExW(
             DIALOG_EX_STYLE,
             w!("DejaVu.HotkeyDialog"),
-            w!("Save hotkey"),
+            &HSTRING::from(host.title()),
             DIALOG_STYLE,
             x,
             y,
@@ -709,9 +745,14 @@ fn commit(vk: u32) {
     };
     app.suspend(false);
     if candidate.is_valid() && app.rebind(candidate) {
-        with(|d| d.binding = candidate);
+        with(|d| d.binding = Some(candidate));
     }
     invalidate_field();
+}
+
+/// The field's text when not armed.
+fn shown(binding: Option<HotkeyBinding>) -> String {
+    binding.map_or_else(|| "Off".into(), |b| b.to_string())
 }
 
 /// HotkeyBox `OnPaint`.
@@ -729,7 +770,7 @@ fn paint_field(hwnd: HWND) {
         let text = if armed {
             ARMED_TEXT.to_string()
         } else {
-            binding.to_string()
+            shown(binding)
         };
         let mut inner = RECT {
             left: 9,
@@ -810,8 +851,8 @@ mod tests {
     }
 
     impl Host for FakeHost {
-        fn binding(&self) -> HotkeyBinding {
-            HotkeyBinding::DEFAULT_SAVE
+        fn binding(&self) -> Option<HotkeyBinding> {
+            Some(HotkeyBinding::DEFAULT_SAVE)
         }
         fn suspend(&self, armed: bool) {
             self.calls.borrow_mut().push(format!("suspend {armed}"));
@@ -827,7 +868,7 @@ mod tests {
     }
 
     fn state() -> Option<(bool, String)> {
-        with(|d| (d.armed, d.binding.to_string()))
+        with(|d| (d.armed, shown(d.binding)))
     }
 
     #[test]
@@ -899,6 +940,12 @@ mod tests {
         assert_eq!(calls(), ["suspend true", "suspend false"]);
         assert!(!alive());
         assert!(state().is_none());
+    }
+
+    #[test]
+    fn an_off_hotkey_shows_off() {
+        assert_eq!(shown(None), "Off");
+        assert_eq!(shown(Some(HotkeyBinding::DEFAULT_SCREENSHOT)), "Alt+F11");
     }
 
     #[test]

@@ -1098,6 +1098,18 @@ impl ReplayBuffer {
         self.state().engine.as_ref().map(CaptureEngine::format)
     }
 
+    /// The newest recorded frame, for the screenshot hotkey. The buffer lock is held
+    /// only to find the engine; the copy waits for no save, restart or rotation, and
+    /// none of them waits for it. `Err` when no engine runs (paused, given up, or a
+    /// save between its stop and its restart) or it has no frame yet.
+    pub fn snapshot(&self) -> Result<crate::imaging::Rgba, String> {
+        let shot = self.state().engine.as_ref().map(CaptureEngine::snapshotter);
+        match shot {
+            Some(s) => s.take(),
+            None => Err("nothing is recording".into()),
+        }
+    }
+
     /// Engine errors in a row toward the give-up. For tests.
     #[doc(hidden)]
     pub fn consecutive_failures(&self) -> u32 {

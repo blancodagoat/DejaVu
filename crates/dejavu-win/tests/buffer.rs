@@ -493,6 +493,74 @@ fn smoke_save() {
     assert!(!b.running());
 }
 
+/// The screenshot hotkey's path while a save runs: no screenshot waits for the save
+/// (a press during the save's engine stop fails fast instead), and the save takes no
+/// longer than one without screenshots.
+#[test]
+#[ignore = "desktop"]
+fn a_screenshot_never_delays_a_concurrent_save() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("shot-save");
+    let (b, failures, _) = buffer(&d, 4);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(6));
+    let shot = b.snapshot().expect("a frame while recording");
+    assert!(shot.width >= 2 && shot.height >= 2);
+    assert_eq!(shot.pixels.len(), (shot.width * shot.height * 4) as usize);
+
+    let clock = Instant::now();
+    b.save("baseline").expect("baseline save");
+    let baseline = clock.elapsed();
+    thread::sleep(secs(3));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let shooter = {
+        let (b, stop) = (b.clone(), stop.clone());
+        thread::spawn(move || {
+            let _com = ComGuard::mta();
+            let mut runs = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                let t = Instant::now();
+                let ok = b.snapshot().is_ok();
+                runs.push((t.elapsed(), ok));
+                thread::sleep(ms(15));
+            }
+            runs
+        })
+    };
+    thread::sleep(ms(100));
+    let clock = Instant::now();
+    b.save("withshots").expect("save with screenshots");
+    let with_shots = clock.elapsed();
+    thread::sleep(ms(300));
+    stop.store(true, Ordering::SeqCst);
+    let runs = shooter.join().unwrap();
+    let slowest = runs.iter().map(|r| r.0).max().unwrap_or_default();
+    let good = runs.iter().filter(|r| r.1).count();
+    println!(
+        "save {baseline:?} alone, {with_shots:?} with {} screenshots ({good} with a frame), slowest {slowest:?}",
+        runs.len()
+    );
+    assert!(good > 0, "no screenshot found a frame");
+    assert!(slowest < secs(1), "a screenshot waited {slowest:?}");
+    assert!(
+        with_shots < baseline * 2 + ms(1500),
+        "the save took {with_shots:?} with screenshots, {baseline:?} without"
+    );
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+    b.shutdown();
+    assert!(b.snapshot().is_err(), "no frame once the buffer stopped");
+}
+
 #[test]
 #[ignore = "desktop"]
 fn start_from_sta_thread() {

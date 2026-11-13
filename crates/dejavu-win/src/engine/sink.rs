@@ -13,7 +13,10 @@ use dejavu_core::capture_math::{
 };
 use dejavu_core::log;
 use windows::Win32::Foundation::{E_FAIL, E_POINTER};
-use windows::Win32::Graphics::Direct3D11::{ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11DeviceContext,
+    ID3D11Texture2D,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HSTRING, Interface, Result};
@@ -150,6 +153,10 @@ pub struct Sink {
     /// Draws FP16 captures into the pool texture instead of `CopyResource`; `None` on the
     /// stage 1 path.
     converter: Option<Converter>,
+    /// The pool texture the newest frame was drawn into, for a screenshot. Kept across
+    /// segments: a static screen sends no new frame after a rotation. A pool texture
+    /// only ever holds a whole recorded frame, so a recycled one is a newer frame.
+    last: Option<ID3D11Texture2D>,
 }
 
 /// A copied frame waiting for its duration.
@@ -274,6 +281,7 @@ impl Sink {
                 held: None,
                 input,
                 converter: None,
+                last: None,
             })
         };
         let mut sink = run().map_err(hr_text)?;
@@ -483,7 +491,7 @@ impl Sink {
             return Ok(());
         };
         let at = |stage: &'static str| move |e: windows::core::Error| (stage, e);
-        unsafe {
+        let dest = unsafe {
             let buffer = sample.GetBufferByIndex(0).map_err(at("sample-buffer"))?;
             let dxgi: IMFDXGIBuffer = buffer.cast().map_err(at("sample-buffer"))?;
             let mut raw = std::ptr::null_mut();
@@ -505,10 +513,12 @@ impl Sink {
                 .SetCurrentLength(self.width * self.height * bytes)
                 .map_err(at("copy"))?;
             sample.SetSampleTime(time).map_err(at("timestamps"))?;
-        }
+            dest
+        };
         // The GOP bounds the key gap at full frame rate; this bounds it in sample time
         // when frames arrive only on change.
         let key = self.key_control && self.keys.force_due(time);
+        self.last = Some(dest);
         let next = Held { sample, time, key };
         if let Some(prev) = self.held.replace(next) {
             let writer = writer.clone();
@@ -549,6 +559,30 @@ impl Sink {
                 hr_text(e)
             ));
         }
+    }
+
+    /// A CPU-readable copy of the newest recorded frame (B8G8R8A8, or P010 on an HDR10
+    /// sink), `None` before the first frame. Only queues the GPU copy: the caller maps it
+    /// after letting go of the sink, so no frame waits on the read.
+    pub fn copy_last_frame(&self) -> Option<std::result::Result<ID3D11Texture2D, String>> {
+        let last = self.last.as_ref()?;
+        let run = || -> Result<ID3D11Texture2D> {
+            unsafe {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                last.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                desc.MiscFlags = 0;
+                let device = self.context.GetDevice()?;
+                let mut staging = None;
+                device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+                let staging = staging.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
+                self.context.CopyResource(&staging, last);
+                Ok(staging)
+            }
+        };
+        Some(run().map_err(hr_text))
     }
 
     pub fn take_writer(&mut self) -> Option<IMFSinkWriter> {
@@ -628,6 +662,7 @@ impl Drop for Sink {
     fn drop(&mut self) {
         // Converter first (the engine's drop order: source, converter, sink).
         self.converter = None;
+        self.last = None;
         if let Some(w) = self.take_writer() {
             Sink::finalize(w);
         }

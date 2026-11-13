@@ -534,3 +534,192 @@ fn a_long_busy_segment_saves_every_frame() {
         Err(e) => panic!("{codec:?}: {e}"),
     }
 }
+
+/// Solid windows of one colour each (`hbrBackground` paints them), on a thread of their
+/// own with a message loop. `excluded` ones are kept out of capture as DejaVu's windows are.
+struct Pattern(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+/// (left, top, side, RGB, excluded)
+type Tile = (i32, i32, i32, (u8, u8, u8), bool);
+
+impl Pattern {
+    fn show(tiles: Vec<Tile>) -> Pattern {
+        use windows::Win32::Graphics::Gdi::CreateSolidBrush;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DefWindowProcW, RegisterClassExW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+            WNDCLASSEXW, WS_EX_NOACTIVATE,
+        };
+        use windows::core::HSTRING;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let t = thread::spawn(move || unsafe {
+            unsafe extern "system" fn proc(
+                h: windows::Win32::Foundation::HWND,
+                m: u32,
+                w: windows::Win32::Foundation::WPARAM,
+                l: windows::Win32::Foundation::LPARAM,
+            ) -> windows::Win32::Foundation::LRESULT {
+                unsafe { DefWindowProcW(h, m, w, l) }
+            }
+            let mut windows = Vec::new();
+            for (i, (x, y, side, (r, g, b), excluded)) in tiles.into_iter().enumerate() {
+                let class = HSTRING::from(format!("dejavu-shot-tile-{}-{i}", std::process::id()));
+                let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(
+                    u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16),
+                ));
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(proc),
+                    hbrBackground: brush,
+                    lpszClassName: windows::core::PCWSTR(class.as_ptr()),
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    &class,
+                    w!("dejavu screenshot pattern"),
+                    WS_POPUP,
+                    x,
+                    y,
+                    side,
+                    side,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+                if excluded {
+                    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).unwrap();
+                }
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+                );
+                windows.push(hwnd);
+            }
+            let _ = ready_tx.send(());
+            while !flag.load(Ordering::SeqCst) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            for h in windows {
+                let _ = DestroyWindow(h);
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        Pattern(stop, Some(t))
+    }
+}
+
+impl Drop for Pattern {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        if let Some(t) = self.1.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Pixels within 10 of `rgb` on every channel.
+fn count_colour(img: &dejavu_win::imaging::Rgba, (r, g, b): (u8, u8, u8)) -> usize {
+    let near = |a: u8, b: u8| (i16::from(a) - i16::from(b)).abs() <= 10;
+    img.pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| near(p[0], r) && near(p[1], g) && near(p[2], b))
+        .count()
+}
+
+/// The screenshot hotkey's frame: the recorded picture at the capture size, opaque, the
+/// four test colours where the pattern is, and nothing of a window kept out of capture
+/// (as DejaVu's window, hotkey dialog and indicator are). The colours are counted, not
+/// located, so display scaling never moves the check.
+#[test]
+#[ignore = "desktop"]
+fn a_screenshot_is_the_recorded_frame_without_excluded_windows() {
+    let _com = ComGuard::mta();
+    let Some((engine, errors)) = engine(60, 70) else {
+        return;
+    };
+    let side = 96;
+    let quads = [(250, 20, 30), (20, 240, 40), (30, 40, 230), (240, 240, 20)];
+    let hidden = (230, 20, 230);
+    let mut tiles: Vec<Tile> = quads
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let (dx, dy) = ((i as i32 % 2) * side, (i as i32 / 2) * side);
+            (600 + dx, 100 + dy, side, c, false)
+        })
+        .collect();
+    tiles.push((900, 100, 2 * side, hidden, true));
+    let shot_before = engine.snapshotter().take();
+    assert!(shot_before.is_err(), "a frame before the engine started");
+    let _pattern = Pattern::show(tiles);
+    let _activity = Activity::start();
+    engine
+        .start(&dir("shot").until_exit().join("a.mp4"))
+        .unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    let shooter = engine.snapshotter();
+    let t = Instant::now();
+    let img = shooter.take().expect("a screenshot");
+    let took = t.elapsed();
+    let png = dejavu_win::imaging::encode_png(&img).unwrap();
+    let back = dejavu_win::imaging::decode(&png).unwrap();
+    engine.stop();
+    drop(engine);
+    assert!(
+        shooter.take().is_err(),
+        "a screenshot after the engine went away"
+    );
+
+    let (w, h) = (back.width, back.height);
+    println!(
+        "screenshot {w}x{h} in {took:?}, png {} KB",
+        png.len() / 1024
+    );
+    assert_eq!((w, h), (img.width, img.height));
+    assert_eq!(back.pixels, img.pixels, "the PNG holds the frame exactly");
+    assert!(
+        back.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+        "opaque"
+    );
+    let least = (side * side) as usize * 8 / 10;
+    for c in quads {
+        let n = count_colour(&back, c);
+        assert!(n >= least, "colour {c:?}: {n} pixels, want {least}+");
+    }
+    let leaked = count_colour(&back, hidden);
+    assert!(leaked < 200, "the excluded window shows: {leaked} pixels");
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "{:?}",
+        errors.lock().unwrap()
+    );
+}
+
+/// The screenshot matches the engine's capture size.
+#[test]
+#[ignore = "desktop"]
+fn a_screenshot_has_the_capture_size() {
+    let _com = ComGuard::mta();
+    let Some((engine, _errors)) = engine(30, 60) else {
+        return;
+    };
+    let _activity = Activity::start();
+    engine
+        .start(&dir("shot-size").until_exit().join("a.mp4"))
+        .unwrap();
+    thread::sleep(Duration::from_millis(1200));
+    let img = engine.snapshotter().take().expect("a screenshot");
+    assert_eq!((img.width, img.height), engine.size());
+    engine.stop();
+}

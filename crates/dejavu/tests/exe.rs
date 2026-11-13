@@ -121,6 +121,8 @@ impl TestHome {
             "appAudioOnly": true,
             "saveSound": false,
             "updateNotify": false,
+            // Off: every exe would fight over the default Alt+F11 side by side.
+            "screenshotHotkey": "None",
         });
         if let (Some(c), Some(p)) = (config.as_object_mut(), patch.as_object()) {
             for (k, v) in p {
@@ -391,7 +393,7 @@ fn decodes(path: &Path) -> u64 {
 
 /// Every `TestHome` name (a trailing `-<n>` dropped), in a fixed order: the index picks the
 /// home's save hotkey.
-const HOMES: [&str; 30] = [
+const HOMES: [&str; 31] = [
     "caught-panic",
     "chrome",
     "endsession",
@@ -422,6 +424,7 @@ const HOMES: [&str; 30] = [
     "affinity-wgc-control",
     "affinity-dup",
     "affinity-dup-control",
+    "screenshot",
 ];
 
 /// A save hotkey of the home's own, so tests side by side never fight over one (the loser
@@ -4026,4 +4029,86 @@ fn window_is_not_in_clips_with(backend: &str, home: &str) {
 fn window_is_not_in_clips() {
     window_is_not_in_clips_with("wgc", "affinity-wgc");
     window_is_not_in_clips_with("duplication", "affinity-dup");
+}
+
+/// The screenshot hotkey of the home that tests it: a slot no home's save hotkey uses.
+const SHOT_HOTKEY: &str = "Alt+Shift+F24";
+
+#[test]
+fn the_screenshot_test_hotkey_is_nobody_s_save_hotkey() {
+    assert!(HOMES.len() < 48, "slot 47 is free");
+    assert!(HOMES.iter().all(|h| test_hotkey(h) != SHOT_HOTKEY));
+    assert!(dejavu_core::hotkey::HotkeyBinding::parse(SHOT_HOTKEY).is_some());
+}
+
+/// The exe registers the screenshot hotkey from config.json, and a press saves a PNG of
+/// the recorded frame into the clips folder, named like a clip.
+#[test]
+#[ignore = "desktop"]
+fn screenshot_hotkey_registers_and_saves_a_png() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+    };
+    if own_desktop("screenshot_hotkey_registers_and_saves_a_png") {
+        return;
+    }
+    let mut home = TestHome::with_config(
+        "screenshot",
+        serde_json::json!({ "screenshotHotkey": SHOT_HOTKEY }),
+    );
+    let Some(pid) = start(&mut home, &[]) else {
+        return;
+    };
+    // The exe holds the combination: registering it here is refused.
+    let b = dejavu_core::hotkey::HotkeyBinding::parse(SHOT_HOTKEY).unwrap();
+    let mine = unsafe { RegisterHotKey(None, 0x7ff0, HOT_KEY_MODIFIERS(b.modifiers()), b.key) };
+    if mine.is_ok() {
+        unsafe {
+            let _ = UnregisterHotKey(None, 0x7ff0);
+        }
+    }
+    assert!(
+        mine.is_err(),
+        "the exe does not hold {SHOT_HOTKEY}:\n{}",
+        home.log()
+    );
+    assert!(
+        !home.log().contains("could not be registered"),
+        "{}",
+        home.log()
+    );
+
+    std::thread::sleep(secs(2));
+    let hotkey = hotkey_window(pid).expect("the hotkey window");
+    let pressed = Instant::now();
+    // WM_HOTKEY with the screenshot hotkey's id, as Windows delivers it.
+    unsafe { PostMessageW(Some(hotkey), WM_HOTKEY, WPARAM(2), LPARAM(0)) }.unwrap();
+    assert!(
+        home.wait_log("screenshot requested", secs(1)),
+        "no \"screenshot requested\" within 1 s:\n{}",
+        home.log()
+    );
+    assert!(
+        home.wait_log("saved screenshot ", secs(10)),
+        "no screenshot within 10 s:\n{}",
+        home.log()
+    );
+    let took = pressed.elapsed();
+    let pngs: Vec<PathBuf> = std::fs::read_dir(&home.clips)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "png"))
+        .collect();
+    assert_eq!(pngs.len(), 1, "{pngs:?}\n{}", home.log());
+    let name = pngs[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.contains(&format!("_{}-", chrono::Local::now().format("%Y"))),
+        "named like a clip: {name}"
+    );
+    let _com = dejavu_win::com::ComGuard::mta();
+    let img = dejavu_win::imaging::decode_file(&pngs[0]).expect("a PNG");
+    assert!(img.width >= 2 && img.height >= 2);
+    assert!(home.clips().is_empty(), "a screenshot is no clip");
+    println!("screenshot {name} {}x{} in {took:?}", img.width, img.height);
+    home.assert_run_value_unchanged();
 }

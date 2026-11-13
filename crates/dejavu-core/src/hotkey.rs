@@ -23,6 +23,16 @@ impl HotkeyBinding {
         win: false,
     };
 
+    /// Alt+F11, next to the save hotkey. ShadowPlay's Alt+F1 and PrintScreen are left
+    /// alone: other tools on a gaming PC hold them.
+    pub const DEFAULT_SCREENSHOT: HotkeyBinding = HotkeyBinding {
+        key: 0x7A,
+        ctrl: false,
+        alt: true,
+        shift: false,
+        win: false,
+    };
+
     /// Win32 fsModifiers, including MOD_NOREPEAT so a held key fires once.
     pub fn modifiers(&self) -> u32 {
         let mut m = 0x4000;
@@ -393,5 +403,45 @@ mod tests {
         assert_eq!(parse("Ctrl+7").unwrap().key, 0x37);
         assert_eq!(parse("Shift+14").unwrap().to_string(), "Shift+14");
         assert_eq!(DEFAULT_SAVE.modifiers(), 0x4001);
+    }
+
+    #[test]
+    fn numpad_keys_parse_format_and_round_trip() {
+        let keys = [
+            ("NumPad0", 0x60),
+            ("NumPad1", 0x61),
+            ("NumPad2", 0x62),
+            ("NumPad3", 0x63),
+            ("NumPad4", 0x64),
+            ("NumPad5", 0x65),
+            ("NumPad6", 0x66),
+            ("NumPad7", 0x67),
+            ("NumPad8", 0x68),
+            ("NumPad9", 0x69),
+            ("Multiply", 0x6A),
+            ("Add", 0x6B),
+            ("Subtract", 0x6D),
+            ("Decimal", 0x6E),
+            ("Divide", 0x6F),
+        ];
+        for (name, vk) in keys {
+            let bare = parse(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(bare.key, vk, "{name}");
+            assert_eq!(bare.to_string(), name);
+            assert_eq!(parse(&name.to_ascii_lowercase()), Some(bare), "{name}");
+            let combo = format!("Ctrl+Alt+{name}");
+            let b = parse(&combo).unwrap_or_else(|| panic!("{combo}"));
+            assert_eq!((b.key, b.ctrl, b.alt, b.shift), (vk, true, true, false));
+            assert_eq!(b.to_string(), combo);
+            assert_eq!(parse(&b.to_string()), Some(b));
+        }
+    }
+
+    #[test]
+    fn default_screenshot_is_alt_f11() {
+        let d = HotkeyBinding::DEFAULT_SCREENSHOT;
+        assert_eq!(d.to_string(), "Alt+F11");
+        assert_eq!(parse("Alt+F11"), Some(d));
+        assert_ne!(d, DEFAULT_SAVE);
     }
 }

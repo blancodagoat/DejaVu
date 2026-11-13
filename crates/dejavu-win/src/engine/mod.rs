@@ -1056,6 +1056,91 @@ impl CaptureEngine {
     pub fn inner_weak(&self) -> Weak<impl Send + Sync + use<>> {
         Arc::downgrade(&self.inner)
     }
+
+    /// What takes a screenshot of this engine's frames from any thread, after the
+    /// caller let go of whatever lock it found the engine under.
+    pub fn snapshotter(&self) -> Snapshotter {
+        Snapshotter {
+            inner: Arc::downgrade(&self.inner),
+            format: self.format,
+        }
+    }
+}
+
+/// How long a screenshot waits for the sink lock: a frame being written takes
+/// milliseconds; a writer that hangs must not hang the screenshot worker for long.
+const SNAPSHOT_WAIT: Duration = Duration::from_millis(500);
+
+/// Takes the newest recorded frame of one engine (`CaptureEngine::snapshotter`): the
+/// picture the clip has, so every window kept out of clips is kept out here too.
+pub struct Snapshotter {
+    inner: Weak<Inner>,
+    format: CaptureFormat,
+}
+
+impl Snapshotter {
+    /// The newest recorded frame as RGBA8: B8G8R8A8 as it is, an HDR10 recording
+    /// mapped to SDR the way an SDR recording of an HDR display is. The sink lock is
+    /// held only to queue the GPU copy; the read and the conversion run after it, on
+    /// the calling thread (an MTA worker).
+    pub fn take(&self) -> Result<crate::imaging::Rgba, String> {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
+
+        let staging = {
+            let Some(inner) = self.inner.upgrade() else {
+                return Err("the recording stopped".into());
+            };
+            let Some(g) = lock_for(&inner.sink, SNAPSHOT_WAIT) else {
+                return Err("the encoder is busy".into());
+            };
+            let copied = g.0.copy_last_frame();
+            drop(g);
+            drop(inner);
+            match copied {
+                None => return Err("no frame recorded yet".into()),
+                Some(r) => r?,
+            }
+        };
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            staging.GetDesc(&mut desc);
+            let device = staging.GetDevice().map_err(hr_text)?;
+            let context = device.GetImmediateContext().map_err(hr_text)?;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(hr_text)?;
+            let (w, h, pitch) = (desc.Width, desc.Height, mapped.RowPitch as usize);
+            let len = if desc.Format == DXGI_FORMAT_P010 {
+                pitch * h as usize * 3 / 2
+            } else {
+                pitch * h as usize
+            };
+            let bytes = std::slice::from_raw_parts(mapped.pData as *const u8, len);
+            let pixels = if desc.Format == DXGI_FORMAT_P010 {
+                let white = match self.format {
+                    CaptureFormat::Hdr10 { sdr_white_nits }
+                    | CaptureFormat::SdrFromHdrDisplay { sdr_white_nits } => sdr_white_nits,
+                    CaptureFormat::Sdr => 80.0,
+                };
+                dejavu_core::shot::p010_to_rgba(bytes, pitch, w, h, white)
+            } else if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                dejavu_core::shot::bgra_to_rgba(bytes, pitch, w, h)
+            } else {
+                None
+            };
+            context.Unmap(&staging, 0);
+            let pixels = pixels.ok_or_else(|| {
+                format!("frame format {} at {w}x{h} (pitch {pitch})", desc.Format.0)
+            })?;
+            Ok(crate::imaging::Rgba {
+                width: w,
+                height: h,
+                pixels,
+            })
+        }
+    }
 }
 
 impl Drop for CaptureEngine {

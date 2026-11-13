@@ -71,6 +71,8 @@ export struct AudioSettings {
 
 export struct SavingSettings {
     keys: [string],
+    // The screenshot hotkey's keys; empty when it is off.
+    shot-keys: [string],
     save-sound: bool,
     indicator: int,
     // The path ellipsized in the middle, and in full for screen readers.
@@ -487,6 +489,8 @@ export component SettingsPage {
     callback check-updates;
     callback toggle-startup;
     callback change-hotkey;
+    callback change-shot-hotkey;
+    callback shot-hotkey-off;
     callback restart-admin;
     callback open-folder;
     callback change-folder;
@@ -506,7 +510,8 @@ export component SettingsPage {
     out property <int> focus-id: capture.has-focus ? 1 : buffer.has-focus ? 2 : quality.has-focus ? 3
         : fps.has-focus ? 4 : backend.has-focus ? 5 : system-audio.has-focus ? 6
         : microphone.has-focus ? 7 : discord.has-focus ? 8 : app-only.has-focus ? 9
-        : add-name.has-focus ? 24 : add-button.has-focus ? 25 : hotkey.has-focus ? 10 : save-sound.has-focus ? 11 : indicator.has-focus ? 12
+        : add-name.has-focus ? 24 : add-button.has-focus ? 25 : hotkey.has-focus ? 10
+        : shot-hotkey.has-focus ? 26 : shot-off.has-focus ? 27 : save-sound.has-focus ? 11 : indicator.has-focus ? 12
         : open-folder.has-focus ? 13 : change-folder.has-focus ? 14 : shrink.has-focus ? 21
         : startup-switch.has-focus ? 15 : notify.has-focus ? 16 : updates.has-focus ? 17
         : admin.has-focus ? 18 : report.has-focus ? 20 : licenses.has-focus ? 22
@@ -832,6 +837,30 @@ export component SettingsPage {
                         hotkey := Button {
                             text: "Change\u{2026}";
                             clicked => { root.change-hotkey(); }
+                        }
+                    }
+                    Row {
+                        label: "Screenshot hotkey";
+                        description: "Saves the current frame as a PNG in the clips folder.";
+                        rule: false;
+                        for k in root.saving.shot-keys: Kbd { text: k; }
+                        if root.saving.shot-keys.length == 0: Text {
+                            text: "Off";
+                            font-family: Theme.font-text;
+                            font-size: Theme.caption;
+                            color: Theme.dim;
+                            vertical-alignment: center;
+                        }
+                        shot-hotkey := Button {
+                            text: "Change\u{2026}";
+                            accessible-label: "Change screenshot hotkey";
+                            clicked => { root.change-shot-hotkey(); }
+                        }
+                        shot-off := Button {
+                            text: "Turn off";
+                            enabled: root.saving.shot-keys.length > 0;
+                            accessible-label: "Turn the screenshot hotkey off";
+                            clicked => { root.shot-hotkey-off(); }
                         }
                     }
                     Row {
