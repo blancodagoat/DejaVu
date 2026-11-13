@@ -1556,7 +1556,7 @@ mod tests {
         }
         assert_eq!(px(&img, 600, 100), BG, "main bg");
         assert_eq!(px(&img, 100, 400), BG, "rail bg");
-        // The selected card's ring, just above and left of the first poster.
+        // The selected card's ring, on the first poster's top edge.
         assert!(
             count(&img, ACCENT, 220, 130, 440, 145) > 100,
             "selection ring"
@@ -1759,10 +1759,11 @@ mod tests {
         // The strip is decoded once, whole, on the images worker: no video.
         assert_eq!(strip_requests(&r), [STRIP_MAX]);
         assert_eq!(STRIP_MAX, (3840, 180));
-        // The scrub mark: 2px of `text` at 60 % along the bottom edge, under tile 1.
+        // The scrub mark: 2px of `text` at 60 % just inside the 2px ring on the bottom
+        // edge, under tile 1.
         let mx = (cards.x0 + cards.w * 1.5 / 12.0) as u32;
         let bottom = (cards.y0 + cards.h) as u32;
-        let mark = px(&img, mx, bottom - 1);
+        let mark = px(&img, mx, bottom - 3);
         let text = [0xf2u8, 0xec, 0xe2];
         let tile = rgb(tile_rgb(1));
         for ch in 0..3 {
@@ -1772,10 +1773,10 @@ mod tests {
                 "mark {mark:?} is not text at 60 % over {tile:?}"
             );
         }
-        assert_eq!(px(&img, mx, bottom - 4), tile, "the mark is 2px tall");
-        // Outside tile 1's slice the bottom edge is the tile itself.
+        assert_eq!(px(&img, mx, bottom - 6), tile, "the mark is 2px tall");
+        // Outside tile 1's slice, just inside the ring, is the tile itself.
         let off = (cards.x0 + cards.w * 6.5 / 12.0) as u32;
-        assert_eq!(px(&img, off, bottom - 1), tile);
+        assert_eq!(px(&img, off, bottom - 3), tile);
 
         let (x, y) = cards.at(0, 0.95);
         hover(w, x, y);
@@ -2105,11 +2106,14 @@ mod tests {
                 ACCENT,
                 "card {n}: only 4px"
             );
-            assert_ne!(
-                px(&img, bar(0.2), bottom),
-                ACCENT,
-                "card {n}: not on the edge"
-            );
+            // Card 0 is selected: its ring owns the edge. Card 1's edge has no bar.
+            if n == 1 {
+                assert_ne!(
+                    px(&img, bar(0.2), bottom),
+                    ACCENT,
+                    "card {n}: not on the edge"
+                );
+            }
         }
         let x0 = cards.x0 + 2.0 * (cards.w + COLUMN_GAP);
         assert_ne!(

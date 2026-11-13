@@ -1,7 +1,7 @@
 // One clip in the home grid: the mockup's .clip. A 16:9 poster (field until it loads)
 // with the duration chip and, for clips saved since the window was last hidden, the
 // "New" chip; then the title and the meta line. Selection is the home screen's accent
-// moment: a 2px accent ring 2px clear of the poster.
+// moment: a 2px accent ring on the poster's rounded edge.
 //
 // Hover preview: moving across the card scrubs the clip's saved thumbnail strip (12
 // tiles side by side, made at save time), so a hover decodes no video. Until the strip
@@ -111,11 +111,12 @@ export component Card {
                 background: Theme.accent;
             }
         }
-        // The scrub mark: where in the clip the tile sits.
+        // The scrub mark: where in the clip the tile sits. Just inside the ring, which
+        // runs along the poster's edge.
         Rectangle {
             visible: root.previewing;
             x: parent.width * root.tile / Strip.tiles;
-            y: parent.height - 2px;
+            y: parent.height - 2px - Theme.focus-width;
             width: parent.width / Strip.tiles;
             height: 2px;
             background: Theme.text.with-alpha(0.6);
@@ -160,14 +161,30 @@ export component Card {
         }
     }
 
-    // The selection ring, or a quiet border-colored one on hover.
+    // Rounds the poster's corners in every renderer. `clip` with a border-radius is not
+    // rounded by the software renderer (the fallback when OpenGL fails, and remote
+    // sessions), so the poster's image kept square corners there. A page-colored border
+    // whose inner edge is the poster's rounded outline covers what pokes out.
     Rectangle {
-        x: -2 * Theme.focus-width;
-        y: -2 * Theme.focus-width;
-        width: root.width + 4 * Theme.focus-width;
-        height: root.poster-height + 4 * Theme.focus-width;
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.poster-height + 6px;
+        border-width: 3px;
+        border-radius: Theme.r-control + 3px;
+        border-color: Theme.bg;
+    }
+
+    // The selection ring, or a quiet border-colored one on hover: on the poster's own
+    // rounded edge, inside the card. Outside it (2px clear) it left a gap the corners
+    // didn't match, and the list clipped it at the left edge.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.poster-height;
         border-width: Theme.focus-width;
-        border-radius: Theme.r-control + 2 * Theme.focus-width;
+        border-radius: Theme.r-control;
         border-color: root.selected ? Theme.accent : touch.has-hover ? Theme.border : transparent;
         animate border-color { duration: Theme.quick; }
     }
