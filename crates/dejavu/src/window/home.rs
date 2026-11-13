@@ -93,6 +93,8 @@ pub struct Actions {
     pub retry: Box<dyn Fn()>,
     pub change_folder: Box<dyn Fn()>,
     pub settings: Box<dyn Fn()>,
+    /// The rail's Ko-fi link.
+    pub support: Box<dyn Fn()>,
 }
 
 impl Actions {
@@ -103,6 +105,7 @@ impl Actions {
             retry: Box::new(|| {}),
             change_folder: Box::new(|| {}),
             settings: Box::new(|| {}),
+            support: Box::new(|| {}),
         }
     }
 }
@@ -187,6 +190,7 @@ impl HomeView {
                 }
             }),
             settings: Box::new(super::show_settings),
+            support: Box::new(|| crate::ui::shell_open(dejavu_core::issue::KOFI)),
         };
         let view = HomeView::with_parts(window, loader, actions);
         // Only when the first snapshot is slow.
@@ -286,6 +290,11 @@ impl HomeView {
             0 => me.with(|v| v.set_filter(Filter::All)),
             1 => me.with(|v| v.set_filter(Filter::Starred)),
             2 => me.with(|v| v.set_filter(Filter::Game(game.to_string()))),
+            4 => {
+                if let Some(a) = me.actions.upgrade() {
+                    (a.support)();
+                }
+            }
             _ => {
                 if let Some(a) = me.actions.upgrade() {
                     (a.settings)();
@@ -1504,6 +1513,7 @@ mod tests {
         let sink = opened.clone();
         let actions = Actions {
             open: Box::new(move |p| sink.borrow_mut().push(p)),
+            support: Box::new(|| SUPPORT_CLICKS.with(|c| c.set(c.get() + 1))),
             ..Actions::none()
         };
         let loader = strip_loader(
@@ -2069,6 +2079,34 @@ mod tests {
             })
             .sum();
         assert_eq!(drawn, STRIP_CACHE, "cards hold only cached strips");
+    }
+
+    thread_local! {
+        static SUPPORT_CLICKS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[test]
+    #[ignore = "desktop"]
+    fn rail_kofi_link_opens_support_and_keeps_the_filter() {
+        let r = rig();
+        let vm = r.ui.global::<LibraryVm>();
+        vm.invoke_pick(2, "valorant".into());
+        let before = SUPPORT_CLICKS.with(Cell::get);
+        vm.invoke_pick(4, "".into());
+        assert_eq!(
+            SUPPORT_CLICKS.with(Cell::get),
+            before + 1,
+            "the link ran once"
+        );
+        assert_eq!(vm.get_filter_kind(), 2, "the filter stays");
+        assert_eq!(vm.get_title(), "Valorant");
+        // Drawn at the rail's foot, under the disk line.
+        let img = shot(&r);
+        save_png("home-kofi", &img);
+        // Text pixels in the rail's last 30 rows (the link's line), left of its border.
+        let (h, area) = (img.height, 180 * 30);
+        let plain = count(&img, BG, 10, h - 30, 190, h);
+        assert!(area - plain > 40, "the Ko-fi link at the rail's foot");
     }
 
     #[test]

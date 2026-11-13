@@ -1624,7 +1624,7 @@ pub(crate) fn report_ready(report: &str) {
 }
 
 /// Opens `target` (a URL) with its default handler.
-fn shell_open(target: &str) {
+pub(crate) fn shell_open(target: &str) {
     let r = unsafe {
         ShellExecuteW(
             None,

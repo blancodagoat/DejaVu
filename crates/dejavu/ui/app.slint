@@ -419,8 +419,9 @@ export component AppWindow inherits Window {
                         disk-fraction: LibraryVm.disk-fraction;
                         disk-low: LibraryVm.disk-low;
                         pick(kind, game) => {
-                            // A filter picked on the settings page shows the grid again.
-                            if (root.view == 2 && kind != 3) {
+                            // A filter picked on the settings page shows the grid again;
+                            // the Ko-fi link (4) only opens the browser.
+                            if (root.view == 2 && kind != 3 && kind != 4) {
                                 root.go-home();
                             }
                             LibraryVm.pick(kind, game);

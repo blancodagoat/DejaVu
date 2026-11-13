@@ -15,6 +15,9 @@ pub const MAX_REPORT: usize = 2000;
 /// `AppInfo.SupportInvite`: the DejaVu Discord, a permanent invite.
 pub const SUPPORT_INVITE: &str = "https://discord.gg/NHke2BwRA6";
 
+/// The developer's Ko-fi page, linked from the bottom of the window's rail.
+pub const KOFI: &str = "https://ko-fi.com/blancoleo";
+
 /// The issue's environment line: `v{pkg} · Windows {maj.min.build.rev} · AV1 hw: {yes|no}`,
 /// plus ` (off this session)` when the hardware is there but AV1 was ruled out (1.5).
 pub fn environment(pkg: &str, windows: [u32; 4], av1: bool, av1_off: bool) -> String {
