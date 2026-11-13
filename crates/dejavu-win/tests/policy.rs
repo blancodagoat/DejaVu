@@ -465,13 +465,39 @@ fn audio_save_requested_during_policy_restart() {
         .find("buffering started")
         .expect("the restart started an engine");
     let stop_at = text
-        .find("save: stopping the engine")
+        .find("save: stopping the engine (policytest)")
         .expect("the save logged its stop");
     assert!(policy_at < restarted_at, "{text}");
     assert!(
         restarted_at < stop_at,
         "the save stopped the engine inside the restart: {text}"
     );
+    // Since 2.0 the save resumes the engine before its remux: stop, resume, a fresh
+    // engine, and only then the clip's timing line.
+    let resume_at = stop_at
+        + text[stop_at..]
+            .find("save: resuming the engine (policytest)")
+            .expect("the save resumed the engine");
+    let resumed_at = resume_at
+        + text[resume_at..]
+            .find("buffering started")
+            .expect("the resume started an engine");
+    // This save's own timing line: the one that ends with its name.
+    let (timing_at, timing) = text
+        .match_indices('\n')
+        .map(|(i, _)| i + 1)
+        .chain(std::iter::once(0))
+        .filter_map(|at| {
+            let line = text[at..].lines().next()?;
+            (line.contains(" segments, ") && line.ends_with("(policytest)")).then_some((at, line))
+        })
+        .min_by_key(|(at, _)| *at)
+        .expect("the save's timing line");
+    assert!(
+        resumed_at < timing_at,
+        "the engine restarted only after the remux: {text}"
+    );
+    assert!(timing.contains(", resume "), "{timing}");
     assert!(
         save_done.duration_since(requested) < RESTART_WORST_CASE + secs(6),
         "the save took {:?}",

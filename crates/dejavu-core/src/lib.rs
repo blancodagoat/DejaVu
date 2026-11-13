@@ -32,6 +32,7 @@ pub mod prefs;
 pub mod procs;
 pub mod profiles;
 pub mod remux_plan;
+pub mod segment_pins;
 pub mod selftidy;
 pub mod shell;
 pub mod shot;

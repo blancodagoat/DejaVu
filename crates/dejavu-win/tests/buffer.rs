@@ -493,6 +493,222 @@ fn smoke_save() {
     assert!(!b.running());
 }
 
+/// The first number after `key ` in `line` (`finalize 120 ms` gives 120).
+fn ms_after(line: &str, key: &str) -> Option<u64> {
+    let at = line.find(&format!("{key} "))? + key.len() + 1;
+    line[at..].split(' ').next()?.parse().ok()
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().unwrap().to_string_lossy().to_lowercase()
+}
+
+/// A running buffer with 2 s segments and a few of them on disk, and a save named
+/// `name` held at its remux gate: picked, pinned and recording again, not stitching.
+/// Returns the buffer, its failures, its directory, the save, the hold and the picked
+/// names (from the buffer's own pins, not from a listing).
+#[allow(clippy::type_complexity)]
+fn save_held_at_remux(
+    d: &Path,
+    name: &'static str,
+) -> (
+    ReplayBuffer,
+    Failures,
+    PathBuf,
+    thread::JoinHandle<Result<dejavu_win::remux::Saved, String>>,
+    dejavu_win::buffer::RemuxHold,
+    Vec<String>,
+) {
+    let (b, failures, buffer_dir) = buffer(d, 2);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(7));
+    assert!(segments(&buffer_dir).len() >= 2);
+    let hold = b.hold_remux_for_test();
+    let saver = b.clone();
+    let save = thread::spawn(move || {
+        let _com = ComGuard::mta();
+        saver.save(name)
+    });
+    // The gate is the "remux about to start" signal: past the pick and the resume.
+    assert!(
+        wait_for(secs(15), || b.saves_at_remux_gate_for_test() == 1),
+        "the save never reached its remux"
+    );
+    let picked = b.pinned_for_test();
+    assert!(picked.len() >= 2, "picked {picked:?}");
+    (b, failures, buffer_dir, save, hold, picked)
+}
+
+/// Since 2.0 a save keeps recording (a deliberate change from 1.5, which stopped
+/// recording for the whole remux): the engine resumes right after the pick, new
+/// segments arrive while the clip waits to be stitched, a prune that runs meanwhile
+/// spares every segment the save picked (and nothing else), the clip holds the picked
+/// footage and none recorded during the remux, and the pins go with the save.
+#[test]
+#[ignore = "desktop"]
+fn a_save_keeps_recording_and_its_segments_survive_a_prune() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("save-recording");
+    let mark = log_text().len();
+    let (b, failures, buffer_dir, save, hold, picked) = save_held_at_remux(&d, "keeprec");
+    let on_disk: Vec<String> = segments(&buffer_dir).iter().map(|p| name_of(p)).collect();
+    for n in &picked {
+        assert!(
+            on_disk.contains(n),
+            "picked {n} is not on disk: {on_disk:?}"
+        );
+    }
+    let picked_paths: Vec<PathBuf> = segments(&buffer_dir)
+        .into_iter()
+        .filter(|p| picked.contains(&name_of(p)))
+        .collect();
+    assert_eq!(picked_paths.len(), picked.len());
+    // Before the stitch, while only the pins hold them: no handle is open yet.
+    let picked_len: i64 = picked_paths.iter().map(|p| length(p)).sum();
+    assert!(
+        wait_for(secs(8), || segments(&buffer_dir)
+            .iter()
+            .any(|p| !picked.contains(&name_of(p)))),
+        "no new segment while the save waited to stitch: recording did not go on"
+    );
+    assert!(b.running(), "recording during the save");
+    assert!(!save.is_finished(), "the save is still held");
+
+    // A prune that keeps nothing it may delete, mid-save.
+    let before: Vec<String> = segments(&buffer_dir).iter().map(|p| name_of(p)).collect();
+    let unpinned_before = before.iter().filter(|n| !picked.contains(n)).count();
+    assert!(unpinned_before >= 1, "{before:?}");
+    b.prune_all_for_test();
+    let gone: Vec<_> = picked_paths.iter().filter(|p| !p.exists()).collect();
+    assert!(gone.is_empty(), "a prune deleted picked segments: {gone:?}");
+    // Only names listed before the prune count: a segment finalized after it is new.
+    // A file a scanner still holds right after its join is deleted by a later prune, as
+    // the buffer's next rotation would; the pinned ones must survive every one of them.
+    let survivors = || -> Vec<String> {
+        segments(&buffer_dir)
+            .iter()
+            .map(|p| name_of(p))
+            .filter(|n| before.contains(n) && !picked.contains(n))
+            .collect()
+    };
+    assert!(
+        wait_for(secs(3), || {
+            b.prune_all_for_test();
+            survivors().is_empty()
+        }),
+        "unpinned segments survived: {:?}",
+        survivors()
+    );
+    let gone: Vec<_> = picked_paths.iter().filter(|p| !p.exists()).collect();
+    assert!(gone.is_empty(), "a prune deleted picked segments: {gone:?}");
+
+    drop(hold);
+    let saved = save.join().unwrap().expect("save");
+    let out = saved.newest().expect("a clip").to_path_buf();
+    let probe = dejavu_win::mf::probe_video(&out, 3).expect("probe");
+    assert!(probe.frames > 0);
+    let clip_len = length(&out);
+    // 100 ns units. Within a second of the picked segments' total each way: footage
+    // recorded during the remux (two or more segments by now) would break the upper.
+    assert!(
+        (clip_len - picked_len).abs() < 10_000_000,
+        "clip {} ms, picked segments {} ms",
+        clip_len / 10_000,
+        picked_len / 10_000
+    );
+
+    // Released with the clip written: the same prune now takes them.
+    assert!(b.pinned_for_test().is_empty(), "{:?}", b.pinned_for_test());
+    b.prune_all_for_test();
+    let kept: Vec<_> = picked_paths.iter().filter(|p| p.exists()).collect();
+    assert!(kept.is_empty(), "pins outlived the save: {kept:?}");
+
+    let text = log_text()[mark..].to_string();
+    let line = text
+        .lines()
+        .find(|l| l.contains(" segments, ") && l.ends_with("(keeprec)"))
+        .expect("the save's timing line");
+    let finalize = ms_after(line, "finalize").expect("finalize ms");
+    let resume = ms_after(line, "resume").expect("resume ms");
+    let remux = ms_after(line, "remux").expect("remux ms");
+    println!(
+        "recording gap {} ms (finalize {finalize} + resume {resume}); remux {remux} ms ran while recording",
+        finalize + resume
+    );
+    assert!(b.running(), "still recording after the save");
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+    b.shutdown();
+}
+
+/// An orderly exit while a save is stitching: the save's clip is written, and what was
+/// recorded after its pick (in no clip yet) is saved as an `_emergency` clip, as an exit
+/// without a save in flight would; then the buffer is cleared.
+#[test]
+#[ignore = "desktop"]
+fn an_exit_during_a_remux_saves_what_was_recorded_since() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("exit-mid-remux");
+    let (b, failures, buffer_dir, save, hold, picked) = save_held_at_remux(&d, "exitremux");
+    assert!(
+        wait_for(secs(8), || segments(&buffer_dir)
+            .iter()
+            .any(|p| !picked.contains(&name_of(p)))),
+        "no segment recorded during the save"
+    );
+    thread::sleep(secs(3));
+    let exiting = b.clone();
+    let clock = Instant::now();
+    let exit = thread::spawn(move || {
+        let _com = ComGuard::mta();
+        exiting.shutdown_saving(Some(ExitReason::TrayExit), "exitremux")
+    });
+    thread::sleep(ms(700));
+    drop(hold);
+    let after = exit
+        .join()
+        .unwrap()
+        .expect("what was recorded during the save is saved");
+    let took = clock.elapsed();
+    assert!(took < SHUTDOWN_BUDGET + secs(1), "{took:?}");
+    let saved = save.join().unwrap().expect("the save survives the exit");
+    let clip = saved.newest().expect("the save's clip").to_path_buf();
+    let clips = d.join("clips");
+    let emergency = after.newest().expect("an emergency clip").to_path_buf();
+    is_emergency_clip(&emergency, &clips, "exitremux");
+    assert_ne!(clip, emergency);
+    let since = length(&emergency);
+    println!("emergency clip after the save: {} ms", since / 10_000);
+    assert!(
+        since > 20_000_000,
+        "the emergency clip holds what was recorded since: {} ms",
+        since / 10_000
+    );
+    assert!(!b.running());
+    assert_eq!(
+        files(&buffer_dir),
+        Vec::<String>::new(),
+        "both clips written, nothing left for recovery"
+    );
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+}
+
 /// The screenshot hotkey's path while a save runs: no screenshot waits for the save
 /// (a press during the save's engine stop fails fast instead), and the save takes no
 /// longer than one without screenshots.

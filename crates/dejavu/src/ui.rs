@@ -845,14 +845,17 @@ impl App {
     }
 
     /// Saves the buffered replay on a worker. Callable from any thread; a press while a
-    /// save runs is ignored. Nothing here blocks, logs or snapshots processes before
-    /// the worker exists: this runs on the hotkey thread.
+    /// save runs is ignored (as in 1.5), and logged from a worker. Nothing here blocks,
+    /// logs or snapshots processes on this thread: this runs on the hotkey thread.
     pub fn request_save(&self) {
         if self
             .saving
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            spawn_mta("DejaVu save ignored", || {
+                log::write("save: a press while a save is writing was ignored");
+            });
             return;
         }
         let reset = SavingReset(self.saving.clone());
