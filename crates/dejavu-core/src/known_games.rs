@@ -10,9 +10,15 @@
 //! name and Steam app id was checked against Discord's public detectable-applications
 //! list (`https://discord.com/api/v9/applications/detectable`, read 2026-11-13: its
 //! `executables` and `third_party_skus`), unless the entry's `source` says otherwise.
-//! Left out on purpose: `javaw` (any Java program), `hl2` (any Source mod), the Path of
-//! Exile exes (one name for both Path of Exile 1 and 2), bare `valorant` and `tf_win64`
-//! (not in a source we could check).
+//! Left out on purpose: `javaw` (any Java program), `hl2` (any Source mod), `tf` (the
+//! 32-bit Team Fortress 2 exe, also the name of Visual Studio's `tf.exe` command line
+//! tool), and bare `valorant` (the Riot bootstrap stub: no source shows it as the
+//! foreground process in play, and Discord lists only `valorant-win64-shipping`).
+//! `minecraft.windows` has no icon lookup: its Microsoft Store install sits under
+//! `WindowsApps`, which a normal process cannot read.
+//! The Path of Exile exes are one entry named plain "Path of Exile" with no icon lookup:
+//! Discord lists the same names under both Path of Exile 1 and 2, so the name is right
+//! either way, but an exe found by Steam app id could belong to the other game.
 
 use crate::library::display_game_fallback;
 use std::collections::VecDeque;
@@ -185,6 +191,21 @@ pub static GAMES: &[KnownGame] = &[
     ),
     game!(["marvel-win64-shipping"], "Marvel Rivals", [2767030], []),
     game!(["minecraft.windows"], "Minecraft", [], []),
+    game!(
+        [
+            "pathofexile",
+            "pathofexile_x64",
+            "pathofexilesteam",
+            "pathofexile_x64steam",
+            "pathofexileegs",
+            "pathofexile_kg"
+        ],
+        "Path of Exile",
+        [],
+        [],
+        "Discord detectable list: Path of Exile and Path of Exile 2 list these names for \
+         both games; pathofexile.com forum threads 3790074 and 3902389 (same exe name in both)"
+    ),
     game!(["osu!"], "osu!", [], ["%LOCALAPPDATA%\\osu!"]),
     game!(
         ["overwatch"],
@@ -229,6 +250,15 @@ pub static GAMES: &[KnownGame] = &[
         ["%ProgramFiles(x86)%\\StarCraft II"]
     ),
     game!(["terraria"], "Terraria", [105600], []),
+    game!(
+        ["tf_win64"],
+        "Team Fortress 2",
+        [440],
+        [],
+        "Valve Developer Community, Team Fortress 2 engine branch (tf_win64.exe is the 64-bit \
+         exe, added April 2024); https://www.teamfortress.tv/64517/making-pre-07-25-23-work-after-the-64-bit-update \
+         (tf_win64.exe in the Team Fortress 2 folder); Steam app 440 from the Discord detectable list"
+    ),
     game!(["discovery"], "THE FINALS", [2073850], []),
     game!(
         ["valorant-win64-shipping"],
@@ -489,8 +519,9 @@ mod tests {
             "javaw",
             "java",
             "hl2",
-            "pathofexile",
-            "pathofexile_x64",
+            "tf",
+            "valorant",
+            "pathofexile2",
             "unrealgame",
             "launcher",
         ] {
@@ -510,6 +541,55 @@ mod tests {
         assert_eq!(display_name("dota2"), "Dota 2");
         assert_eq!(display_name("deep_rock"), "Deep_rock");
         assert_eq!(display_name("unknown"), "Unknown app");
+    }
+
+    #[test]
+    fn team_fortress_2_64_bit_is_found_in_its_steam_folder() {
+        assert_eq!(name("tf_win64"), Some("Team Fortress 2"));
+        assert_eq!(find("tf_win64").unwrap().steam, &[440]);
+        let tmp = TestDir::new("known-games", "tf2");
+        let apps = tmp.path().join("steamapps");
+        fs::create_dir_all(&apps).unwrap();
+        fs::write(
+            apps.join("appmanifest_440.acf"),
+            r#""AppState" { "installdir" "Team Fortress 2" }"#,
+        )
+        .unwrap();
+        let exe = apps.join(r"common\Team Fortress 2\tf_win64.exe");
+        touch(&exe);
+        let no_env = |_: &str| -> Option<String> { None };
+        assert_eq!(locate_exe("tf_win64", Some(tmp.path()), &no_env), Some(exe));
+    }
+
+    #[test]
+    fn path_of_exile_exes_share_one_neutral_entry_without_icon_lookup() {
+        for k in [
+            "pathofexile",
+            "pathofexile_x64",
+            "pathofexilesteam",
+            "pathofexile_x64steam",
+            "pathofexileegs",
+            "pathofexile_kg",
+            "PathOfExile_x64Steam",
+        ] {
+            let g = find(k).unwrap();
+            assert_eq!(g.name, "Path of Exile", "{k}");
+            // Both games use these names, so no lookup may pick one game's folder.
+            assert!(g.steam.is_empty() && g.roots.is_empty(), "{k}");
+        }
+        for g in GAMES {
+            assert!(
+                !g.steam.contains(&238_960) && !g.steam.contains(&2_694_490),
+                "{}",
+                g.name
+            );
+        }
+    }
+
+    #[test]
+    fn minecraft_bedrock_has_no_icon_lookup() {
+        let g = find("minecraft.windows").unwrap();
+        assert!(g.steam.is_empty() && g.roots.is_empty());
     }
 
     #[test]
