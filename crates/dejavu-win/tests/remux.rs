@@ -564,12 +564,14 @@ fn media_save_moves_a_process_loopback_segment() {
             shift != 0,
             "{name}: the route stays next to the segment only when it moves it"
         );
-        // The segment file holds the capture's times.
-        assert_eq!(
-            audio_times(&seg, 0),
-            audio_times(&base_seg, 0),
-            "{name}: seg_ unmoved"
-        );
+        // The segment file holds the capture's times. Fixtures written apart differ by
+        // a fraction of a sample in their AAC times (one sample, 20.8 us, in a 10.0
+        // stamped process: the test manifest); 0.1 ms tells that from a 27.65 ms move.
+        let (own, base) = (audio_times(&seg, 0), audio_times(&base_seg, 0));
+        assert_eq!(own.len(), base.len(), "{name}: seg_ unmoved");
+        for (o, b) in own.iter().zip(&base) {
+            assert!((o - b).abs() <= 1_000, "{name}: seg_ unmoved: {o} for {b}");
+        }
         let clip = clip_of(&seg, name);
         assert_eq!(audio_names(&clip), ["Mix", "Game", "Discord"], "{name}");
         for (k, want) in base_times.iter().enumerate() {

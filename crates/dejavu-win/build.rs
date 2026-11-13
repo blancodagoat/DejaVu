@@ -18,7 +18,11 @@ fn main() {
     let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap())
         .join("tests")
         .join("test.manifest");
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+    // `DEJAVU_TEST_NO_MANIFEST=1` builds them without it (6.2), to compare a gated
+    // result across the two stamps.
+    println!("cargo:rerun-if-env-changed=DEJAVU_TEST_NO_MANIFEST");
+    let off = std::env::var_os("DEJAVU_TEST_NO_MANIFEST").is_some_and(|v| v == "1");
+    if !off && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
         println!(
             "cargo:rustc-link-arg-tests=/MANIFESTINPUT:{}",

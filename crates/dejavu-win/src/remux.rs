@@ -609,7 +609,7 @@ fn copy_all(
                     counts.video.pass(at)
                 };
                 sample.SetSampleTime(at)?;
-                return writer.WriteSample(o, sample);
+                return write_copied(writer, o, sample);
             }
             write_gaps(
                 read_time,
@@ -631,7 +631,7 @@ fn copy_all(
                 counts.audio(o).time(at)
             };
             sample.SetSampleTime(at)?;
-            writer.WriteSample(o, sample)
+            write_copied(writer, o, sample)
         })?;
         write_gaps(
             i64::MAX,
@@ -812,6 +812,21 @@ fn check_written(what: &str, part: &Path, written: u64) {
     }
 }
 
+/// Writes a sample read from an input, after its time was set for the output. The
+/// reader of a file Media Foundation stamped Windows 10 (what DejaVu.exe writes; see
+/// `reader_mistime_fixture` in tests/remux.rs) also hands over each sample's decode
+/// time (`MFSampleExtension_DecodeTimestamp`) when the track has a composition offset,
+/// as a `seg_` file whose video starts after its audio does. The sink writer orders by
+/// that time: left as read, the second segment of a save restarts near 0 and the
+/// writer silently drops every one of its video samples. Without it the writer derives
+/// decode times from the sample times, as for every input that carries none.
+unsafe fn write_copied(writer: &IMFSinkWriter, stream: u32, sample: &IMFSample) -> Result<()> {
+    unsafe {
+        sample.DeleteItem(&MFSampleExtension_DecodeTimestamp)?;
+        writer.WriteSample(stream, sample)
+    }
+}
+
 /// Reads every selected stream of one input to its end, handing each sample of a
 /// mapped stream to `write` with its output stream index.
 fn copy_file(
@@ -967,7 +982,7 @@ pub fn mux_parallel_part(
                     if at != time {
                         s.SetSampleTime(at)?;
                     }
-                    writer.WriteSample(outs[i], &s)?;
+                    write_copied(&writer, outs[i], &s)?;
                 }
                 next[i] = if i == 0 {
                     next_video(&mut map)?
@@ -1252,7 +1267,7 @@ fn write_trim(
                     // forward is counted for the log.
                     let at = counts.borrow_mut().video.pass((pts - start).max(0));
                     s.SetSampleTime(at)?;
-                    writer.WriteSample(video_out, &s)?;
+                    write_copied(&writer, video_out, &s)?;
                 }
             }
             Ok(())
@@ -1262,7 +1277,7 @@ fn write_trim(
                 unsafe {
                     let at = counts.borrow_mut().audio(a.output).time(time);
                     s.SetSampleTime(at)?;
-                    writer.WriteSample(a.output, &s)?;
+                    write_copied(&writer, a.output, &s)?;
                 }
             }
             Ok(())
