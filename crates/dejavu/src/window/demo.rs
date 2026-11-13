@@ -172,6 +172,7 @@ impl Demo {
                 fps_milli: 60_000,
                 title: c["title"].as_str().map(str::to_string),
                 starred: c["starred"].as_bool().unwrap(),
+                shot: false,
             });
             clips.push(DemoClip {
                 file,

@@ -37,6 +37,8 @@ pub struct ClipRecord {
     pub fps_milli: u32,
     pub title: Option<String>,
     pub starred: bool,
+    /// A screenshot (`.png`), not a clip: no media, no thumbnails, no jobs.
+    pub shot: bool,
 }
 
 /// Which clips a view shows.
@@ -60,6 +62,16 @@ const RECOVERED: &str = "recovered";
 /// Parses `<game>_<yyyy-MM-dd>_<HHmmss><rest>.mp4`, where `rest` is any sequence of
 /// `_emergency`, `_N` and `_trim[_N]`. Anything else is `unknown` with no stamp.
 pub fn parse_clip_name(file_name: &str) -> ClipName {
+    parse_with(file_name, strip_mp4)
+}
+
+/// `parse_clip_name` for anything the library lists: a clip, or a screenshot named
+/// `<game>_<yyyy-MM-dd>_<HHmmss>[_N].png` (`shot::screenshot_path`).
+pub fn parse_library_name(file_name: &str) -> ClipName {
+    parse_with(file_name, |n| strip_mp4(n).or_else(|| strip_png(n)))
+}
+
+fn parse_with(file_name: &str, strip: impl Fn(&str) -> Option<&str>) -> ClipName {
     let unknown = ClipName {
         game: UNKNOWN.into(),
         stamp: None,
@@ -68,7 +80,7 @@ pub fn parse_clip_name(file_name: &str) -> ClipName {
         trim: false,
         run: None,
     };
-    let Some(stem) = strip_mp4(file_name) else {
+    let Some(stem) = strip(file_name) else {
         return unknown;
     };
     // `.+?`: the shortest game whose remainder parses wins.
@@ -97,9 +109,17 @@ pub fn parse_clip_name(file_name: &str) -> ClipName {
 }
 
 fn strip_mp4(name: &str) -> Option<&str> {
-    let cut = name.len().checked_sub(4)?;
-    let ext = name.get(cut..)?;
-    ext.eq_ignore_ascii_case(".mp4").then(|| &name[..cut])
+    strip_ext(name, ".mp4")
+}
+
+fn strip_png(name: &str) -> Option<&str> {
+    strip_ext(name, ".png")
+}
+
+fn strip_ext<'a>(name: &'a str, ext: &str) -> Option<&'a str> {
+    let cut = name.len().checked_sub(ext.len())?;
+    let tail = name.get(cut..)?;
+    tail.eq_ignore_ascii_case(ext).then(|| &name[..cut])
 }
 
 /// `yyyy-MM-dd_HHmmss` at the start of `s`. The digits decide the match; a stamp that is
@@ -302,17 +322,76 @@ pub fn summary(count: usize, total_100ns: i64) -> String {
     format!("{count} {noun} · {}", fmt_total(total_100ns))
 }
 
-/// The user's title, else the file name without `.mp4`.
+/// The header's counts with screenshots: `8 clips · 3 screenshots · 20 min`, `summary`
+/// when there are none, `3 screenshots` when there are only screenshots.
+pub fn summary_with_shots(clips: usize, shots: usize, total_100ns: i64) -> String {
+    if shots == 0 {
+        return summary(clips, total_100ns);
+    }
+    let shot_noun = if shots == 1 {
+        "screenshot"
+    } else {
+        "screenshots"
+    };
+    if clips == 0 {
+        return format!("{shots} {shot_noun}");
+    }
+    let noun = if clips == 1 { "clip" } else { "clips" };
+    format!(
+        "{clips} {noun} · {shots} {shot_noun} · {}",
+        fmt_total(total_100ns)
+    )
+}
+
+/// The user's title, else the file name without `.mp4` (or `.png`).
 pub fn display_title(c: &ClipRecord) -> String {
     if let Some(t) = c.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         return t.to_string();
     }
-    strip_mp4(&c.file_name).unwrap_or(&c.file_name).to_string()
+    strip_mp4(&c.file_name)
+        .or_else(|| strip_png(&c.file_name))
+        .unwrap_or(&c.file_name)
+        .to_string()
 }
 
-/// `{game} · {HH:MM} · {size}`.
+/// `{game} · {HH:MM} · {size}`; a screenshot's is `Screenshot · {HH:MM} · {size}`.
 pub fn card_meta(c: &ClipRecord, game: &str) -> String {
+    if c.shot {
+        return format!(
+            "Screenshot · {} · {}",
+            c.when.format("%H:%M"),
+            fmt_shot_size(c.size)
+        );
+    }
     format!("{game} · {} · {}", c.when.format("%H:%M"), fmt_size(c.size))
+}
+
+/// A screenshot's size: `740 KB` under 1 MB, else `fmt_size`.
+pub fn fmt_shot_size(bytes: u64) -> String {
+    if bytes < MIB {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        fmt_size(bytes)
+    }
+}
+
+/// The viewer's meta line: `Elden Ring · today 22:45 · 2560×1440 · 3 MB`; the picture's
+/// size shows once it is decoded (`(0, 0)` before).
+pub fn shot_meta(c: &ClipRecord, game: &str, today: NaiveDate, dims: (u32, u32)) -> String {
+    let day = c.when.date();
+    let mut label = day_label(day, today);
+    if matches!((today - day).num_days(), 0 | 1) {
+        label = label.to_lowercase();
+    }
+    let mut parts = vec![
+        game.to_string(),
+        format!("{label} {}", c.when.format("%H:%M")),
+    ];
+    if dims.0 > 0 && dims.1 > 0 {
+        parts.push(format!("{}×{}", dims.0, dims.1));
+    }
+    parts.push(fmt_shot_size(c.size));
+    parts.join(" · ")
 }
 
 /// `Elden Ring · today 22:45 · 2560×1440 · 120 fps`; missing media info drops its part.
@@ -444,7 +523,72 @@ mod tests {
             fps_milli: 120_000,
             title: None,
             starred: false,
+            shot: false,
         }
+    }
+
+    #[test]
+    fn parses_screenshot_names_like_clips() {
+        let n = parse_library_name("eldenring_2026-11-05_224512.png");
+        assert_eq!(n.game, "eldenring");
+        assert_eq!(n.stamp.unwrap().to_string(), "2026-11-05 22:45:12");
+        let n = parse_library_name("deep_rock_2026-11-05_224512_3.PNG");
+        assert_eq!((n.game.as_str(), n.run), ("deep_rock", Some(3)));
+        assert_eq!(
+            parse_library_name("eldenring_2026-11-05_224512.mp4").game,
+            "eldenring"
+        );
+        for name in [
+            "eldenring_2026-11-05_224512.png.part",
+            "eldenring_2026-11-05_224512.jpg",
+            "Screenshot 2026.png",
+            ".png",
+            "€.png",
+        ] {
+            assert_eq!(parse_library_name(name).game, "unknown", "{name}");
+        }
+        // The clip parser stays clips only (the shrink policy reads it).
+        assert_eq!(
+            parse_clip_name("eldenring_2026-11-05_224512.png").game,
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn screenshot_strings() {
+        let mut c = clip(
+            "eldenring_2026-11-06_224512.png",
+            "2026-11-06 22:45:12",
+            "eldenring",
+        );
+        c.shot = true;
+        c.size = 740 * 1024;
+        assert_eq!(display_title(&c), "eldenring_2026-11-06_224512");
+        assert_eq!(card_meta(&c, "Elden Ring"), "Screenshot · 22:45 · 740 KB");
+        c.size = 3 * MIB + 5;
+        assert_eq!(card_meta(&c, "Elden Ring"), "Screenshot · 22:45 · 3 MB");
+        assert_eq!(fmt_shot_size(1), "1 KB");
+        assert_eq!(fmt_shot_size(0), "0 KB");
+        assert_eq!(
+            shot_meta(&c, "Elden Ring", d("2026-11-06"), (2560, 1440)),
+            "Elden Ring · today 22:45 · 2560×1440 · 3 MB"
+        );
+        assert_eq!(
+            shot_meta(&c, "Elden Ring", d("2026-11-07"), (0, 0)),
+            "Elden Ring · yesterday 22:45 · 3 MB"
+        );
+        let min = 60 * TICKS_PER_SEC;
+        assert_eq!(summary_with_shots(8, 0, 20 * min), "8 clips · 20 min");
+        assert_eq!(
+            summary_with_shots(8, 3, 20 * min),
+            "8 clips · 3 screenshots · 20 min"
+        );
+        assert_eq!(
+            summary_with_shots(1, 1, 2 * min),
+            "1 clip · 1 screenshot · 2 min"
+        );
+        assert_eq!(summary_with_shots(0, 3, 0), "3 screenshots");
+        assert_eq!(summary_with_shots(0, 1, 0), "1 screenshot");
     }
 
     #[test]

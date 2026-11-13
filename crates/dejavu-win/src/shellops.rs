@@ -28,7 +28,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::{
     CFSTR_PREFERREDDROPEFFECT, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_FORCE_NUKE,
@@ -343,6 +343,67 @@ pub fn copy_files_to_clipboard(paths: &[PathBuf], owner: isize) -> Result<(), St
     result
 }
 
+/// Puts a picture on the clipboard as image apps and chat boxes paste it: the PNG file's
+/// bytes as the registered `PNG` format, `img` as a `CF_DIB`, and the file itself as a
+/// file copy (`CF_HDROP`) for Explorer. `owner` is the window that owns the clipboard.
+pub fn copy_image_to_clipboard(
+    png: &[u8],
+    img: &crate::imaging::Rgba,
+    path: &Path,
+    owner: isize,
+) -> Result<(), String> {
+    if owner == 0 {
+        return Err("no clipboard owner window".into());
+    }
+    let dib = dib_bytes(img).ok_or("the picture is too large to copy")?;
+    let drop = hdrop_bytes(&[path.to_path_buf()]);
+    let png_format = unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) };
+    if png_format == 0 {
+        return Err(format!(
+            "register clipboard format: {}",
+            Error::from_thread()
+        ));
+    }
+    open_clipboard(HWND(owner as *mut _))?;
+    let result = (|| {
+        unsafe { EmptyClipboard() }.map_err(|e| format!("empty the clipboard: {e}"))?;
+        set_clipboard(png_format, png)?;
+        set_clipboard(u32::from(CF_DIB.0), &dib)?;
+        set_clipboard(u32::from(CF_HDROP.0), &drop)
+    })();
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
+/// `img` as a `CF_DIB`: a 40-byte `BITMAPINFOHEADER` (32 bpp, `BI_RGB`, bottom-up), then
+/// BGRA rows from the bottom one up. `None` when the size does not fit the header.
+pub fn dib_bytes(img: &crate::imaging::Rgba) -> Option<Vec<u8>> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let row = w.checked_mul(4)?;
+    let size = row.checked_mul(h)?;
+    if w == 0 || h == 0 || img.pixels.len() != size {
+        return None;
+    }
+    let width = i32::try_from(w).ok()?;
+    let height = i32::try_from(h).ok()?;
+    let size32 = u32::try_from(size).ok()?;
+    let mut out = Vec::with_capacity(40 + size);
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&size32.to_le_bytes());
+    out.extend_from_slice(&[0; 16]); // resolution and palette: unused
+    for y in (0..h).rev() {
+        for p in img.pixels[y * row..(y + 1) * row].as_chunks::<4>().0 {
+            out.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        }
+    }
+    Some(out)
+}
+
 /// Puts `text` on the clipboard as `CF_UNICODETEXT`. `owner` is the window that owns the
 /// clipboard. The failure-report copy; the caller treats an error as "not copied".
 pub fn copy_text_to_clipboard(text: &str, owner: isize) -> Result<(), String> {
@@ -539,6 +600,37 @@ mod tests {
             panic!("not Failed");
         };
         assert!(m.contains("0x80070005"), "{m}");
+    }
+
+    #[test]
+    fn dib_is_bottom_up_bgra_after_its_header() {
+        use crate::imaging::Rgba;
+        // 2x2: red, green on top; blue, white below.
+        let img = Rgba {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, //
+                0, 0, 255, 255, 255, 255, 255, 7,
+            ],
+        };
+        let d = dib_bytes(&img).unwrap();
+        assert_eq!(d.len(), 40 + 16);
+        let u32_at = |i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+        assert_eq!(u32_at(0), 40);
+        assert_eq!((u32_at(4), u32_at(8)), (2, 2), "positive height: bottom-up");
+        assert_eq!(u16::from_le_bytes([d[12], d[13]]), 1);
+        assert_eq!(u16::from_le_bytes([d[14], d[15]]), 32);
+        assert_eq!((u32_at(16), u32_at(20)), (0, 16));
+        // The bottom row first, as BGRA with opaque alpha.
+        assert_eq!(&d[40..48], &[255, 0, 0, 255, 255, 255, 255, 255]);
+        assert_eq!(&d[48..56], &[0, 0, 255, 255, 0, 255, 0, 255]);
+        let bad = Rgba {
+            width: 3,
+            height: 2,
+            pixels: vec![0; 4],
+        };
+        assert_eq!(dib_bytes(&bad), None);
     }
 
     #[test]

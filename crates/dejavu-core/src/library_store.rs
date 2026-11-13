@@ -7,7 +7,7 @@
 //! newer file is set aside as `library.json.bad-<stamp>` before a fresh one is started.
 
 use crate::known_games;
-use crate::library::parse_clip_name;
+use crate::library::parse_library_name;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -161,7 +161,7 @@ impl Index {
         {
             return id;
         }
-        let key = parse_clip_name(file).game;
+        let key = parse_library_name(file).game;
         let mut with_exe = self
             .games
             .keys()

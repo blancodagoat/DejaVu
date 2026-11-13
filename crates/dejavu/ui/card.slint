@@ -3,6 +3,9 @@
 // "New" chip; then the title and the meta line. Selection is the home screen's accent
 // moment: a 2px accent ring on the poster's rounded edge.
 //
+// A screenshot's card shows the PNG itself as the poster and a "PNG" chip where a clip's
+// duration sits; it has no strip, so a hover keeps the poster.
+//
 // Hover preview: moving across the card scrubs the clip's saved thumbnail strip (12
 // tiles side by side, made at save time), so a hover decodes no video. Until the strip
 // is decoded, or when there is none, the poster stays.
@@ -28,6 +31,8 @@ export struct ClipCard {
     job-pct: float,
     // Running, not paused or waiting: the words are text color, else dim.
     job-running: bool,
+    // A screenshot, not a clip.
+    shot: bool,
 }
 
 // Title and meta under the poster: 8px gap, 12.5px and 11.5px lines (mockup 1.45 leading).
@@ -60,7 +65,7 @@ export component Card {
     accessible-label: root.card.title;
     accessible-description: root.card.meta + (root.card.duration == "" ? "" : ", " + root.card.duration)
         + (root.card.is-new ? ", new" : "") + (root.card.job != "" ? ", " + root.card.job : "")
-        + ". Comma and period step through a preview.";
+        + (root.card.shot ? "." : ". Comma and period step through a preview.");
     accessible-item-selected: root.selected;
     accessible-action-default => {
         root.clicked();
@@ -135,6 +140,25 @@ export component Card {
                 font-weight: 700;
                 letter-spacing: 0.6px;
                 color: Theme.on-accent;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        if root.card.shot: Rectangle {
+            x: parent.width - self.width - 7px;
+            y: parent.height - self.height - 6px;
+            width: shot-label.preferred-width + 12px;
+            height: shot-label.preferred-height + 2px;
+            border-radius: Theme.r-chip;
+            background: Theme.scrim;
+            shot-label := Text {
+                text: "PNG";
+                font-family: Theme.font-text;
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.6px;
+                color: Theme.text;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 accessible-role: none;

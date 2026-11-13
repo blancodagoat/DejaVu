@@ -19,6 +19,10 @@
 //! it copies; the worker records the result (the title with ` (trim)`, the game, the
 //! thumbnails queued first) when the thread reports back.
 //!
+//! Screenshots (`<game>_<stamp>.png`, from the screenshot hotkey) are listed with the
+//! clips (`ClipRecord::shot`) for one `metadata` call each: no media read, no media cache
+//! entry, no thumbnails and no jobs. The window decodes the PNG itself as the poster.
+//!
 //! The worker is never joined. A thumbnail being written at exit dies with the process;
 //! its `*.jpg.part` is swept by the next scan.
 
@@ -35,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Local, NaiveDateTime};
 use dejavu_core::known_games;
-use dejavu_core::library::{ClipRecord, game_counts, parse_clip_name};
+use dejavu_core::library::{ClipRecord, game_counts, parse_library_name};
 use dejavu_core::library_store::{
     self, Index, MediaEntry, ThumbState, clip_key, game_id, pick_game_name, thumb_id,
 };
@@ -183,6 +187,8 @@ enum Job {
         game_key: String,
         exe: Option<PathBuf>,
     },
+    /// A screenshot the hotkey just wrote: listed now, then `Saved`.
+    Shot(PathBuf),
     Star(String, bool),
     Title(String, Option<String>),
     RenameGame(String, Option<String>),
@@ -331,6 +337,13 @@ impl Library {
         });
     }
 
+    /// From the screenshot worker, after the file is in place: a scan lists it now and a
+    /// `Saved` follows, so the grid marks it "New" like a fresh clip. No game is recorded
+    /// (the name carries it) and no thumbnail is made.
+    pub fn note_screenshot(&self, path: PathBuf) {
+        self.send(Job::Shot(path));
+    }
+
     pub fn set_star(&self, file: String, on: bool) {
         self.send(Job::Star(file, on));
     }
@@ -477,6 +490,7 @@ impl Worker {
         let mut edited = false;
         let mut saved: Vec<Vec<PathBuf>> = Vec::new();
         let mut trimmed: Vec<PathBuf> = Vec::new();
+        let mut shots: Vec<PathBuf> = Vec::new();
         for job in jobs {
             match job {
                 Job::Rescan => scan = true,
@@ -487,6 +501,10 @@ impl Worker {
                 } => {
                     self.apply_saved(&clips, &game_key, exe.as_deref());
                     saved.push(clips);
+                    scan = true;
+                }
+                Job::Shot(path) => {
+                    shots.push(path);
                     scan = true;
                 }
                 Job::Star(file, on) => {
@@ -546,6 +564,9 @@ impl Worker {
         }
         for clips in saved {
             self.emit(LibEvent::Saved(clips));
+        }
+        for shot in shots {
+            self.emit(LibEvent::Saved(vec![shot]));
         }
         for path in trimmed {
             if let Some(name) = file_name(&path) {
@@ -847,7 +868,8 @@ impl Worker {
         let mut offers = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            if !naming::is_clip(&path) {
+            let shot = dejavu_core::shot::is_screenshot(&path);
+            if !shot && !naming::is_clip(&path) {
                 continue;
             }
             let Ok(meta) = fs::metadata(&path) else {
@@ -865,8 +887,28 @@ impl Worker {
             let modified_ms = mtime.map_or(0, unix_ms);
             let modified = mtime.map_or_else(|| local(UNIX_EPOCH), local);
 
-            let parsed = parse_clip_name(&name);
+            let parsed = parse_library_name(&name);
             let when = parsed.stamp.unwrap_or(modified);
+
+            if shot {
+                records.push(ClipRecord {
+                    file_name: name.clone(),
+                    path,
+                    size,
+                    modified,
+                    when,
+                    game: String::new(),
+                    duration_100ns: None,
+                    width: 0,
+                    height: 0,
+                    fps_milli: 0,
+                    title: None,
+                    starred: false,
+                    shot: true,
+                });
+                present.insert(name);
+                continue;
+            }
 
             let cached = self
                 .index
@@ -907,6 +949,7 @@ impl Worker {
                 fps_milli: media.fps_milli,
                 title: None,
                 starred: false,
+                shot: false,
             });
             if let Some(r) = records.last() {
                 offers.push((r.path.clone(), size, modified_ms));
@@ -1208,7 +1251,7 @@ fn deletable_name<'a>(path: &'a Path, root: &Path) -> Result<&'a str, String> {
         || path
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        || !naming::is_clip(path)
+        || !(naming::is_clip(path) || dejavu_core::shot::is_screenshot(path))
     {
         return Err(refuse());
     }
@@ -1636,6 +1679,92 @@ mod tests {
 
     fn names(s: &Snapshot) -> Vec<&str> {
         s.clips.iter().map(|c| c.file_name.as_str()).collect()
+    }
+
+    #[test]
+    fn scan_lists_screenshots_without_media_or_thumbnails() {
+        let tmp = TempDir::new("shots");
+        let root = tmp.sub("clips");
+        put_clip(&root, "eldenring_2026-11-05_224512.mp4");
+        fs::write(root.join("eldenring_2026-11-05_230000.png"), b"png").unwrap();
+        fs::write(root.join("eldenring_2026-11-05_230000_2.PNG"), b"png2").unwrap();
+        fs::write(root.join("valorant_2026-11-04_101010.png"), b"p").unwrap();
+        fs::write(root.join("valorant_2026-11-06_101010.png.part"), b"half").unwrap();
+        fs::write(root.join("holiday.png"), b"x").unwrap();
+        fs::create_dir(root.join("folder.png")).unwrap();
+        let r = rig(&tmp, root.clone(), true);
+
+        let s = snapshot(&r.events);
+        assert_eq!(
+            names(&s),
+            [
+                "holiday.png",
+                "eldenring_2026-11-05_230000.png",
+                "eldenring_2026-11-05_230000_2.PNG",
+                "eldenring_2026-11-05_224512.mp4",
+                "valorant_2026-11-04_101010.png",
+            ],
+            "newest first (a foreign name by its mtime), no part file, no folder"
+        );
+        let by = |n: &str| s.clips.iter().find(|c| c.file_name == n).unwrap();
+        let shot = by("eldenring_2026-11-05_230000.png");
+        assert!(shot.shot && shot.duration_100ns.is_none());
+        assert_eq!(shot.size, 3);
+        assert_eq!(
+            shot.game, "eldenring",
+            "named like a clip, grouped like one"
+        );
+        assert_eq!(by("holiday.png").game, "unknown");
+        assert!(!by("eldenring_2026-11-05_224512.mp4").shot);
+        // One game row counts the clip and both of its screenshots.
+        let er = s.games.iter().find(|g| g.key == "eldenring").unwrap();
+        assert_eq!(er.count, 3);
+        assert!(s.thumbs.keys().all(|k| k.ends_with(".mp4")));
+
+        // No media entry and no thumbnail ever: only the clip's is made.
+        let idx = index_on_disk(&r.paths);
+        assert!(
+            idx.media.keys().all(|k| k.ends_with(".mp4")),
+            "{:?}",
+            idx.media.keys()
+        );
+        assert_eq!(
+            r.thumbs.recv_timeout(WAIT).unwrap(),
+            "eldenring_2026-11-05_224512.mp4"
+        );
+        assert!(r.thumbs.recv_timeout(Duration::from_millis(300)).is_err());
+
+        // Stars stick by file name, as for clips.
+        r.lib
+            .set_star("valorant_2026-11-04_101010.png".into(), true);
+        let s = snapshot(&r.events);
+        assert!(by_name(&s, "valorant_2026-11-04_101010.png").starred);
+        r.lib.rescan();
+        let s = snapshot(&r.events);
+        assert!(by_name(&s, "valorant_2026-11-04_101010.png").starred);
+    }
+
+    #[test]
+    fn a_noted_screenshot_is_listed_then_saved() {
+        let tmp = TempDir::new("noteshot");
+        let root = tmp.sub("clips");
+        let r = rig(&tmp, root.clone(), true);
+        assert!(snapshot(&r.events).clips.is_empty());
+        let p = root.join("valorant_2026-11-05_230000.png");
+        fs::write(&p, b"png").unwrap();
+        r.lib.note_screenshot(p.clone());
+        let s = snapshot_at_saved(&r.events);
+        assert_eq!(names(&s), ["valorant_2026-11-05_230000.png"]);
+        assert!(s.clips[0].shot);
+        // The game comes from the name; nothing is assigned or thumbnailed.
+        assert_eq!(s.clips[0].game, "valorant");
+        assert!(r.thumbs.recv_timeout(Duration::from_millis(300)).is_err());
+        let idx = index_on_disk(&r.paths);
+        assert!(idx.clips.values().all(|m| m.game_id.is_none()));
+    }
+
+    fn by_name<'a>(s: &'a Snapshot, n: &str) -> &'a ClipRecord {
+        s.clips.iter().find(|c| c.file_name == n).unwrap()
     }
 
     #[test]

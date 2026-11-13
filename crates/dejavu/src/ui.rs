@@ -983,6 +983,10 @@ impl App {
                     if app.cfg().save_sound {
                         chime::success();
                     }
+                    // The library lists it now and marks it "New"; only a channel send.
+                    if let Some(lib) = library::global() {
+                        lib.note_screenshot(path.clone());
+                    }
                     let text = file_name(&path);
                     post(move || {
                         LAST_SAVED.with(|l| *l.borrow_mut() = Some(path));

@@ -15,6 +15,9 @@
 //! its tiles. Decoded strips live in an LRU of 24 and, like posters, leave their card
 //! when they fall out. No video is decoded for a hover.
 //!
+//! Screenshots (`ClipRecord::shot`) are cards like clips: their poster is the PNG itself,
+//! decoded on the images worker at the poster size, and they have no strip.
+//!
 //! Borrow rule: nothing calls the loader or an action while `Inner` is borrowed, so a
 //! loader that answers at once (the tests' does) never re-enters a borrow.
 
@@ -402,6 +405,12 @@ impl HomeView {
         }
     }
 
+    /// What the grid shows now: its filter and search, for the viewer's neighbours.
+    pub fn scope(&self) -> (Filter, String) {
+        let i = self.inner.borrow();
+        (i.filter.clone(), i.query.clone())
+    }
+
     /// The window was hidden after being seen: "New" is spent.
     pub fn window_hidden(&mut self) {
         let mut i = self.inner.borrow_mut();
@@ -587,6 +596,7 @@ impl Inner {
                 job: SharedString::new(),
                 job_pct: -1.0,
                 job_running: false,
+                shot: c.shot,
             })
             .collect();
         self.base = base;
@@ -761,10 +771,11 @@ impl Inner {
             .iter()
             .filter_map(|&c| snap.clips[c].duration_100ns)
             .sum();
+        let shots = self.order.iter().filter(|&&c| snap.clips[c].shot).count();
         let summary = if self.order.is_empty() {
             String::new()
         } else {
-            lib::summary(self.order.len(), total)
+            lib::summary_with_shots(self.order.len() - shots, shots, total)
         };
         let (state, empty_title, empty_body, action) = if !self.order.is_empty() {
             (HomeState::Ready, String::new(), String::new(), false)
@@ -1035,6 +1046,10 @@ impl Inner {
             if let Some(t) = snap.thumbs.get(&key) {
                 self.asked.insert(key.clone());
                 loads.push(Load::Poster(key, t.poster.clone()));
+            } else if let Some(shot) = snap.clips.get(c).filter(|r| r.shot) {
+                // The picture is its own poster.
+                self.asked.insert(key.clone());
+                loads.push(Load::Poster(key, shot.path.clone()));
             }
         }
         loads
@@ -1256,6 +1271,7 @@ mod tests {
                     fps_milli: 120_000,
                     title: title.map(str::to_string),
                     starred: false,
+                    shot: false,
                 },
                 color,
             )
@@ -1359,8 +1375,10 @@ mod tests {
                 renamed_from: None,
             })
             .collect();
+        // A screenshot has no thumbnails, as in the library's snapshot.
         let thumbs = clips
             .iter()
+            .filter(|c| !c.shot)
             .map(|c| {
                 let k = clip_key(&c.file_name);
                 (
@@ -1458,14 +1476,17 @@ mod tests {
         ui.set_save_label("Save last 15 min".into());
         ui.set_keys(ModelRc::new(VecModel::from(vec![ss("Alt"), ss("F10")])));
         ui.show().unwrap();
+        // A screenshot's poster is the picture itself.
         let colors: HashMap<PathBuf, u32> = clips
             .iter()
             .map(|(c, rgb)| {
                 let k = clip_key(&c.file_name);
-                (
-                    ThumbPaths::in_dir(std::path::Path::new(r"C:\thumbs"), &k).poster,
-                    *rgb,
-                )
+                let poster = if c.shot {
+                    c.path.clone()
+                } else {
+                    ThumbPaths::in_dir(std::path::Path::new(r"C:\thumbs"), &k).poster
+                };
+                (poster, *rgb)
             })
             .collect();
         // Every clip has a strip but the second (valorant 21:19:03), which has none.
@@ -1735,6 +1756,162 @@ mod tests {
             .filter(|(p, _)| p.to_string_lossy().ends_with(".strip.jpg"))
             .map(|(_, m)| *m)
             .collect()
+    }
+
+    /// A screenshot taken at 22:50 today: newer than every mockup clip.
+    fn with_screenshot() -> Vec<(ClipRecord, u32)> {
+        let mut clips = mockup_clips();
+        let file = "eldenring_2026-11-05_225000.png";
+        let shot = ClipRecord {
+            file_name: file.into(),
+            path: PathBuf::from(format!(r"C:\V\DejaVu\{file}")),
+            size: 3 * MIB + 200 * 1024,
+            duration_100ns: None,
+            width: 0,
+            height: 0,
+            fps_milli: 0,
+            title: None,
+            shot: true,
+            modified: at("2026-11-05 22:50:00"),
+            when: at("2026-11-05 22:50:00"),
+            ..clips[0].0.clone()
+        };
+        clips.insert(0, (shot, 0x305070));
+        clips
+    }
+
+    #[test]
+    fn a_screenshot_is_a_card_with_its_picture_and_no_duration() {
+        let r = rig_with(with_screenshot());
+        let img = shot(&r);
+        save_png("home-screenshot", &img);
+        let vm = r.ui.global::<LibraryVm>();
+        assert_eq!(vm.get_summary(), "8 clips · 1 screenshot · 20 min");
+        assert_eq!(vm.get_clips_count(), "9");
+        // It counts under its game, like a clip.
+        let games = vm.get_games();
+        let er = (0..games.row_count())
+            .filter_map(|i| games.row_data(i))
+            .find(|g| g.key == "eldenring")
+            .unwrap();
+        assert_eq!(er.count, "3");
+
+        let first = vm
+            .get_rows()
+            .row_data(1)
+            .unwrap()
+            .cards
+            .row_data(0)
+            .unwrap();
+        assert!(first.shot);
+        assert_eq!(first.duration, "", "no duration chip");
+        assert_eq!(first.title, "eldenring_2026-11-05_225000");
+        assert_eq!(first.meta, "Screenshot · 22:50 · 3 MB");
+
+        let cards = Cards::of(&r);
+        // The picture is the poster, decoded at the poster size from the PNG.
+        assert_eq!(cards.probe(&img, 0), [0x30, 0x50, 0x70]);
+        let asked = r.asked.borrow().clone();
+        assert!(
+            asked.contains(&(
+                PathBuf::from(r"C:\V\DejaVu\eldenring_2026-11-05_225000.png"),
+                POSTER_MAX
+            )),
+            "{asked:?}"
+        );
+        // The PNG chip sits where a clip's duration does: scrim over the poster in the
+        // bottom-right corner, with light text in it.
+        let (x1, y1) = (
+            (cards.x0 + cards.w) as u32 - 8,
+            (cards.y0 + cards.h) as u32 - 7,
+        );
+        let corner = |n: usize| {
+            let dx = n as u32 * (cards.w + COLUMN_GAP) as u32;
+            let mut chip = 0;
+            let mut ink = 0;
+            for y in y1 - 14..y1 {
+                for x in x1 + dx - 30..x1 + dx {
+                    let p = px(&img, x, y);
+                    if p[0] < 0x20 && p[1] < 0x28 && p[2] < 0x30 {
+                        chip += 1;
+                    }
+                    if p.iter().all(|&c| c > 0xa0) {
+                        ink += 1;
+                    }
+                }
+            }
+            (chip, ink)
+        };
+        let (chip, ink) = corner(0);
+        assert!(chip > 80 && ink > 5, "PNG chip: {chip} scrim, {ink} ink");
+        // A chip "PNG" wide, not a clip's "2:47": the left half of that box is poster.
+        assert_eq!(
+            px(&img, x1 - 40, y1 - 7),
+            [0x30, 0x50, 0x70],
+            "the chip is narrow"
+        );
+
+        // A hover asks for no strip: a screenshot has none.
+        let (x, y) = cards.at(0, 0.3);
+        hover(r.ui.window(), x, y);
+        let img = shot(&r);
+        assert!(strip_requests(&r).is_empty());
+        assert_eq!(cards.probe(&img, 0), [0x30, 0x50, 0x70], "the poster stays");
+    }
+
+    #[test]
+    fn a_fresh_screenshot_is_new() {
+        let mut r = rig_with(with_screenshot());
+        r.view.on_event(LibEvent::Saved(vec![PathBuf::from(
+            r"C:\V\DejaVu\eldenring_2026-11-05_225000.png",
+        )]));
+        let img = shot(&r);
+        save_png("home-screenshot-new", &img);
+        let vm = r.ui.global::<LibraryVm>();
+        let first = vm
+            .get_rows()
+            .row_data(1)
+            .unwrap()
+            .cards
+            .row_data(0)
+            .unwrap();
+        assert!(first.shot && first.is_new);
+        // The accent NEW chip in the top-left corner of the first poster.
+        let cards = Cards::of(&r);
+        let (x0, y0) = (cards.x0 as u32, cards.y0 as u32);
+        assert!(count(&img, ACCENT, x0 + 7, y0 + 6, x0 + 40, y0 + 20) > 60);
+        r.view.window_hidden();
+        let first = vm
+            .get_rows()
+            .row_data(1)
+            .unwrap()
+            .cards
+            .row_data(0)
+            .unwrap();
+        assert!(!first.is_new);
+    }
+
+    #[test]
+    fn scope_is_the_filter_and_the_query() {
+        let mut r = rig_with(with_screenshot());
+        assert_eq!(r.view.scope(), (Filter::All, String::new()));
+        r.view.set_filter(Filter::Game("valorant".into()));
+        r.view.set_query("ace");
+        assert_eq!(
+            r.view.scope(),
+            (Filter::Game("valorant".into()), "ace".to_string())
+        );
+    }
+
+    #[test]
+    fn only_screenshots_count_as_screenshots() {
+        let mut clips = with_screenshot();
+        clips.truncate(1);
+        let r = rig_with(clips);
+        let _ = shot(&r);
+        let vm = r.ui.global::<LibraryVm>();
+        assert_eq!(vm.get_summary(), "1 screenshot");
+        assert_eq!(vm.get_state(), HomeState::Ready as i32);
     }
 
     #[test]
