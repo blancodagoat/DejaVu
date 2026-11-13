@@ -93,16 +93,21 @@ export component Card {
             image-fit: fill;
             accessible-role: none;
         }
-        // The job's progress along the poster's bottom edge: accent done, border to go.
-        // Under the scrub mark, which wins while the pointer previews.
-        if root.card.job != "" && root.card.job-pct >= 0: Rectangle {
-            y: parent.height - 2px;
-            width: parent.width;
-            height: 2px;
-            background: Theme.border;
+        // The job's progress: a rounded bar inset from the poster's bottom edge, accent done,
+        // scrim to go. Inset, not on the edge: on the edge it ran 2px inside the selection
+        // ring, so a selected card read as a doubled, broken accent border. Hidden while the
+        // pointer previews (the scrub mark owns the bottom then).
+        if root.card.job != "" && root.card.job-pct >= 0 && !root.previewing: Rectangle {
+            x: 8px;
+            y: parent.height - self.height - 6px;
+            width: parent.width - 16px;
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.scrim;
             Rectangle {
                 x: 0;
                 width: parent.width * clamp(root.card.job-pct, 0, 1);
+                border-radius: parent.border-radius;
                 background: Theme.accent;
             }
         }
@@ -136,7 +141,9 @@ export component Card {
         }
         if root.card.duration != "": Rectangle {
             x: parent.width - self.width - 7px;
-            y: parent.height - self.height - 6px;
+            // Above the job bar while one shows.
+            y: parent.height - self.height
+                - (root.card.job != "" && root.card.job-pct >= 0 && !root.previewing ? 16px : 6px);
             width: dur-label.preferred-width + 12px;
             height: dur-label.preferred-height + 2px;
             border-radius: Theme.r-chip;

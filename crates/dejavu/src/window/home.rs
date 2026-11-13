@@ -2078,23 +2078,42 @@ mod tests {
         let img = shot(&r);
         save_png("home-shrinking", &img);
         let cards = Cards::of(&r);
+        // The bar is 4px tall, 8px in from the poster's sides and 6px up from its bottom
+        // edge, so it never touches the selection ring that runs 2px outside the poster.
         let bottom = (cards.y0 + cards.h) as u32 - 1;
+        let mid = bottom - 7;
         for n in 0..2 {
             let x0 = cards.x0 + n as f32 * (cards.w + COLUMN_GAP);
-            let done = (x0 + cards.w * 0.42 - 4.0) as u32;
-            let rest = (x0 + cards.w * 0.42 + 4.0) as u32;
-            assert_eq!(px(&img, done, bottom), ACCENT, "card {n}: accent to 42 %");
-            assert_eq!(px(&img, done, bottom - 1), ACCENT, "card {n}: 2px tall");
+            let bar = |f: f32| (x0 + 8.0 + (cards.w - 16.0) * f) as u32;
             assert_eq!(
-                px(&img, rest, bottom),
-                BORDER,
-                "card {n}: border after 42 %"
+                px(&img, bar(0.42) - 4, mid),
+                ACCENT,
+                "card {n}: accent to 42 %"
             );
-            assert_ne!(px(&img, done, bottom - 3), ACCENT, "card {n}: only 2px");
+            assert_eq!(
+                px(&img, bar(0.42) - 4, mid - 1),
+                ACCENT,
+                "card {n}: 4px tall"
+            );
+            assert_ne!(
+                px(&img, bar(0.42) + 4, mid),
+                ACCENT,
+                "card {n}: track after 42 %"
+            );
+            assert_ne!(
+                px(&img, bar(0.42) - 4, mid - 4),
+                ACCENT,
+                "card {n}: only 4px"
+            );
+            assert_ne!(
+                px(&img, bar(0.2), bottom),
+                ACCENT,
+                "card {n}: not on the edge"
+            );
         }
         let x0 = cards.x0 + 2.0 * (cards.w + COLUMN_GAP);
         assert_ne!(
-            px(&img, (x0 + cards.w * 0.2) as u32, bottom),
+            px(&img, (x0 + cards.w * 0.2) as u32, mid),
             ACCENT,
             "a queued card has no bar"
         );
