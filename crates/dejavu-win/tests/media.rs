@@ -78,6 +78,18 @@ fn probe_fragmented_fixture() {
     check_probe(&fixture("frag.mp4", &spec(true, false)));
 }
 
+/// The test binary's manifest (build.rs) makes Media Foundation stamp what it writes
+/// 10.0, as in DejaVu.exe's segments, whose reader timing differs (see
+/// `reader_mistime_fixture` in tests/remux.rs).
+#[test]
+#[ignore = "media"]
+fn fixture_is_stamped_windows_10_like_the_app() {
+    let _g = ComGuard::mta();
+    let p = fixture("stamp.mp4", &spec(true, false));
+    let v = dejavu_win::testutil::mf_writer_version(&p).expect("MF writer uuid box");
+    assert!(v.starts_with("10.0."), "writer stamp {v}");
+}
+
 #[test]
 #[ignore = "media"]
 fn h264_decoder_present() {

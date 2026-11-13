@@ -564,12 +564,14 @@ fn media_save_moves_a_process_loopback_segment() {
             shift != 0,
             "{name}: the route stays next to the segment only when it moves it"
         );
-        // The segment file holds the capture's times.
-        assert_eq!(
-            audio_times(&seg, 0),
-            audio_times(&base_seg, 0),
-            "{name}: seg_ unmoved"
-        );
+        // The segment file holds the capture's times. Fixtures written apart differ by
+        // a fraction of a sample in their AAC times (one sample, 20.8 us, in a 10.0
+        // stamped process: the test manifest); 0.1 ms tells that from a 27.65 ms move.
+        let (own, base) = (audio_times(&seg, 0), audio_times(&base_seg, 0));
+        assert_eq!(own.len(), base.len(), "{name}: seg_ unmoved");
+        for (o, b) in own.iter().zip(&base) {
+            assert!((o - b).abs() <= 1_000, "{name}: seg_ unmoved: {o} for {b}");
+        }
         let clip = clip_of(&seg, name);
         assert_eq!(audio_names(&clip), ["Mix", "Game", "Discord"], "{name}");
         for (k, want) in base_times.iter().enumerate() {
@@ -991,8 +993,9 @@ fn media_save_keeps_every_frame_when_the_reader_mistimes_fragments() {
 /// each fragment that holds a key at the key's `tfra` time, so a fragment whose key is
 /// not its first sample runs ahead, and at fragment 25 the times step back by 268 ms.
 /// It does so only for files whose Media Foundation writer box names Windows 10
-/// (`10.0.x`), which `DejaVu.exe` writes thanks to its manifest; a test binary has no
-/// manifest, writes `6.2.9200`, and its own segments read right. Before the fix the
+/// (`10.0.x`), which `DejaVu.exe` writes thanks to its manifest; a binary without one
+/// writes `6.2.9200` and reads right. The test binaries carry the same compatibility
+/// section (build.rs), so their own segments are stamped 10.0 too. Before the fix the
 /// save kept 414 of the 426 frames and libdav1d failed every frame up to the next key.
 fn reader_mistime_fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/reader-mistime.mp4")

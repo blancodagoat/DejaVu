@@ -99,6 +99,18 @@ pub struct TrackTable {
     pub av1c: Option<Vec<u8>>,
     pub colour: Option<Colour>,
     pub samples: Vec<SampleRef>,
+    /// The `ctts` runs, `(sample_count, offset)` in the track timescale (v0 unsigned,
+    /// v1 signed); empty without a `ctts`. A sample is presented at its `dts` plus its
+    /// offset. Media Foundation in a process shown Windows 10 writes a track whose first
+    /// sample is after 0 with one constant run (a 6.2 writer moved such a track to 0).
+    pub ctts: Vec<(u32, i64)>,
+}
+
+impl TrackTable {
+    /// The composition offset of the first sample (track timescale): 0 without `ctts`.
+    pub fn first_composition(&self) -> i64 {
+        self.ctts.iter().find(|r| r.0 > 0).map_or(0, |r| r.1)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1397,7 +1409,7 @@ struct Tables {
     stsc: Vec<(u32, u32)>,
     stts: Vec<(u32, u32)>,
     stss: Option<Vec<u32>>,
-    ctts: bool,
+    ctts: Option<Vec<(u32, i64)>>,
 }
 
 fn track_table(trak: &[u8]) -> Res<TrackTable> {
@@ -1448,8 +1460,16 @@ fn track_table(trak: &[u8]) -> Res<TrackTable> {
             _ => {}
         }
     }
-    if tables.ctts && t.sample_entry.get(4..8) == Some(b"av01") {
-        return Err(Mp4Error::Io("ctts".into()));
+    if let Some(runs) = tables.ctts.take() {
+        // AV1 never reorders frames: a constant offset is a late start (see `ctts`),
+        // and offsets that vary are refused.
+        let mut offsets = runs.iter().filter(|r| r.0 > 0).map(|r| r.1);
+        let first = offsets.next();
+        let constant = offsets.all(|o| Some(o) == first);
+        if !constant && t.sample_entry.get(4..8) == Some(b"av01") {
+            return Err(Mp4Error::Io("ctts".into()));
+        }
+        t.ctts = runs;
     }
     t.samples = expand(&tables)?;
     Ok(t)
@@ -1500,7 +1520,27 @@ fn stbl_tables(stbl: &[u8], t: &mut TrackTable, x: &mut Tables) -> Res<()> {
                     .collect::<Res<_>>()?;
             }
             b"stts" => x.stts = runs(b)?,
-            b"ctts" => x.ctts = true,
+            b"ctts" => {
+                let mut b = Bytes::new(b);
+                let v = version(&mut b)?;
+                let n = (b.u32()? as u64).min(b.room(8));
+                x.ctts = Some(
+                    (0..n)
+                        .map(|_| {
+                            let count = b.u32()?;
+                            let raw = b.u32()?;
+                            Ok((
+                                count,
+                                if v == 0 {
+                                    raw as i64
+                                } else {
+                                    raw as i32 as i64
+                                },
+                            ))
+                        })
+                        .collect::<Res<_>>()?,
+                );
+            }
             b"stss" => {
                 let mut b = Bytes::new(b);
                 version(&mut b)?;
@@ -2630,17 +2670,33 @@ mod tests {
         let mut e = vec![0u8; 24];
         e.extend(be32(&[(1920 << 16) | 1080]));
         e.extend_from_slice(&[0; 50]);
-        let s = Spec {
+        let av1 = |ctts| Spec {
             chunked: true,
             mdat: 600,
-            ctts: Some((0, vec![(6, 0)])),
+            ctts: Some(ctts),
             entry: Some(bx(b"av01", &e)),
             ..Spec::default()
         };
         assert_eq!(
-            read_tracks(&mut Cursor::new(&file(&s))),
+            read_tracks(&mut Cursor::new(&file(&av1((0, vec![(1, 3000), (5, 0)]))))),
             Err(Mp4Error::Io("ctts".into()))
         );
+        // One constant offset is a late start, as Media Foundation writes it in a
+        // process shown Windows 10: read, and carried in `ctts`.
+        for ctts in [
+            (0, vec![(6, 0)]),
+            (0, vec![(6, 30_208)]),
+            (1, vec![(2, 1500), (4, 1500)]),
+        ] {
+            let runs: Vec<(u32, i64)> = ctts.1.iter().map(|&(n, o)| (n, o as i64)).collect();
+            let t = read_tracks(&mut Cursor::new(&file(&av1(ctts)))).unwrap();
+            assert_eq!(t[0].samples.len(), 6);
+            assert_eq!(t[0].first_composition(), runs[0].1);
+            assert_eq!(t[0].ctts, runs);
+        }
+        // v1 offsets are signed.
+        let t = read_tracks(&mut Cursor::new(&file(&av1((1, vec![(6, -1500)]))))).unwrap();
+        assert_eq!(t[0].first_composition(), -1500);
         // H.264 with ctts reads; the composition offsets are not needed to copy.
         let h = Spec {
             chunked: true,

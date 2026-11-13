@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- Embedded into this crate's integration test binaries by build.rs. It carries the
+     compatibility section of crates/dejavu/app.manifest (and nothing else), so a test
+     process reports Windows 10.0 like DejaVu.exe does. Media Foundation stamps that
+     version into every MP4 it writes, and its source reader times fragmented files
+     differently by that stamp (see reader_mistime_fixture in tests/remux.rs). Without
+     it a test binary writes 6.2 and never sees the reader path DejaVu.exe's segments
+     go through. -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and Windows 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+</assembly>

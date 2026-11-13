@@ -157,6 +157,56 @@ impl FixtureExtras {
     }
 }
 
+/// The Media Foundation writer's `uuid` box (5ca708fb-328e-4205-a861-650eca0a9596).
+const MF_WRITER_UUID: [u8; 16] = [
+    0x5c, 0xa7, 0x08, 0xfb, 0x32, 0x8e, 0x42, 0x05, 0xa8, 0x61, 0x65, 0x0e, 0xca, 0x0a, 0x95, 0x96,
+];
+
+/// The Windows version Media Foundation stamped into the MP4 at `path` (its top-level
+/// writer `uuid` box: a u32 length, then that many ASCII bytes), e.g. `10.0.26200.0`.
+/// It is the version the writing process sees: `10.0.x` from a process whose manifest
+/// declares Windows 10 (DejaVu.exe, and this crate's integration tests), `6.2.9200.0`
+/// from one without. MF's reader times fragments differently by it (see
+/// `reader_mistime_fixture` in tests/remux.rs).
+pub fn mf_writer_version(path: &Path) -> Option<String> {
+    let d = std::fs::read(path).ok()?;
+    let mut i = 0usize;
+    while i + 8 <= d.len() {
+        let mut size = u32::from_be_bytes(d[i..i + 4].try_into().ok()?) as usize;
+        let mut head = 8;
+        if size == 1 {
+            size = u64::from_be_bytes(d.get(i + 8..i + 16)?.try_into().ok()?) as usize;
+            head = 16;
+        } else if size == 0 {
+            size = d.len() - i;
+        }
+        if size < head {
+            return None;
+        }
+        if &d[i + 4..i + 8] == b"uuid" && d.get(i + head..i + head + 16)? == MF_WRITER_UUID {
+            let body = d.get(i + head + 16..i.checked_add(size)?)?;
+            let n = u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize;
+            return Some(String::from_utf8_lossy(body.get(4..4 + n)?).into_owned());
+        }
+        i = i.checked_add(size)?;
+    }
+    None
+}
+
+/// The (major, minor) Windows version this process is shown by `GetVersionExW`, which
+/// the application manifest decides: 10.0 with a Windows 10 `supportedOS`, 6.2
+/// without, whatever Windows actually runs.
+pub fn process_windows_version() -> (u32, u32) {
+    use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+    let mut v = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `v` is a valid OSVERSIONINFOW with its size field set.
+    unsafe { GetVersionExW(&mut v) }.expect("GetVersionExW");
+    (v.dwMajorVersion, v.dwMinorVersion)
+}
+
 /// Writes `spec.frames` constant-luma NV12 frames (UV 128) through the in-box H.264
 /// encoder, plus, with `audio`, a 440 Hz AAC 48 kHz stereo tone of the same length.
 /// The tone is only written to the file, never played.
