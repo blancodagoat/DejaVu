@@ -405,6 +405,12 @@ impl HomeView {
         }
     }
 
+    /// What the grid shows now: its filter and search, for the viewer's neighbours.
+    pub fn scope(&self) -> (Filter, String) {
+        let i = self.inner.borrow();
+        (i.filter.clone(), i.query.clone())
+    }
+
     /// The window was hidden after being seen: "New" is spent.
     pub fn window_hidden(&mut self) {
         let mut i = self.inner.borrow_mut();
@@ -1851,6 +1857,50 @@ mod tests {
         let img = shot(&r);
         assert!(strip_requests(&r).is_empty());
         assert_eq!(cards.probe(&img, 0), [0x30, 0x50, 0x70], "the poster stays");
+    }
+
+    #[test]
+    fn a_fresh_screenshot_is_new() {
+        let mut r = rig_with(with_screenshot());
+        r.view.on_event(LibEvent::Saved(vec![PathBuf::from(
+            r"C:\V\DejaVu\eldenring_2026-11-05_225000.png",
+        )]));
+        let img = shot(&r);
+        save_png("home-screenshot-new", &img);
+        let vm = r.ui.global::<LibraryVm>();
+        let first = vm
+            .get_rows()
+            .row_data(1)
+            .unwrap()
+            .cards
+            .row_data(0)
+            .unwrap();
+        assert!(first.shot && first.is_new);
+        // The accent NEW chip in the top-left corner of the first poster.
+        let cards = Cards::of(&r);
+        let (x0, y0) = (cards.x0 as u32, cards.y0 as u32);
+        assert!(count(&img, ACCENT, x0 + 7, y0 + 6, x0 + 40, y0 + 20) > 60);
+        r.view.window_hidden();
+        let first = vm
+            .get_rows()
+            .row_data(1)
+            .unwrap()
+            .cards
+            .row_data(0)
+            .unwrap();
+        assert!(!first.is_new);
+    }
+
+    #[test]
+    fn scope_is_the_filter_and_the_query() {
+        let mut r = rig_with(with_screenshot());
+        assert_eq!(r.view.scope(), (Filter::All, String::new()));
+        r.view.set_filter(Filter::Game("valorant".into()));
+        r.view.set_query("ace");
+        assert_eq!(
+            r.view.scope(),
+            (Filter::Game("valorant".into()), "ace".to_string())
+        );
     }
 
     #[test]

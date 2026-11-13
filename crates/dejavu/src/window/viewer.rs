@@ -1,8 +1,9 @@
 //! The screenshot viewer: one PNG from the library, fit to the window (`ui/viewer.slint`).
 //!
 //! Slint thread only. The picture is decoded on the images worker at up to 4K (aspect
-//! kept) and only the open one is kept. Left and Right step through the library's
-//! screenshots, newest first. Delete asks the player's question (Recycle Bin, then
+//! kept) and only the open one is kept. Left and Right step through the screenshots the
+//! home grid shows (its filter and search, in its order, newest first); a screenshot
+//! the grid does not show (opened from the tray) steps through all of them. Delete asks the player's question (Recycle Bin, then
 //! "delete permanently" only when the drive has no Recycle Bin) and goes to a neighbour
 //! once the library's snapshot no longer lists the file. Copy decodes the full picture
 //! on its own MTA worker and puts it on the clipboard there, so the UI never waits.
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveDate;
-use dejavu_core::library::{self as lib, ClipRecord};
+use dejavu_core::library::{self as lib, ClipRecord, Filter};
 use dejavu_core::library_store::clip_key;
 use dejavu_core::log;
 use slint::{ComponentHandle, Image, SharedString};
@@ -68,8 +69,10 @@ struct Inner {
     open: bool,
     key: String,
     shot: Option<ClipRecord>,
-    /// The library's screenshots, newest first, by key.
+    /// The screenshots Left and Right step through, in the grid's order, by key.
     keys: Vec<String>,
+    /// The grid's filter and search when the viewer opened.
+    scope: (Filter, String),
     /// The decoded picture of `key`, and its size.
     picture: Option<(String, Image, (u32, u32))>,
     /// The key whose picture is being decoded.
@@ -110,6 +113,7 @@ impl ViewerController {
             key: String::new(),
             shot: None,
             keys: Vec::new(),
+            scope: (Filter::All, String::new()),
             picture: None,
             loading: None,
             delete: Delete::Idle,
@@ -145,6 +149,11 @@ impl ViewerController {
     #[cfg(test)]
     pub fn set_today(&mut self, day: NaiveDate) {
         self.inner.borrow_mut().today = day;
+    }
+
+    /// Left and Right follow what the grid shows: `filter` and `query`.
+    pub fn set_scope(&mut self, filter: Filter, query: String) {
+        self.inner.borrow_mut().scope = (filter, query);
     }
 
     /// Opens screenshot `key` of `snap` and shows the viewer.
@@ -342,13 +351,31 @@ impl Inner {
             .iter()
             .map(|g| (g.key.clone(), g.name.clone()))
             .collect();
-        self.keys = snap
-            .clips
-            .iter()
-            .filter(|c| c.shot)
-            .map(|c| clip_key(&c.file_name))
-            .collect();
         self.snap = Some(snap);
+        self.keys = self.scoped_keys();
+    }
+
+    /// The screenshots the scope shows, in the grid's order; all of them when the open
+    /// one is not among those.
+    fn scoped_keys(&self) -> Vec<String> {
+        let Some(snap) = self.snap.as_ref() else {
+            return Vec::new();
+        };
+        let name = |k: &str| self.name(k);
+        let shots = |f: &Filter, q: &str| -> Vec<String> {
+            lib::visible(&snap.clips, f, q, &name)
+                .into_iter()
+                .filter(|&i| snap.clips[i].shot)
+                .map(|i| clip_key(&snap.clips[i].file_name))
+                .collect()
+        };
+        let (filter, query) = &self.scope;
+        let keys = shots(filter, query);
+        if self.key.is_empty() || keys.contains(&self.key) {
+            keys
+        } else {
+            shots(&Filter::All, "")
+        }
     }
 
     fn find(&self, key: &str) -> Option<ClipRecord> {
@@ -376,6 +403,7 @@ impl Inner {
             self.clear_notice(self.notice_gen);
         }
         self.key = key.clone();
+        self.keys = self.scoped_keys();
         self.open = true;
         self.delete = Delete::Idle;
         let path = shot.path.clone();
@@ -936,6 +964,56 @@ mod tests {
         assert_eq!(vm.get_notice(), "Couldn't delete the screenshot: in use");
         assert_eq!(vm.get_notice_kind(), 2);
         assert_eq!(r.ui.get_view(), 3);
+    }
+
+    #[test]
+    fn arrows_follow_the_home_filter() {
+        let mut r = rig();
+        let mut snap = snapshot();
+        let mut v = record(
+            "valorant_2026-11-05_223500.png",
+            "2026-11-05 22:35:00",
+            true,
+        );
+        v.game = "valorant".into();
+        snap.clips.insert(3, v);
+        snap.clips[0].starred = true;
+        snap.clips[4].starred = true;
+        let first = "eldenring_2026-11-05_225000.png";
+        // A game: only its screenshots, in the grid's order.
+        r.c.set_scope(Filter::Game("eldenring".into()), String::new());
+        r.c.open(first, &snap);
+        let vm = r.ui.global::<ViewerVm>();
+        assert_eq!(vm.get_position_text(), "1 of 3");
+        key(r.ui.window(), Key::RightArrow);
+        key(r.ui.window(), Key::RightArrow);
+        assert_eq!(
+            r.c.key(),
+            "eldenring_2026-11-05_223000.png",
+            "skips valorant"
+        );
+        // Starred: the two starred ones.
+        r.c.set_scope(Filter::Starred, String::new());
+        r.c.open(first, &snap);
+        assert_eq!(vm.get_position_text(), "1 of 2");
+        key(r.ui.window(), Key::RightArrow);
+        assert_eq!(r.c.key(), "eldenring_2026-11-05_223000.png");
+        // A search: only the matches.
+        r.c.leave();
+        r.c.set_scope(Filter::All, "2240".into());
+        r.c.open("eldenring_2026-11-05_224000.png", &snap);
+        assert_eq!(vm.get_position_text(), "");
+        assert!(!vm.get_has_prev() && !vm.get_has_next());
+        // No filter: all four.
+        r.c.leave();
+        r.c.set_scope(Filter::All, String::new());
+        r.c.open(first, &snap);
+        assert_eq!(vm.get_position_text(), "1 of 4");
+        // One the filter hides (opened from the tray): all of them.
+        r.c.leave();
+        r.c.set_scope(Filter::Game("valorant".into()), String::new());
+        r.c.open(first, &snap);
+        assert_eq!(vm.get_position_text(), "1 of 4");
     }
 
     #[test]

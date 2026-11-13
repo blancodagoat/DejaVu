@@ -185,6 +185,8 @@ enum Job {
         game_key: String,
         exe: Option<PathBuf>,
     },
+    /// A screenshot the hotkey just wrote: listed now, then `Saved`.
+    Shot(PathBuf),
     Star(String, bool),
     Title(String, Option<String>),
     RenameGame(String, Option<String>),
@@ -317,6 +319,13 @@ impl Library {
             game_key,
             exe,
         });
+    }
+
+    /// From the screenshot worker, after the file is in place: a scan lists it now and a
+    /// `Saved` follows, so the grid marks it "New" like a fresh clip. No game is recorded
+    /// (the name carries it) and no thumbnail is made.
+    pub fn note_screenshot(&self, path: PathBuf) {
+        self.send(Job::Shot(path));
     }
 
     pub fn set_star(&self, file: String, on: bool) {
@@ -463,6 +472,7 @@ impl Worker {
         let mut edited = false;
         let mut saved: Vec<Vec<PathBuf>> = Vec::new();
         let mut trimmed: Vec<PathBuf> = Vec::new();
+        let mut shots: Vec<PathBuf> = Vec::new();
         for job in jobs {
             match job {
                 Job::Rescan => scan = true,
@@ -473,6 +483,10 @@ impl Worker {
                 } => {
                     self.apply_saved(&clips, &game_key, exe.as_deref());
                     saved.push(clips);
+                    scan = true;
+                }
+                Job::Shot(path) => {
+                    shots.push(path);
                     scan = true;
                 }
                 Job::Star(file, on) => {
@@ -532,6 +546,9 @@ impl Worker {
         }
         for clips in saved {
             self.emit(LibEvent::Saved(clips));
+        }
+        for shot in shots {
+            self.emit(LibEvent::Saved(vec![shot]));
         }
         for path in trimmed {
             if let Some(name) = file_name(&path) {
@@ -1667,6 +1684,25 @@ mod tests {
         r.lib.rescan();
         let s = snapshot(&r.events);
         assert!(by_name(&s, "valorant_2026-11-04_101010.png").starred);
+    }
+
+    #[test]
+    fn a_noted_screenshot_is_listed_then_saved() {
+        let tmp = TempDir::new("noteshot");
+        let root = tmp.sub("clips");
+        let r = rig(&tmp, root.clone(), true);
+        assert!(snapshot(&r.events).clips.is_empty());
+        let p = root.join("valorant_2026-11-05_230000.png");
+        fs::write(&p, b"png").unwrap();
+        r.lib.note_screenshot(p.clone());
+        let s = snapshot_at_saved(&r.events);
+        assert_eq!(names(&s), ["valorant_2026-11-05_230000.png"]);
+        assert!(s.clips[0].shot);
+        // The game comes from the name; nothing is assigned or thumbnailed.
+        assert_eq!(s.clips[0].game, "valorant");
+        assert!(r.thumbs.recv_timeout(Duration::from_millis(300)).is_err());
+        let idx = index_on_disk(&r.paths);
+        assert!(idx.clips.values().all(|m| m.game_id.is_none()));
     }
 
     fn by_name<'a>(s: &'a Snapshot, n: &str) -> &'a ClipRecord {

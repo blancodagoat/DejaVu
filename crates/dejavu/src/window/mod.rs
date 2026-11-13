@@ -793,7 +793,12 @@ fn open_key(key: &str) {
     match (snap, listed) {
         (Some(snap), Some(true)) => {
             with_player(player::PlayerController::leave);
-            with_viewer(|v| v.open(key, &snap));
+            let mut scope = (dejavu_core::library::Filter::All, String::new());
+            with_home(|h| scope = h.scope());
+            with_viewer(|v| {
+                v.set_scope(scope.0, scope.1);
+                v.open(key, &snap);
+            });
         }
         (Some(snap), Some(false)) => {
             with_viewer(viewer::ViewerController::leave);
