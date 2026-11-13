@@ -1070,6 +1070,8 @@ impl CaptureEngine {
 /// How long a screenshot waits for the sink lock: a frame being written takes
 /// milliseconds; a writer that hangs must not hang the screenshot worker for long.
 const SNAPSHOT_WAIT: Duration = Duration::from_millis(500);
+/// How long a screenshot waits for the GPU to finish its copy (polled, no lock held).
+const SNAPSHOT_MAP_WAIT: Duration = Duration::from_secs(2);
 
 /// Takes the newest recorded frame of one engine (`CaptureEngine::snapshotter`): the
 /// picture the clip has, so every window kept out of clips is kept out here too.
@@ -1084,8 +1086,11 @@ impl Snapshotter {
     /// held only to queue the GPU copy; the read and the conversion run after it, on
     /// the calling thread (an MTA worker).
     pub fn take(&self) -> Result<crate::imaging::Rgba, String> {
-        use windows::Win32::Graphics::Direct3D11::{D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+        };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
         let staging = {
             let Some(inner) = self.inner.upgrade() else {
@@ -1107,10 +1112,30 @@ impl Snapshotter {
             staging.GetDesc(&mut desc);
             let device = staging.GetDevice().map_err(hr_text)?;
             let context = device.GetImmediateContext().map_err(hr_text)?;
+            // A blocking Map would hold the device's multithread lock while the GPU
+            // drains its queue up to the copy, delaying the frame callback and the
+            // encoder on a busy GPU. Flush, then poll without waiting.
+            context.Flush();
+            let deadline = std::time::Instant::now() + SNAPSHOT_MAP_WAIT;
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(hr_text)?;
+            loop {
+                match context.Map(
+                    &staging,
+                    0,
+                    D3D11_MAP_READ,
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                    Some(&mut mapped),
+                ) {
+                    Ok(()) => break,
+                    Err(e)
+                        if e.code() == DXGI_ERROR_WAS_STILL_DRAWING
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => return Err(hr_text(e)),
+                }
+            }
             let (w, h, pitch) = (desc.Width, desc.Height, mapped.RowPitch as usize);
             let len = if desc.Format == DXGI_FORMAT_P010 {
                 pitch * h as usize * 3 / 2

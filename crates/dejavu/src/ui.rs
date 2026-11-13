@@ -2351,10 +2351,11 @@ fn reread(settings: &Settings, keys: &dyn Registrar) {
         let c = settings.read();
         (c.save_hotkey, c.screenshot_hotkey)
     };
-    if shot_now != shot_before && !keys.register_shot(shot_now) {
-        log::write("the screenshot hotkey from config.json could not be registered");
-        keys.register_shot(shot_before);
-        settings.update(|c| c.screenshot_hotkey = shot_before);
+    let shot_changed = shot_now != shot_before;
+    // Both share one window, so a file that swaps the two combinations only works
+    // with the old screenshot hotkey released before the save hotkey moves.
+    if shot_changed {
+        keys.register_shot(None);
     }
     if now != before {
         keys.unregister();
@@ -2364,6 +2365,17 @@ fn reread(settings: &Settings, keys: &dyn Registrar) {
             ));
             keys.register(before);
         }
+    }
+    if shot_changed && !keys.register_shot(shot_now) {
+        log::write("the screenshot hotkey from config.json could not be registered");
+        // The save hotkey may now hold the old combination: then screenshots go off.
+        let kept = if keys.register_shot(shot_before) {
+            shot_before
+        } else {
+            keys.register_shot(None);
+            None
+        };
+        settings.update(|c| c.screenshot_hotkey = kept);
     }
 }
 
@@ -3875,7 +3887,8 @@ mod tests {
     impl Registrar for FakeKeys {
         fn register(&self, b: HotkeyBinding) -> bool {
             lock(&self.calls).push(format!("register {b}"));
-            let ok = !self.taken.contains(&b);
+            // One window: Windows refuses a combination its other id already holds.
+            let ok = !self.taken.contains(&b) && *lock(&self.shot) != Some(b);
             *lock(&self.registered) = ok.then_some(b);
             ok
         }
@@ -3886,7 +3899,8 @@ mod tests {
         fn register_shot(&self, b: Option<HotkeyBinding>) -> bool {
             let shown = b.map_or_else(|| "off".to_string(), |b| b.to_string());
             lock(&self.calls).push(format!("shot {shown}"));
-            let ok = b.is_none_or(|b| !self.taken.contains(&b));
+            let ok =
+                b.is_none_or(|b| !self.taken.contains(&b) && *lock(&self.registered) != Some(b));
             *lock(&self.shot) = if ok { b } else { None };
             ok
         }
@@ -4224,6 +4238,31 @@ mod tests {
         edit(&store, &keys, |c| c.fps = 30);
         assert!(lock(&keys.calls).is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_reread_that_swaps_the_two_hotkeys_registers_both() {
+        let d = dejavu_core::testdir::TestDir::new("dejavu-ui", "reread-swap");
+        let path = d.join("config.json");
+        let mut user = cfg();
+        user.save_hotkey = binding("Ctrl+F9");
+        user.screenshot_hotkey = Some(HotkeyBinding::DEFAULT_SAVE);
+        config::save(&user, &path);
+        // The defaults were registered at startup.
+        let keys = FakeKeys {
+            registered: StdMutex::new(Some(HotkeyBinding::DEFAULT_SAVE)),
+            shot: StdMutex::new(Some(HotkeyBinding::DEFAULT_SCREENSHOT)),
+            ..Default::default()
+        };
+        let store = Settings::new(cfg(), path.clone(), false);
+        edit(&store, &keys, |c| c.quality = Quality::Low);
+        assert_eq!(*lock(&keys.registered), Some(binding("Ctrl+F9")));
+        assert_eq!(*lock(&keys.shot), Some(HotkeyBinding::DEFAULT_SAVE));
+        let c = store.read().clone();
+        assert_eq!(
+            (c.save_hotkey, c.screenshot_hotkey),
+            (binding("Ctrl+F9"), Some(HotkeyBinding::DEFAULT_SAVE))
+        );
     }
 
     #[test]

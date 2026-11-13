@@ -80,7 +80,9 @@ trait Host {
     fn title(&self) -> &'static str {
         "Save hotkey"
     }
-    /// `RecordingChanged`: true releases the registration, false registers it again.
+    /// `RecordingChanged`: true releases both registrations, so either combination
+    /// records (and the other hotkey's is refused) instead of firing; false registers
+    /// them again.
     fn suspend(&self, armed: bool);
     /// `Recorded`: false when Windows refused the candidate, or it is the other
     /// hotkey's combination (the field reverts).
@@ -94,6 +96,7 @@ impl Host for App {
 
     fn suspend(&self, armed: bool) {
         self.suspend_hotkey(armed);
+        self.suspend_screenshot_hotkey(armed);
     }
 
     fn rebind(&self, candidate: HotkeyBinding) -> bool {
@@ -115,6 +118,7 @@ impl Host for Screenshot {
 
     fn suspend(&self, armed: bool) {
         self.0.suspend_screenshot_hotkey(armed);
+        self.0.suspend_hotkey(armed);
     }
 
     fn rebind(&self, candidate: HotkeyBinding) -> bool {

@@ -551,6 +551,77 @@ fn enc_hdr10_writes_pq_av1() {
     }
 }
 
+/// The screenshot of an HDR10 recording: the P010 staging copy maps and reads, the
+/// size is the capture size, and the SDR white patch comes back as sRGB white (PQ
+/// mapped back with the same SDR white). Counted, not located, so scaling never
+/// moves the check.
+#[test]
+#[ignore = "desktop"]
+fn enc_hdr10_screenshot_is_sdr() {
+    let _com = ComGuard::mta();
+    fresh();
+    if !engine::av1_10bit_available() {
+        println!("SKIP: no AV1 10-bit encoder; the HDR10 screenshot was not exercised");
+        return;
+    }
+    let d = dir("hdr10-shot");
+    let _activity = Activity::start();
+    let _patch = WhitePatch::show();
+    let (e, errors) = build(
+        CaptureFormat::Hdr10 {
+            sdr_white_nits: white(),
+        },
+        false,
+    );
+    assert_eq!(e.debug_input_subtype(), MFVideoFormat_P010);
+    e.start(&d.join("vid_shot.mp4")).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let before = e.frames_in_segment();
+    let shooter = e.snapshotter();
+    let mut took = Vec::new();
+    let mut img = None;
+    for _ in 0..5 {
+        let t = Instant::now();
+        img = Some(shooter.take().expect("an HDR10 screenshot"));
+        took.push(t.elapsed());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let after = e.frames_in_segment();
+    e.stop();
+    drop(e);
+    let img = img.unwrap();
+    println!(
+        "HDR10 screenshot {}x{}, takes {took:?}, frames {before} -> {after}",
+        img.width, img.height
+    );
+    assert_eq!(img.pixels.len(), (img.width * img.height * 4) as usize);
+    assert!(img.width >= 640 && img.height >= 480, "the capture size");
+    assert!(
+        img.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+        "opaque"
+    );
+    let white_px = img
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[..3].iter().all(|&c| c >= 245))
+        .count();
+    let crop = (PATCH_CROP.2 * PATCH_CROP.2) as usize;
+    assert!(
+        white_px >= crop * 8 / 10,
+        "the SDR white patch: {white_px} near-white pixels, want {}+",
+        crop * 8 / 10
+    );
+    // Five screenshots in 0.5 s cost the recording no more than a few frames.
+    assert!(
+        after > before + 15,
+        "frames kept arriving: {before} -> {after}"
+    );
+    let errs = errors.lock().unwrap().clone();
+    assert!(errs.is_empty(), "{errs:?}");
+}
+
 #[test]
 #[ignore = "desktop"]
 fn enc_hdr_fixture_is_pq_gray() {
