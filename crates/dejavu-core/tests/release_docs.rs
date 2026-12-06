@@ -241,10 +241,18 @@ fn notices_have_the_slint_licence() {
 fn github_workflow_is_public_only_and_never_releases() {
     let ci = read(".github/workflows/build.yml");
     assert!(ci.contains("if: github.repository == 'blancodagoat/DejaVu'"));
-    assert!(ci.contains("permissions:\n  contents: read"));
+    assert!(ci.replace("\r\n", "\n").contains("permissions:\n  contents: read"));
     assert!(ci.contains("cargo test --workspace --locked"));
-    for banned in ["secrets.", "--ignored", "release create", "gh release", "contents: write"] {
-        let hit = ci.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(banned));
+    for banned in [
+        "secrets.",
+        "--ignored",
+        "release create",
+        "gh release",
+        "contents: write",
+    ] {
+        let hit = ci
+            .lines()
+            .any(|l| !l.trim_start().starts_with('#') && l.contains(banned));
         assert!(!hit, "build.yml has {banned}");
     }
     assert!(!ci.contains("dotnet"), "the 1.x build is gone");
@@ -436,7 +444,10 @@ fn release_home_is_github() {
     ] {
         let t = read(f);
         assert!(!t.contains(OLD), "{f} still names the Forgejo repo");
-        assert!(!t.contains("gitlab.com/blancodadev"), "{f} still names GitLab");
+        assert!(
+            !t.contains("gitlab.com/blancodadev"),
+            "{f} still names GitLab"
+        );
         assert!(
             t.contains(HOME) || t.contains("GitHub"),
             "{f} does not name GitHub"

@@ -421,7 +421,10 @@ mod tests {
         let src = include_str!("update.rs");
         assert!(src.contains("&HSTRING::from(version::RELEASES_USER_AGENT),"));
         assert!(src.contains("Some(&headers), None, 0, 0, 0)"));
-        assert!(!src.contains("Authorization"), "the check sends no token");
+        assert!(
+            !src.contains(concat!("Author", "ization:")),
+            "the check sends no token"
+        );
         assert_eq!(version::RELEASES_USER_AGENT, "DejaVu-update-check");
         let headers: Vec<&str> = version::RELEASES_API_HEADERS.split("\r\n").collect();
         assert_eq!(
@@ -484,10 +487,7 @@ mod tests {
     #[test]
     #[ignore = "network"]
     fn live_status_error() {
-        match get(
-            HOST,
-            "/repos/blancodagoat/DejaVu/no-such-endpoint",
-        ) {
+        match get(HOST, "/repos/blancodagoat/DejaVu/no-such-endpoint") {
             Err(e) if e.contains("does not indicate success") => {
                 assert!(
                     e.starts_with("Response status code does not indicate success: 404"),
