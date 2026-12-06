@@ -2,11 +2,11 @@
 
 ## Supported versions
 
-Only the [latest release](https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest) is
+Only the [latest release](https://github.com/blancodagoat/DejaVu/releases/latest) is
 supported. Update to it before reporting.
 
 DejaVu does not update itself. The optional update check (Settings, off by default) makes one GET
-to the GitLab releases API and tells you when a newer version exists. To update, run the newer
+to the GitHub releases API and tells you when a newer version exists. To update, run the newer
 installer; it replaces the installed version and keeps your settings.
 
 ## Reporting a vulnerability

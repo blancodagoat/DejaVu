@@ -1,0 +1,50 @@
+name: build
+
+# GitHub Actions, for the public repo (github.com/blancodagoat/DejaVu) only: pushes to its
+# branches and pull requests from contributors. The private dev repo runs CI on its own
+# Forgejo runners (.forgejo/workflows/build.yml); here the job is skipped there, so it spends
+# no private Actions minutes.
+#
+# The same steps as the Forgejo windows job: fmt, build, clippy and the pure tests. CI never
+# runs `--ignored` suites or the exe: those need a desktop and a GPU. Releases are made by hand
+# with tools/release/release.ps1, on the owner's go, never by CI. No secrets are used.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    if: github.repository == 'blancodagoat/DejaVu'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # SVT-AV1 is a pinned submodule that svt-av1-sys builds from source.
+          submodules: true
+          persist-credentials: false
+
+      - name: Toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          cargo --version
+          rustc --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Build
+        run: cargo build --workspace --locked
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Pure tests only. The gated suites (`-p dejavu-win --test <name> -- --ignored`) stay manual.
+      - name: Test
+        run: cargo test --workspace --locked

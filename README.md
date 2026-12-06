@@ -28,7 +28,7 @@ Press <kbd>Alt</kbd>+<kbd>F11</kbd> for a screenshot instead: the current frame 
 
 Open the window from the tray to browse your clips. It has four pages: Clips, Starred, Games and Settings.
 
-**Get it:** `DejaVu-Setup-<version>.exe` from the [latest release](https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest). Setup installs for your user only, needs no administrator rights and puts DejaVu in `%LOCALAPPDATA%\Programs\DejaVu`.
+**Get it:** `DejaVu-Setup-<version>.exe` from the [latest release](https://github.com/blancodagoat/DejaVu/releases/latest). Setup installs for your user only, needs no administrator rights and puts DejaVu in `%LOCALAPPDATA%\Programs\DejaVu`.
 
 The setup is not code-signed yet, so Windows SmartScreen warns about an unknown publisher. Choose More info, then Run anyway. Uninstalling leaves your clips and settings where they are.
 
@@ -169,7 +169,7 @@ There is no overlay and no background service. On GPUs with hardware AV1 (RTX 40
 <br>
 
 - The buffer lives in `%LOCALAPPDATA%\DejaVu\buffer`. After a crash it becomes your recovered clip. On a clean exit DejaVu saves it as an `_emergency` clip.
-- Nothing leaves your machine: no uploads, no account, no telemetry. The one network call is opt-in. With "Notify about new versions" on, DejaVu asks gitlab.com for the latest release about two minutes after launch and every 6 hours after that, and that server sees your IP. "Check for updates" asks once, when you click it.
+- Nothing leaves your machine: no uploads, no account, no telemetry. The one network call is opt-in. With "Notify about new versions" on, DejaVu asks github.com for the latest release about two minutes after launch and every 6 hours after that, and that server sees your IP. "Check for updates" asks once, when you click it.
 - Failure balloons offer "click to report". The click copies a short report (the log tail, usernames scrubbed) to your clipboard for you to paste or close. The app itself sends nothing.
 - Pause buffering from the tray at any time. The microphone is off unless you turn it on.
 

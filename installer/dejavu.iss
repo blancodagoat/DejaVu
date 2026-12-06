@@ -71,9 +71,9 @@ AppName={#AppNameValue}
 AppVersion={#AppVersion}
 AppVerName={#AppNameValue} {#AppVersion}
 AppPublisher=DejaVu
-AppPublisherURL=https://gitlab.com/blancodadev/DejaVu
-AppSupportURL=https://gitlab.com/blancodadev/DejaVu/-/issues
-AppUpdatesURL=https://gitlab.com/blancodadev/DejaVu/-/releases
+AppPublisherURL=https://github.com/blancodagoat/DejaVu
+AppSupportURL=https://github.com/blancodagoat/DejaVu/issues
+AppUpdatesURL=https://github.com/blancodagoat/DejaVu/releases
 VersionInfoVersion={#FileVersion}
 ; Inno takes only numbers here (the fixed-info product version); the ProductVersion string
 ; that Windows and release.ps1 read is VersionInfoProductTextVersion.
