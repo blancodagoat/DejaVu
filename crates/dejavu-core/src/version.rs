@@ -237,7 +237,10 @@ mod tests {
     fn parse_newest_ports_the_1_4_tests() {
         assert_eq!(
             newest(RELEASES, (1, 0, 0)),
-            Some(((1, 2, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/v1.2.0".into()))
+            Some((
+                (1, 2, 0),
+                "https://github.com/blancodagoat/DejaVu/releases/tag/v1.2.0".into()
+            ))
         );
         // The rolling "latest" tag and the prerelease are ignored.
         assert_eq!(newest(RELEASES, (1, 2, 0)), None);
@@ -294,14 +297,20 @@ mod tests {
                 r#"[{"tag_name":"v1.1.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/a"},{"tag_name":"v1.1","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/b"}]"#,
                 (1, 0, 0)
             ),
-            Some(((1, 1, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/a".into()))
+            Some((
+                (1, 1, 0),
+                "https://github.com/blancodagoat/DejaVu/releases/tag/a".into()
+            ))
         );
         assert_eq!(
             newest(
                 r#"[{"tag_name":"v1.1.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/a"},{"tag_name":"v1.3","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/b"},{"tag_name":"v1.2","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/c"}]"#,
                 (1, 0, 0)
             ),
-            Some(((1, 3, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/b".into()))
+            Some((
+                (1, 3, 0),
+                "https://github.com/blancodagoat/DejaVu/releases/tag/b".into()
+            ))
         );
         // prerelease false is a stable release.
         assert_eq!(
@@ -352,7 +361,10 @@ mod tests {
         let mixed = r#"[{"tag_name":"v9.0.0","draft":true},{"tag_name":"v2.0.0","draft":false,"html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/y"}]"#;
         assert_eq!(
             newest(mixed, (1, 0, 0)),
-            Some(((2, 0, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/y".into()))
+            Some((
+                (2, 0, 0),
+                "https://github.com/blancodagoat/DejaVu/releases/tag/y".into()
+            ))
         );
         // No html_url: the releases page.
         assert_eq!(
@@ -409,7 +421,10 @@ mod tests {
         let upcoming = r#"[{"tag_name":"v9.0.0","upcoming_release":true,"_links":{"self":"x"}},{"tag_name":"v2.0.0","upcoming_release":false,"_links":{"self":"https://github.com/blancodagoat/DejaVu/releases/tag/y"}}]"#;
         assert_eq!(
             newest(upcoming, (1, 0, 0)),
-            Some(((2, 0, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/y".into()))
+            Some((
+                (2, 0, 0),
+                "https://github.com/blancodagoat/DejaVu/releases/tag/y".into()
+            ))
         );
         // _links.self wins over html_url; a null self, or no self, falls back to html_url,
         // then to the releases page.
