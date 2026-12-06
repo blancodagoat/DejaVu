@@ -13,7 +13,9 @@
   GITHUB_TOKEN. Creates a draft release (a v2.0.0-beta.N tag is flagged prerelease), uploads
   the assets to https://uploads.github.com (-UploadApi) with their Content-Type, verifies every
   asset's name and byte size (and its SHA-256 when GitHub reports a digest), and only then
-  publishes it with PATCH draft=false. A failure before that leaves an unpublished draft, which
+  publishes it with PATCH draft=false and make_latest: "true" only for a final that is the newest
+  final in the list (a hotfix below a newer final or a beta never takes Latest), else "false".
+  After publishing a release that should be Latest it reads /releases/latest back. A failure before that leaves an unpublished draft, which
   the next run of the same tag reuses after deleting its assets. A tag that already exists must
   point at the target commit. With -Api set and no -UploadApi, uploads go to -Api too, so the
   token never goes to a host that was not named.
@@ -35,7 +37,8 @@
   4 setup missing; 5 version mismatch; 6 notices missing; 7 asset over 100 MB; 8 tag already
   published; 9 no token (real run); 10 an API call failed, or no -Target in a real run;
   11 the target is not a full commit sha or not on -Repo; 12 the target is not the -PublicBranch
-  tip; 13 the tag already exists on -Repo at another commit (GitHub).
+  tip; 13 the tag already exists on -Repo at another commit (GitHub); 14 the release is
+  published but GitHub's Latest is another tag (GitHub; fix it with gh release edit <tag> --latest).
 #>
 [CmdletBinding()]
 param(
@@ -425,7 +428,6 @@ $CreateJson = '{"draft":true,"prerelease":' + (Get-BoolText $IsPre) +
     ',"name":' + (ConvertTo-JsonText $Title) +
     ',"target_commitish":' + (ConvertTo-JsonText $Target) +
     ',"body":' + (ConvertTo-JsonText $Body) + '}'
-$PublishJson = '{"draft":false}'
 
 function Read-Releases([string]$text) {
     if ($text.Trim() -eq '') { return @() }
@@ -544,6 +546,9 @@ try {
             exit 10
         }
         $Existing = Read-Releases $r.Body
+        if ($null -eq $Lookup -and $DryRun -and $IsGitHub) {
+            Say "DRYRUN: (a leftover draft for $Tag is only visible with the token; a real run reuses it and deletes its old assets first)"
+        }
         if ($null -eq $Lookup -and -not $DryRun) {
             # A draft has no tag yet, so the tag lookup misses it; the authenticated list shows drafts.
             $r = Invoke-Curl 'GET' $DraftsPath '' '' '' $true
@@ -595,6 +600,10 @@ try {
     else { $window = 'DRYRUN: newest final after publish: (none in the list)' }
     $newer = $sim.Count
     if ($bestIndex -ge 0) { $newer = $bestIndex }
+    # GitHub's Latest goes to the new release only when it is a final and the newest final.
+    $MakeLatest = (-not $IsPre) -and $bestIndex -eq 0
+    if ($IsGitHub) { $PublishJson = '{"draft":false,"make_latest":' + (ConvertTo-JsonText (Get-BoolText $MakeLatest)) + '}' }
+    else { $PublishJson = '{"draft":false}' }
     $WindowWarning = "$newer releases would be newer than the newest final; update checks read $WindowQuery and would miss it. Publish a final or remove drafts and prereleases first."
 
     # ------------------------------------------------------------ writes
@@ -680,6 +689,18 @@ try {
     $pub = ConvertFrom-Json $r.Body
     Say "published: $(Get-PageUrl $pub)"
     if ($newer -ge 10) { Say "WARNING: $WindowWarning" }
+    if ($IsGitHub -and $MakeLatest) {
+        $r = Invoke-Curl 'GET' "$Base/latest" '' '' '' $true
+        $latest = ''
+        if ($r.Status -eq '200') {
+            try { $latest = [string](Get-Prop (ConvertFrom-Json $r.Body) 'tag_name' '') } catch { $latest = '' }
+        }
+        if ($latest -cne $Tag) {
+            Say "$Tag is published but GitHub's Latest is '$latest' (GET $Base/latest -> HTTP $($r.Status)); fix it with: gh release edit $Tag --repo $Repo --latest"
+            exit 14
+        }
+        Say "$Tag is GitHub's Latest"
+    }
     exit 0
 }
 finally {

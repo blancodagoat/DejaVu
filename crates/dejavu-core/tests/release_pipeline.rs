@@ -1407,7 +1407,9 @@ fn github_final_drafts_uploads_verifies_then_publishes() {
         .text
         .find(&format!("DRYRUN: GET {GH_REPO}/releases/<id> (verify every asset name, byte size and upload state"))
         .expect("a verify line");
-    let publish_line = format!("DRYRUN: PATCH {GH_REPO}/releases/<id> {{\"draft\":false}}");
+    let publish_line = format!(
+        "DRYRUN: PATCH {GH_REPO}/releases/<id> {{\"draft\":false,\"make_latest\":\"true\"}}"
+    );
     let publish = r.text.find(&publish_line).expect("a publish line");
     assert!(last_upload < verify && verify < publish, "{}", r.text);
     // Nothing but the publish is patched, and nothing is deleted on a fresh tag.
@@ -1522,7 +1524,7 @@ fn github_published_tag_refused() {
     let publish = r
         .text
         .find(&format!(
-            "DRYRUN: PATCH {GH_REPO}/releases/7 {{\"draft\":false}}"
+            "DRYRUN: PATCH {GH_REPO}/releases/7 {{\"draft\":false,\"make_latest\":\"true\"}}"
         ))
         .expect("the publish");
     assert!(
@@ -1963,6 +1965,10 @@ struct GitHub {
     no_digest: bool,
     /// Report the first uploaded file as still "starter", not "uploaded".
     not_uploaded: bool,
+    /// The ?per_page=10 list (default: none).
+    list: Option<String>,
+    /// The tag /releases/latest names (default: v2.0.0).
+    latest: Option<String>,
 }
 
 const TAG_OBJECT: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
@@ -2005,8 +2011,11 @@ fn github_stub(cfg: GitHub) -> HttpStub {
         } else if m == "GET" && p.contains("/releases/tags/") {
             // GitHub never answers a draft here.
             not_found()
+        } else if m == "GET" && p.ends_with("/releases/latest") {
+            let tag = cfg.latest.clone().unwrap_or_else(|| "v2.0.0".into());
+            ok(&json!({"id": 1, "tag_name": tag}).to_string())
         } else if m == "GET" && p.ends_with("/releases?per_page=10") {
-            ok("[]")
+            ok(cfg.list.as_deref().unwrap_or("[]"))
         } else if m == "GET" && p.ends_with("/releases?per_page=100") {
             if cfg.leftover_draft {
                 ok(
@@ -2021,7 +2030,7 @@ fn github_stub(cfg: GitHub) -> HttpStub {
             (201, "{\"id\":1,\"draft\":true,\"assets\":[]}".into())
         } else if m == "PATCH" && release_id.is_some() {
             let body = String::from_utf8_lossy(&q.body);
-            if body == "{\"draft\":false}" {
+            if body.starts_with("{\"draft\":false") {
                 ok(
                     "{\"id\":1,\"draft\":false,\"html_url\":\"https://github.example/blancodagoat/DejaVu/releases/tag/v2.0.0\"}",
                 )
@@ -2275,6 +2284,7 @@ fn github_real_run_drafts_uploads_verifies_then_publishes() {
             format!("POST {up}THIRD-PARTY-NOTICES.txt auth=bearer"),
             format!("GET {GH_REPO}/releases/1 auth=bearer"),
             format!("PATCH {GH_REPO}/releases/1 auth=bearer"),
+            format!("GET {GH_REPO}/releases/latest auth=bearer"),
         ],
         "{}",
         r.text
@@ -2328,7 +2338,9 @@ fn github_real_run_drafts_uploads_verifies_then_publishes() {
     assert_eq!(seen[8].body, b"notices\n");
     assert_eq!(seen[8].header("content-type"), Some("text/plain"));
     // The publish is the last call, and only flips draft.
-    assert_eq!(seen[10].body, b"{\"draft\":false}");
+    // The publish flips draft and takes Latest (a final, the newest one); then Latest is read back.
+    assert_eq!(seen[10].body, b"{\"draft\":false,\"make_latest\":\"true\"}");
+    assert!(r.text.contains("v2.0.0 is GitHub's Latest"), "{}", r.text);
 }
 
 #[test]
@@ -2387,11 +2399,21 @@ fn github_real_run_reuses_a_leftover_draft() {
     );
 }
 
+/// The body of the publish PATCH, the one that sets draft false.
+fn published_body(stub: &HttpStub) -> Vec<u8> {
+    stub.seen()
+        .into_iter()
+        .filter(|q| q.method == "PATCH" && q.body.starts_with(b"{\"draft\":false"))
+        .map(|q| q.body)
+        .next_back()
+        .expect("a publish PATCH")
+}
+
 /// The draft is never published: no PATCH that sets draft false.
 fn assert_unpublished(stub: &HttpStub) {
     for q in stub.seen() {
         assert!(
-            !(q.method == "PATCH" && q.body == b"{\"draft\":false}"),
+            !(q.method == "PATCH" && q.body.starts_with(b"{\"draft\":false")),
             "{:?}",
             stub.lines()
         );
@@ -2452,7 +2474,10 @@ fn github_real_run_checks_the_digest_when_given() {
         ..GitHub::default()
     });
     assert_eq!(r.code, 0, "{}", r.text);
-    assert_eq!(stub.seen().last().unwrap().body, b"{\"draft\":false}");
+    assert_eq!(
+        published_body(&stub),
+        b"{\"draft\":false,\"make_latest\":\"true\"}"
+    );
 }
 
 #[test]
@@ -2498,8 +2523,161 @@ fn github_real_run_refuses_a_tag_at_another_commit() {
             "{}",
             r.text
         );
-        assert_eq!(stub.seen().last().unwrap().body, b"{\"draft\":false}");
+        assert_eq!(
+            published_body(&stub),
+            b"{\"draft\":false,\"make_latest\":\"true\"}"
+        );
     }
+}
+
+/// The publish line of a GitHub dry run.
+fn dry_publish_line(r: &Run) -> String {
+    let lines = r.lines_with(&format!("DRYRUN: PATCH {GH_REPO}/releases/"));
+    lines
+        .into_iter()
+        .rfind(|l| l.contains("{\"draft\":false"))
+        .expect("a publish line")
+        .to_string()
+}
+
+#[test]
+fn github_latest_goes_only_to_the_newest_final() {
+    // A final on top of older releases takes Latest.
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    s.releases(&json!([github_release(1, "v1.5.2", false, false)]));
+    let r = s.run("v2.0.0");
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert!(
+        dry_publish_line(&r).ends_with("{\"draft\":false,\"make_latest\":\"true\"}"),
+        "{}",
+        r.text
+    );
+
+    // A hotfix below a newer final does not: v2.0.0 after v2.1.0.
+    s.releases(&json!([
+        github_release(2, "v2.1.0", false, false),
+        github_release(1, "v1.5.2", false, false)
+    ]));
+    let r = s.run("v2.0.0");
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert!(
+        dry_publish_line(&r).ends_with("{\"draft\":false,\"make_latest\":\"false\"}"),
+        "{}",
+        r.text
+    );
+
+    // A beta never does, even with nothing else in the list.
+    let mut s = Sandbox::new();
+    s.cargo_text(
+        "[workspace.package]
+version = \"2.0.0-beta.2\"
+",
+    );
+    let r = s.run("v2.0.0-beta.2");
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert!(
+        dry_publish_line(&r).ends_with("{\"draft\":false,\"make_latest\":\"false\"}"),
+        "{}",
+        r.text
+    );
+
+    // Forgejo keeps its plain publish body.
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    let r = s.run_on("forgejo", "v2.0.0");
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert_eq!(
+        r.lines_with("DRYRUN: PATCH /repos/blancodagoat/DejaVu/releases/<id> ")
+            .iter()
+            .map(|l| l.trim_end())
+            .collect::<Vec<_>>(),
+        ["DRYRUN: PATCH /repos/blancodagoat/DejaVu/releases/<id> {\"draft\":false}"],
+        "{}",
+        r.text
+    );
+    assert!(!r.text.contains("make_latest"), "{}", r.text);
+}
+
+#[test]
+fn github_dry_run_says_drafts_need_the_token() {
+    // A dry run against the stub, a dummy token in the environment: anonymous GETs only, and
+    // no draft lookup, which needs the token.
+    let stub = github_stub(GitHub::default());
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    let mut c = s.real_command_on("github", &stub.base);
+    c.args(["-Target", FAKE_SHA, "-DryRun"]);
+    let r = Run::of(c);
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert!(
+        r.text.contains(
+            "DRYRUN: (a leftover draft for v2.0.0 is only visible with the token; a real run reuses it and deletes its old assets first)"
+        ),
+        "{}",
+        r.text
+    );
+    let lines = stub.lines();
+    assert!(!lines.is_empty(), "{}", r.text);
+    for l in &lines {
+        assert!(
+            l.starts_with("GET ") && l.ends_with(" auth=none"),
+            "{lines:?}"
+        );
+        assert!(!l.contains("per_page=100"), "{lines:?}");
+        assert!(!l.contains("/releases/latest"), "{lines:?}");
+    }
+}
+
+#[test]
+fn github_real_run_hotfix_does_not_take_latest() {
+    // v2.0.0 published after a v2.1.0 final: make_latest false, and no Latest read-back.
+    let list = json!([github_release(2, "v2.1.0", false, false)]).to_string();
+    let (r, stub, _s) = github_full_run(GitHub {
+        list: Some(list),
+        latest: Some("v2.1.0".into()),
+        ..GitHub::default()
+    });
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert_eq!(
+        published_body(&stub),
+        b"{\"draft\":false,\"make_latest\":\"false\"}"
+    );
+    assert!(
+        !stub.lines().iter().any(|l| l.contains("/releases/latest")),
+        "{:?}",
+        stub.lines()
+    );
+}
+
+#[test]
+fn github_real_run_fails_when_latest_is_another_tag() {
+    let (r, stub, _s) = github_full_run(GitHub {
+        latest: Some("v1.5.2".into()),
+        ..GitHub::default()
+    });
+    assert_eq!(r.code, 14, "{}", r.text);
+    assert!(
+        r.text
+            .contains("v2.0.0 is published but GitHub's Latest is 'v1.5.2'"),
+        "{}",
+        r.text
+    );
+    assert!(
+        r.text
+            .contains("gh release edit v2.0.0 --repo blancodagoat/DejaVu --latest"),
+        "{}",
+        r.text
+    );
+    // It was published first, then Latest was read back as the last call.
+    assert_eq!(
+        published_body(&stub),
+        b"{\"draft\":false,\"make_latest\":\"true\"}"
+    );
+    assert_eq!(
+        stub.lines().last().unwrap(),
+        &format!("GET {GH_REPO}/releases/latest auth=bearer")
+    );
 }
 
 #[test]

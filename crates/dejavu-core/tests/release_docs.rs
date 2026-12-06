@@ -241,7 +241,10 @@ fn notices_have_the_slint_licence() {
 fn github_workflow_is_public_only_and_never_releases() {
     let ci = read(".github/workflows/build.yml");
     assert!(ci.contains("if: github.repository == 'blancodagoat/DejaVu'"));
-    assert!(ci.replace("\r\n", "\n").contains("permissions:\n  contents: read"));
+    assert!(
+        ci.replace("\r\n", "\n")
+            .contains("permissions:\n  contents: read")
+    );
     assert!(ci.contains("cargo test --workspace --locked"));
     for banned in [
         "secrets.",
