@@ -1,6 +1,6 @@
 //! tools/release/release.ps1 rehearsed offline with -DryRun -ReleasesJson (no network, no writes
 //! to any remote), its real runs against a stub on 127.0.0.1 (never a real server), on both
-//! forges: GitLab (the default, the public home) and Forgejo (what shipped 1.5.x reads), plus
+//! forges: GitHub (the default, the public home) and Forgejo (what shipped 1.5.x reads), plus
 //! the Forgejo workflow file.
 #![cfg(windows)]
 
@@ -100,7 +100,7 @@ impl Sandbox {
             ])
             // No token: a real write could never succeed.
             .env_remove("FORGEJO_TOKEN")
-            .env_remove("GITLAB_TOKEN");
+            .env_remove("GITHUB_TOKEN");
         c
     }
 
@@ -110,7 +110,7 @@ impl Sandbox {
         c
     }
 
-    /// A dry run on the default forge (GitLab).
+    /// A dry run on the default forge (GitHub).
     fn run(&self, tag: &str) -> Run {
         Run::of(self.command(tag))
     }
@@ -356,7 +356,7 @@ fn oversize_asset_refused() {
     );
     assert!(r.text.contains("server-side"), "{}", r.text);
     assert!(s.out_names().is_empty());
-    // GitLab keeps the same cap: a setup that large means the build went wrong.
+    // GitHub keeps the same cap: a setup that large means the build went wrong.
     let r = s.run("v2.0.0");
     assert_eq!(r.code, 7, "{}", r.text);
     assert!(
@@ -445,7 +445,7 @@ fn dry_run_never_writes() {
     let mut c = s.command("v2.0.0");
     c.env("PATH", path)
         .env_remove("FORGEJO_TOKEN")
-        .env_remove("GITLAB_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .args(["-Api", "http://127.0.0.1:9"]);
     let r = Run::of(c);
     assert_eq!(r.code, 0, "{}", r.text);
@@ -810,8 +810,8 @@ fn workflow_file() {
         "{}",
         publish.text
     );
-    // GitLab is release.ps1's default; this workflow only ever publishes the Forgejo copy, and
-    // says the documented path is the by-hand GitLab run.
+    // GitHub is release.ps1's default; this workflow only ever publishes the Forgejo copy, and
+    // says the documented path is the by-hand GitHub run.
     assert!(y.contains("Not the documented release path."), "{y}");
     assert!(
         y.contains("releases are made by hand, on the owner's go"),
@@ -843,7 +843,18 @@ fn workflow_file() {
 
     let last = y.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
     assert_eq!(last.trim(), "exit $LASTEXITCODE", "{y}");
-    assert!(!y.to_lowercase().contains("github.com"));
+    // github.com appears only in comments, naming the public home; nothing runs against it.
+    assert!(y.contains("github.com/blancodagoat/DejaVu"), "{y}");
+    for l in y
+        .lines()
+        .filter(|l| l.to_lowercase().contains("github.com"))
+    {
+        assert!(
+            l.trim_start().starts_with('#'),
+            "github.com outside a comment: {l}"
+        );
+    }
+    assert!(!y.to_lowercase().contains("gitlab"), "{y}");
 }
 
 #[test]
@@ -1006,7 +1017,7 @@ impl Sandbox {
             .args(["-Api", api, "-Forge", forge])
             .current_dir(repo_root())
             .env_remove("FORGEJO_TOKEN")
-            .env_remove("GITLAB_TOKEN")
+            .env_remove("GITHUB_TOKEN")
             .env(token_var(forge), "dummy-not-a-token")
             .env_remove("GITHUB_SHA");
         c
@@ -1015,7 +1026,7 @@ impl Sandbox {
 
 fn token_var(forge: &str) -> &'static str {
     match forge {
-        "gitlab" => "GITLAB_TOKEN",
+        "github" => "GITHUB_TOKEN",
         "forgejo" => "FORGEJO_TOKEN",
         other => panic!("no forge {other}"),
     }
@@ -1023,7 +1034,7 @@ fn token_var(forge: &str) -> &'static str {
 
 #[test]
 fn real_run_needs_target() {
-    for forge in ["gitlab", "forgejo"] {
+    for forge in ["github", "forgejo"] {
         let s = Sandbox::new();
         s.notes("v2.0.0", NOTES);
         // Inside the repo the old HEAD fallback would have resolved; port 9 refuses any call.
@@ -1061,7 +1072,7 @@ fn dry_run_still_resolves_head() {
         .arg("-DryRun")
         .current_dir(repo_root())
         .env_remove("FORGEJO_TOKEN")
-        .env_remove("GITLAB_TOKEN")
+        .env_remove("GITHUB_TOKEN")
         .env_remove("GITHUB_SHA");
     let r = Run::of(c);
     assert_eq!(r.code, 0, "{}", r.text);
@@ -1239,7 +1250,7 @@ fn real_run_refuses_when_the_remote_branch_is_unknown() {
 
 #[test]
 fn real_run_refuses_a_target_that_is_not_a_sha() {
-    for forge in ["gitlab", "forgejo"] {
+    for forge in ["github", "forgejo"] {
         for t in [
             "HEAD",
             "e1-public",
@@ -1282,7 +1293,7 @@ fn live_dry_run() {
         .arg(&s.out)
         .args(["-Target", "abc", "-DryRun", "-Forge", "forgejo"])
         .env_remove("FORGEJO_TOKEN")
-        .env_remove("GITLAB_TOKEN");
+        .env_remove("GITHUB_TOKEN");
     let r = Run::of(c);
     println!("{}", r.text);
     assert_eq!(r.code, 0, "{}", r.text);
@@ -1290,91 +1301,119 @@ fn live_dry_run() {
     assert!(r.text.contains("newest final after publish: v2.0.0"));
 }
 
-// ---------------------------------------------------------------- GitLab, the public home
+// ---------------------------------------------------------------- GitHub, the public home
 
-const GL_PROJECT: &str = "/projects/blancodadev%2FDejaVu";
+const GH_REPO: &str = "/repos/blancodagoat/DejaVu";
+const GH_UPLOADS: &str = "https://uploads.github.com/repos/blancodagoat/DejaVu/releases";
 
-/// A GitLab release as the releases API returns it (no draft or prerelease flag).
-fn gitlab_release(tag: &str, upcoming: bool) -> Value {
+/// A GitHub release as the releases API returns it.
+fn github_release(id: u64, tag: &str, draft: bool, prerelease: bool) -> Value {
     json!({
-        "name": tag,
+        "id": id,
         "tag_name": tag,
-        "upcoming_release": upcoming,
-        "assets": {"count": 0, "sources": [], "links": []},
-        "_links": {"self": format!("https://gitlab.com/blancodadev/DejaVu/-/releases/{tag}")}
+        "name": tag,
+        "draft": draft,
+        "prerelease": prerelease,
+        "html_url": format!("https://github.com/blancodagoat/DejaVu/releases/tag/{tag}"),
+        "assets": []
     })
 }
 
+const GITHUB_FIXTURE: &str = include_str!("fixtures/github-releases-2.0.0.json");
+
 #[test]
-fn gitlab_is_the_default_forge() {
+fn github_is_the_default_forge() {
     let s = Sandbox::new();
     s.notes("v2.0.0", NOTES);
     let r = s.run("v2.0.0");
     assert_eq!(r.code, 0, "{}", r.text);
     assert!(
         r.text
-            .contains("DRYRUN: forge gitlab, https://gitlab.com/api/v4, blancodadev/DejaVu"),
+            .contains("DRYRUN: forge github, https://api.github.com, blancodagoat/DejaVu"),
         "{}",
         r.text
     );
     let src = fs::read_to_string(script()).unwrap();
-    assert!(src.contains("[string]$Forge = 'gitlab'"), "the default");
+    assert!(src.contains("[string]$Forge = 'github'"), "the default");
+    // The GitLab path is gone for good.
+    assert!(
+        !src.to_lowercase().contains("gitlab"),
+        "a GitLab path is left"
+    );
+    // GitHub's API headers.
+    for h in [
+        "Accept: application/vnd.github+json",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "User-Agent: DejaVu-release",
+        "Authorization: Bearer $Token",
+    ] {
+        assert!(src.contains(h), "{h}");
+    }
 }
 
 #[test]
-fn gitlab_final_uploads_then_creates_the_release() {
+fn github_final_drafts_uploads_verifies_then_publishes() {
     let s = Sandbox::new();
     s.notes("v2.0.0", NOTES);
     let r = s.run("v2.0.0");
     assert_eq!(r.code, 0, "{}", r.text);
-    // The target checks use GitLab's paths.
+    // The target checks use GitHub's paths.
     assert!(
         r.text.contains(&format!(
-            "a real run checks GET https://gitlab.com/api/v4{GL_PROJECT}/repository/commits/{FAKE_SHA} (anonymous)"
+            "a real run checks GET https://api.github.com{GH_REPO}/git/commits/{FAKE_SHA} (anonymous)"
         )),
         "{}",
         r.text
     );
     assert!(
         r.text.contains(&format!(
-            "GET https://gitlab.com/api/v4{GL_PROJECT}/repository/branches/e1-public)"
+            "GET https://api.github.com{GH_REPO}/branches/e1-public)"
         )),
         "{}",
         r.text
     );
     assert!(
         r.text.contains(&format!(
-            "a real run checks GET https://gitlab.com/api/v4{GL_PROJECT}/repository/tags/v2.0.0"
+            "a real run checks GET https://api.github.com{GH_REPO}/git/ref/tags/v2.0.0 (a tag v2.0.0 that exists must point at the target)"
         )),
         "{}",
         r.text
     );
-    let mut last_put = 0;
-    for name in [
-        "DejaVu-Setup-2.0.0.exe",
-        "DejaVu-Setup-2.0.0.exe.sha256",
-        "THIRD-PARTY-NOTICES.txt",
+    let post_line = format!("DRYRUN: POST {GH_REPO}/releases ");
+    let post = r.lines_with(&post_line);
+    assert_eq!(post.len(), 1, "{}", r.text);
+    assert!(
+        post[0].contains("{\"draft\":true,\"prerelease\":false,\"tag_name\":\"v2.0.0\""),
+        "{}",
+        post[0]
+    );
+    let create = r.text.find(&post_line).unwrap();
+    let mut last_upload = 0;
+    for (name, kind) in [
+        ("DejaVu-Setup-2.0.0.exe", "application/octet-stream"),
+        ("DejaVu-Setup-2.0.0.exe.sha256", "text/plain"),
+        ("THIRD-PARTY-NOTICES.txt", "text/plain"),
     ] {
-        let line = format!("DRYRUN: PUT {GL_PROJECT}/packages/generic/dejavu/2.0.0/{name} file, ");
-        let hits = r.lines_with(&line);
-        assert_eq!(hits.len(), 1, "{name}\n{}", r.text);
-        last_put = last_put.max(r.text.find(&line).unwrap());
+        // Uploads go to GitHub's upload host, with the file's Content-Type.
+        let line =
+            format!("DRYRUN: POST {GH_UPLOADS}/<id>/assets?name={name} Content-Type {kind}, ");
+        assert_eq!(r.lines_with(&line).len(), 1, "{name}\n{}", r.text);
+        let at = r.text.find(&line).unwrap();
+        assert!(create < at, "{}", r.text);
+        last_upload = last_upload.max(at);
     }
+    assert!(!r.text.contains("assets?name=DejaVu.exe"));
     let verify = r
         .text
-        .find("(verify every asset name, byte size and SHA-256)")
+        .find(&format!("DRYRUN: GET {GH_REPO}/releases/<id> (verify every asset name, byte size and upload state"))
         .expect("a verify line");
-    let post_line = format!("DRYRUN: POST {GL_PROJECT}/releases ");
-    let post = r.text.find(&post_line).expect("a POST line");
-    assert!(last_put < verify && verify < post, "{}", r.text);
-    let post = r.lines_with(&post_line)[0];
-    assert!(
-        post.contains(&format!("{{\"tag_name\":\"v2.0.0\",\"ref\":\"{FAKE_SHA}\"")),
-        "{post}"
-    );
-    // GitLab has no drafts: nothing is patched, nothing is a draft.
-    assert!(!r.text.contains("DRYRUN: PATCH"), "{}", r.text);
-    assert!(!r.text.contains("\"draft\""), "{}", r.text);
+    let publish_line = format!("DRYRUN: PATCH {GH_REPO}/releases/<id> {{\"draft\":false}}");
+    let publish = r.text.find(&publish_line).expect("a publish line");
+    assert!(last_upload < verify && verify < publish, "{}", r.text);
+    // Nothing but the publish is patched, and nothing is deleted on a fresh tag.
+    assert_eq!(r.lines_with("DRYRUN: PATCH").len(), 1, "{}", r.text);
+    assert!(!r.text.contains("DRYRUN: DELETE"), "{}", r.text);
+    assert!(!r.text.contains("DRYRUN: PUT"), "{}", r.text);
     assert_eq!(
         s.out_names(),
         [
@@ -1392,7 +1431,7 @@ fn gitlab_final_uploads_then_creates_the_release() {
 }
 
 #[test]
-fn gitlab_beta_is_a_plain_release() {
+fn github_beta_is_a_prerelease() {
     let mut s = Sandbox::new();
     s.cargo_text(
         "[workspace.package]
@@ -1401,49 +1440,205 @@ version = \"2.0.0-beta.2\"
     );
     let r = s.run("v2.0.0-beta.2");
     assert_eq!(r.code, 0, "{}", r.text);
-    let post = r.lines_with(&format!("DRYRUN: POST {GL_PROJECT}/releases "));
+    let post = r.lines_with(&format!("DRYRUN: POST {GH_REPO}/releases "));
     assert_eq!(post.len(), 1, "{}", r.text);
-    assert!(!post[0].contains("prerelease"), "{}", post[0]);
+    assert!(post[0].contains("\"draft\":true"), "{}", post[0]);
+    assert!(post[0].contains("\"prerelease\":true"), "{}", post[0]);
     assert!(
         r.text.contains(&format!(
-            "DRYRUN: PUT {GL_PROJECT}/packages/generic/dejavu/2.0.0-beta.2/DejaVu-Setup-2.0.0-beta.2.exe file, "
+            "DRYRUN: POST {GH_UPLOADS}/<id>/assets?name=DejaVu-Setup-2.0.0-beta.2.exe Content-Type application/octet-stream, "
         )),
+        "{}",
+        r.text
+    );
+    assert!(
+        r.text
+            .contains("DRYRUN: newest final after publish: (none in the list)"),
         "{}",
         r.text
     );
 }
 
 #[test]
-fn gitlab_published_or_upcoming_tag_refused() {
-    for upcoming in [false, true] {
+fn github_published_tag_refused() {
+    // A published final and a published prerelease both hold the tag.
+    for pre in [false, true] {
         let s = Sandbox::new();
         s.notes("v2.0.0", NOTES);
         s.releases(&json!([
-            gitlab_release("v2.0.0", upcoming),
-            gitlab_release("v1.5.2", false)
+            github_release(7, "v2.0.0", false, pre),
+            github_release(6, "v1.5.2", false, false)
         ]));
         let r = s.run("v2.0.0");
-        assert_eq!(r.code, 8, "{upcoming}\n{}", r.text);
+        assert_eq!(r.code, 8, "{pre}\n{}", r.text);
         assert!(
             r.text.contains(
-                "tag v2.0.0 already has a published release: https://gitlab.com/blancodadev/DejaVu/-/releases/v2.0.0"
+                "tag v2.0.0 already has a published release: https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0"
             ),
             "{}",
             r.text
         );
         assert!(!r.has_write_line(), "{}", r.text);
     }
+    // A draft left by a failed run is reused: its assets go (by asset id, GitHub's path), then
+    // it is patched, filled and published.
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    let mut draft = github_release(7, "v2.0.0", true, false);
+    draft["assets"] = json!([
+        {"id": 900, "name": "DejaVu-Setup-2.0.0.exe", "size": 1},
+        {"id": 901, "name": "THIRD-PARTY-NOTICES.txt", "size": 2}
+    ]);
+    s.releases(&json!([draft]));
+    let r = s.run("v2.0.0");
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert!(
+        r.text.contains("reuse draft release 7 for v2.0.0"),
+        "{}",
+        r.text
+    );
+    let d900 = r
+        .text
+        .find(&format!(
+            "DRYRUN: DELETE {GH_REPO}/releases/assets/900 (DejaVu-Setup-2.0.0.exe)"
+        ))
+        .expect("delete 900");
+    let d901 = r
+        .text
+        .find(&format!(
+            "DRYRUN: DELETE {GH_REPO}/releases/assets/901 (THIRD-PARTY-NOTICES.txt)"
+        ))
+        .expect("delete 901");
+    let patch = r
+        .text
+        .find(&format!(
+            "DRYRUN: PATCH {GH_REPO}/releases/7 {{\"draft\":true"
+        ))
+        .expect("a PATCH of the draft");
+    let upload = r
+        .text
+        .find(&format!("DRYRUN: POST {GH_UPLOADS}/7/assets?name="))
+        .expect("uploads to the draft");
+    let publish = r
+        .text
+        .find(&format!(
+            "DRYRUN: PATCH {GH_REPO}/releases/7 {{\"draft\":false}}"
+        ))
+        .expect("the publish");
+    assert!(
+        d900 < patch && d901 < patch && patch < upload && upload < publish,
+        "{}",
+        r.text
+    );
+    assert!(
+        !r.text
+            .contains(&format!("DRYRUN: POST {GH_REPO}/releases ")),
+        "{}",
+        r.text
+    );
 }
 
 #[test]
-fn gitlab_window_warning() {
-    let mut s = Sandbox::new();
-    s.notes("v2.0.0", NOTES);
-    // Nine newer releases (betas, which GitLab cannot flag, and upcoming ones) plus the new beta.
-    let mut list: Vec<Value> = (0..9)
-        .map(|n| gitlab_release(&format!("v2.0.0-rc.{n}"), n % 3 == 0))
+fn github_fixture_has_the_github_shape() {
+    let list: Vec<Value> = serde_json::from_str(GITHUB_FIXTURE).unwrap();
+    let tags: Vec<&str> = list
+        .iter()
+        .map(|r| r["tag_name"].as_str().unwrap())
         .collect();
-    list.push(gitlab_release("v1.5.2", false));
+    assert_eq!(
+        tags,
+        [
+            "v2.0.1",
+            "v2.0.0",
+            "v2.0.0-beta.2",
+            "v2.0.0-beta.1",
+            "v1.5.2",
+            "v1.5.1",
+            "v1.5.0",
+        ]
+    );
+    for r in &list {
+        for field in [
+            "id",
+            "tag_name",
+            "name",
+            "draft",
+            "prerelease",
+            "html_url",
+            "upload_url",
+            "assets",
+        ] {
+            assert!(r.get(field).is_some(), "{field} in {}", r["tag_name"]);
+        }
+        for field in ["_links", "upcoming_release", "released_at"] {
+            assert!(r.get(field).is_none(), "{field} in {}", r["tag_name"]);
+        }
+        for a in r["assets"].as_array().unwrap() {
+            for field in ["id", "name", "size", "state", "content_type", "digest"] {
+                assert!(a.get(field).is_some(), "{field} in {}", r["tag_name"]);
+            }
+        }
+    }
+    assert_eq!(list[0]["draft"], true);
+    assert_eq!(list[2]["prerelease"], true);
+}
+
+#[test]
+fn github_fixture_dry_runs() {
+    // The published v2.0.0 in the fixture holds its tag.
+    let s = Sandbox::new();
+    s.notes("v2.0.0", NOTES);
+    fs::write(&s.releases, GITHUB_FIXTURE).unwrap();
+    let r = s.run("v2.0.0");
+    assert_eq!(r.code, 8, "{}", r.text);
+    assert!(
+        r.text.contains(
+            "already has a published release: https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0"
+        ),
+        "{}",
+        r.text
+    );
+    assert!(!r.has_write_line(), "{}", r.text);
+
+    // Its draft v2.0.1 is reused: its three assets go first.
+    let mut s = Sandbox::new();
+    s.notes("v2.0.1", NOTES);
+    s.cargo_text(
+        "[workspace.package]
+version = \"2.0.1\"
+",
+    );
+    fs::write(&s.releases, GITHUB_FIXTURE).unwrap();
+    let r = s.run("v2.0.1");
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert!(
+        r.text.contains("reuse draft release 260000001 for v2.0.1"),
+        "{}",
+        r.text
+    );
+    assert_eq!(
+        r.lines_with(&format!("DRYRUN: DELETE {GH_REPO}/releases/assets/"))
+            .len(),
+        3,
+        "{}",
+        r.text
+    );
+    assert!(
+        r.text
+            .contains("DRYRUN: newest final after publish: v2.0.1"),
+        "{}",
+        r.text
+    );
+}
+
+#[test]
+fn github_window_warning() {
+    let mut s = Sandbox::new();
+    // Nine newer prereleases and drafts plus the new beta: ten newer than v1.5.2.
+    let mut list: Vec<Value> = (0..9)
+        .map(|n| github_release(100 + n, &format!("v2.0.0-rc.{n}"), n % 3 == 0, n % 3 != 0))
+        .collect();
+    list.push(github_release(1, "v1.5.2", false, false));
     s.releases(&json!(list));
     s.cargo_text(
         "[workspace.package]
@@ -1463,43 +1658,58 @@ version = \"2.0.0-beta.9\"
         "{}",
         r.text
     );
-    // An upcoming v9.0.0 is not a final.
-    s.releases(&json!([
-        gitlab_release("v9.0.0", true),
-        gitlab_release("v1.5.2", false)
-    ]));
-    let r = s.run("v2.0.0-beta.9");
-    assert!(
-        r.text.contains("newest final after publish: v1.5.2"),
-        "{}",
-        r.text
-    );
+    // A draft or prerelease v9.0.0 is not a final.
+    for (draft, pre) in [(true, false), (false, true)] {
+        s.releases(&json!([
+            github_release(9, "v9.0.0", draft, pre),
+            github_release(1, "v1.5.2", false, false)
+        ]));
+        let r = s.run("v2.0.0-beta.9");
+        assert!(
+            r.text.contains("newest final after publish: v1.5.2"),
+            "{}",
+            r.text
+        );
+        assert!(!r.text.contains("DRYRUN: WARNING"), "{}", r.text);
+    }
 }
 
 #[test]
 fn unknown_forge_refused() {
     let s = Sandbox::new();
     s.notes("v2.0.0", NOTES);
-    for forge in ["github", "GitLab"] {
+    // GitLab is no longer a forge; names are case-sensitive.
+    for forge in ["gitlab", "GitHub", "Forgejo"] {
         let r = s.run_on(forge, "v2.0.0");
         assert_eq!(r.code, 2, "{forge}\n{}", r.text);
-        assert!(r.text.contains("unknown -Forge"), "{}", r.text);
+        assert!(
+            r.text.contains(&format!(
+                "unknown -Forge: {forge} (expected github or forgejo)"
+            )),
+            "{}",
+            r.text
+        );
         assert!(!r.has_write_line());
+        assert!(s.out_names().is_empty());
     }
 }
 
 #[test]
 fn real_run_reads_the_token_of_its_forge_only() {
-    for (forge, other) in [("gitlab", "forgejo"), ("forgejo", "gitlab")] {
+    for (forge, other) in [
+        ("github", "FORGEJO_TOKEN"),
+        ("github", "GITLAB_TOKEN"),
+        ("forgejo", "GITHUB_TOKEN"),
+    ] {
         let s = Sandbox::new();
         s.notes("v2.0.0", NOTES);
         let mut c = s.real_command_on(forge, "http://127.0.0.1:9");
-        // Only the other forge's token is set.
+        // Only another token is set.
         c.env_remove(token_var(forge))
-            .env(token_var(other), "dummy-not-a-token")
+            .env(other, "dummy-not-a-token")
             .args(["-Target", FAKE_SHA]);
         let r = Run::of(c);
-        assert_eq!(r.code, 9, "{forge}\n{}", r.text);
+        assert_eq!(r.code, 9, "{forge} {other}\n{}", r.text);
         assert!(
             r.text.contains(&format!("{} is not set", token_var(forge))),
             "{}",
@@ -1516,14 +1726,16 @@ fn real_run_reads_the_token_of_its_forge_only() {
     assert!(!src.contains(".env"), "reads a .env file");
 }
 
-// ---------------------------------------------------------------- a GitLab stub on 127.0.0.1
+// ---------------------------------------------------------------- a GitHub stub on 127.0.0.1
 
-/// One request the stub saw. `auth` is "none", "private-token" or "authorization".
+/// One request the stub saw. `auth` is "none", "bearer" or "other".
 #[derive(Clone, Debug)]
 struct Seen {
     method: String,
     path: String,
     auth: String,
+    /// Every header line but Authorization, lowercased and trimmed.
+    headers: Vec<String>,
     body: Vec<u8>,
 }
 
@@ -1531,12 +1743,20 @@ impl Seen {
     fn line(&self) -> String {
         format!("{} {} auth={}", self.method, self.path, self.auth)
     }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        let prefix = format!("{}:", name.to_ascii_lowercase());
+        self.headers
+            .iter()
+            .find(|h| h.starts_with(&prefix))
+            .map(|h| h[prefix.len()..].trim())
+    }
 }
 
 type Handler = Box<dyn FnMut(&Seen) -> (u16, String) + Send>;
 
 /// A tiny HTTP/1.1 server on 127.0.0.1 that answers with `handler` and logs every request.
-/// It answers `Expect: 100-continue`, so a PUT of a file of any size gets through.
+/// It answers `Expect: 100-continue`, so an upload of any size gets through.
 struct HttpStub {
     base: String,
     seen: std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
@@ -1567,6 +1787,7 @@ impl HttpStub {
                     continue;
                 }
                 let mut auth = "none".to_string();
+                let mut headers = Vec::new();
                 let mut len = 0usize;
                 let mut expect = false;
                 loop {
@@ -1574,12 +1795,14 @@ impl HttpStub {
                     if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
                         break;
                     }
-                    let lower = h.to_ascii_lowercase();
-                    if lower.starts_with("authorization:") {
-                        auth = "authorization".into();
-                    }
-                    if lower.starts_with("private-token:") {
-                        auth = "private-token".into();
+                    let lower = h.trim().to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("authorization:") {
+                        auth = if v.trim().starts_with("bearer ") {
+                            "bearer".into()
+                        } else {
+                            "other".into()
+                        };
+                        continue;
                     }
                     if lower.starts_with("expect:") && lower.contains("100-continue") {
                         expect = true;
@@ -1587,6 +1810,7 @@ impl HttpStub {
                     if let Some(v) = lower.strip_prefix("content-length:") {
                         len = v.trim().parse().unwrap_or(0);
                     }
+                    headers.push(lower);
                 }
                 if expect {
                     let _ = conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -1598,6 +1822,7 @@ impl HttpStub {
                     method: parts.next().unwrap_or("").to_string(),
                     path: parts.next().unwrap_or("").to_string(),
                     auth,
+                    headers,
                     body,
                 };
                 let (status, text) = handler(&q);
@@ -1610,7 +1835,7 @@ impl HttpStub {
             }
         });
         HttpStub {
-            base: format!("http://127.0.0.1:{port}/api/v4"),
+            base: format!("http://127.0.0.1:{port}"),
             seen,
             stop,
             port,
@@ -1637,21 +1862,7 @@ impl Drop for HttpStub {
     }
 }
 
-/// How the GitLab stub answers.
-#[derive(Clone, Default)]
-struct GitLab {
-    commit_status: Option<u16>,
-    branch_tip: Option<String>,
-    tag_at: Option<String>,
-    /// Report the first uploaded file one byte longer than it was sent.
-    wrong_size: bool,
-    /// Report the first uploaded file with its size right but another SHA-256.
-    wrong_sha: bool,
-    /// Leave file_sha256 out of the package file list.
-    no_sha: bool,
-}
-
-/// FIPS 180-4 SHA-256, lowercase hex (the stub reports what GitLab would compute).
+/// FIPS 180-4 SHA-256, lowercase hex (the stub reports what GitHub would compute).
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -1733,81 +1944,126 @@ fn stub_sha256_matches_known_digests() {
     );
 }
 
-fn gitlab_stub(cfg: GitLab) -> HttpStub {
+/// How the GitHub stub answers.
+#[derive(Clone, Default)]
+struct GitHub {
+    commit_status: Option<u16>,
+    branch_tip: Option<String>,
+    /// The commit an existing tag v2.0.0 names; None for no such tag.
+    tag_at: Option<String>,
+    /// The tag is annotated: its ref names a tag object that names the commit.
+    annotated: bool,
+    /// A draft v2.0.0 left by a failed run (id 42, one stale asset 900).
+    leftover_draft: bool,
+    /// Report the first uploaded file one byte longer than it was sent.
+    wrong_size: bool,
+    /// Report the first uploaded file with its size right but another digest.
+    wrong_digest: bool,
+    /// Leave the digest out of the asset list.
+    no_digest: bool,
+    /// Report the first uploaded file as still "starter", not "uploaded".
+    not_uploaded: bool,
+}
+
+const TAG_OBJECT: &str = "aaaabbbbccccddddeeeeffff0000111122223333";
+
+fn github_stub(cfg: GitHub) -> HttpStub {
     let mut files: Vec<(String, usize, String)> = Vec::new();
     HttpStub::new(Box::new(move |q: &Seen| {
         let (m, p) = (q.method.as_str(), q.path.as_str());
         let ok = |t: &str| (200, t.to_string());
-        if m == "GET" && p.contains("/repository/commits/") {
-            (cfg.commit_status.unwrap_or(200), "{\"id\":\"x\"}".into())
-        } else if m == "GET" && p.contains("/repository/branches/") {
+        let not_found = || (404, "{\"message\":\"Not Found\"}".to_string());
+        let release_id = p
+            .strip_prefix("/repos/blancodagoat/DejaVu/releases/")
+            .filter(|rest| rest.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty());
+        if m == "GET" && p.contains("/git/commits/") {
+            (cfg.commit_status.unwrap_or(200), "{\"sha\":\"x\"}".into())
+        } else if m == "GET" && p.contains("/branches/") {
             match &cfg.branch_tip {
-                Some(id) => ok(&format!(
-                    "{{\"name\":\"b\",\"commit\":{{\"id\":\"{id}\"}}}}"
+                Some(sha) => ok(&format!(
+                    "{{\"name\":\"b\",\"commit\":{{\"sha\":\"{sha}\"}}}}"
                 )),
-                None => (404, "{}".into()),
+                None => not_found(),
             }
-        } else if m == "GET" && p.contains("/repository/tags/") {
+        } else if m == "GET" && p.contains("/git/ref/tags/") {
             match &cfg.tag_at {
-                Some(id) => ok(&format!(
-                    "{{\"name\":\"v2.0.0\",\"commit\":{{\"id\":\"{id}\"}}}}"
+                Some(_) if cfg.annotated => ok(&format!(
+                    "{{\"ref\":\"refs/tags/v2.0.0\",\"object\":{{\"type\":\"tag\",\"sha\":\"{TAG_OBJECT}\"}}}}"
                 )),
-                None => (404, "{\"message\":\"404 Tag Not Found\"}".into()),
+                Some(sha) => ok(&format!(
+                    "{{\"ref\":\"refs/tags/v2.0.0\",\"object\":{{\"type\":\"commit\",\"sha\":\"{sha}\"}}}}"
+                )),
+                None => not_found(),
             }
-        } else if m == "GET" && p.contains("/releases/") {
-            (404, "{\"message\":\"404 Not Found\"}".into())
-        } else if m == "GET" && p.contains("/releases?") {
+        } else if m == "GET" && p.ends_with(&format!("/git/tags/{TAG_OBJECT}")) {
+            match &cfg.tag_at {
+                Some(sha) => ok(&format!(
+                    "{{\"tag\":\"v2.0.0\",\"object\":{{\"type\":\"commit\",\"sha\":\"{sha}\"}}}}"
+                )),
+                None => not_found(),
+            }
+        } else if m == "GET" && p.contains("/releases/tags/") {
+            // GitHub never answers a draft here.
+            not_found()
+        } else if m == "GET" && p.ends_with("/releases?per_page=10") {
             ok("[]")
-        } else if m == "GET" && p.contains("/packages/77/package_files") {
-            let list: Vec<Value> = files
+        } else if m == "GET" && p.ends_with("/releases?per_page=100") {
+            if cfg.leftover_draft {
+                ok(
+                    r#"[{"id":42,"tag_name":"v2.0.0","draft":true,"prerelease":false,"html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/untagged-1","assets":[{"id":900,"name":"DejaVu-Setup-2.0.0.exe","size":1,"state":"uploaded"}]}]"#,
+                )
+            } else {
+                ok("[]")
+            }
+        } else if m == "DELETE" && p.ends_with("/releases/assets/900") {
+            (204, String::new())
+        } else if m == "POST" && p == "/repos/blancodagoat/DejaVu/releases" {
+            (201, "{\"id\":1,\"draft\":true,\"assets\":[]}".into())
+        } else if m == "PATCH" && release_id.is_some() {
+            let body = String::from_utf8_lossy(&q.body);
+            if body == "{\"draft\":false}" {
+                ok(
+                    "{\"id\":1,\"draft\":false,\"html_url\":\"https://github.example/blancodagoat/DejaVu/releases/tag/v2.0.0\"}",
+                )
+            } else {
+                ok("{\"id\":42,\"draft\":true}")
+            }
+        } else if m == "POST" && p.contains("/assets?name=") {
+            files.push((
+                p.rsplit("?name=").next().unwrap().to_string(),
+                q.body.len(),
+                sha256_hex(&q.body),
+            ));
+            (201, "{\"id\":5000,\"state\":\"uploaded\"}".into())
+        } else if m == "GET" && release_id.is_some() {
+            let assets: Vec<Value> = files
                 .iter()
                 .enumerate()
                 .map(|(i, (name, size, sha))| {
-                    let size = if cfg.wrong_size && i == 0 {
+                    let first = i == 0;
+                    let size = if cfg.wrong_size && first {
                         size + 1
                     } else {
                         *size
                     };
-                    let sha = if cfg.wrong_sha && i == 0 {
+                    let sha = if cfg.wrong_digest && first {
                         sha256_hex(b"something else")
                     } else {
                         sha.clone()
                     };
-                    if cfg.no_sha {
-                        json!({"id": 1000 + i, "package_id": 77, "file_name": name, "size": size})
+                    let state = if cfg.not_uploaded && first {
+                        "starter"
                     } else {
-                        json!({"id": 1000 + i, "package_id": 77, "file_name": name, "size": size, "file_sha256": sha})
+                        "uploaded"
+                    };
+                    let mut a = json!({"id": 5000 + i, "name": name, "size": size, "state": state});
+                    if !cfg.no_digest {
+                        a["digest"] = json!(format!("sha256:{sha}"));
                     }
+                    a
                 })
                 .collect();
-            ok(&serde_json::to_string(&list).unwrap())
-        } else if m == "GET" && p.contains("/packages?") {
-            if files.is_empty() {
-                // A stale dejavu 2.0.0 from a failed run, and a beta that must stay.
-                ok(
-                    r#"[{"id":5,"name":"dejavu","version":"2.0.0"},{"id":6,"name":"dejavu","version":"2.0.0-beta.1"}]"#,
-                )
-            } else {
-                // The substring filter also returns other names; only dejavu counts.
-                ok(
-                    r#"[{"id":77,"name":"dejavu","version":"2.0.0"},{"id":78,"name":"dejavu-old","version":"2.0.0"}]"#,
-                )
-            }
-        } else if m == "DELETE" && p.ends_with("/packages/5") {
-            (204, String::new())
-        } else if m == "PUT" && p.contains("/packages/generic/dejavu/2.0.0/") {
-            files.push((
-                p.rsplit('/').next().unwrap().to_string(),
-                q.body.len(),
-                sha256_hex(&q.body),
-            ));
-            (201, "{\"message\":\"201 Created\"}".into())
-        } else if m == "POST" && p.ends_with("/releases") {
-            (
-                201,
-                r#"{"tag_name":"v2.0.0","_links":{"self":"https://gitlab.example/blancodadev/DejaVu/-/releases/v2.0.0"}}"#
-                    .into(),
-            )
+            ok(&json!({"id": 1, "draft": true, "assets": assets}).to_string())
         } else {
             (500, "{\"message\":\"unexpected\"}".into())
         }
@@ -1819,68 +2075,72 @@ fn writes(lines: &[String]) -> Vec<&String> {
 }
 
 #[test]
-fn gitlab_real_run_refuses_unknown_target() {
-    let stub = gitlab_stub(GitLab {
+fn github_real_run_refuses_unknown_target() {
+    let stub = github_stub(GitHub {
         commit_status: Some(404),
-        ..GitLab::default()
+        ..GitHub::default()
     });
     let s = Sandbox::new();
     s.notes("v2.0.0", NOTES);
-    let mut c = s.real_command_on("gitlab", &stub.base);
+    let mut c = s.real_command_on("github", &stub.base);
     c.args(["-Target", FAKE_SHA]);
     let r = Run::of(c);
     assert_eq!(r.code, 11, "{}", r.text);
     assert!(
         r.text.contains(&format!(
-            "target {FAKE_SHA} is not on blancodadev/DejaVu; push e1-public first"
+            "target {FAKE_SHA} is not on blancodagoat/DejaVu; push e1-public first"
         )),
         "{}",
         r.text
     );
     assert_eq!(
         stub.lines(),
-        [format!(
-            "GET /api/v4{GL_PROJECT}/repository/commits/{FAKE_SHA} auth=none"
-        )]
+        [format!("GET {GH_REPO}/git/commits/{FAKE_SHA} auth=none")]
     );
     assert!(s.out_names().is_empty());
 }
 
 #[test]
-fn gitlab_real_run_checks_the_remote_branch_without_the_ref() {
+fn github_real_run_checks_the_remote_branch_without_the_ref() {
     for (tip, code) in [
         (Some(FAKE_SHA), 5),
         (Some("fedcba9876543210fedcba9876543210fedcba98"), 12),
         (None, 12),
     ] {
-        let stub = gitlab_stub(GitLab {
+        let stub = github_stub(GitHub {
             branch_tip: tip.map(str::to_string),
-            ..GitLab::default()
+            ..GitHub::default()
         });
         let s = Sandbox::new();
         s.notes("v2.0.0", NOTES);
-        let mut c = s.real_command_on("gitlab", &stub.base);
+        let mut c = s.real_command_on("github", &stub.base);
         c.args(["-Target", FAKE_SHA, "-PublicBranch", NO_REF]);
         let r = Run::of(c);
         assert_eq!(r.code, code, "{tip:?}\n{}", r.text);
-        let lines = stub.lines();
         assert_eq!(
-            lines,
+            stub.lines(),
             [
-                format!("GET /api/v4{GL_PROJECT}/repository/commits/{FAKE_SHA} auth=none"),
-                format!("GET /api/v4{GL_PROJECT}/repository/branches/{NO_REF} auth=none"),
+                format!("GET {GH_REPO}/git/commits/{FAKE_SHA} auth=none"),
+                format!("GET {GH_REPO}/branches/{NO_REF} auth=none"),
             ],
             "{}",
             r.text
         );
         if code == 5 {
+            // GitHub names the tip commit.sha, not Forgejo's commit.id.
             assert!(
                 r.text.contains(&format!(
-                    "target {FAKE_SHA} is on blancodadev/DejaVu and is the tip of {NO_REF} there"
+                    "target {FAKE_SHA} is on blancodagoat/DejaVu and is the tip of {NO_REF} there"
                 )),
                 "{}",
                 r.text
             );
+        }
+        // GitHub's headers go with every call, anonymous ones too.
+        for q in stub.seen() {
+            assert_eq!(q.header("accept"), Some("application/vnd.github+json"));
+            assert_eq!(q.header("x-github-api-version"), Some("2022-11-28"));
+            assert_eq!(q.header("user-agent"), Some("dejavu-release"));
         }
     }
 }
@@ -1961,189 +2221,291 @@ public static class VerStamp {
 [Console]::Out.Write((Get-Item -LiteralPath $Path).VersionInfo.ProductVersion)
 "#;
 
-/// A real GitLab run that passes every check before the writes: a setup stamped 2.0.0, the
-/// final Cargo.toml, notes, -Target HEAD and -PublicBranch HEAD (a local ref at HEAD).
-fn gitlab_full_run(cfg: GitLab) -> (Run, HttpStub, Sandbox) {
-    let stub = gitlab_stub(cfg);
+/// A real GitHub run that passes every check before the writes: a setup stamped 2.0.0, the
+/// final Cargo.toml, notes, -Target HEAD and -PublicBranch HEAD (a local ref at HEAD). Uploads
+/// go to the stub's /uploads, standing in for uploads.github.com.
+fn github_full_run(cfg: GitHub) -> (Run, HttpStub, Sandbox) {
+    github_full_run_with(cfg, true)
+}
+
+fn github_full_run_with(cfg: GitHub, upload_api: bool) -> (Run, HttpStub, Sandbox) {
+    let stub = github_stub(cfg);
     let mut s = Sandbox::new();
     s.notes("v2.0.0", NOTES);
     s.setup = stamped_setup(&s.root, "2.0.0");
     let head = head_sha();
-    let mut c = s.real_command_on("gitlab", &stub.base);
+    let mut c = s.real_command_on("github", &stub.base);
     c.args(["-Target", &head, "-PublicBranch", "HEAD"]);
+    if upload_api {
+        c.arg("-UploadApi").arg(format!("{}/uploads", stub.base));
+    }
     let r = Run::of(c);
     (r, stub, s)
 }
 
+const ASSET_NAMES: [&str; 3] = [
+    "DejaVu-Setup-2.0.0.exe",
+    "DejaVu-Setup-2.0.0.exe.sha256",
+    "THIRD-PARTY-NOTICES.txt",
+];
+
 #[test]
-fn gitlab_real_run_uploads_verifies_then_publishes() {
+fn github_real_run_drafts_uploads_verifies_then_publishes() {
     let head = head_sha();
-    let (r, stub, s) = gitlab_full_run(GitLab::default());
+    let (r, stub, s) = github_full_run(GitHub::default());
     assert_eq!(r.code, 0, "{}", r.text);
     assert!(
         r.text
-            .contains("published: https://gitlab.example/blancodadev/DejaVu/-/releases/v2.0.0"),
+            .contains("published: https://github.example/blancodagoat/DejaVu/releases/tag/v2.0.0"),
         "{}",
         r.text
     );
-    let pkg = format!("/api/v4{GL_PROJECT}/packages/generic/dejavu/2.0.0");
-    let query = format!(
-        "/api/v4{GL_PROJECT}/packages?package_type=generic&package_name=dejavu&package_version=2.0.0"
-    );
+    let up = format!("/uploads{GH_REPO}/releases/1/assets?name=");
     assert_eq!(
         stub.lines(),
         [
-            format!("GET /api/v4{GL_PROJECT}/repository/commits/{head} auth=none"),
-            format!("GET /api/v4{GL_PROJECT}/releases/v2.0.0 auth=private-token"),
-            format!("GET /api/v4{GL_PROJECT}/repository/tags/v2.0.0 auth=private-token"),
-            format!("GET /api/v4{GL_PROJECT}/releases?per_page=10 auth=private-token"),
-            format!("GET {query} auth=private-token"),
-            // Only the stale dejavu 2.0.0 goes, not the beta package.
-            format!("DELETE /api/v4{GL_PROJECT}/packages/5 auth=private-token"),
-            format!("PUT {pkg}/DejaVu-Setup-2.0.0.exe auth=private-token"),
-            format!("PUT {pkg}/DejaVu-Setup-2.0.0.exe.sha256 auth=private-token"),
-            format!("PUT {pkg}/THIRD-PARTY-NOTICES.txt auth=private-token"),
-            format!("GET {query} auth=private-token"),
-            format!(
-                "GET /api/v4{GL_PROJECT}/packages/77/package_files?per_page=100 auth=private-token"
-            ),
-            format!("POST /api/v4{GL_PROJECT}/releases auth=private-token"),
+            format!("GET {GH_REPO}/git/commits/{head} auth=none"),
+            format!("GET {GH_REPO}/releases/tags/v2.0.0 auth=bearer"),
+            format!("GET {GH_REPO}/git/ref/tags/v2.0.0 auth=bearer"),
+            format!("GET {GH_REPO}/releases?per_page=10 auth=bearer"),
+            format!("GET {GH_REPO}/releases?per_page=100 auth=bearer"),
+            format!("POST {GH_REPO}/releases auth=bearer"),
+            format!("POST {up}DejaVu-Setup-2.0.0.exe auth=bearer"),
+            format!("POST {up}DejaVu-Setup-2.0.0.exe.sha256 auth=bearer"),
+            format!("POST {up}THIRD-PARTY-NOTICES.txt auth=bearer"),
+            format!("GET {GH_REPO}/releases/1 auth=bearer"),
+            format!("PATCH {GH_REPO}/releases/1 auth=bearer"),
         ],
         "{}",
         r.text
     );
+    // The dummy token never shows in the output.
+    assert!(!r.text.contains("dummy-not-a-token"), "{}", r.text);
     let seen = stub.seen();
-    // Each PUT carries the file itself.
+    for q in &seen {
+        assert_eq!(
+            q.header("accept"),
+            Some("application/vnd.github+json"),
+            "{}",
+            q.line()
+        );
+        assert_eq!(
+            q.header("x-github-api-version"),
+            Some("2022-11-28"),
+            "{}",
+            q.line()
+        );
+        assert_eq!(
+            q.header("user-agent"),
+            Some("dejavu-release"),
+            "{}",
+            q.line()
+        );
+    }
+    // The draft: a final, with the notes, at the target.
+    let body: Value = serde_json::from_slice(&seen[5].body).unwrap();
+    assert_eq!(seen[5].header("content-type"), Some("application/json"));
+    assert_eq!(body["draft"], true);
+    assert_eq!(body["prerelease"], false);
+    assert_eq!(body["tag_name"], "v2.0.0");
+    assert_eq!(body["target_commitish"], head.as_str());
+    assert_eq!(body["name"], "DejaVu 2.0.0");
+    assert_eq!(body["body"], NOTES);
+    // Each upload carries the file itself, raw, with its Content-Type.
     let setup_len = fs::metadata(s.out.join("DejaVu-Setup-2.0.0.exe"))
         .unwrap()
         .len();
     assert_eq!(seen[6].body.len() as u64, setup_len);
-    assert_eq!(seen[8].body, b"notices\n");
-    let body: Value = serde_json::from_slice(&seen.last().unwrap().body).unwrap();
-    assert_eq!(body["tag_name"], "v2.0.0");
-    assert_eq!(body["ref"], head.as_str());
-    assert_eq!(body["name"], "DejaVu 2.0.0");
-    assert_eq!(body["description"], NOTES);
-    assert!(body.get("draft").is_none() && body.get("prerelease").is_none());
-    let links = body["assets"]["links"].as_array().unwrap();
-    let names: Vec<&str> = links.iter().map(|l| l["name"].as_str().unwrap()).collect();
     assert_eq!(
-        names,
-        [
-            "DejaVu-Setup-2.0.0.exe",
-            "DejaVu-Setup-2.0.0.exe.sha256",
-            "THIRD-PARTY-NOTICES.txt"
-        ]
+        seen[6].header("content-type"),
+        Some("application/octet-stream")
     );
-    for l in links {
-        let name = l["name"].as_str().unwrap();
-        assert_eq!(
-            l["url"],
-            format!(
-                "{}{GL_PROJECT}/packages/generic/dejavu/2.0.0/{name}",
-                stub.base
-            )
+    assert_eq!(
+        seen[7].body,
+        fs::read(s.out.join("DejaVu-Setup-2.0.0.exe.sha256")).unwrap()
+    );
+    assert_eq!(seen[7].header("content-type"), Some("text/plain"));
+    assert_eq!(seen[8].body, b"notices\n");
+    assert_eq!(seen[8].header("content-type"), Some("text/plain"));
+    // The publish is the last call, and only flips draft.
+    assert_eq!(seen[10].body, b"{\"draft\":false}");
+}
+
+#[test]
+fn github_real_run_uploads_to_api_when_no_upload_host_is_named() {
+    // A custom -Api without -UploadApi: the token never goes to uploads.github.com.
+    let (r, stub, _s) = github_full_run_with(GitHub::default(), false);
+    assert_eq!(r.code, 0, "{}", r.text);
+    let uploads: Vec<String> = stub
+        .lines()
+        .into_iter()
+        .filter(|l| l.contains("/assets?name="))
+        .collect();
+    assert_eq!(
+        uploads,
+        ASSET_NAMES
+            .iter()
+            .map(|n| format!("POST {GH_REPO}/releases/1/assets?name={n} auth=bearer"))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn github_real_run_reuses_a_leftover_draft() {
+    let (r, stub, _s) = github_full_run(GitHub {
+        leftover_draft: true,
+        ..GitHub::default()
+    });
+    assert_eq!(r.code, 0, "{}", r.text);
+    assert!(
+        r.text.contains("reuse draft release 42 for v2.0.0"),
+        "{}",
+        r.text
+    );
+    let w = stub.lines();
+    let w = writes(&w);
+    let up = format!("/uploads{GH_REPO}/releases/42/assets?name=");
+    assert_eq!(
+        w,
+        [
+            &format!("DELETE {GH_REPO}/releases/assets/900 auth=bearer"),
+            &format!("PATCH {GH_REPO}/releases/42 auth=bearer"),
+            &format!("POST {up}DejaVu-Setup-2.0.0.exe auth=bearer"),
+            &format!("POST {up}DejaVu-Setup-2.0.0.exe.sha256 auth=bearer"),
+            &format!("POST {up}THIRD-PARTY-NOTICES.txt auth=bearer"),
+            &format!("PATCH {GH_REPO}/releases/42 auth=bearer"),
+        ],
+        "{}",
+        r.text
+    );
+    // No second draft.
+    assert!(
+        !stub
+            .lines()
+            .iter()
+            .any(|l| l.starts_with(&format!("POST {GH_REPO}/releases ")))
+    );
+}
+
+/// The draft is never published: no PATCH that sets draft false.
+fn assert_unpublished(stub: &HttpStub) {
+    for q in stub.seen() {
+        assert!(
+            !(q.method == "PATCH" && q.body == b"{\"draft\":false}"),
+            "{:?}",
+            stub.lines()
         );
-        assert_eq!(l["direct_asset_path"], format!("/downloads/{name}"));
-        assert_eq!(l["link_type"], "package");
     }
 }
 
 #[test]
-fn gitlab_real_run_creates_no_release_when_a_file_differs() {
-    let (r, stub, _s) = gitlab_full_run(GitLab {
+fn github_real_run_leaves_the_draft_when_a_file_differs() {
+    let (r, stub, _s) = github_full_run(GitHub {
         wrong_size: true,
-        ..GitLab::default()
+        ..GitHub::default()
     });
     assert_eq!(r.code, 10, "{}", r.text);
     assert!(
         r.text.contains(
-            "verification failed: DejaVu-Setup-2.0.0.exe is missing, or its size or SHA-256 differs, in package 77; no release was created"
+            "verification failed: DejaVu-Setup-2.0.0.exe is missing or has the wrong size on the draft; the draft 1 is left unpublished"
         ),
         "{}",
         r.text
     );
+    assert_unpublished(&stub);
+
+    let (r, stub, _s) = github_full_run(GitHub {
+        not_uploaded: true,
+        ..GitHub::default()
+    });
+    assert_eq!(r.code, 10, "{}", r.text);
     assert!(
-        stub.lines().iter().all(|l| !l.starts_with("POST ")),
-        "{:?}",
-        stub.lines()
+        r.text.contains(
+            "verification failed: DejaVu-Setup-2.0.0.exe is in state 'starter', not uploaded"
+        ),
+        "{}",
+        r.text
     );
+    assert_unpublished(&stub);
 }
 
 #[test]
-fn gitlab_real_run_checks_each_file_sha256() {
-    // Same size, other bytes: the hash catches it.
-    let (r, stub, _s) = gitlab_full_run(GitLab {
-        wrong_sha: true,
-        ..GitLab::default()
+fn github_real_run_checks_the_digest_when_given() {
+    // Same size, other bytes: the digest catches it.
+    let (r, stub, _s) = github_full_run(GitHub {
+        wrong_digest: true,
+        ..GitHub::default()
     });
     assert_eq!(r.code, 10, "{}", r.text);
-    assert!(
-        r.text.contains(
-            "verification failed: DejaVu-Setup-2.0.0.exe is missing, or its size or SHA-256 differs, in package 77; no release was created"
-        ),
-        "{}",
-        r.text
-    );
-    assert!(
-        stub.lines().iter().all(|l| !l.starts_with("POST ")),
-        "{:?}",
-        stub.lines()
-    );
-    // No file_sha256 in the answer is a failure, not a pass on name and size alone.
-    let (r, stub, _s) = gitlab_full_run(GitLab {
-        no_sha: true,
-        ..GitLab::default()
-    });
-    assert_eq!(r.code, 10, "{}", r.text);
-    assert!(
-        r.text.contains(
-            "verification failed: GitLab gave no SHA-256 for DejaVu-Setup-2.0.0.exe in package 77; no release was created"
-        ),
-        "{}",
-        r.text
-    );
-    assert!(
-        stub.lines().iter().all(|l| !l.starts_with("POST ")),
-        "{:?}",
-        stub.lines()
-    );
-}
-
-#[test]
-fn gitlab_real_run_refuses_a_tag_at_another_commit() {
-    let other = "fedcba9876543210fedcba9876543210fedcba98";
-    let (r, stub, _s) = gitlab_full_run(GitLab {
-        tag_at: Some(other.into()),
-        ..GitLab::default()
-    });
-    assert_eq!(r.code, 13, "{}", r.text);
     assert!(
         r.text.contains(&format!(
-            "tag v2.0.0 already exists on blancodadev/DejaVu at {other}, not at the target"
+            "verification failed: DejaVu-Setup-2.0.0.exe has the digest sha256:{}, not sha256:",
+            sha256_hex(b"something else")
         )),
         "{}",
         r.text
     );
-    assert!(writes(&stub.lines()).is_empty(), "{:?}", stub.lines());
-
-    // A tag already at the target is fine.
-    let (r, stub, _s) = gitlab_full_run(GitLab {
-        tag_at: Some(head_sha()),
-        ..GitLab::default()
+    assert_unpublished(&stub);
+    // No digest in the answer: names, sizes and states still decide.
+    let (r, stub, _s) = github_full_run(GitHub {
+        no_digest: true,
+        ..GitHub::default()
     });
     assert_eq!(r.code, 0, "{}", r.text);
-    assert!(
-        r.text
-            .contains("tag v2.0.0 exists on blancodadev/DejaVu at the target")
-    );
-    assert!(stub.lines().last().unwrap().starts_with("POST "));
+    assert_eq!(stub.seen().last().unwrap().body, b"{\"draft\":false}");
+}
+
+#[test]
+fn github_real_run_refuses_a_tag_at_another_commit() {
+    let other = "fedcba9876543210fedcba9876543210fedcba98";
+    for annotated in [false, true] {
+        let (r, stub, _s) = github_full_run(GitHub {
+            tag_at: Some(other.into()),
+            annotated,
+            ..GitHub::default()
+        });
+        assert_eq!(r.code, 13, "{annotated}\n{}", r.text);
+        assert!(
+            r.text.contains(&format!(
+                "tag v2.0.0 already exists on blancodagoat/DejaVu at {other}, not at the target"
+            )),
+            "{}",
+            r.text
+        );
+        assert!(writes(&stub.lines()).is_empty(), "{:?}", stub.lines());
+        if annotated {
+            // The tag object is followed to its commit.
+            assert!(
+                stub.lines()
+                    .contains(&format!("GET {GH_REPO}/git/tags/{TAG_OBJECT} auth=bearer")),
+                "{:?}",
+                stub.lines()
+            );
+        }
+    }
+
+    // A tag already at the target is fine, annotated or not.
+    for annotated in [false, true] {
+        let (r, stub, _s) = github_full_run(GitHub {
+            tag_at: Some(head_sha()),
+            annotated,
+            ..GitHub::default()
+        });
+        assert_eq!(r.code, 0, "{annotated}\n{}", r.text);
+        assert!(
+            r.text
+                .contains("tag v2.0.0 exists on blancodagoat/DejaVu at the target"),
+            "{}",
+            r.text
+        );
+        assert_eq!(stub.seen().last().unwrap().body, b"{\"draft\":false}");
+    }
 }
 
 #[test]
 #[ignore = "network"]
-fn live_gitlab_dry_run() {
-    // The default dry run against gitlab.com: anonymous GETs only.
+fn live_github_dry_run() {
+    // The default dry run against api.github.com: anonymous GETs only.
     let s = Sandbox::new();
     s.notes("v2.0.0", NOTES);
     let mut c = Command::new("powershell.exe");
@@ -2161,12 +2523,12 @@ fn live_gitlab_dry_run() {
         .arg(&s.out)
         .args(["-Target", "abc", "-DryRun"])
         .env_remove("FORGEJO_TOKEN")
-        .env_remove("GITLAB_TOKEN");
+        .env_remove("GITHUB_TOKEN");
     let r = Run::of(c);
     println!("{}", r.text);
     assert_eq!(r.code, 0, "{}", r.text);
     assert!(r.text.contains(&format!(
-        "DRYRUN: GET https://gitlab.com/api/v4{GL_PROJECT}/releases?per_page=10"
+        "DRYRUN: GET https://api.github.com{GH_REPO}/releases?per_page=10"
     )));
     assert!(r.text.contains("newest final after publish: v2.0.0"));
 }

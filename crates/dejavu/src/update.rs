@@ -2,8 +2,9 @@
 //! (UpdateCheck.cs, UpdateNotifier.cs with ScoopInstall).
 //!
 //! User-initiated by default: the app never phones home on its own. With "Notify about
-//! new versions" on, one request to the project's GitLab releases API shortly after launch and every
-//! six hours after.
+//! new versions" on, one request to the project's GitHub releases API shortly after launch and every
+//! six hours after. A failed check, a 403 or 429 rate limit included, stays quiet and the next
+//! one simply tries again.
 
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 /// A version and the release page it was found on.
 pub type Found = version::Release;
 
-const HOST: &str = version::RELEASES_HOST;
+const HOST: &str = version::RELEASES_API_HOST;
 const PATH: &str = version::RELEASES_API_PATH;
 /// HttpClient's 10 s, applied to each WinHTTP phase.
 const HTTP_TIMEOUT_MS: i32 = 10_000;
@@ -68,12 +69,13 @@ fn message(e: windows::core::Error) -> String {
     e.message()
 }
 
-/// An HTTPS GET with the system proxy (as 1.4's HttpClient used), User-Agent `DejaVu`.
+/// An HTTPS GET with the system proxy (as 1.4's HttpClient used), the generic User-Agent
+/// `DejaVu-update-check` and the headers GitHub's REST API asks for; it sends no token.
 /// A non-2xx answer is an `Err` worded as `EnsureSuccessStatusCode`'s.
 fn get(host: &str, path: &str) -> Result<String, String> {
     unsafe {
         let session = Handle::new(WinHttpOpen(
-            w!("DejaVu"),
+            &HSTRING::from(version::RELEASES_USER_AGENT),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -102,7 +104,8 @@ fn get(host: &str, path: &str) -> Result<String, String> {
             std::ptr::null(),
             WINHTTP_FLAG_SECURE,
         ))?;
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(message)?;
+        let headers: Vec<u16> = version::RELEASES_API_HEADERS.encode_utf16().collect();
+        WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0).map_err(message)?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(message)?;
 
         let mut code = 0u32;
@@ -409,14 +412,46 @@ mod tests {
         drop(n);
     }
 
-    /// The request targets GitLab's API with the 10 releases 1.5 asks for.
+    /// The request targets GitHub's API with the 10 releases 1.5 asks for, the headers it
+    /// documents and a User-Agent that names nothing about the user or the machine.
     #[test]
-    fn requests_the_gitlab_releases_list() {
-        assert_eq!(HOST, "gitlab.com");
+    fn requests_the_github_releases_list() {
+        assert_eq!(HOST, "api.github.com");
+        assert_eq!(PATH, "/repos/blancodagoat/DejaVu/releases?per_page=10");
+        let src = include_str!("update.rs");
+        assert!(src.contains("&HSTRING::from(version::RELEASES_USER_AGENT),"));
+        assert!(src.contains("Some(&headers), None, 0, 0, 0)"));
+        assert!(!src.contains("Authorization"), "the check sends no token");
+        assert_eq!(version::RELEASES_USER_AGENT, "DejaVu-update-check");
+        let headers: Vec<&str> = version::RELEASES_API_HEADERS.split("\r\n").collect();
         assert_eq!(
-            PATH,
-            "/api/v4/projects/blancodadev%2FDejaVu/releases?per_page=10"
+            headers,
+            [
+                "Accept: application/vnd.github+json",
+                "X-GitHub-Api-Version: 2022-11-28"
+            ]
         );
+    }
+
+    /// GitHub's rate limits (403 and 429) are plain failures: the notifier stays quiet and
+    /// asks again next cycle, the manual check reports them.
+    #[test]
+    fn rate_limits_are_ordinary_failures() {
+        assert_eq!(
+            status_error(403, "rate limit exceeded"),
+            "Response status code does not indicate success: 403 (rate limit exceeded)."
+        );
+        let (n, seen, calls) = notifier(
+            vec![
+                Err(status_error(403, "")),
+                Err(status_error(429, "")),
+                Ok(Some(((9, 0, 0), "u".into()))),
+            ],
+            Arc::new(AtomicBool::new(true)),
+        );
+        wait_until("three checks", || calls.load(Ordering::SeqCst) >= 3);
+        drop(n);
+        assert_eq!(*seen.lock().unwrap(), [((9, 0, 0), "u".to_string())]);
     }
 
     /// The settings page and the failure balloon name the host the check really asks.
@@ -424,10 +459,14 @@ mod tests {
     fn the_ui_names_the_host_it_asks() {
         let settings = include_str!("../ui/settings.slint");
         let ui = include_str!("ui.rs");
-        assert!(!settings.contains("git.blancodagoat.dev"), "settings.slint");
-        assert!(!ui.contains("git.blancodagoat.dev"), "ui.rs");
-        assert!(settings.contains("Checks gitlab.com a few times a day"));
-        assert!(settings.contains("Asks gitlab.com once, now."));
+        for text in [settings, ui] {
+            assert!(!text.contains("git.blancodagoat.dev"));
+            assert!(!text.contains("gitlab"));
+        }
+        assert!(settings.contains(
+            "Checks github.com a few times a day, which means that server sees your IP. Off (the default), the app never phones home."
+        ));
+        assert!(settings.contains("Asks github.com once, now."));
         assert!(ui.contains("\"Couldn't reach {}: {e}\", version::RELEASES_HOST"));
     }
 
@@ -447,7 +486,7 @@ mod tests {
     fn live_status_error() {
         match get(
             HOST,
-            "/api/v4/projects/blancodadev%2FDejaVu/no-such-endpoint",
+            "/repos/blancodagoat/DejaVu/no-such-endpoint",
         ) {
             Err(e) if e.contains("does not indicate success") => {
                 assert!(

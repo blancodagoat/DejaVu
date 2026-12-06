@@ -57,7 +57,7 @@ fn contributing_is_rust_first() {
     ] {
         assert!(text.contains(needle), "CONTRIBUTING.md lacks {needle}");
     }
-    for banned in ["~8 MB", "under 1 MB", "github.com"] {
+    for banned in ["~8 MB", "under 1 MB", "gitlab"] {
         assert!(!text.contains(banned), "CONTRIBUTING.md still has {banned}");
     }
 }
@@ -66,28 +66,30 @@ fn contributing_is_rust_first() {
 fn security_matches_2_0() {
     let text = read("SECURITY.md");
     assert!(!text.contains("There is no auto-updater"));
-    assert!(!text.contains("github.com"));
+    assert!(text.contains("https://github.com/blancodagoat/DejaVu/releases/latest"));
+    assert!(!text.contains("gitlab"));
     assert!(text.contains("update check"));
 }
 
 #[test]
 fn templates_match_2_0() {
     for f in [
-        ".forgejo/ISSUE_TEMPLATE/bug_report.md",
-        ".forgejo/ISSUE_TEMPLATE/feature_request.md",
-        ".forgejo/ISSUE_TEMPLATE/config.yml",
-        ".forgejo/PULL_REQUEST_TEMPLATE.md",
+        ".github/ISSUE_TEMPLATE/bug_report.md",
+        ".github/ISSUE_TEMPLATE/feature_request.md",
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
     ] {
         assert!(exists(f), "{f} is missing");
         let t = read(f).to_lowercase();
         assert!(!t.contains("dotnet"), "{f} mentions dotnet");
         assert!(!t.contains("self-contained"), "{f} mentions self-contained");
     }
-    let pr = read(".forgejo/PULL_REQUEST_TEMPLATE.md");
+    let pr = read(".github/PULL_REQUEST_TEMPLATE.md");
     assert!(pr.contains("cargo test --workspace --locked"));
     assert!(pr.contains("cargo clippy"));
-    assert!(!exists(".github/ISSUE_TEMPLATE"));
-    assert!(!exists(".github/PULL_REQUEST_TEMPLATE.md"));
+    // The public home is GitHub; Forgejo reads .github too, so one copy serves both.
+    assert!(!exists(".forgejo/ISSUE_TEMPLATE"));
+    assert!(!exists(".forgejo/PULL_REQUEST_TEMPLATE.md"));
 }
 
 /// `(name, version)` of every locked package that has a `source` line (so not workspace
@@ -233,9 +235,19 @@ fn notices_have_the_slint_licence() {
     );
 }
 
+/// The public repo's CI on GitHub Actions: skipped on the private dev repo (Forgejo runs that),
+/// the pure tests only, read-only token, no secrets, and it never releases.
 #[test]
-fn legacy_github_workflow_is_gone() {
-    assert!(!exists(".github/workflows/build.yml"));
+fn github_workflow_is_public_only_and_never_releases() {
+    let ci = read(".github/workflows/build.yml");
+    assert!(ci.contains("if: github.repository == 'blancodagoat/DejaVu'"));
+    assert!(ci.contains("permissions:\n  contents: read"));
+    assert!(ci.contains("cargo test --workspace --locked"));
+    for banned in ["secrets.", "--ignored", "release create", "gh release", "contents: write"] {
+        let hit = ci.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(banned));
+        assert!(!hit, "build.yml has {banned}");
+    }
+    assert!(!ci.contains("dotnet"), "the 1.x build is gone");
 }
 
 /// Files outside our ownership that currently hold a hit. Each entry is a path prefix and why.
@@ -407,12 +419,13 @@ fn public_tree_has_no_private_refs() {
     );
 }
 
-/// The public home of 2.0 is GitLab: every public document that names where releases live, or
-/// where the update check goes, names gitlab.com/blancodadev/DejaVu and not the Forgejo repo.
+/// The public home of 2.0 is GitHub: every public document that names where releases live, or
+/// where the update check goes, names github.com/blancodagoat/DejaVu and neither the Forgejo
+/// repo nor GitLab, the home before it.
 /// (The private dev repo stays on Forgejo; it is not named in these files.)
 #[test]
-fn release_home_is_gitlab() {
-    const HOME: &str = "https://gitlab.com/blancodadev/DejaVu";
+fn release_home_is_github() {
+    const HOME: &str = "https://github.com/blancodagoat/DejaVu";
     const OLD: &str = "git.blancodagoat.dev/blancodagoat/DejaVu";
     for f in [
         "README.md",
@@ -423,16 +436,17 @@ fn release_home_is_gitlab() {
     ] {
         let t = read(f);
         assert!(!t.contains(OLD), "{f} still names the Forgejo repo");
+        assert!(!t.contains("gitlab.com/blancodadev"), "{f} still names GitLab");
         assert!(
-            t.contains(HOME) || t.contains("GitLab"),
-            "{f} does not name GitLab"
+            t.contains(HOME) || t.contains("GitHub"),
+            "{f} does not name GitHub"
         );
     }
     let iss = read("installer/dejavu.iss");
     for line in [
-        "AppPublisherURL=https://gitlab.com/blancodadev/DejaVu",
-        "AppSupportURL=https://gitlab.com/blancodadev/DejaVu/-/issues",
-        "AppUpdatesURL=https://gitlab.com/blancodadev/DejaVu/-/releases",
+        "AppPublisherURL=https://github.com/blancodagoat/DejaVu",
+        "AppSupportURL=https://github.com/blancodagoat/DejaVu/issues",
+        "AppUpdatesURL=https://github.com/blancodagoat/DejaVu/releases",
     ] {
         assert!(
             iss.lines().any(|l| l.trim_end() == line),
@@ -440,19 +454,19 @@ fn release_home_is_gitlab() {
         );
     }
     let readme = read("README.md");
-    assert!(readme.contains("https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest"));
+    assert!(readme.contains("https://github.com/blancodagoat/DejaVu/releases/latest"));
     assert!(
         !readme.contains("git.blancodagoat.dev"),
         "README names the old update host"
     );
     let security = read("SECURITY.md");
-    assert!(security.contains("https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest"));
-    assert!(security.contains("GitLab releases API"));
+    assert!(security.contains("https://github.com/blancodagoat/DejaVu/releases/latest"));
+    assert!(security.contains("GitHub releases API"));
     let contributing = read("CONTRIBUTING.md");
     for needle in [
-        "<https://gitlab.com/blancodadev/DejaVu/-/releases>",
+        "<https://github.com/blancodagoat/DejaVu/releases>",
         "by hand",
-        "GITLAB_TOKEN",
+        "GITHUB_TOKEN",
         "/releases?per_page=10",
         "-Forge forgejo",
     ] {
@@ -575,7 +589,7 @@ fn readme_drops_1_4_only_text() {
         "no third-party components",
         "every setting lives in the tray menu",
         "a few times a day",
-        "github.com",
+        "gitlab.com",
         "export for discord",
         "self-contained",
         "portable",
@@ -601,7 +615,7 @@ fn readme_keeps_required_sections() {
         "DejaVu-Setup-",
         "idle desktop",
         "Run anyway",
-        "https://gitlab.com/blancodadev/DejaVu/-/releases/permalink/latest",
+        "https://github.com/blancodagoat/DejaVu/releases/latest",
     ] {
         assert!(text.contains(needle), "README lacks {needle}");
     }
@@ -781,7 +795,7 @@ fn notes_exist_for_the_final_being_prepared() {
     let lower = text.to_lowercase();
     for banned in [
         "beta",
-        "github.com",
+        "gitlab.com",
         "git.blancodagoat.dev",
         "export for discord",
         "self-contained",
@@ -880,7 +894,7 @@ fn notes_dry_run_uses_the_file() {
                 "-DryRun",
             ])
             .env_remove("FORGEJO_TOKEN")
-            .env_remove("GITLAB_TOKEN");
+            .env_remove("GITHUB_TOKEN");
         if let Some(d) = notes_dir {
             c.arg("-NotesDir").arg(d);
         }
