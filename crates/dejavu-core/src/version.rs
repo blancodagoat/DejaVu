@@ -60,22 +60,37 @@ impl NetVersion {
 pub type Release = ((u32, u32, u32), String);
 
 /// Where an update balloon leads when a release names no page of its own.
-pub const RELEASES_URL: &str = "https://gitlab.com/blancodadev/DejaVu/-/releases";
+pub const RELEASES_URL: &str = "https://github.com/blancodagoat/DejaVu/releases";
 
-/// The host of the project's public home on GitLab, where 2.0 releases live. Shipped 1.5.x
-/// builds ask the Forgejo at git.blancodagoat.dev instead (`UpdateCheck.cs`).
-pub const RELEASES_HOST: &str = "gitlab.com";
+/// The host of the project's public home on GitHub, where 2.0 releases live, as the UI names
+/// it. Shipped 1.5.x builds ask the Forgejo at git.blancodagoat.dev instead (`UpdateCheck.cs`).
+pub const RELEASES_HOST: &str = "github.com";
 
-/// GitLab's releases list (REST v4, the project path URL-encoded), newest `released_at`
-/// first; `per_page=10` matches the ten releases 1.5 reads.
-pub const RELEASES_API_PATH: &str = "/api/v4/projects/blancodadev%2FDejaVu/releases?per_page=10";
+/// The host the releases list is read from (GitHub's REST API lives apart from its pages).
+pub const RELEASES_API_HOST: &str = "api.github.com";
+
+/// GitHub's releases list, newest first; `per_page=10` matches the ten releases 1.5 reads.
+/// Drafts are listed only to the repo's writers, and the check sends no token.
+pub const RELEASES_API_PATH: &str = "/repos/blancodagoat/DejaVu/releases?per_page=10";
+
+/// The request headers GitHub's REST API asks for, CRLF-separated for WinHTTP.
+pub const RELEASES_API_HEADERS: &str =
+    "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28";
+
+/// GitHub rejects requests without a User-Agent. This one names the app only, never the user
+/// or the machine.
+pub const RELEASES_USER_AGENT: &str = "DejaVu-update-check";
+
+/// Every release page the balloon may open starts with this.
+const PAGE_PREFIX: &str = "https://github.com/blancodagoat/DejaVu/";
 
 /// The newest stable release above `current` in a releases-API response, with its page URL
-/// (`UpdateCheck.ParseNewest`). It reads GitLab's shape (the page is `_links.self`, an
-/// `upcoming_release` is not out yet) and GitHub's, which Forgejo uses (`html_url`, `draft`,
-/// `prerelease`). Prereleases never count: GitLab has no flag for them, so only lowercase
-/// `v` + a 2-4 part version does, and the rolling `latest` tag and `v2.0.0-beta.N` are
-/// skipped. A page that is not https on `RELEASES_HOST` gives `RELEASES_URL` instead.
+/// (`UpdateCheck.ParseNewest`). It reads GitHub's shape, which Forgejo shares (`html_url`,
+/// `draft`, `prerelease`), and still GitLab's (the page is `_links.self`, an
+/// `upcoming_release` is not out yet). Drafts and prereleases never count, and only lowercase
+/// `v` + a 2-4 part version does, so the rolling `latest` tag and `v2.0.0-beta.N` are skipped
+/// even unflagged. A page that is not an https page under `PAGE_PREFIX` gives `RELEASES_URL`
+/// instead.
 /// Versions compare on three parts. Malformed JSON fails where `JsonDocument`
 /// would throw.
 pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Release>, String> {
@@ -125,7 +140,7 @@ pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Relea
                     Some(other) => Err(wrong_kind("String", other)),
                 }
             };
-            // GitLab's page first, then GitHub's field name, then the releases page.
+            // GitLab's page field first, then GitHub's, then the releases page.
             let gitlab = match fields.get("_links") {
                 None | Some(Value::Null) => None,
                 Some(Value::Object(links)) => page(links.get("self"))?,
@@ -146,11 +161,17 @@ pub fn parse_newest(json: &str, current: (u32, u32, u32)) -> Result<Option<Relea
     Ok(best.map(|((a, b, c), url)| ((a as u32, b as u32, c as u32), url)))
 }
 
-/// Whether `url` is an https page on `RELEASES_HOST` (`https://gitlab.com/...`).
+/// Whether `url` is an https page of the project on GitHub
+/// (`https://github.com/blancodagoat/DejaVu/...`). The rest of the path takes plain URL
+/// characters only and no `..` segment, so it cannot climb out of the repo.
 fn is_public_page(url: &str) -> bool {
-    url.strip_prefix("https://")
-        .and_then(|rest| rest.strip_prefix(RELEASES_HOST))
-        .is_some_and(|path| path.starts_with('/'))
+    url.strip_prefix(PAGE_PREFIX).is_some_and(|rest| {
+        !rest.is_empty()
+            && !rest.contains("..")
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~/?#=&+".contains(&b))
+    })
 }
 
 /// `JsonElement`'s InvalidOperationException text.
@@ -205,8 +226,8 @@ mod tests {
         assert_eq!(current("2.1.4"), (2, 1, 4));
     }
 
-    const RELEASES: &str = r#"[{"tag_name":"latest","html_url":"x"},{"tag_name":"v2.0.0","prerelease":true},{"tag_name":"v1.2.0","html_url":"https://gitlab.com/v120"},{"tag_name":"v1.0.0"}]"#;
-    const FALLBACK: &str = "https://gitlab.com/blancodadev/DejaVu/-/releases";
+    const RELEASES: &str = r#"[{"tag_name":"latest","html_url":"x"},{"tag_name":"v2.0.0","prerelease":true},{"tag_name":"v1.2.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/v1.2.0"},{"tag_name":"v1.0.0"}]"#;
+    const FALLBACK: &str = "https://github.com/blancodagoat/DejaVu/releases";
 
     fn newest(json: &str, current: (u32, u32, u32)) -> Option<((u32, u32, u32), String)> {
         parse_newest(json, current).unwrap()
@@ -216,7 +237,7 @@ mod tests {
     fn parse_newest_ports_the_1_4_tests() {
         assert_eq!(
             newest(RELEASES, (1, 0, 0)),
-            Some(((1, 2, 0), "https://gitlab.com/v120".into()))
+            Some(((1, 2, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/v1.2.0".into()))
         );
         // The rolling "latest" tag and the prerelease are ignored.
         assert_eq!(newest(RELEASES, (1, 2, 0)), None);
@@ -270,17 +291,17 @@ mod tests {
         // A tie keeps the first; a later greater one wins.
         assert_eq!(
             newest(
-                r#"[{"tag_name":"v1.1.0","html_url":"https://gitlab.com/a"},{"tag_name":"v1.1","html_url":"https://gitlab.com/b"}]"#,
+                r#"[{"tag_name":"v1.1.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/a"},{"tag_name":"v1.1","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/b"}]"#,
                 (1, 0, 0)
             ),
-            Some(((1, 1, 0), "https://gitlab.com/a".into()))
+            Some(((1, 1, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/a".into()))
         );
         assert_eq!(
             newest(
-                r#"[{"tag_name":"v1.1.0","html_url":"https://gitlab.com/a"},{"tag_name":"v1.3","html_url":"https://gitlab.com/b"},{"tag_name":"v1.2","html_url":"https://gitlab.com/c"}]"#,
+                r#"[{"tag_name":"v1.1.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/a"},{"tag_name":"v1.3","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/b"},{"tag_name":"v1.2","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/c"}]"#,
                 (1, 0, 0)
             ),
-            Some(((1, 3, 0), "https://gitlab.com/b".into()))
+            Some(((1, 3, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/b".into()))
         );
         // prerelease false is a stable release.
         assert_eq!(
@@ -328,10 +349,10 @@ mod tests {
         // A draft never counts, even above the running version; a later published one does.
         let draft = r#"[{"tag_name":"v9.0.0","draft":true,"prerelease":false,"html_url":"x"}]"#;
         assert_eq!(newest(draft, (1, 0, 0)), None);
-        let mixed = r#"[{"tag_name":"v9.0.0","draft":true},{"tag_name":"v2.0.0","draft":false,"html_url":"https://gitlab.com/y"}]"#;
+        let mixed = r#"[{"tag_name":"v9.0.0","draft":true},{"tag_name":"v2.0.0","draft":false,"html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/y"}]"#;
         assert_eq!(
             newest(mixed, (1, 0, 0)),
-            Some(((2, 0, 0), "https://gitlab.com/y".into()))
+            Some(((2, 0, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/y".into()))
         );
         // No html_url: the releases page.
         assert_eq!(
@@ -343,47 +364,72 @@ mod tests {
     }
 
     #[test]
-    fn parse_newest_reads_a_gitlab_release() {
-        // GitLab's releases API: the page is _links.self, no draft or prerelease flag,
-        // and upcoming_release marks a release dated in the future.
+    fn parse_newest_reads_a_github_release() {
+        // GitHub's releases API, trimmed from the real answer for v1.5.0.
+        let github = r#"[{"url":"https://api.github.com/repos/blancodagoat/DejaVu/releases/437843275","upload_url":"https://uploads.github.com/repos/blancodagoat/DejaVu/releases/437843275/assets{?name,label}","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/v1.5.0","id":437843275,"tag_name":"v1.5.0","draft":false,"prerelease":false,"assets":[]}]"#;
+        let (v, url) = newest(github, (1, 4, 0)).unwrap();
+        assert_eq!(v, (1, 5, 0));
+        assert_eq!(
+            url,
+            "https://github.com/blancodagoat/DejaVu/releases/tag/v1.5.0"
+        );
+        assert_eq!(RELEASES_HOST, "github.com");
+        assert_eq!(RELEASES_API_HOST, "api.github.com");
+        assert_eq!(
+            RELEASES_API_PATH,
+            "/repos/blancodagoat/DejaVu/releases?per_page=10"
+        );
+        assert_eq!(
+            RELEASES_API_HEADERS,
+            "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28"
+        );
+        assert_eq!(RELEASES_USER_AGENT, "DejaVu-update-check");
+        assert_eq!(RELEASES_URL, FALLBACK);
+        // A prerelease (a beta) and a draft never count, even above the running version.
+        let flagged = r#"[{"tag_name":"v2.0.1","draft":false,"prerelease":true,"html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.1"},{"tag_name":"v2.0.2","draft":true,"prerelease":false},{"tag_name":"v2.0.0","draft":false,"prerelease":false,"html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0"}]"#;
+        assert_eq!(
+            newest(flagged, (1, 5, 0)),
+            Some((
+                (2, 0, 0),
+                "https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_newest_still_reads_the_gitlab_shape() {
+        // GitLab's releases API (the old public home), kept for compatibility: the page is
+        // _links.self, no draft or prerelease flag, upcoming_release marks a future release.
         let gitlab = r#"[{"name":"v1.5.2","tag_name":"v1.5.2","released_at":"2026-11-07T23:01:07.000Z","upcoming_release":false,"assets":{"count":0,"sources":[],"links":[]},"_links":{"closed_issues_url":"x","self":"https://gitlab.com/blancodadev/DejaVu/-/releases/v1.5.2"}}]"#;
         let (v, url) = newest(gitlab, (1, 5, 0)).unwrap();
         assert_eq!(v, (1, 5, 2));
-        assert_eq!(
-            url,
-            "https://gitlab.com/blancodadev/DejaVu/-/releases/v1.5.2"
-        );
-        assert_eq!(RELEASES_HOST, "gitlab.com");
-        assert_eq!(
-            RELEASES_API_PATH,
-            "/api/v4/projects/blancodadev%2FDejaVu/releases?per_page=10"
-        );
-        assert_eq!(RELEASES_URL, FALLBACK);
+        // A page off the public home gives the releases page.
+        assert_eq!(url, FALLBACK);
         // An upcoming release never counts; a released one below it does.
-        let upcoming = r#"[{"tag_name":"v9.0.0","upcoming_release":true,"_links":{"self":"x"}},{"tag_name":"v2.0.0","upcoming_release":false,"_links":{"self":"https://gitlab.com/y"}}]"#;
+        let upcoming = r#"[{"tag_name":"v9.0.0","upcoming_release":true,"_links":{"self":"x"}},{"tag_name":"v2.0.0","upcoming_release":false,"_links":{"self":"https://github.com/blancodagoat/DejaVu/releases/tag/y"}}]"#;
         assert_eq!(
             newest(upcoming, (1, 0, 0)),
-            Some(((2, 0, 0), "https://gitlab.com/y".into()))
+            Some(((2, 0, 0), "https://github.com/blancodagoat/DejaVu/releases/tag/y".into()))
         );
         // _links.self wins over html_url; a null self, or no self, falls back to html_url,
         // then to the releases page.
         assert_eq!(
             newest(
-                r#"[{"tag_name":"v2.0.0","html_url":"https://gitlab.com/h","_links":{"self":"https://gitlab.com/s"}}]"#,
+                r#"[{"tag_name":"v2.0.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/h","_links":{"self":"https://github.com/blancodagoat/DejaVu/releases/tag/s"}}]"#,
                 (1, 0, 0)
             )
             .unwrap()
             .1,
-            "https://gitlab.com/s"
+            "https://github.com/blancodagoat/DejaVu/releases/tag/s"
         );
         for json in [
-            r#"[{"tag_name":"v2.0.0","html_url":"https://gitlab.com/h","_links":{"self":null}}]"#,
-            r#"[{"tag_name":"v2.0.0","html_url":"https://gitlab.com/h","_links":{}}]"#,
-            r#"[{"tag_name":"v2.0.0","html_url":"https://gitlab.com/h","_links":null}]"#,
+            r#"[{"tag_name":"v2.0.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/h","_links":{"self":null}}]"#,
+            r#"[{"tag_name":"v2.0.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/h","_links":{}}]"#,
+            r#"[{"tag_name":"v2.0.0","html_url":"https://github.com/blancodagoat/DejaVu/releases/tag/h","_links":null}]"#,
         ] {
             assert_eq!(
                 newest(json, (1, 0, 0)).unwrap().1,
-                "https://gitlab.com/h",
+                "https://github.com/blancodagoat/DejaVu/releases/tag/h",
                 "{json}"
             );
         }
@@ -413,16 +459,32 @@ mod tests {
             let json = serde_json::json!([{"tag_name": "v2.0.0", "_links": {"self": u}}]);
             newest(&json.to_string(), (1, 0, 0)).unwrap().1
         };
-        let ok = "https://gitlab.com/blancodadev/DejaVu/-/releases/v2.0.0";
-        assert_eq!(page(ok), ok);
+        for ok in [
+            "https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0",
+            "https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0-beta.1",
+            "https://github.com/blancodagoat/DejaVu/releases",
+        ] {
+            assert_eq!(page(ok), ok);
+        }
         for bad in [
             "file:///C:/Windows/System32/calc.exe",
             "C:\\Windows\\System32\\calc.exe",
-            "http://gitlab.com/blancodadev/DejaVu/-/releases/v2.0.0",
-            "https://gitlab.com.example/x",
-            "https://gitlab.com@example.com/x",
-            "https://gitlab.com",
-            "HTTPS://GITLAB.COM/x",
+            "http://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0",
+            "https://api.github.com/repos/blancodagoat/DejaVu/releases/1",
+            "https://github.com.example/blancodagoat/DejaVu/releases",
+            "https://github.com@example.com/blancodagoat/DejaVu/releases",
+            "https://github.com/blancodagoat/DejaVu@example.com/x",
+            "https://github.com/blancodagoat/DejaVu/",
+            "https://github.com/blancodagoat/DejaVu",
+            "https://github.com/blancodagoat/DejaVuEvil/releases",
+            "https://github.com/someone/DejaVu/releases/tag/v2.0.0",
+            "https://github.com/blancodagoat/DejaVu/../../evil/releases",
+            "https://github.com/blancodagoat/DejaVu/%2e%2e/evil",
+            "https://github.com/blancodagoat/DejaVu/releases\\..\\x",
+            "https://github.com/blancodagoat/DejaVu/releases tag",
+            "https://github.com",
+            "HTTPS://GITHUB.COM/blancodagoat/DejaVu/releases",
+            "https://gitlab.com/blancodadev/DejaVu/-/releases/v2.0.0",
             "https://example.com/",
             "",
         ] {
