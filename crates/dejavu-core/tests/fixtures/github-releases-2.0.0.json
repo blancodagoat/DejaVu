@@ -1,0 +1,576 @@
+[
+  {
+    "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000001",
+    "assets_url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000001/assets",
+    "upload_url": "https://uploads.github.com/repos/blancodagoat/DejaVu/releases/260000001/assets{?name,label}",
+    "html_url": "https://github.com/blancodagoat/DejaVu/releases/tag/untagged-f7f4901",
+    "id": 260000001,
+    "author": {
+      "login": "blancodagoat",
+      "id": 10000001,
+      "type": "User",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDO260000001",
+    "tag_name": "v2.0.1",
+    "target_commitish": "e1-public",
+    "name": "DejaVu 2.0.1",
+    "draft": true,
+    "immutable": false,
+    "prerelease": false,
+    "created_at": "2026-12-24T12:00:00Z",
+    "updated_at": "2026-12-24T12:00:00Z",
+    "published_at": null,
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000001",
+        "id": 310000001,
+        "node_id": "RA_kwDO310000001",
+        "name": "DejaVu-Setup-2.0.1.exe",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/octet-stream",
+        "state": "uploaded",
+        "size": 42991616,
+        "digest": "sha256:831fc70b2ddba3097ab8ed06e39baae11e6723faa1ea64eebb7746fa88bf0930",
+        "download_count": 0,
+        "created_at": "2026-12-24T12:00:00Z",
+        "updated_at": "2026-12-24T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.1/DejaVu-Setup-2.0.1.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000002",
+        "id": 310000002,
+        "node_id": "RA_kwDO310000002",
+        "name": "DejaVu-Setup-2.0.1.exe.sha256",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "text/plain",
+        "state": "uploaded",
+        "size": 89,
+        "digest": "sha256:f4150d79f110d55a7cf3965d8c9563cb1469fbe180fcf6f1fa47b62a7e543b7a",
+        "download_count": 0,
+        "created_at": "2026-12-24T12:00:00Z",
+        "updated_at": "2026-12-24T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.1/DejaVu-Setup-2.0.1.exe.sha256"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000003",
+        "id": 310000003,
+        "node_id": "RA_kwDO310000003",
+        "name": "THIRD-PARTY-NOTICES.txt",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "text/plain",
+        "state": "uploaded",
+        "size": 48210,
+        "digest": "sha256:c3f51b4bd48b39a9038a0e90df7a30ba960839820e8c5ba5cc19ceb189902a6e",
+        "download_count": 0,
+        "created_at": "2026-12-24T12:00:00Z",
+        "updated_at": "2026-12-24T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.1/THIRD-PARTY-NOTICES.txt"
+      }
+    ],
+    "tarball_url": "https://api.github.com/repos/blancodagoat/DejaVu/tarball/v2.0.1",
+    "zipball_url": "https://api.github.com/repos/blancodagoat/DejaVu/zipball/v2.0.1",
+    "body": "Release notes for v2.0.1."
+  },
+  {
+    "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000002",
+    "assets_url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000002/assets",
+    "upload_url": "https://uploads.github.com/repos/blancodagoat/DejaVu/releases/260000002/assets{?name,label}",
+    "html_url": "https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0",
+    "id": 260000002,
+    "author": {
+      "login": "blancodagoat",
+      "id": 10000001,
+      "type": "User",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDO260000002",
+    "tag_name": "v2.0.0",
+    "target_commitish": "e1-public",
+    "name": "DejaVu 2.0.0",
+    "draft": false,
+    "immutable": false,
+    "prerelease": false,
+    "created_at": "2026-12-01T12:00:00Z",
+    "updated_at": "2026-12-01T12:00:00Z",
+    "published_at": "2026-12-01T12:00:00Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000004",
+        "id": 310000004,
+        "node_id": "RA_kwDO310000004",
+        "name": "DejaVu-Setup-2.0.0.exe",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/octet-stream",
+        "state": "uploaded",
+        "size": 42991616,
+        "digest": "sha256:55195d3d2fb4d5e160632b50ad072cfbcd8b51eb8e10a683c13d724f678bec5b",
+        "download_count": 100,
+        "created_at": "2026-12-01T12:00:00Z",
+        "updated_at": "2026-12-01T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0/DejaVu-Setup-2.0.0.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000005",
+        "id": 310000005,
+        "node_id": "RA_kwDO310000005",
+        "name": "DejaVu-Setup-2.0.0.exe.sha256",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "text/plain",
+        "state": "uploaded",
+        "size": 89,
+        "digest": "sha256:ec931f32b6cc1c52e96c94fe0436345df6bb96e5587aa9df85fc246c2fc324a4",
+        "download_count": 100,
+        "created_at": "2026-12-01T12:00:00Z",
+        "updated_at": "2026-12-01T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0/DejaVu-Setup-2.0.0.exe.sha256"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000006",
+        "id": 310000006,
+        "node_id": "RA_kwDO310000006",
+        "name": "THIRD-PARTY-NOTICES.txt",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "text/plain",
+        "state": "uploaded",
+        "size": 48210,
+        "digest": "sha256:ca19b89699d68c6b019c21218cf14ab76d6551310fb2c407abb157c7a2197c16",
+        "download_count": 100,
+        "created_at": "2026-12-01T12:00:00Z",
+        "updated_at": "2026-12-01T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0/THIRD-PARTY-NOTICES.txt"
+      }
+    ],
+    "tarball_url": "https://api.github.com/repos/blancodagoat/DejaVu/tarball/v2.0.0",
+    "zipball_url": "https://api.github.com/repos/blancodagoat/DejaVu/zipball/v2.0.0",
+    "body": "Release notes for v2.0.0."
+  },
+  {
+    "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000003",
+    "assets_url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000003/assets",
+    "upload_url": "https://uploads.github.com/repos/blancodagoat/DejaVu/releases/260000003/assets{?name,label}",
+    "html_url": "https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0-beta.2",
+    "id": 260000003,
+    "author": {
+      "login": "blancodagoat",
+      "id": 10000001,
+      "type": "User",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDO260000003",
+    "tag_name": "v2.0.0-beta.2",
+    "target_commitish": "e1-public",
+    "name": "DejaVu 2.0.0-beta.2",
+    "draft": false,
+    "immutable": false,
+    "prerelease": true,
+    "created_at": "2026-11-25T12:00:00Z",
+    "updated_at": "2026-11-25T12:00:00Z",
+    "published_at": "2026-11-25T12:00:00Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000007",
+        "id": 310000007,
+        "node_id": "RA_kwDO310000007",
+        "name": "DejaVu-Setup-2.0.0-beta.2.exe",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/octet-stream",
+        "state": "uploaded",
+        "size": 42991616,
+        "digest": "sha256:994896bde15f88ccb3f7025c8b36057edc29dba909dbcc64b4454e348066c52b",
+        "download_count": 100,
+        "created_at": "2026-11-25T12:00:00Z",
+        "updated_at": "2026-11-25T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0-beta.2/DejaVu-Setup-2.0.0-beta.2.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000008",
+        "id": 310000008,
+        "node_id": "RA_kwDO310000008",
+        "name": "DejaVu-Setup-2.0.0-beta.2.exe.sha256",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "text/plain",
+        "state": "uploaded",
+        "size": 96,
+        "digest": "sha256:9dae395454c821a290c45c1a6990526bfeadf4903073fb3aadf61be157f34fb8",
+        "download_count": 100,
+        "created_at": "2026-11-25T12:00:00Z",
+        "updated_at": "2026-11-25T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0-beta.2/DejaVu-Setup-2.0.0-beta.2.exe.sha256"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000009",
+        "id": 310000009,
+        "node_id": "RA_kwDO310000009",
+        "name": "THIRD-PARTY-NOTICES.txt",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "text/plain",
+        "state": "uploaded",
+        "size": 48210,
+        "digest": "sha256:056b903f96f878424d9e22e20f0f2029abe8342c0d5390eb729b0f9d29c66661",
+        "download_count": 100,
+        "created_at": "2026-11-25T12:00:00Z",
+        "updated_at": "2026-11-25T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0-beta.2/THIRD-PARTY-NOTICES.txt"
+      }
+    ],
+    "tarball_url": "https://api.github.com/repos/blancodagoat/DejaVu/tarball/v2.0.0-beta.2",
+    "zipball_url": "https://api.github.com/repos/blancodagoat/DejaVu/zipball/v2.0.0-beta.2",
+    "body": "Release notes for v2.0.0-beta.2."
+  },
+  {
+    "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000004",
+    "assets_url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000004/assets",
+    "upload_url": "https://uploads.github.com/repos/blancodagoat/DejaVu/releases/260000004/assets{?name,label}",
+    "html_url": "https://github.com/blancodagoat/DejaVu/releases/tag/v2.0.0-beta.1",
+    "id": 260000004,
+    "author": {
+      "login": "blancodagoat",
+      "id": 10000001,
+      "type": "User",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDO260000004",
+    "tag_name": "v2.0.0-beta.1",
+    "target_commitish": "e1-public",
+    "name": "DejaVu 2.0.0-beta.1",
+    "draft": false,
+    "immutable": false,
+    "prerelease": true,
+    "created_at": "2026-11-20T12:00:00Z",
+    "updated_at": "2026-11-20T12:00:00Z",
+    "published_at": "2026-11-20T12:00:00Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000010",
+        "id": 310000010,
+        "node_id": "RA_kwDO310000010",
+        "name": "DejaVu-Setup-2.0.0-beta.1.exe",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/octet-stream",
+        "state": "uploaded",
+        "size": 42991616,
+        "digest": "sha256:f8ebc71d98f41d57a1ce3c3955dc9a27a0ef93507711998126f054b420343fd8",
+        "download_count": 100,
+        "created_at": "2026-11-20T12:00:00Z",
+        "updated_at": "2026-11-20T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0-beta.1/DejaVu-Setup-2.0.0-beta.1.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000011",
+        "id": 310000011,
+        "node_id": "RA_kwDO310000011",
+        "name": "DejaVu-Setup-2.0.0-beta.1.exe.sha256",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "text/plain",
+        "state": "uploaded",
+        "size": 96,
+        "digest": "sha256:6c5479f4616bceb8f3d1f2ba85e62c180eea4a2b0b83f89e7e1eec45d0b17256",
+        "download_count": 100,
+        "created_at": "2026-11-20T12:00:00Z",
+        "updated_at": "2026-11-20T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0-beta.1/DejaVu-Setup-2.0.0-beta.1.exe.sha256"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000012",
+        "id": 310000012,
+        "node_id": "RA_kwDO310000012",
+        "name": "THIRD-PARTY-NOTICES.txt",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "text/plain",
+        "state": "uploaded",
+        "size": 48210,
+        "digest": "sha256:750cb12c18c553b6b96588135064301ce1d4ae285aa88a5a3a41aafc64406fd0",
+        "download_count": 100,
+        "created_at": "2026-11-20T12:00:00Z",
+        "updated_at": "2026-11-20T12:00:00Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v2.0.0-beta.1/THIRD-PARTY-NOTICES.txt"
+      }
+    ],
+    "tarball_url": "https://api.github.com/repos/blancodagoat/DejaVu/tarball/v2.0.0-beta.1",
+    "zipball_url": "https://api.github.com/repos/blancodagoat/DejaVu/zipball/v2.0.0-beta.1",
+    "body": "Release notes for v2.0.0-beta.1."
+  },
+  {
+    "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000005",
+    "assets_url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000005/assets",
+    "upload_url": "https://uploads.github.com/repos/blancodagoat/DejaVu/releases/260000005/assets{?name,label}",
+    "html_url": "https://github.com/blancodagoat/DejaVu/releases/tag/v1.5.2",
+    "id": 260000005,
+    "author": {
+      "login": "blancodagoat",
+      "id": 10000001,
+      "type": "User",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDO260000005",
+    "tag_name": "v1.5.2",
+    "target_commitish": "e1-public",
+    "name": "DejaVu 1.5.2",
+    "draft": false,
+    "immutable": false,
+    "prerelease": false,
+    "created_at": "2026-11-07T23:01:07Z",
+    "updated_at": "2026-11-07T23:01:07Z",
+    "published_at": "2026-11-07T23:01:07Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000013",
+        "id": 310000013,
+        "node_id": "RA_kwDO310000013",
+        "name": "DejaVu.exe",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/octet-stream",
+        "state": "uploaded",
+        "size": 812544,
+        "digest": "sha256:c62c70bc6c9f556c7bbf4784c1b799c6aa4f4079621f6cf52806db6301552d72",
+        "download_count": 100,
+        "created_at": "2026-11-07T23:01:07Z",
+        "updated_at": "2026-11-07T23:01:07Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v1.5.2/DejaVu.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000014",
+        "id": 310000014,
+        "node_id": "RA_kwDO310000014",
+        "name": "DejaVu-self-contained.zip",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/zip",
+        "state": "uploaded",
+        "size": 71303168,
+        "digest": "sha256:e4d679b44b31f5c16148f00cceecb12c02df98fa3787f0a1c8b4d20abe1ac741",
+        "download_count": 100,
+        "created_at": "2026-11-07T23:01:07Z",
+        "updated_at": "2026-11-07T23:01:07Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v1.5.2/DejaVu-self-contained.zip"
+      }
+    ],
+    "tarball_url": "https://api.github.com/repos/blancodagoat/DejaVu/tarball/v1.5.2",
+    "zipball_url": "https://api.github.com/repos/blancodagoat/DejaVu/zipball/v1.5.2",
+    "body": "Release notes for v1.5.2."
+  },
+  {
+    "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000006",
+    "assets_url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000006/assets",
+    "upload_url": "https://uploads.github.com/repos/blancodagoat/DejaVu/releases/260000006/assets{?name,label}",
+    "html_url": "https://github.com/blancodagoat/DejaVu/releases/tag/v1.5.1",
+    "id": 260000006,
+    "author": {
+      "login": "blancodagoat",
+      "id": 10000001,
+      "type": "User",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDO260000006",
+    "tag_name": "v1.5.1",
+    "target_commitish": "e1-public",
+    "name": "DejaVu 1.5.1",
+    "draft": false,
+    "immutable": false,
+    "prerelease": false,
+    "created_at": "2026-11-07T22:46:12Z",
+    "updated_at": "2026-11-07T22:46:12Z",
+    "published_at": "2026-11-07T22:46:12Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000015",
+        "id": 310000015,
+        "node_id": "RA_kwDO310000015",
+        "name": "DejaVu.exe",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/octet-stream",
+        "state": "uploaded",
+        "size": 812544,
+        "digest": "sha256:0f53521e0983da197eba7ffa938813a61156798f725a26d7952f4e37627e7a5a",
+        "download_count": 100,
+        "created_at": "2026-11-07T22:46:12Z",
+        "updated_at": "2026-11-07T22:46:12Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v1.5.1/DejaVu.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000016",
+        "id": 310000016,
+        "node_id": "RA_kwDO310000016",
+        "name": "DejaVu-self-contained.zip",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/zip",
+        "state": "uploaded",
+        "size": 71303168,
+        "digest": "sha256:0ad9ad5caa1c29da47b5e096ac44b2d272ac46b734f6e5ed223d9bc227d54b93",
+        "download_count": 100,
+        "created_at": "2026-11-07T22:46:12Z",
+        "updated_at": "2026-11-07T22:46:12Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v1.5.1/DejaVu-self-contained.zip"
+      }
+    ],
+    "tarball_url": "https://api.github.com/repos/blancodagoat/DejaVu/tarball/v1.5.1",
+    "zipball_url": "https://api.github.com/repos/blancodagoat/DejaVu/zipball/v1.5.1",
+    "body": "Release notes for v1.5.1."
+  },
+  {
+    "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000007",
+    "assets_url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/260000007/assets",
+    "upload_url": "https://uploads.github.com/repos/blancodagoat/DejaVu/releases/260000007/assets{?name,label}",
+    "html_url": "https://github.com/blancodagoat/DejaVu/releases/tag/v1.5.0",
+    "id": 260000007,
+    "author": {
+      "login": "blancodagoat",
+      "id": 10000001,
+      "type": "User",
+      "site_admin": false
+    },
+    "node_id": "RE_kwDO260000007",
+    "tag_name": "v1.5.0",
+    "target_commitish": "e1-public",
+    "name": "DejaVu 1.5.0",
+    "draft": false,
+    "immutable": false,
+    "prerelease": false,
+    "created_at": "2026-11-07T21:01:02Z",
+    "updated_at": "2026-11-07T21:01:02Z",
+    "published_at": "2026-11-07T21:01:02Z",
+    "assets": [
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000017",
+        "id": 310000017,
+        "node_id": "RA_kwDO310000017",
+        "name": "DejaVu.exe",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/octet-stream",
+        "state": "uploaded",
+        "size": 812544,
+        "digest": "sha256:faa8a33a82a47131de16eebe6fe66c070f1a7438900d4e8db3a9945acaa74452",
+        "download_count": 100,
+        "created_at": "2026-11-07T21:01:02Z",
+        "updated_at": "2026-11-07T21:01:02Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v1.5.0/DejaVu.exe"
+      },
+      {
+        "url": "https://api.github.com/repos/blancodagoat/DejaVu/releases/assets/310000018",
+        "id": 310000018,
+        "node_id": "RA_kwDO310000018",
+        "name": "DejaVu-self-contained.zip",
+        "label": "",
+        "uploader": {
+          "login": "blancodagoat",
+          "id": 10000001,
+          "type": "User",
+          "site_admin": false
+        },
+        "content_type": "application/zip",
+        "state": "uploaded",
+        "size": 71303168,
+        "digest": "sha256:21ad9706fd32715f0e51313596c2a452cb8d7f55455a642f470a0bc39a5660fe",
+        "download_count": 100,
+        "created_at": "2026-11-07T21:01:02Z",
+        "updated_at": "2026-11-07T21:01:02Z",
+        "browser_download_url": "https://github.com/blancodagoat/DejaVu/releases/download/v1.5.0/DejaVu-self-contained.zip"
+      }
+    ],
+    "tarball_url": "https://api.github.com/repos/blancodagoat/DejaVu/tarball/v1.5.0",
+    "zipball_url": "https://api.github.com/repos/blancodagoat/DejaVu/zipball/v1.5.0",
+    "body": "Release notes for v1.5.0."
+  }
+]

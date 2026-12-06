@@ -1,7 +1,7 @@
 # Publishes a Forgejo release when a v2* tag is pushed. Not the documented release path.
 #
-# 2.0's public home is GitLab (gitlab.com/blancodadev/DejaVu), which has no Forgejo runner:
-# releases are made by hand, on the owner's go, with tools/release/release.ps1 (GitLab is its
+# 2.0's public home is GitHub (github.com/blancodagoat/DejaVu), and no workflow publishes there:
+# releases are made by hand, on the owner's go, with tools/release/release.ps1 (GitHub is its
 # default) from an e1-public checkout. This file stays for one case: a copy of a release on the
 # Forgejo repo blancodagoat/DejaVu, whose releases list shipped 1.5.x builds read for their
 # update check. It passes -Forge forgejo for that.

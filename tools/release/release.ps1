@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Publishes a DejaVu 2.x release on GitLab (the public home, the default) or on Forgejo, or
+  Publishes a DejaVu 2.x release on GitHub (the public home, the default) or on Forgejo, or
   rehearses it with -DryRun.
 
 .DESCRIPTION
@@ -9,14 +9,14 @@
   -ReleasesJson, with no network at all), never reads a token and prints each write it would
   make as "DRYRUN: <METHOD> <path> <body>". A real run is made by hand, on the owner's go only.
 
-  -Forge gitlab (default): https://gitlab.com/api/v4, project blancodadev/DejaVu (URL-encoded
-  in every path), token from GITLAB_TOKEN. GitLab has no draft release, so the assets go up
-  first as files of the generic package dejavu/<v>, are checked by name, byte size and SHA-256,
-  and only then is the release created, with links to them. Creating the release is the publish
-  step; a failure before it leaves no release. Package files left by an earlier failed run of
-  the same version are deleted before the upload. A tag that already exists must point at the
-  target commit. GitLab has no prerelease flag either: a beta is a plain release that the
-  update check skips by its tag.
+  -Forge github (default): https://api.github.com, repo blancodagoat/DejaVu, token from
+  GITHUB_TOKEN. Creates a draft release (a v2.0.0-beta.N tag is flagged prerelease), uploads
+  the assets to https://uploads.github.com (-UploadApi) with their Content-Type, verifies every
+  asset's name and byte size (and its SHA-256 when GitHub reports a digest), and only then
+  publishes it with PATCH draft=false. A failure before that leaves an unpublished draft, which
+  the next run of the same tag reuses after deleting its assets. A tag that already exists must
+  point at the target commit. With -Api set and no -UploadApi, uploads go to -Api too, so the
+  token never goes to a host that was not named.
 
   -Forge forgejo: https://git.blancodagoat.dev/api/v1, repo blancodagoat/DejaVu, token from
   FORGEJO_TOKEN. Creates a draft release, uploads the assets, verifies names and sizes, and
@@ -35,17 +35,18 @@
   4 setup missing; 5 version mismatch; 6 notices missing; 7 asset over 100 MB; 8 tag already
   published; 9 no token (real run); 10 an API call failed, or no -Target in a real run;
   11 the target is not a full commit sha or not on -Repo; 12 the target is not the -PublicBranch
-  tip; 13 the tag already exists on -Repo at another commit (GitLab).
+  tip; 13 the tag already exists on -Repo at another commit (GitHub).
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Tag,
-    [string]$Forge = 'gitlab',
+    [string]$Forge = 'github',
     [string]$Setup = '',
     [string]$NotesDir = '',
     [string]$Notices = '',
     [string]$CargoToml = '',
     [string]$Api = '',
+    [string]$UploadApi = '',
     [string]$Repo = '',
     [string]$Target = '',
     [string]$PublicBranch = 'e1-public',
@@ -111,22 +112,29 @@ if ($IsPre -and -not $Tag.StartsWith('v2.0.0-')) {
     Stop-With 2 "prerelease tags other than v2.0.0-* are not supported by the file-version mapping: $Tag"
 }
 
-if ($Forge -ceq 'gitlab') {
-    $IsGitLab = $true
-    $TokenName = 'GITLAB_TOKEN'
-    if ($Api -eq '') { $Api = 'https://gitlab.com/api/v4' }
-    if ($Repo -eq '') { $Repo = 'blancodadev/DejaVu' }
+if ($Forge -ceq 'github') {
+    $IsGitHub = $true
+    $TokenName = 'GITHUB_TOKEN'
+    if ($Api -eq '') {
+        $Api = 'https://api.github.com'
+        if ($UploadApi -eq '') { $UploadApi = 'https://uploads.github.com' }
+    }
+    if ($Repo -eq '') { $Repo = 'blancodagoat/DejaVu' }
+    # A custom -Api without -UploadApi: never send the token to uploads.github.com behind its back.
+    if ($UploadApi -eq '') { $UploadApi = $Api }
 }
 elseif ($Forge -ceq 'forgejo') {
-    $IsGitLab = $false
+    $IsGitHub = $false
     $TokenName = 'FORGEJO_TOKEN'
     if ($Api -eq '') { $Api = 'https://git.blancodagoat.dev/api/v1' }
     if ($Repo -eq '') { $Repo = 'blancodagoat/DejaVu' }
+    $UploadApi = $Api
 }
 else {
-    Stop-With 2 "unknown -Forge: $Forge (expected gitlab or forgejo)"
+    Stop-With 2 "unknown -Forge: $Forge (expected github or forgejo)"
 }
 $Api = $Api.TrimEnd('/')
+$UploadApi = $UploadApi.TrimEnd('/')
 
 if ($ReleasesJson -ne '' -and -not $DryRun) {
     Stop-With 2 '-ReleasesJson is an offline fixture and needs -DryRun'
@@ -170,16 +178,11 @@ if ($DryRun) { Say "DRYRUN: target $Target (from $TargetFrom)" }
 
 $EncTag = [Uri]::EscapeDataString($Tag)
 $EncBranch = [Uri]::EscapeDataString($PublicBranch)
-if ($IsGitLab) {
-    $RepoPath = '/projects/' + [Uri]::EscapeDataString($Repo)
-    $CommitPath = "$RepoPath/repository/commits/$Target"
-    $BranchPath = "$RepoPath/repository/branches/$EncBranch"
-}
-else {
-    $RepoPath = "/repos/$Repo"
-    $CommitPath = "$RepoPath/git/commits/$Target"
-    $BranchPath = "$RepoPath/branches/$EncBranch"
-}
+$RepoPath = "/repos/$Repo"
+$CommitPath = "$RepoPath/git/commits/$Target"
+$BranchPath = "$RepoPath/branches/$EncBranch"
+# The branches API names the tip commit.sha on GitHub and commit.id on Forgejo.
+if ($IsGitHub) { $BranchShaField = 'sha' } else { $BranchShaField = 'id' }
 
 # ---------------------------------------------------------------- HTTP (curl.exe, token in a temp config)
 
@@ -189,24 +192,39 @@ function Quote-Curl([string]$s) {
     return '"' + $s.Replace('\', '\\').Replace('"', '\"') + '"'
 }
 
-# Returns @{ Status; Body }. Never prints the token; the config file holds it. With an attachment,
-# Forgejo gets a multipart form and GitLab a plain PUT of the file.
+function Get-ContentType([string]$name) {
+    if ($name.EndsWith('.exe')) { return 'application/octet-stream' }
+    return 'text/plain'
+}
+
+# Returns @{ Status; Body }. Never prints the token; the config file holds it. A path that is a
+# full URL (a GitHub upload) is used as it is; any other path is relative to -Api. With an
+# attachment, Forgejo gets a multipart form and GitHub the raw file with its Content-Type.
 function Invoke-Curl([string]$method, [string]$path, [string]$jsonBody, [string]$attachName, [string]$attachPath, [bool]$auth) {
     if (-not (Test-Path -LiteralPath $TempDir)) { [void](New-Item -ItemType Directory -Force -Path $TempDir) }
     $id = [guid]::NewGuid().ToString('N')
     $cfg = Join-Path $TempDir "$id.cfg"
     $out = Join-Path $TempDir "$id.out"
+    $url = $path
+    if ($path -notmatch '^https?://') { $url = $Api + $path }
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add('url = ' + (Quote-Curl ($Api + $path)))
+    $lines.Add('url = ' + (Quote-Curl $url))
     $lines.Add('request = ' + (Quote-Curl $method))
     $lines.Add('output = ' + (Quote-Curl $out))
     $lines.Add('write-out = "%{http_code}"')
     $lines.Add('silent')
     $lines.Add('show-error')
     $lines.Add('max-time = 600')
-    $lines.Add('header = "Accept: application/json"')
+    if ($IsGitHub) {
+        $lines.Add('header = "Accept: application/vnd.github+json"')
+        $lines.Add('header = "X-GitHub-Api-Version: 2022-11-28"')
+        $lines.Add('header = "User-Agent: DejaVu-release"')
+    }
+    else {
+        $lines.Add('header = "Accept: application/json"')
+    }
     if ($auth) {
-        if ($IsGitLab) { $lines.Add('header = ' + (Quote-Curl "PRIVATE-TOKEN: $Token")) }
+        if ($IsGitHub) { $lines.Add('header = ' + (Quote-Curl "Authorization: Bearer $Token")) }
         else { $lines.Add('header = ' + (Quote-Curl "Authorization: token $Token")) }
     }
     if ($jsonBody -ne '') {
@@ -216,7 +234,10 @@ function Invoke-Curl([string]$method, [string]$path, [string]$jsonBody, [string]
         $lines.Add('data-binary = ' + (Quote-Curl ('@' + $bodyFile)))
     }
     if ($attachName -ne '') {
-        if ($IsGitLab) { $lines.Add('upload-file = ' + (Quote-Curl $attachPath)) }
+        if ($IsGitHub) {
+            $lines.Add('header = ' + (Quote-Curl ('Content-Type: ' + (Get-ContentType $attachName))))
+            $lines.Add('data-binary = ' + (Quote-Curl ('@' + $attachPath)))
+        }
         else { $lines.Add('form = ' + (Quote-Curl ('attachment=@' + $attachPath + ';filename=' + $attachName))) }
     }
     [IO.File]::WriteAllText($cfg, ($lines -join "`n") + "`n", $Utf8)
@@ -264,7 +285,7 @@ else {
         # No local ref (the runner): the public repo's branch tip decides.
         $RemoteSha = ''
         if ($rb.Status -eq '200') {
-            try { $RemoteSha = [string](Get-Prop (Get-Prop (ConvertFrom-Json $rb.Body) 'commit' $null) 'id' '') }
+            try { $RemoteSha = [string](Get-Prop (Get-Prop (ConvertFrom-Json $rb.Body) 'commit' $null) $BranchShaField '') }
             catch { $RemoteSha = '' }
         }
         if ($RemoteSha -cnotmatch '^[0-9a-f]{40}\z') {
@@ -342,11 +363,11 @@ $SetupName = "DejaVu-Setup-$Version.exe"
 $ShaName = "$SetupName.sha256"
 $NoticesName = 'THIRD-PARTY-NOTICES.txt'
 
-# Forgejo sits behind Cloudflare's 100 MB request cap. GitLab takes more, but a setup this
+# Forgejo sits behind Cloudflare's 100 MB request cap. GitHub takes more, but a setup this
 # large means the build went wrong (2.0's is about 41 MB), so the cap holds for both.
 foreach ($pair in @(@($SetupName, $Setup), @($NoticesName, $Notices))) {
     if ((Get-Item -LiteralPath $pair[1]).Length -gt $MaxAsset) {
-        if ($IsGitLab) { Stop-With 7 "asset over the 100 MB cap: $($pair[0]); a 2.0 setup is about 41 MB, so check the build first" }
+        if ($IsGitHub) { Stop-With 7 "asset over the 100 MB cap: $($pair[0]); a 2.0 setup is about 41 MB, so check the build first" }
         Stop-With 7 "asset over Cloudflare's 100 MB cap: $($pair[0]); upload it server-side (see the checklist)"
     }
 }
@@ -399,33 +420,11 @@ $Title = "DejaVu $Version"
 if ($HasNotes) { $Body = [IO.File]::ReadAllText($NotesFile) }
 else { $Body = "Prerelease $Tag. Betas never show up in the update check." }
 
-# GitLab: the generic package that holds the files, and the release that links to them.
-$PackageName = 'dejavu'
-$PackagePath = "$RepoPath/packages/generic/$PackageName/" + [Uri]::EscapeDataString($Version)
-$PackagesQuery = "$RepoPath/packages?package_type=generic&package_name=$PackageName&package_version=" + [Uri]::EscapeDataString($Version)
-
-if ($IsGitLab) {
-    $links = @()
-    foreach ($a in $Assets) {
-        $enc = [Uri]::EscapeDataString($a.Name)
-        $links += '{"name":' + (ConvertTo-JsonText $a.Name) +
-            ',"url":' + (ConvertTo-JsonText "$Api$PackagePath/$enc") +
-            ',"direct_asset_path":' + (ConvertTo-JsonText "/downloads/$($a.Name)") +
-            ',"link_type":"package"}'
-    }
-    $CreateJson = '{"tag_name":' + (ConvertTo-JsonText $Tag) +
-        ',"ref":' + (ConvertTo-JsonText $Target) +
-        ',"name":' + (ConvertTo-JsonText $Title) +
-        ',"description":' + (ConvertTo-JsonText $Body) +
-        ',"assets":{"links":[' + ($links -join ',') + ']}}'
-}
-else {
-    $CreateJson = '{"draft":true,"prerelease":' + (Get-BoolText $IsPre) +
-        ',"tag_name":' + (ConvertTo-JsonText $Tag) +
-        ',"name":' + (ConvertTo-JsonText $Title) +
-        ',"target_commitish":' + (ConvertTo-JsonText $Target) +
-        ',"body":' + (ConvertTo-JsonText $Body) + '}'
-}
+$CreateJson = '{"draft":true,"prerelease":' + (Get-BoolText $IsPre) +
+    ',"tag_name":' + (ConvertTo-JsonText $Tag) +
+    ',"name":' + (ConvertTo-JsonText $Title) +
+    ',"target_commitish":' + (ConvertTo-JsonText $Target) +
+    ',"body":' + (ConvertTo-JsonText $Body) + '}'
 $PublishJson = '{"draft":false}'
 
 function Read-Releases([string]$text) {
@@ -441,18 +440,22 @@ function Read-Releases([string]$text) {
 }
 
 function Get-PageUrl($release) {
-    $u = [string](Get-Prop (Get-Prop $release '_links' $null) 'self' '')
-    if ($u -eq '') { $u = [string](Get-Prop $release 'html_url' '') }
-    return $u
+    return [string](Get-Prop $release 'html_url' '')
 }
 
-# GitLab: the dejavu/<Version> packages (the filter on the name is a substring match).
-function Find-Packages([string]$text) {
-    $found = @()
-    foreach ($p in (Read-Releases $text)) {
-        if ([string](Get-Prop $p 'name' '') -ceq $PackageName -and [string](Get-Prop $p 'version' '') -ceq $Version) { $found += $p }
-    }
-    return @($found)
+$Base = "$RepoPath/releases"
+
+# GitHub deletes an asset by its own id; Forgejo under its release.
+function Get-AssetDeletePath($rid, $aid) {
+    if ($IsGitHub) { return "$Base/assets/$aid" }
+    return "$Base/$rid/assets/$aid"
+}
+
+# GitHub takes uploads on its own host (-UploadApi); Forgejo on -Api.
+function Get-UploadPath($rid, [string]$name) {
+    $enc = [Uri]::EscapeDataString($name)
+    if ($IsGitHub) { return "$UploadApi$Base/$rid/assets?name=$enc" }
+    return "$Base/$rid/assets?name=$enc"
 }
 
 # ---------------------------------------------------------------- reads (anonymous GETs in a dry run)
@@ -460,17 +463,49 @@ function Find-Packages([string]$text) {
 $Existing = @()
 $Lookup = $null
 $Stale = @()
-if ($IsGitLab) {
-    $TagUrlPath = "$RepoPath/releases/$EncTag"
-    $ListPath = "$RepoPath/releases?per_page=10"
+if ($IsGitHub) {
+    $TagUrlPath = "$Base/tags/$EncTag"
+    $ListPath = "$Base`?per_page=10"
     $WindowQuery = '?per_page=10'
+    # GitHub's list shows drafts to a token with push access; it has no draft filter.
+    $DraftsPath = "$Base`?per_page=100"
 }
 else {
-    $TagUrlPath = "$RepoPath/releases/tags/$Tag"
-    $ListPath = "$RepoPath/releases?limit=10"
+    $TagUrlPath = "$Base/tags/$Tag"
+    $ListPath = "$Base`?limit=10"
     $WindowQuery = '?limit=10'
+    $DraftsPath = "$Base`?draft=true&limit=50"
 }
-$TagRefPath = "$RepoPath/repository/tags/$EncTag"
+$TagRefPath = "$RepoPath/git/ref/tags/$EncTag"
+
+# GitHub: the commit a tag names, following annotated tag objects; '' when there is no such tag.
+function Resolve-RemoteTag([bool]$auth) {
+    if ($DryRun) { Say "DRYRUN: GET $Api$TagRefPath" }
+    $r = Invoke-Curl 'GET' $TagRefPath '' '' '' $auth
+    if ($r.Status -eq '404') { return '' }
+    if ($r.Status -ne '200') {
+        Say "API read failed: GET $TagRefPath -> HTTP $($r.Status)"
+        exit 10
+    }
+    $obj = $null
+    try { $obj = Get-Prop (ConvertFrom-Json $r.Body) 'object' $null } catch { $obj = $null }
+    for ($i = 0; $i -lt 5; $i++) {
+        $type = [string](Get-Prop $obj 'type' '')
+        $sha = [string](Get-Prop $obj 'sha' '')
+        if ($sha -cnotmatch '^[0-9a-f]{40}\z') { break }
+        if ($type -ceq 'commit') { return $sha }
+        if ($type -cne 'tag') { break }
+        $p = "$RepoPath/git/tags/$sha"
+        if ($DryRun) { Say "DRYRUN: GET $Api$p" }
+        $r = Invoke-Curl 'GET' $p '' '' '' $auth
+        if ($r.Status -ne '200') {
+            Say "API read failed: GET $p -> HTTP $($r.Status)"
+            exit 10
+        }
+        try { $obj = Get-Prop (ConvertFrom-Json $r.Body) 'object' $null } catch { $obj = $null }
+    }
+    Stop-With 13 "tag $Tag already exists on $Repo but does not name a commit; delete the tag or release its commit"
+}
 
 try {
     if ($ReleasesJson -ne '') {
@@ -479,9 +514,8 @@ try {
         foreach ($r in $Existing) {
             if ((Get-Prop $r 'tag_name' '') -ceq $Tag) { $Lookup = $r; break }
         }
-        if ($IsGitLab) {
+        if ($IsGitHub) {
             Say "DRYRUN: a real run checks GET $Api$TagRefPath (a tag $Tag that exists must point at the target)"
-            Say "DRYRUN: a real run reads GET $Api$PackagesQuery and deletes stale package files first"
         }
     }
     else {
@@ -493,22 +527,14 @@ try {
             Say "API read failed: GET $TagUrlPath -> HTTP $($r.Status)"
             exit 10
         }
-        if ($IsGitLab) {
-            # POST /releases with a ref creates the tag, but ignores the ref when the tag exists.
-            if ($DryRun) { Say "DRYRUN: GET $Api$TagRefPath" }
-            $r = Invoke-Curl 'GET' $TagRefPath '' '' '' $auth
-            if ($r.Status -eq '200') {
-                $tagSha = ''
-                try { $tagSha = [string](Get-Prop (Get-Prop (ConvertFrom-Json $r.Body) 'commit' $null) 'id' '') }
-                catch { $tagSha = '' }
+        if ($IsGitHub) {
+            # Publishing a draft creates its tag at target_commitish, but ignores it when the tag exists.
+            $tagSha = Resolve-RemoteTag $auth
+            if ($tagSha -ne '') {
                 if ($tagSha -cne $Target) {
                     Stop-With 13 "tag $Tag already exists on $Repo at $tagSha, not at the target $Target; delete the tag or release its commit"
                 }
                 Say "tag $Tag exists on $Repo at the target"
-            }
-            elseif ($r.Status -ne '404') {
-                Say "API read failed: GET $TagRefPath -> HTTP $($r.Status)"
-                exit 10
             }
         }
         if ($DryRun) { Say "DRYRUN: GET $Api$ListPath" }
@@ -518,30 +544,25 @@ try {
             exit 10
         }
         $Existing = Read-Releases $r.Body
-        if ($IsGitLab) {
-            if ($DryRun) { Say "DRYRUN: GET $Api$PackagesQuery" }
-            $r = Invoke-Curl 'GET' $PackagesQuery '' '' '' $auth
-            if ($r.Status -ne '200') {
-                Say "API read failed: GET $PackagesQuery -> HTTP $($r.Status)"
-                exit 10
-            }
-            $Stale = @(Find-Packages $r.Body)
-        }
-        elseif ($null -eq $Lookup -and -not $DryRun) {
-            # A draft has no tag yet, so the tag lookup may miss it; the authenticated list shows drafts.
-            $r = Invoke-Curl 'GET' "$RepoPath/releases?draft=true&limit=50" '' '' '' $true
+        if ($null -eq $Lookup -and -not $DryRun) {
+            # A draft has no tag yet, so the tag lookup misses it; the authenticated list shows drafts.
+            $r = Invoke-Curl 'GET' $DraftsPath '' '' '' $true
             if ($r.Status -eq '200') {
                 foreach ($d in (Read-Releases $r.Body)) {
                     if ((Get-Prop $d 'tag_name' '') -ceq $Tag) { $Lookup = $d; break }
                 }
+            }
+            elseif ($IsGitHub) {
+                # Without it a leftover draft would get a twin; GitHub's list must answer.
+                Say "API read failed: GET $DraftsPath -> HTTP $($r.Status)"
+                exit 10
             }
         }
     }
 
     $ReuseId = $null
     if ($null -ne $Lookup) {
-        # GitLab has no drafts: any release on the tag is out (an upcoming one is public too).
-        if ($IsGitLab -or -not (Get-Prop $Lookup 'draft' $false)) {
+        if (-not (Get-Prop $Lookup 'draft' $false)) {
             Stop-With 8 "tag $Tag already has a published release: $(Get-PageUrl $Lookup)"
         }
         $ReuseId = Get-Prop $Lookup 'id' 0
@@ -555,7 +576,7 @@ try {
     foreach ($r in $Existing) {
         $t = [string](Get-Prop $r 'tag_name' '')
         if ($t -ceq $Tag) { continue }
-        $final = (-not (Get-Prop $r 'draft' $false)) -and (-not (Get-Prop $r 'prerelease' $false)) -and (-not (Get-Prop $r 'upcoming_release' $false))
+        $final = (-not (Get-Prop $r 'draft' $false)) -and (-not (Get-Prop $r 'prerelease' $false))
         $sim.Add(@{ Tag = $t; Final = $final })
     }
     $bestIndex = -1
@@ -578,99 +599,44 @@ try {
 
     # ------------------------------------------------------------ writes
     if ($DryRun) {
-        if ($IsGitLab) {
-            foreach ($p in $Stale) {
-                Say ("DRYRUN: DELETE {0}/packages/{1} (stale {2} {3})" -f $RepoPath, (Get-Prop $p 'id' 0), $PackageName, $Version)
+        if ($null -ne $ReuseId) {
+            foreach ($a in $Stale) {
+                Say ("DRYRUN: DELETE {0} ({1})" -f (Get-AssetDeletePath $ReuseId (Get-Prop $a 'id' 0)), (Get-Prop $a 'name' ''))
             }
-            foreach ($a in $Assets) {
-                Say ("DRYRUN: PUT {0}/{1} file, {2} bytes" -f $PackagePath, [Uri]::EscapeDataString($a.Name), $a.Size)
-            }
-            Say ("DRYRUN: GET {0} and GET {1}/packages/<id>/package_files?per_page=100 (verify every asset name, byte size and SHA-256)" -f $PackagesQuery, $RepoPath)
-            Say ("DRYRUN: POST {0}/releases {1}" -f $RepoPath, (Short $CreateJson))
+            Say ("DRYRUN: PATCH {0}/{1} {2}" -f $Base, $ReuseId, (Short $CreateJson))
+            $rid = $ReuseId
         }
         else {
-            $base = "$RepoPath/releases"
-            if ($null -ne $ReuseId) {
-                foreach ($a in $Stale) {
-                    Say ("DRYRUN: DELETE {0}/{1}/assets/{2} ({3})" -f $base, $ReuseId, (Get-Prop $a 'id' 0), (Get-Prop $a 'name' ''))
-                }
-                Say ("DRYRUN: PATCH {0}/{1} {2}" -f $base, $ReuseId, (Short $CreateJson))
-                $rid = $ReuseId
+            Say ("DRYRUN: POST {0} {1}" -f $Base, (Short $CreateJson))
+            $rid = '<id>'
+        }
+        foreach ($a in $Assets) {
+            if ($IsGitHub) {
+                Say ("DRYRUN: POST {0} Content-Type {1}, {2} bytes" -f (Get-UploadPath $rid $a.Name), (Get-ContentType $a.Name), $a.Size)
             }
             else {
-                Say ("DRYRUN: POST {0} {1}" -f $base, (Short $CreateJson))
-                $rid = '<id>'
+                Say ("DRYRUN: POST {0}/{1}/assets?name={2} multipart attachment, {3} bytes" -f $Base, $rid, $a.Name, $a.Size)
             }
-            foreach ($a in $Assets) {
-                Say ("DRYRUN: POST {0}/{1}/assets?name={2} multipart attachment, {3} bytes" -f $base, $rid, $a.Name, $a.Size)
-            }
-            Say ("DRYRUN: GET {0}/{1} (verify every asset name and byte size)" -f $base, $rid)
-            Say ("DRYRUN: PATCH {0}/{1} {2}" -f $base, $rid, $PublishJson)
         }
+        if ($IsGitHub) { Say ("DRYRUN: GET {0}/{1} (verify every asset name, byte size and upload state, and its SHA-256 when GitHub gives a digest)" -f $Base, $rid) }
+        else { Say ("DRYRUN: GET {0}/{1} (verify every asset name and byte size)" -f $Base, $rid) }
+        Say ("DRYRUN: PATCH {0}/{1} {2}" -f $Base, $rid, $PublishJson)
         Say $window
         if ($newer -ge 10) { Say "DRYRUN: WARNING $WindowWarning" }
         exit 0
     }
 
-    if ($IsGitLab) {
-        foreach ($p in $Stale) {
-            $r = Invoke-Curl 'DELETE' ("$RepoPath/packages/" + (Get-Prop $p 'id' 0)) '' '' '' $true
-            if ($r.Status -ne '204' -and $r.Status -ne '200') { Fail-Write "DELETE stale package $(Get-Prop $p 'id' 0)" $r }
-            Say "deleted stale package $(Get-Prop $p 'id' 0) ($PackageName $Version)"
-        }
-        foreach ($a in $Assets) {
-            $r = Invoke-Curl 'PUT' ("$PackagePath/" + [Uri]::EscapeDataString($a.Name)) '' $a.Name $a.Path $true
-            if ($r.Status -ne '201' -and $r.Status -ne '200') { Fail-Write "PUT package file $($a.Name); no release was created" $r }
-            Say "uploaded $($a.Name) ($($a.Size) bytes)"
-        }
-        $r = Invoke-Curl 'GET' $PackagesQuery '' '' '' $true
-        if ($r.Status -ne '200') { Fail-Write "GET $PackagesQuery; no release was created" $r }
-        $pkgs = @(Find-Packages $r.Body)
-        if ($pkgs.Count -ne 1) {
-            Say "verification failed: expected one $PackageName $Version package, found $($pkgs.Count); no release was created"
-            exit 10
-        }
-        $pkgId = Get-Prop $pkgs[0] 'id' 0
-        $r = Invoke-Curl 'GET' "$RepoPath/packages/$pkgId/package_files?per_page=100" '' '' '' $true
-        if ($r.Status -ne '200') { Fail-Write "GET package files of $pkgId; no release was created" $r }
-        # The newest file of each name counts.
-        $have = @{}
-        foreach ($f in @(Read-Releases $r.Body | Sort-Object { [long](Get-Prop $_ 'id' 0) })) {
-            $have[[string](Get-Prop $f 'file_name' '')] = $f
-        }
-        foreach ($a in $Assets) {
-            $f = $null
-            if ($have.ContainsKey($a.Name)) { $f = $have[$a.Name] }
-            $sum = [string](Get-Prop $f 'file_sha256' '')
-            if ($null -eq $f -or [long](Get-Prop $f 'size' -1) -ne [long]$a.Size -or ($sum -ne '' -and $sum -ne $a.Sha256)) {
-                Say "verification failed: $($a.Name) is missing, or its size or SHA-256 differs, in package $pkgId; no release was created"
-                exit 10
-            }
-            # A missing hash would leave only name and size checked.
-            if ($sum -eq '') {
-                Say "verification failed: GitLab gave no SHA-256 for $($a.Name) in package $pkgId; no release was created"
-                exit 10
-            }
-        }
-        $r = Invoke-Curl 'POST' "$RepoPath/releases" $CreateJson '' '' $true
-        if ($r.Status -ne '201' -and $r.Status -ne '200') { Fail-Write "POST release; the package files stay in $pkgId" $r }
-        $pub = ConvertFrom-Json $r.Body
-        Say "published: $(Get-PageUrl $pub)"
-        if ($newer -ge 10) { Say "WARNING: $WindowWarning" }
-        exit 0
-    }
-
     if ($null -ne $ReuseId) {
         foreach ($a in $Stale) {
-            $r = Invoke-Curl 'DELETE' ("$RepoPath/releases/$ReuseId/assets/" + (Get-Prop $a 'id' 0)) '' '' '' $true
+            $r = Invoke-Curl 'DELETE' (Get-AssetDeletePath $ReuseId (Get-Prop $a 'id' 0)) '' '' '' $true
             if ($r.Status -ne '204' -and $r.Status -ne '200') { Fail-Write "DELETE stale asset $(Get-Prop $a 'name' '')" $r }
         }
-        $r = Invoke-Curl 'PATCH' "$RepoPath/releases/$ReuseId" $CreateJson '' '' $true
+        $r = Invoke-Curl 'PATCH' "$Base/$ReuseId" $CreateJson '' '' $true
         if ($r.Status -ne '200') { Fail-Write "PATCH draft $ReuseId" $r }
         $id = $ReuseId
     }
     else {
-        $r = Invoke-Curl 'POST' "$RepoPath/releases" $CreateJson '' '' $true
+        $r = Invoke-Curl 'POST' $Base $CreateJson '' '' $true
         if ($r.Status -ne '201' -and $r.Status -ne '200') { Fail-Write 'POST release' $r }
         $id = (Get-Prop (ConvertFrom-Json $r.Body) 'id' 0)
         if (-not $id) { Fail-Write 'POST release (no id in the answer)' $r }
@@ -678,25 +644,38 @@ try {
     Say "draft release $id"
 
     foreach ($a in $Assets) {
-        $enc = [Uri]::EscapeDataString($a.Name)
-        $r = Invoke-Curl 'POST' "$RepoPath/releases/$id/assets?name=$enc" '' $a.Name $a.Path $true
-        if ($r.Status -ne '201' -and $r.Status -ne '200') { Fail-Write "POST asset $($a.Name)" $r }
+        $r = Invoke-Curl 'POST' (Get-UploadPath $id $a.Name) '' $a.Name $a.Path $true
+        if ($r.Status -ne '201' -and $r.Status -ne '200') { Fail-Write "POST asset $($a.Name); the draft $id is left unpublished" $r }
         Say "uploaded $($a.Name) ($($a.Size) bytes)"
     }
 
-    $r = Invoke-Curl 'GET' "$RepoPath/releases/$id" '' '' '' $true
+    $r = Invoke-Curl 'GET' "$Base/$id" '' '' '' $true
     if ($r.Status -ne '200') { Fail-Write "GET release $id" $r }
     $rel = ConvertFrom-Json $r.Body
     $have = @{}
-    foreach ($a in @(Get-Prop $rel 'assets' @())) { $have[[string](Get-Prop $a 'name' '')] = [long](Get-Prop $a 'size' -1) }
+    foreach ($a in @(Get-Prop $rel 'assets' @())) { $have[[string](Get-Prop $a 'name' '')] = $a }
     foreach ($a in $Assets) {
-        if (-not $have.ContainsKey($a.Name) -or $have[$a.Name] -ne [long]$a.Size) {
+        $f = $null
+        if ($have.ContainsKey($a.Name)) { $f = $have[$a.Name] }
+        if ($null -eq $f -or [long](Get-Prop $f 'size' -1) -ne [long]$a.Size) {
             Say "verification failed: $($a.Name) is missing or has the wrong size on the draft; the draft $id is left unpublished"
             exit 10
         }
+        if ($IsGitHub) {
+            $state = [string](Get-Prop $f 'state' '')
+            if ($state -cne 'uploaded') {
+                Say "verification failed: $($a.Name) is in state '$state', not uploaded; the draft $id is left unpublished"
+                exit 10
+            }
+            $digest = [string](Get-Prop $f 'digest' '')
+            if ($digest -ne '' -and $digest -cne "sha256:$($a.Sha256)") {
+                Say "verification failed: $($a.Name) has the digest $digest, not sha256:$($a.Sha256); the draft $id is left unpublished"
+                exit 10
+            }
+        }
     }
 
-    $r = Invoke-Curl 'PATCH' "$RepoPath/releases/$id" $PublishJson '' '' $true
+    $r = Invoke-Curl 'PATCH' "$Base/$id" $PublishJson '' '' $true
     if ($r.Status -ne '200') { Fail-Write "PATCH publish $id" $r }
     $pub = ConvertFrom-Json $r.Body
     Say "published: $(Get-PageUrl $pub)"
