@@ -10,7 +10,7 @@
 
 `any GPU` · `no account` · `no uploads` · `no telemetry`
 
-<img src="assets/screenshot.png" width="760" alt="The Clips home: a grid of saved clips with game names, lengths and thumbnails">
+<a href="https://blancodagoat.dev/video/dejavu-2.mp4"><img src="assets/trailer.jpg" width="760" alt="Play the DejaVu 2.0 video (42 seconds)"></a>
 
 </div>
 
@@ -27,6 +27,8 @@ You do not have to wait for the buffer to fill: press the key ninety seconds aft
 Press <kbd>Alt</kbd>+<kbd>F11</kbd> for a screenshot instead: the current frame lands next to your clips as `eldenring_2026-08-11_224513.png`, with the same chime and balloon. It shows in the window next to your clips; open it to view, copy, star or delete it.
 
 Open the window from the tray to browse your clips. It has four pages: Clips, Starred, Games and Settings.
+
+<img src="assets/screenshot.png" width="760" alt="The Clips home: a grid of saved clips with game names, lengths and thumbnails">
 
 **Get it:** `DejaVu-Setup-<version>.exe` from the [latest release](https://github.com/blancodagoat/DejaVu/releases/latest). Setup installs for your user only, needs no administrator rights and puts DejaVu in `%LOCALAPPDATA%\Programs\DejaVu`.
 
