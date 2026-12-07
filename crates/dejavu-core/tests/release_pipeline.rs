@@ -426,12 +426,11 @@ fn dry_run_default_outdir_is_temp() {
     assert_eq!(r.code, 0, "{}", r.text);
     let line = r.lines_with("DRYRUN: OutDir ")[0];
     let dir = PathBuf::from(line.trim_start_matches("DRYRUN: OutDir ").trim());
-    let temp = std::env::temp_dir().to_string_lossy().to_lowercase();
-    let temp = temp.trim_end_matches('\\');
-    assert!(
-        dir.to_string_lossy().to_lowercase().starts_with(temp),
-        "{dir:?} not under {temp}"
-    );
+    // Canonical on both sides: a runner's TEMP can be an 8.3 short path (RUNNER~1) while
+    // the script reports the long one.
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let canon = std::fs::canonicalize(&dir).unwrap();
+    assert!(canon.starts_with(&temp), "{dir:?} not under {temp:?}");
     assert!(dir.join("DejaVu-Setup-2.0.0.exe.sha256").exists());
     let _ = fs::remove_dir_all(&dir);
 }
