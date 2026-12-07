@@ -371,6 +371,12 @@ pub fn write_detail_fixture_marked(
     if codec == FixtureCodec::Av1 && !crate::engine::av1_available() {
         return Err("no AV1 encoder".into());
     }
+    if codec == FixtureCodec::Av1 && !av1_reads_back_at(w, h) {
+        println!(
+            "AV1 at {w}x{h} does not read back through Media Foundation on this PC's encoder (NVIDIA's MFT pads frames below 1920x1088): no AV1 fixture"
+        );
+        return Err("no AV1 encoder".into());
+    }
     if w < 128
         || h < 128
         || !w.is_multiple_of(2)

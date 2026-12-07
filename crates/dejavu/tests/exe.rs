@@ -2383,7 +2383,9 @@ fn no_hw_av1_shrink_end_to_end() {
     let (av1, h264) = (home.clips.join(&av1_name), home.clips.join(&h264_name));
     {
         let _com = dejavu_win::com::ComGuard::mta();
-        write_detail_fixture_as(&av1, 1280, 720, 30, 10, 1, FixtureCodec::Av1).expect("AV1");
+        // 1080p: NVIDIA's AV1 MFT writes smaller AV1 that Media Foundation cannot read
+        // back (`Av1Gate::try_claim_self_test`), so a smaller source would never decode.
+        write_detail_fixture_as(&av1, 1920, 1080, 30, 10, 1, FixtureCodec::Av1).expect("AV1");
         write_detail_fixture_as(&h264, 1280, 720, 30, 10, 1, FixtureCodec::H264).expect("H.264");
     }
     let mtime = SystemTime::now() - Duration::from_secs(2 * 3600);
