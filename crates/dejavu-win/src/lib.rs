@@ -13,6 +13,7 @@ pub mod imaging;
 pub mod io_priority;
 pub mod mf;
 pub mod native;
+pub mod nvenc;
 pub mod paths;
 pub mod player;
 pub mod policy;

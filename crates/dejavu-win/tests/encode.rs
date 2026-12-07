@@ -960,3 +960,55 @@ fn a_tagged_self_test_failure_retries_untagged() {
     assert!(!sink::colour_tags_on(), "the tags are off for the process");
     assert_eq!(log_count("AV1 self-test passed in "), passes + 1);
 }
+
+/// NVENC AV1 at `w`x`h`: a key frame then P frames, each a temporal unit; the sequence
+/// header (in the key frame and from `sequence_header()`) says exactly `w`x`h`, which
+/// NVIDIA's AV1 MFT does not below 1920x1088. `None`: no NVENC AV1 here (SKIP printed).
+fn nvenc_av1_at(w: u32, h: u32) -> Option<()> {
+    use dejavu_core::av1_obu::{find_sequence_header, obus};
+    use dejavu_win::nvenc::{Av1Encoder, Av1Settings};
+    let _com = ComGuard::mta();
+    let gpu = gpu()?;
+    let settings = Av1Settings {
+        width: w,
+        height: h,
+        fps: 60,
+        bitrate: bitrate_for(85),
+    };
+    let mut enc = match Av1Encoder::open(&gpu.device, settings) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("SKIP: no NVENC AV1 ({e})");
+            return None;
+        }
+    };
+    let (seq, _) = find_sequence_header(enc.sequence_header()).expect("sequence header");
+    assert_eq!((seq.max_width, seq.max_height), (w, h), "session header");
+    for i in 0..10u32 {
+        let src = texture(&gpu, w, h, (i * 20) as u8);
+        unsafe { gpu.context.CopyResource(enc.input(), &src) };
+        let p = enc
+            .encode(i == 0 || i == 5, i as i64 * frame_ticks(60))
+            .unwrap();
+        assert!(!p.data.is_empty(), "frame {i} empty");
+        assert!(obus(&p.data).is_ok(), "frame {i} is not OBUs");
+        assert_eq!(p.key, i == 0 || i == 5, "frame {i} key");
+        if p.key {
+            let (s, _) = find_sequence_header(&p.data).expect("key frame has a header");
+            assert_eq!((s.max_width, s.max_height), (w, h), "frame {i} header");
+        }
+    }
+    Some(())
+}
+
+#[test]
+#[ignore = "desktop"]
+fn nvenc_av1_small_frames_have_an_exact_header() {
+    nvenc_av1_at(640, 360);
+}
+
+#[test]
+#[ignore = "desktop"]
+fn nvenc_av1_1080p_has_an_exact_header() {
+    nvenc_av1_at(1920, 1080);
+}
