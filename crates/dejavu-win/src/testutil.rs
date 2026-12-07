@@ -5,7 +5,7 @@ use std::f64::consts::TAU;
 use std::path::Path;
 
 use dejavu_core::capture_math::{bitrate_for, frame_ticks, pack_rate, pack_size};
-use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VARIANT;
@@ -579,6 +579,42 @@ fn force_key(writer: &IMFSinkWriter, stream: u32) -> Result<()> {
     }
 }
 
+/// An NVENC session (NV12 input) for an AV1 fixture, or `None` where the recorder would
+/// not use NVENC either (no NVIDIA, the no-NVENC test hook, an odd size): the MFT then.
+fn fixture_nvenc(
+    spec: &FixtureSpec,
+    bitrate: u32,
+) -> Option<(crate::engine::device::GpuDevice, crate::nvenc::Av1Encoder)> {
+    if crate::engine::sink::simulate_no_nvenc() || crate::mf::simulate_no_hw_av1() {
+        return None;
+    }
+    crate::nvenc::api().ok()?;
+    let gpu = crate::engine::device::GpuDevice::create().ok()?;
+    let settings = crate::nvenc::Av1Settings {
+        width: spec.width,
+        height: spec.height,
+        fps: spec.fps,
+        bitrate,
+    };
+    let enc = crate::nvenc::Av1Encoder::open_nv12(&gpu.device, settings).ok()?;
+    Some((gpu, enc))
+}
+
+/// A sample holding a copy of `bytes`.
+fn memory_sample(bytes: &[u8]) -> Result<IMFSample> {
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(bytes.len() as u32)?;
+        let mut dest = std::ptr::null_mut();
+        buffer.Lock(&mut dest, None, None)?;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(bytes.len() as u32)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        Ok(sample)
+    }
+}
+
 fn video_type(subtype: &GUID, spec: &FixtureSpec) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
@@ -619,9 +655,16 @@ fn write(
     let (w, h) = (spec.width as usize, spec.height as usize);
     let ft = frame_ticks(spec.fps);
     unsafe {
-        // There is no software AV1 encoder in the box: AV1 needs the hardware MFT.
+        // There is no software AV1 encoder in the box: AV1 needs the hardware MFT, or
+        // NVENC on NVIDIA, as the recorder uses it (the MFT's AV1 below 1920x1088 does
+        // not read back on driver 621.47).
         let av1 = extras.codec == FixtureCodec::Av1;
-        let attrs = fixture_attrs(spec.fragmented, av1)?;
+        let mut nvenc = if av1 {
+            fixture_nvenc(spec, bitrate)
+        } else {
+            None
+        };
+        let attrs = fixture_attrs(spec.fragmented, av1 && nvenc.is_none())?;
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?;
 
         let subtype = if av1 {
@@ -631,9 +674,15 @@ fn write(
         };
         let out = video_type(&subtype, spec)?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
+        if let Some((_, enc)) = &nvenc {
+            out.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, enc.sequence_header())?;
+        }
         let vs = writer.AddStream(&out)?;
         let input = video_type(&MFVideoFormat_NV12, spec)?;
-        if let Some(gop) = extras.gop {
+        if nvenc.is_some() {
+            // Pass-through: NVENC's packets go in as they are.
+            writer.SetInputMediaType(vs, &out, None)?;
+        } else if let Some(gop) = extras.gop {
             // NVENC reads its GOP only when the encoder is created here; an encoder that
             // refuses the parameter fails the call and gets it through `ICodecAPI` alone.
             if writer
@@ -672,20 +721,39 @@ fn write(
             } else if varies && i > 0 {
                 fill_luma(&mut frame[..w * h], w, spec, extras, i as u32);
             }
-            let buffer = MFCreateMemoryBuffer(frame.len() as u32)?;
-            let mut dest = std::ptr::null_mut();
-            buffer.Lock(&mut dest, None, None)?;
-            std::ptr::copy_nonoverlapping(frame.as_ptr(), dest, frame.len());
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(frame.len() as u32)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
             let at = fixture_frame_time(extras, i, ft);
+            let sample = match &mut nvenc {
+                Some((gpu, enc)) => {
+                    gpu.context.UpdateSubresource(
+                        enc.input(),
+                        0,
+                        None,
+                        frame.as_ptr().cast(),
+                        w as u32,
+                        0,
+                    );
+                    // Keys where the MFT puts them: the GOP asked for, else once a
+                    // second (its default here), plus the forced ones.
+                    let gop = extras.gop.unwrap_or(spec.fps).max(1) as i64;
+                    let key = i % gop == 0 || extras.force_keys.contains(&(i as u32));
+                    let packet = enc
+                        .encode(key, at)
+                        .map_err(|e| windows::core::Error::new(E_FAIL, e))?;
+                    let data = dejavu_core::av1_obu::strip_for_mp4(&packet.data)
+                        .map_err(|e| windows::core::Error::new(E_FAIL, format!("{e:?}")))?;
+                    let sample = memory_sample(&data)?;
+                    sample.SetUINT32(&MFSampleExtension_CleanPoint, packet.key as u32)?;
+                    sample
+                }
+                None => {
+                    if extras.force_keys.contains(&(i as u32)) {
+                        force_key(&writer, vs)?;
+                    }
+                    memory_sample(&frame)?
+                }
+            };
             sample.SetSampleTime(at)?;
             sample.SetSampleDuration(fixture_frame_time(extras, i + 1, ft) - at)?;
-            if extras.force_keys.contains(&(i as u32)) {
-                force_key(&writer, vs)?;
-            }
             writer.WriteSample(vs, &sample)?;
 
             for &(a, track, hz) in &audio {

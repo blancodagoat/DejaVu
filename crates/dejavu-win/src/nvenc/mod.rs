@@ -33,7 +33,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -215,6 +217,8 @@ pub struct Av1Encoder {
     /// Declared after `input`; `Drop` destroys the session before either goes.
     _device: ID3D11Device,
     registered: NV_ENC_REGISTERED_PTR,
+    /// The input texture is NV12, not B8G8R8A8.
+    nv12: bool,
     /// Signalled when a frame is encoded (async mode), so the wait has a deadline;
     /// registered with the session once `registered_event` is set.
     event: HANDLE,
@@ -236,6 +240,20 @@ impl Av1Encoder {
     /// Opens a session on `device` at exactly `settings.width`x`settings.height`, the
     /// maximum size too, so the sequence header says what every frame is.
     pub fn open(device: &ID3D11Device, settings: Av1Settings) -> Result<Av1Encoder, String> {
+        Self::open_as(device, settings, false)
+    }
+
+    /// `open` with an NV12 input texture instead of B8G8R8A8: the frame is already YUV
+    /// (BT.709 video range), so NVENC converts nothing. The test fixtures use it.
+    pub fn open_nv12(device: &ID3D11Device, settings: Av1Settings) -> Result<Av1Encoder, String> {
+        Self::open_as(device, settings, true)
+    }
+
+    fn open_as(
+        device: &ID3D11Device,
+        settings: Av1Settings,
+        nv12: bool,
+    ) -> Result<Av1Encoder, String> {
         let api = api()?;
         if settings.width < 16 || settings.height < 16 || settings.fps == 0 {
             return Err(format!(
@@ -251,7 +269,18 @@ impl Av1Encoder {
             ..Default::default()
         };
         // Before the session, so nothing can fail between opening it and `Drop` owning it.
-        let input = texture(device, settings.width, settings.height)?;
+        if nv12 && (!settings.width.is_multiple_of(2) || !settings.height.is_multiple_of(2)) {
+            return Err(format!(
+                "NV12 needs an even size, not {}x{}",
+                settings.width, settings.height
+            ));
+        }
+        let format = if nv12 {
+            DXGI_FORMAT_NV12
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        };
+        let input = texture(device, settings.width, settings.height, format)?;
         api.reassert()?;
         let mut encoder: *mut c_void = std::ptr::null_mut();
         if let Err(e) = call!(api, nvEncOpenEncodeSessionEx, &mut open, &mut encoder) {
@@ -268,6 +297,7 @@ impl Av1Encoder {
             encoder,
             input,
             _device: device.clone(),
+            nv12,
             registered: std::ptr::null_mut(),
             event: HANDLE::default(),
             registered_event: false,
@@ -369,7 +399,7 @@ impl Av1Encoder {
             maxEncodeWidth: s.width,
             maxEncodeHeight: s.height,
             tuningInfo: NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LATENCY,
-            bufferFormat: _NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+            bufferFormat: self.buffer_format(),
             ..Default::default()
         };
         self.event = unsafe { CreateEventW(None, false, false, None) }
@@ -390,7 +420,7 @@ impl Av1Encoder {
             height: s.height,
             pitch: 0,
             resourceToRegister: self.input.as_raw(),
-            bufferFormat: _NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+            bufferFormat: self.buffer_format(),
             bufferUsage: _NV_ENC_BUFFER_USAGE::NV_ENC_INPUT_IMAGE,
             ..Default::default()
         };
@@ -419,7 +449,16 @@ impl Av1Encoder {
         Ok(())
     }
 
-    /// The B8G8R8A8 texture (encode size) the next `encode` reads.
+    fn buffer_format(&self) -> NV_ENC_BUFFER_FORMAT {
+        if self.nv12 {
+            _NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12
+        } else {
+            _NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB
+        }
+    }
+
+    /// The texture (encode size; B8G8R8A8, or NV12 from `open_nv12`) the next `encode`
+    /// reads.
     pub fn input(&self) -> &ID3D11Texture2D {
         &self.input
     }
@@ -568,15 +607,20 @@ fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.Data1 == b.Data1 && a.Data2 == b.Data2 && a.Data3 == b.Data3 && a.Data4 == b.Data4
 }
 
-/// The input texture: B8G8R8A8 (NVENC's ARGB, byte order B, G, R, A), the encode size,
-/// a render target as NVENC's D3D11 input wants.
-fn texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D, String> {
+/// The input texture: B8G8R8A8 (NVENC's ARGB, byte order B, G, R, A) or NV12, the
+/// encode size, a render target as NVENC's D3D11 input wants.
+fn texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D, String> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
