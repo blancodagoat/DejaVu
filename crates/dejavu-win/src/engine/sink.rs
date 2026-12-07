@@ -1,12 +1,17 @@
 //! The GPU sink writer: ARGB32 input on a bounded sample pool, fragmented MP4 output,
 //! constant-quality rate control when the encoder takes it (read back, not assumed),
 //! BT.709 colour tags when the encoder takes them, and the AV1 → H.264 fallback.
+//! 8-bit AV1 on an NVIDIA GPU is encoded through the NVENC SDK instead (`crate::nvenc`)
+//! and written by the same sink writer in pass-through, so the segment format is the
+//! same; anything NVENC cannot take stays on the Media Foundation encoder.
 //! Port of `CaptureEngine.cs` ctor steps 9a-b, `CreateWriter`, `CreateWriterFor`,
 //! `CreateVideoType`, `TrySetQualityMode` and `WriteFrame`.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use dejavu_core::av1_obu::strip_for_mp4;
 use dejavu_core::capture_math::{
     Codec, KeyClock, Pacer, RateControl, SegmentClock, bitrate_for, fit_encoder, frame_ticks,
     gop_frames, held_duration, pack_rate, pack_size, rate_control_from, rate_control_line,
@@ -14,8 +19,8 @@ use dejavu_core::capture_math::{
 use dejavu_core::log;
 use windows::Win32::Foundation::{E_FAIL, E_POINTER};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Variant::VARIANT;
@@ -24,6 +29,7 @@ use windows::core::{GUID, HSTRING, Interface, Result};
 use super::device::GpuDevice;
 use super::hdr::{ConvertOut, Converter};
 use crate::mf::{hr_text, sink_writer_attrs};
+use crate::nvenc::{Av1Encoder, Av1Settings};
 
 /// What the sink takes in and how it gets into the encoder's pool texture.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +65,69 @@ pub const AV1_PROFILE_MAIN_10: u32 = 2;
 /// Set once an encoder refused the BT.709 colour tags: later writers in this process
 /// go without them, so a tag refusal never costs a writer or AV1.
 static COLOUR_TAGS_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Set once NVENC could not open an AV1 session: the reason is logged once per process.
+static NVENC_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// `DEJAVU_TEST_NO_NVENC=1` (test-hooks builds only: debug, or `--features test-hooks`)
+/// keeps 8-bit AV1 on the Media Foundation encoder, as on a PC without NVENC. Read once
+/// per process.
+pub fn simulate_no_nvenc() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = cfg!(any(debug_assertions, feature = "test-hooks"))
+            && std::env::var_os("DEJAVU_TEST_NO_NVENC").is_some_and(|v| v == "1");
+        if on {
+            log::write("test hook: no NVENC, AV1 on the Media Foundation encoder");
+        }
+        on
+    })
+}
+
+/// An NVENC AV1 session for an 8-bit sink of this size, or `None` (the reason logged
+/// once per process) when NVENC is missing, refuses, or the frame needs scaling: NVENC
+/// takes the capture as is, cropped at most to an even size, the size `fit_encoder`
+/// gives too. A converter draws whole frames, so it needs the exact size.
+fn open_nvenc(
+    gpu: &GpuDevice,
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: u32,
+    codec: Codec,
+    input: SinkInput,
+) -> Option<Av1Encoder> {
+    if codec != Codec::Av1
+        || input.hdr10()
+        || simulate_no_nvenc()
+        || crate::mf::simulate_no_hw_av1()
+    {
+        return None;
+    }
+    let (ew, eh) = fit_encoder(width, height, Codec::Av1);
+    let fits = match input {
+        SinkInput::Argb => (ew, eh) == (width & !1, height & !1),
+        _ => (ew, eh) == (width, height),
+    };
+    if !fits {
+        return None;
+    }
+    let settings = Av1Settings {
+        width: ew,
+        height: eh,
+        fps,
+        bitrate: bitrate_for(quality),
+    };
+    match Av1Encoder::open(&gpu.device, settings) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            if !NVENC_REFUSAL_LOGGED.swap(true, Ordering::SeqCst) {
+                log::write(&format!("NVENC AV1 not used: {e}"));
+            }
+            None
+        }
+    }
+}
 
 /// Test hook: the step at which a tagged writer attempt fails (0 is none).
 static FAIL_TAGGED_AT: AtomicU8 = AtomicU8::new(0);
@@ -156,7 +225,12 @@ pub struct Sink {
     /// The pool texture the newest frame was drawn into, for a screenshot. Kept across
     /// segments: a static screen sends no new frame after a rotation. A pool texture
     /// only ever holds a whole recorded frame, so a recycled one is a newer frame.
+    /// On NVENC it is the session's input texture, which holds the newest frame.
     last: Option<ID3D11Texture2D>,
+    /// The NVENC session while this sink records AV1 through it; `None` on the Media
+    /// Foundation encoder (H.264, HDR10, no NVIDIA AV1, or NVENC dropped after a
+    /// writer it could not open).
+    nvenc: Option<Av1Encoder>,
 }
 
 /// A copied frame waiting for its duration.
@@ -208,6 +282,13 @@ impl Sink {
         let converter = match input.convert() {
             Some(out) => Some(Converter::new(gpu, width, height, out)?),
             None => None,
+        };
+        // After the AV1 verdict: a session the startup self-test ruled AV1 out for
+        // never opens one.
+        let nvenc = if super::av1_rejected() {
+            None
+        } else {
+            open_nvenc(gpu, width, height, fps, quality, codec, input)
         };
         let render_target = windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0 as u32;
         let run = || -> Result<Sink> {
@@ -282,9 +363,11 @@ impl Sink {
                 input,
                 converter: None,
                 last: None,
+                nvenc: None,
             })
         };
         let mut sink = run().map_err(hr_text)?;
+        sink.nvenc = nvenc;
         if let Some(c) = converter {
             // A pool texture the converter cannot draw into would encode black frames
             // that look healthy (the CopyResource hazard again): refuse it here.
@@ -365,7 +448,22 @@ impl Sink {
         if self.codec == Codec::Av1 && super::av1_rejected() {
             self.codec = Codec::H264;
         }
-        let writer = match self.create_writer_tagged(path, self.codec) {
+        if self.codec != Codec::Av1 {
+            self.nvenc = None;
+        }
+        let first = match self.create_writer_tagged(path, self.codec) {
+            Err(e) if self.nvenc.is_some() => {
+                // The MFT may still take AV1 at this size; the self-test decides.
+                log::write(&format!(
+                    "NVENC AV1 writer failed ({}); AV1 through the Media Foundation encoder",
+                    hr_text(e)
+                ));
+                self.nvenc = None;
+                self.create_writer_tagged(path, self.codec)
+            }
+            r => r,
+        };
+        let writer = match first {
             Ok(w) => w,
             Err(_) if self.codec == Codec::Av1 => {
                 // AV1 MFTs carry their own type limits (frame-size minimums among them).
@@ -382,12 +480,17 @@ impl Sink {
         self.path = Some(path.to_path_buf());
         if !self.rate_logged {
             self.rate_logged = true;
-            log::write(&rate_control_line(
+            let line = rate_control_line(
                 self.codec,
                 self.rate_control,
                 bitrate_for(self.quality),
                 self.quality,
-            ));
+            );
+            if self.nvenc.is_some() {
+                log::write(&format!("{line} (NVENC)"));
+            } else {
+                log::write(&line);
+            }
         }
         Ok(())
     }
@@ -416,6 +519,11 @@ impl Sink {
         codec: Codec,
         tags: bool,
     ) -> Result<IMFSinkWriter> {
+        if codec == Codec::Av1
+            && let Some(enc) = &self.nvenc
+        {
+            return self.create_passthrough_writer(path, enc.settings(), tags);
+        }
         let attrs = sink_writer_attrs(true, Some(&self.manager), true);
         let writer = unsafe { MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)? };
         // Encode size is not capture size: encoders reject odd dimensions and have
@@ -469,6 +577,42 @@ impl Sink {
         Ok(writer)
     }
 
+    /// A writer that takes NVENC's AV1 as is: the output type is the input type, with
+    /// the session's sequence header, as the save's concat writes AV1. The test hook
+    /// fails its steps as it fails the encoder's.
+    fn create_passthrough_writer(
+        &mut self,
+        path: &Path,
+        s: Av1Settings,
+        tags: bool,
+    ) -> Result<IMFSinkWriter> {
+        let header = self
+            .nvenc
+            .as_ref()
+            .map(|e| e.sequence_header().to_vec())
+            .unwrap_or_default();
+        let attrs = sink_writer_attrs(true, None, false);
+        let writer = unsafe { MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)? };
+        let t = video_type(&MFVideoFormat_AV1, s.width, s.height, s.fps, |t| unsafe {
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+            t.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate)?;
+            t.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &header)?;
+            if tags {
+                try_set_colour_tags(t)?;
+            }
+            Ok(())
+        })?;
+        injected(tags, Step::AddStream)?;
+        let stream = unsafe { writer.AddStream(&t)? };
+        injected(tags, Step::SetInputMediaType)?;
+        unsafe { writer.SetInputMediaType(stream, &t, None)? };
+        injected(tags, Step::BeginWriting)?;
+        unsafe { writer.BeginWriting()? };
+        self.rate_control = RateControl::Cbr;
+        self.stream = stream;
+        Ok(writer)
+    }
+
     /// Writes one capture texture (B8G8R8A8, capture size, this sink's device) at the
     /// 100 ns tick `now`. The caller holds its lock and drops it before acting on an
     /// `Err(stage, error)`.
@@ -484,6 +628,10 @@ impl Sink {
             return Ok(());
         }
         let time = self.clock.rebase(now);
+        if self.nvenc.is_some() {
+            let writer = writer.clone();
+            return self.write_nvenc_frame(&writer, src, time);
+        }
 
         // Backpressure: any allocation failure (an exhausted pool means the encoder is
         // behind) drops the frame.
@@ -523,6 +671,62 @@ impl Sink {
         if let Some(prev) = self.held.replace(next) {
             let writer = writer.clone();
             self.send(&writer, prev, time).map_err(at("write"))?;
+        }
+        self.frames += 1;
+        Ok(())
+    }
+
+    /// `write_frame` on NVENC: the frame is encoded now (the session has one input
+    /// texture), and its packet is held for its duration like a pool sample. A segment's
+    /// first frame is a key frame, as a new MFT's is.
+    fn write_nvenc_frame(
+        &mut self,
+        writer: &IMFSinkWriter,
+        src: &ID3D11Texture2D,
+        time: i64,
+    ) -> std::result::Result<(), (&'static str, windows::core::Error)> {
+        let at = |stage: &'static str| move |e: windows::core::Error| (stage, e);
+        let text =
+            |stage: &'static str| move |e: String| (stage, windows::core::Error::new(E_FAIL, e));
+        let Some(enc) = self.nvenc.as_mut() else {
+            return Ok(());
+        };
+        let input = enc.input().clone();
+        let s = enc.settings();
+        match &mut self.converter {
+            Some(c) => c.run(src, &input).map_err(text("convert"))?,
+            None if (s.width, s.height) == (self.width, self.height) => unsafe {
+                self.context.CopyResource(&input, src)
+            },
+            // An odd capture size: the even part, as `fit_encoder` sizes it.
+            None => unsafe {
+                let area = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: s.width,
+                    bottom: s.height,
+                    back: 1,
+                };
+                self.context
+                    .CopySubresourceRegion(&input, 0, 0, 0, 0, src, 0, Some(&area))
+            },
+        }
+        // The clock sees every frame, the first too, so its keys land where the MFT's do.
+        let due = self.key_control && self.keys.force_due(time);
+        let force = self.frames == 0 || due;
+        let packet = enc.encode(force, time).map_err(text("encode"))?;
+        let data = strip_for_mp4(&packet.data).map_err(|e| text("encode")(format!("{e:?}")))?;
+        let sample = packet_sample(&data, time, packet.key).map_err(at("sample-buffer"))?;
+        self.last = Some(input);
+        // The key is in the packet already: nothing to force when it is sent.
+        let next = Held {
+            sample,
+            time,
+            key: false,
+        };
+        if let Some(prev) = self.held.replace(next) {
+            self.send(writer, prev, time).map_err(at("write"))?;
         }
         self.frames += 1;
         Ok(())
@@ -656,6 +860,29 @@ impl Sink {
     pub fn colour_tagged(&self) -> bool {
         self.tagged
     }
+
+    /// True while AV1 goes through NVENC rather than the Media Foundation encoder.
+    pub fn uses_nvenc(&self) -> bool {
+        self.nvenc.is_some()
+    }
+}
+
+/// An MP4 sample of an encoded packet (low-overhead OBUs, no temporal delimiter).
+fn packet_sample(data: &[u8], time: i64, key: bool) -> Result<IMFSample> {
+    unsafe {
+        let len = u32::try_from(data.len()).map_err(|_| windows::core::Error::from(E_FAIL))?;
+        let buffer = MFCreateMemoryBuffer(len.max(1))?;
+        let mut ptr = std::ptr::null_mut();
+        buffer.Lock(&mut ptr, None, None)?;
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(len)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(time)?;
+        sample.SetUINT32(&MFSampleExtension_CleanPoint, key as u32)?;
+        Ok(sample)
+    }
 }
 
 impl Drop for Sink {
@@ -666,6 +893,8 @@ impl Drop for Sink {
         if let Some(w) = self.take_writer() {
             Sink::finalize(w);
         }
+        // After the last packet went to the writer.
+        self.nvenc = None;
         let _ = unsafe { self.allocator.UninitializeSampleAllocator() };
     }
 }

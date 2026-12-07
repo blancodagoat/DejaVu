@@ -1012,3 +1012,29 @@ fn nvenc_av1_small_frames_have_an_exact_header() {
 fn nvenc_av1_1080p_has_an_exact_header() {
     nvenc_av1_at(1920, 1080);
 }
+
+/// The bug's case through the whole sink: an AV1 segment below 1920x1088 (and one at an
+/// odd size) reads back through Media Foundation. On NVIDIA this is NVENC; the MFT wrote
+/// these sizes unreadably on driver 621.47.
+#[test]
+#[ignore = "desktop"]
+fn small_av1_segments_read_back() {
+    let _com = ComGuard::mta();
+    let Some(gpu) = gpu() else { return };
+    if !av1_available() {
+        println!("SKIP: no AV1 encoder");
+        return;
+    }
+    for (w, h) in [(640u32, 360u32), (641, 361), (1280, 720), (2560, 1440)] {
+        let tex = texture(&gpu, w, h, 0x80);
+        let mut sink = Sink::new(&gpu, w, h, 60, 85, Codec::Av1).unwrap();
+        let nvenc = sink.uses_nvenc();
+        let out = dir(&format!("small-av1-{w}")).until_exit().join("seg.mp4");
+        let frames = encode(&mut sink, &tex, 120, frame_ticks(60), &out);
+        assert_eq!(sink.codec(), Codec::Av1, "{w}x{h} fell back");
+        let p = probe_video(&out, 120).unwrap_or_else(|e| panic!("{w}x{h} nvenc {nvenc}: {e}"));
+        println!("{w}x{h}: nvenc {nvenc}, {frames} written, {} read, luma {}", p.frames, p.luma);
+        assert!(p.frames >= 100, "{w}x{h}: {} frames read", p.frames);
+        assert!((100.0..=160.0).contains(&p.luma), "{w}x{h}: luma {}", p.luma);
+    }
+}
