@@ -464,6 +464,7 @@ impl Host for DemoHost {
     fn run(&self, _: Command) {}
     fn rename_game(&self, _: String, _: Option<String>) {}
     fn report_problem(&self) {}
+    fn report_github(&self) {}
     fn icon(&self, _: &Path) -> Option<Image> {
         None
     }

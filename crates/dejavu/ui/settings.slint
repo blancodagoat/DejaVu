@@ -502,6 +502,7 @@ export component SettingsPage {
     // 2 HDR) and the index into that field's options.
     callback pick-profile(string, int, int);
     callback report-problem;
+    callback report-github;
     callback toggle-shrink;
     callback back;
 
@@ -514,7 +515,8 @@ export component SettingsPage {
         : shot-hotkey.has-focus ? 26 : shot-off.has-focus ? 27 : save-sound.has-focus ? 11 : indicator.has-focus ? 12
         : open-folder.has-focus ? 13 : change-folder.has-focus ? 14 : shrink.has-focus ? 21
         : startup-switch.has-focus ? 15 : notify.has-focus ? 16 : updates.has-focus ? 17
-        : admin.has-focus ? 18 : report.has-focus ? 20 : licenses.has-focus ? 22
+        : admin.has-focus ? 18 : report-github.has-focus ? 19 : report.has-focus ? 20
+        : licenses.has-focus ? 22
         : licenses-back.has-focus ? 23 : 0;
     out property <string> game-focus;
     out property <bool> start-focused: entry.has-focus;
@@ -1163,8 +1165,16 @@ export component SettingsPage {
                     Row {
                         label: "DejaVu " + root.version;
                         rule: false;
+                    }
+                    Row {
+                        label: "Report a problem";
+                        description: "GitHub opens a bug report with your version and the end of the log filled in, your user name taken out. You read it and post it. No GitHub account? Ask on Discord: the same report goes to your clipboard for #support.";
+                        report-github := Button {
+                            text: "Report on GitHub";
+                            clicked => { root.report-github(); }
+                        }
                         report := Button {
-                            text: "Report a problem";
+                            text: "Ask on Discord";
                             clicked => { root.report-problem(); }
                         }
                     }

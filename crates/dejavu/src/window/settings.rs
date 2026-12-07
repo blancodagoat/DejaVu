@@ -53,7 +53,10 @@ pub trait Host {
     /// One tray command on the shell thread, owned by the window.
     fn run(&self, cmd: Command);
     fn rename_game(&self, key: String, name: Option<String>);
+    /// About > Ask on Discord: the report on the clipboard and #support opened.
     fn report_problem(&self);
+    /// About > Report on GitHub: a pre-filled new issue in the browser.
+    fn report_github(&self);
     /// A game icon already decoded for the rail.
     fn icon(&self, path: &Path) -> Option<Image>;
     /// The shrink service: `(enabled, clips shrunk, bytes saved, any cloud-only skip)`,
@@ -196,6 +199,10 @@ impl Host for Live {
 
     fn report_problem(&self) {
         crate::issue::open("Report from Settings");
+    }
+
+    fn report_github(&self) {
+        crate::issue::open_github();
     }
 
     fn shrink(&self) -> Option<(bool, u32, u64, bool)> {
@@ -865,6 +872,13 @@ impl SettingsView {
                 host.report_problem();
             }
         });
+        let w = Rc::downgrade(&self.inner);
+        vm.on_report_github(move || {
+            let host = w.upgrade().map(|i| i.borrow().host.clone());
+            if let Some(host) = host {
+                host.report_github();
+            }
+        });
     }
 
     /// The page is about to show: fresh values, and the slow reads start.
@@ -1216,6 +1230,7 @@ mod tests {
         listed: Cell<u32>,
         startup_reads: Cell<u32>,
         reports: Cell<u32>,
+        github_reports: Cell<u32>,
         shrink: Cell<Option<(bool, u32, u64, bool)>>,
         shrink_set: RefCell<Vec<bool>>,
         no_hw_av1: bool,
@@ -1265,6 +1280,9 @@ mod tests {
         }
         fn report_problem(&self) {
             self.reports.set(self.reports.get() + 1);
+        }
+        fn report_github(&self) {
+            self.github_reports.set(self.github_reports.get() + 1);
         }
         fn icon(&self, _: &Path) -> Option<Image> {
             None
@@ -1558,6 +1576,9 @@ mod tests {
         );
         vm.invoke_report_problem();
         assert_eq!(r.host.reports.get(), 1);
+        vm.invoke_report_github();
+        assert_eq!(r.host.github_reports.get(), 1);
+        assert_eq!(r.host.reports.get(), 1);
     }
 
     #[test]
@@ -1657,8 +1678,8 @@ mod tests {
                 .chain([10, 26, 27])
                 .chain(11..=14)
                 .chain([21])
-                .chain(15..=18)
-                .chain([20])
+                // About: Report on GitHub, then Ask on Discord.
+                .chain(15..=20)
                 .collect::<Vec<_>>(),
             "games {games:?}"
         );

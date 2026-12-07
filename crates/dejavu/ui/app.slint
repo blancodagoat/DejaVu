@@ -64,6 +64,7 @@ export global SettingsVm {
     callback toggle-profile(string);
     callback pick-profile(string, int, int);
     callback report-problem;
+    callback report-github;
 }
 
 // What the rail and the home grid show, and what they ask for. Only window/home.rs
@@ -530,6 +531,7 @@ export component AppWindow inherits Window {
                         toggle-profile(key) => { SettingsVm.toggle-profile(key); }
                         pick-profile(key, field, i) => { SettingsVm.pick-profile(key, field, i); }
                         report-problem => { SettingsVm.report-problem(); }
+                        report-github => { SettingsVm.report-github(); }
                         back => { root.leave-view(); }
                     }
                     }

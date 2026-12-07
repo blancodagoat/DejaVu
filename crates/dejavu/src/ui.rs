@@ -1543,6 +1543,41 @@ fn info_flags(icon: Icon, quiet: bool) -> NOTIFY_ICON_INFOTIP_FLAGS {
     if quiet { flags | NIIF_NOSOUND } else { flags }
 }
 
+/// The report on the clipboard; false (logged) when it could not get there.
+fn copy_report(report: &str) -> bool {
+    match dejavu_win::shellops::copy_text_to_clipboard(report, SHELL_HWND.load(Ordering::SeqCst)) {
+        Ok(()) => true,
+        Err(e) => {
+            log::write(&format!("issue report could not reach the clipboard: {e}"));
+            false
+        }
+    }
+}
+
+/// Settings > About > Report on GitHub, built: the browser opens the pre-filled issue and
+/// the report goes to the clipboard too, so a user without a GitHub account can click
+/// the balloon and paste it in #support instead.
+pub(crate) fn github_report_ready(url: &str, report: &str) {
+    let copied = copy_report(report);
+    shell_open(url);
+    let lead = if copied {
+        "Read it, add what happened, and post it. No GitHub account? Click here: the report is \
+         on your clipboard for #support on the DejaVu Discord."
+    } else {
+        "Read it, add what happened, and post it. No GitHub account? Click here to ask in \
+         #support on the DejaVu Discord."
+    };
+    show_balloon("Bug report opened on GitHub", lead, Icon::Info);
+    // The clipboard may hold something else by the time of the click: copy it again.
+    let report = report.to_owned();
+    BALLOON.with(|b| {
+        b.borrow_mut().set_update(Box::new(move || {
+            copy_report(&report);
+            shell_open(dejavu_core::issue::SUPPORT_INVITE)
+        }))
+    });
+}
+
 /// `NIN_BALLOONUSERCLICK`: update, then report, then reveal.
 fn balloon_clicked() {
     // Taken before acting: the action may show a balloon of its own.
@@ -1593,16 +1628,7 @@ fn announce_update(version: (u32, u32, u32), url: &str) {
 /// so the click action is set after it: a click reopens the invite instead of falling
 /// through to the last saved clip (1.5's 983f9d3).
 pub(crate) fn report_ready(report: &str) {
-    let copied = match dejavu_win::shellops::copy_text_to_clipboard(
-        report,
-        SHELL_HWND.load(Ordering::SeqCst),
-    ) {
-        Ok(()) => true,
-        Err(e) => {
-            log::write(&format!("issue report could not reach the clipboard: {e}"));
-            false
-        }
-    };
+    let copied = copy_report(report);
     shell_open(dejavu_core::issue::SUPPORT_INVITE);
     let (title, lead) = if copied {
         ("Log copied", "Paste it in #support on the DejaVu Discord")
@@ -1636,7 +1662,9 @@ pub(crate) fn shell_open(target: &str) {
         )
     };
     if r.0 as isize <= 32 {
-        log::write(&format!("could not open {target}"));
+        // Without the query: a pre-filled issue URL would fill the log (and the next report).
+        let shown = target.split_once('?').map_or(target, |(page, _)| page);
+        log::write(&format!("could not open {shown}"));
     }
 }
 

@@ -1,8 +1,10 @@
-//! Builds the failure report for a failure balloon's click (`IssueReport.Open`).
+//! Builds the failure report for a failure balloon's click (`IssueReport.Open`) and for
+//! Settings > About's two report buttons.
 //!
-//! Offered only from failure balloons, never on a timer and never on first run. The app
-//! builds a short scrubbed report; the shell thread copies it to the clipboard and opens
-//! the DejaVu Discord, where the user pastes it in #support, or doesn't.
+//! Offered only from failure balloons and Settings, never on a timer and never on first
+//! run. The app builds a short scrubbed report; the shell thread copies it to the
+//! clipboard and opens the DejaVu Discord (#support) or a pre-filled GitHub issue. The
+//! user reads it and posts it, or doesn't: nothing is sent by the app.
 
 use dejavu_core::{issue, log};
 use dejavu_win::com::spawn_mta;
@@ -18,21 +20,39 @@ use windows::core::PWSTR;
 pub fn open(context: &str) {
     let context = context.to_owned();
     spawn_mta("DejaVu issue report", move || {
-        let environment = issue::environment(
-            env!("CARGO_PKG_VERSION"),
-            windows_version(),
-            dejavu_win::engine::av1_available(),
-            dejavu_win::engine::av1_rejected(),
-        );
         let report = issue::build_report(
             &context,
-            &environment,
+            &environment(),
             &log::tail(issue::MAX_LOG),
             &profile_dir(),
             &user_name(),
         );
         crate::ui::post(move || crate::ui::report_ready(&report));
     });
+}
+
+/// Settings > About > Report on GitHub: the same report for the clipboard, and a new-issue
+/// URL with the bug template filled in. The user posts it from the browser (a GitHub
+/// account is needed; Discord is the other button).
+pub fn open_github() {
+    spawn_mta("DejaVu GitHub report", move || {
+        let (environment, profile, user) = (environment(), profile_dir(), user_name());
+        let tail = log::tail(issue::MAX_LOG);
+        let url = issue::github_issue_url(&environment, &tail, &profile, &user);
+        let report =
+            issue::build_report("Report from Settings", &environment, &tail, &profile, &user);
+        crate::ui::post(move || crate::ui::github_report_ready(&url, &report));
+    });
+}
+
+/// The report's environment line (the AV1 probe may take a moment: never on the UI thread).
+fn environment() -> String {
+    issue::environment(
+        env!("CARGO_PKG_VERSION"),
+        windows_version(),
+        dejavu_win::engine::av1_available(),
+        dejavu_win::engine::av1_rejected(),
+    )
 }
 
 /// `Environment.OSVersion.Version`: the real version (no manifest shim), with the

@@ -15,6 +15,13 @@ pub const MAX_REPORT: usize = 2000;
 /// `AppInfo.SupportInvite`: the DejaVu Discord, a permanent invite.
 pub const SUPPORT_INVITE: &str = "https://discord.gg/NHke2BwRA6";
 
+/// The public repo's new-issue page. Its bug template's headings are in `github_body`.
+pub const ISSUES_NEW: &str = "https://github.com/blancodagoat/DejaVu/issues/new";
+
+/// The longest new-issue URL the report builds. GitHub answers 414 past its own limit
+/// (undocumented, about 8 KB); the log tail shrinks until the URL fits under this.
+pub const MAX_ISSUE_URL: usize = 6000;
+
 /// The developer's Ko-fi page, linked from the bottom of the window's rail.
 pub const KOFI: &str = "https://ko-fi.com/blancoleo";
 
@@ -53,6 +60,56 @@ pub fn build_report(
     } else {
         format!("{}\n```", fit_utf16(&report, MAX_REPORT - 4))
     }
+}
+
+/// The GitHub issue body: the bug template's headings, the environment filled in and
+/// the scrubbed log tail. No `labels` or `template` in the URL: a user without triage
+/// rights gets a 404 for `labels`, and `template` may override `body`.
+/// `log` is already scrubbed (`github_issue_url` scrubs before it cuts).
+pub fn github_body(environment: &str, log: &str) -> String {
+    // A log line holding a fence would close the block early.
+    let log = log.replace("```", "'''");
+    format!(
+        "**What happened**\n\n\n\n**What you expected**\n\n\n\n**Steps to reproduce**\n\n1.\n2.\n\n\
+         **Setup**\n\n- {environment}\n- Displays (count, resolutions, DPI scaling if you know it):\n\
+         - Did this start after upgrading from 1.x?\n\n\
+         **Log** (the end of log.txt; your user name and profile folder are already taken out. \
+         Read it through before posting.)\n\n```\n{log}\n```\n"
+    )
+}
+
+/// The new-issue URL carrying `github_body`, with as much of the log's newest end as
+/// fits under `MAX_ISSUE_URL`. The whole tail is scrubbed first and every cut starts at
+/// a line: a cut inside the profile path would leave the end of the user name, which no
+/// scrub matches.
+pub fn github_issue_url(environment: &str, log_tail: &str, profile: &str, user: &str) -> String {
+    let log = scrub(log_tail, profile, user);
+    let mut keep = MAX_LOG;
+    loop {
+        let mut tail = tail_utf16(&log, keep);
+        if tail.len() < log.len() {
+            tail = tail.find('\n').map_or("", |i| &tail[i + 1..]);
+        }
+        let body = github_body(environment, tail);
+        let url = format!("{ISSUES_NEW}?body={}", percent_encode(&body));
+        if url.len() <= MAX_ISSUE_URL || keep == 0 {
+            return url;
+        }
+        keep = keep.saturating_sub(100);
+    }
+}
+
+/// RFC 3986 percent-encoding of everything but the unreserved characters, as UTF-8.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Log lines carry paths; paths carry the username. Neither belongs in a public issue.
@@ -185,6 +242,57 @@ mod tests {
         // The log cut keeps the newest end.
         let tail = format!("{}{}", "a".repeat(10), "\u{1F600}".repeat(1000));
         assert!(!build_report("t", "e", &tail, "", "").contains("aaa"));
+    }
+
+    #[test]
+    fn github_body_fills_the_template_and_scrubs() {
+        let b = github_body(
+            "v2 \u{b7} Windows 10.0.26100.0 \u{b7} AV1 hw: yes",
+            &scrub(
+                "saved C:\\Users\\casey\\Videos\\x.mp4 by casey\nodd ``` line",
+                "C:\\Users\\casey",
+                "casey",
+            ),
+        );
+        for heading in [
+            "**What happened**",
+            "**What you expected**",
+            "**Steps to reproduce**",
+            "**Setup**",
+            "**Log**",
+        ] {
+            assert!(b.contains(heading), "{heading}");
+        }
+        assert!(b.contains("- v2 \u{b7} Windows 10.0.26100.0 \u{b7} AV1 hw: yes\n"));
+        assert!(b.contains("~\\Videos\\x.mp4 by <user>"));
+        assert!(!b.to_lowercase().contains("casey"));
+        // Only the two fences remain.
+        assert_eq!(b.matches("```").count(), 2);
+    }
+
+    #[test]
+    fn github_url_is_encoded_and_bounded() {
+        let url = github_issue_url("env", "a b&c=d#e\u{e9}", "", "");
+        assert!(url.starts_with("https://github.com/blancodagoat/DejaVu/issues/new?body="));
+        assert!(url.contains("a%20b%26c%3Dd%23e%C3%A9"));
+        assert!(!url.contains("labels=") && !url.contains("template="));
+        // Wide characters triple in UTF-8 and again in %XX: the log still shrinks to fit,
+        // keeping its newest end.
+        let log = format!("{}{}", "qqq\n".repeat(2000), "\u{4e2d}\n".repeat(700));
+        let url = github_issue_url("env", &log, "", "");
+        assert!(url.len() <= MAX_ISSUE_URL, "{}", url.len());
+        assert!(url.contains("%E4%B8%AD") && !url.contains("qqq"));
+        assert_eq!(percent_encode("Az09-._~ /"), "Az09-._~%20%2F");
+        // A cut never starts mid-line, so never inside a scrubbed path.
+        let line = format!(
+            "{} C:\\Users\\casey\\Videos\\clip.mp4\n",
+            "\u{4e2d}".repeat(40)
+        );
+        let url = github_issue_url("env", &line.repeat(40), "C:\\Users\\casey", "casey");
+        assert!(url.len() <= MAX_ISSUE_URL);
+        let body = url.split("%60%60%60%0A").nth(1).unwrap();
+        assert!(body.starts_with("%E4%B8%AD"), "{}", &body[..60]);
+        assert!(!url.contains("sey"));
     }
 
     #[test]
