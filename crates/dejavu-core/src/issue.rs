@@ -15,6 +15,11 @@ pub const MAX_REPORT: usize = 2000;
 /// `AppInfo.SupportInvite`: the DejaVu Discord, a permanent invite.
 pub const SUPPORT_INVITE: &str = "https://discord.gg/NHke2BwRA6";
 
+/// A prerelease (`2.0.0-beta.1`): the window's rail and the tray offer "Report a bug".
+pub fn is_beta(pkg: &str) -> bool {
+    pkg.contains('-')
+}
+
 /// The public repo's new-issue page. Its bug template's headings are in `github_body`.
 pub const ISSUES_NEW: &str = "https://github.com/blancodagoat/DejaVu/issues/new";
 
@@ -293,6 +298,13 @@ mod tests {
         let body = url.split("%60%60%60%0A").nth(1).unwrap();
         assert!(body.starts_with("%E4%B8%AD"), "{}", &body[..60]);
         assert!(!url.contains("sey"));
+    }
+
+    #[test]
+    fn beta_is_any_prerelease() {
+        assert!(is_beta("2.0.0-beta.1"));
+        assert!(is_beta("2.1.0-rc.2"));
+        assert!(!is_beta("2.0.0"));
     }
 
     #[test]

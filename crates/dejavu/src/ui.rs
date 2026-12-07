@@ -1798,6 +1798,7 @@ const ID_APPS_MORE: u32 = 12;
 const ID_SCREENSHOT: u32 = 13;
 const ID_CHANGE_SHOT_HOTKEY: u32 = 14;
 const ID_SHOT_HOTKEY_OFF: u32 = 15;
+const ID_REPORT_BUG: u32 = 16;
 const ID_TOGGLE: u32 = 20;
 const ID_BUFFER: u32 = 100;
 const ID_QUALITY: u32 = 200;
@@ -1903,6 +1904,8 @@ pub(crate) enum Command {
     StartWithWindows,
     RestartAsAdmin,
     CheckUpdates,
+    /// Beta builds' "Report a bug": the pre-filled GitHub issue (`issue::open_github`).
+    ReportBug,
     Toggle(Toggle),
     BufferMinutes(u32),
     Quality(Quality),
@@ -1963,6 +1966,7 @@ impl Command {
             Command::ScreenshotHotkeyOff => ID_SHOT_HOTKEY_OFF,
             Command::Pause => ID_PAUSE,
             Command::OpenFolder => ID_OPEN_FOLDER,
+            Command::ReportBug => ID_REPORT_BUG,
             Command::ChangeFolder => ID_CHANGE_FOLDER,
             Command::ChangeHotkey => ID_CHANGE_HOTKEY,
             Command::StartWithWindows => ID_START_WITH_WINDOWS,
@@ -2007,6 +2011,7 @@ impl Command {
             ID_SHOT_HOTKEY_OFF => Command::ScreenshotHotkeyOff,
             ID_PAUSE => Command::Pause,
             ID_OPEN_FOLDER => Command::OpenFolder,
+            ID_REPORT_BUG => Command::ReportBug,
             ID_CHANGE_FOLDER => Command::ChangeFolder,
             ID_CHANGE_HOTKEY => Command::ChangeHotkey,
             ID_START_WITH_WINDOWS => Command::StartWithWindows,
@@ -2095,9 +2100,9 @@ fn screenshot_label(c: &Config) -> String {
 }
 
 /// The quick-actions tray menu. The ids of the items it dropped stay reserved: Settings
-/// and the fallback menu still run those commands.
-fn menu_entries(c: &Config, running: bool) -> Vec<Entry> {
-    vec![
+/// and the fallback menu still run those commands. A beta build adds "Report a bug".
+fn menu_entries(c: &Config, running: bool, beta: bool) -> Vec<Entry> {
+    let mut entries = vec![
         Entry::Item(Command::OpenWindow, "Open DejaVu".into()),
         Entry::Item(Command::Save, format!("Save now\t{}", c.save_hotkey)),
         Entry::Item(Command::Screenshot, screenshot_label(c)),
@@ -2105,8 +2110,12 @@ fn menu_entries(c: &Config, running: bool) -> Vec<Entry> {
         Entry::Sep,
         Entry::Apps,
         Entry::Item(Command::OpenFolder, "Open clips folder".into()),
-        Entry::Item(Command::Exit, "Exit".into()),
-    ]
+    ];
+    if beta {
+        entries.push(Entry::Item(Command::ReportBug, "Report a bug".into()));
+    }
+    entries.push(Entry::Item(Command::Exit, "Exit".into()));
+    entries
 }
 
 fn tray_entries(
@@ -2117,7 +2126,11 @@ fn tray_entries(
     elevated: bool,
 ) -> Vec<Entry> {
     match shape {
-        MenuShape::Quick => menu_entries(c, running),
+        MenuShape::Quick => menu_entries(
+            c,
+            running,
+            dejavu_core::issue::is_beta(env!("CARGO_PKG_VERSION")),
+        ),
         MenuShape::Full => full_menu_entries(c, fps, running, elevated),
     }
 }
@@ -3096,6 +3109,7 @@ fn dispatch(cmd: Command, owner: Option<isize>) {
         Command::ChangeHotkey => hotkey_dialog::show_owned(&app, dialog_owner),
         Command::StartWithWindows => toggle_startup(),
         Command::CheckUpdates => check_for_updates(),
+        Command::ReportBug => issue::open_github(),
         Command::RestartAsAdmin => {
             // On success the new instance waits for this pid, so leave promptly.
             if elevation::try_restart_elevated() {
@@ -3339,7 +3353,7 @@ mod tests {
     #[test]
     fn quick_menu_order_and_labels() {
         let c = cfg();
-        let entries = menu_entries(&c, true);
+        let entries = menu_entries(&c, true, false);
         assert_eq!(
             labels(&entries),
             [
@@ -3360,10 +3374,24 @@ mod tests {
         assert!(matches!(&entries[5], Entry::Apps));
         assert!(matches!(&entries[6], Entry::Item(Command::OpenFolder, _)));
         assert!(matches!(&entries[7], Entry::Item(Command::Exit, _)));
-        assert_eq!(labels(&menu_entries(&c, false))[3], "Resume buffering");
+        assert_eq!(
+            labels(&menu_entries(&c, false, false))[3],
+            "Resume buffering"
+        );
         let mut off = cfg();
         off.screenshot_hotkey = None;
-        assert_eq!(labels(&menu_entries(&off, true))[2], "Save screenshot");
+        assert_eq!(
+            labels(&menu_entries(&off, true, false))[2],
+            "Save screenshot"
+        );
+        // A beta build: Report a bug just above Exit.
+        let beta = menu_entries(&c, true, true);
+        assert_eq!(labels(&beta)[7..], ["Report a bug", "Exit"]);
+        assert!(matches!(&beta[7], Entry::Item(Command::ReportBug, _)));
+        assert_eq!(
+            Command::from_id(ID_REPORT_BUG, &[]),
+            Some(Command::ReportBug)
+        );
         for cmd in [
             Command::Screenshot,
             Command::ChangeScreenshotHotkey,
@@ -3375,7 +3403,7 @@ mod tests {
         let mut other = cfg();
         other.save_hotkey = HotkeyBinding::parse("Ctrl+Shift+S").unwrap();
         assert_eq!(
-            labels(&menu_entries(&other, true))[1],
+            labels(&menu_entries(&other, true, false))[1],
             "Save now\tCtrl+Shift+S"
         );
         assert_eq!(MenuShape::Quick.default_id(), ID_OPEN_WINDOW);
@@ -3390,7 +3418,14 @@ mod tests {
         assert_eq!(menu_shape(), MenuShape::Quick);
         window::override_gate_for_test(true);
         let first = tray_entries(menu_shape(), &c, &FPS, true, false);
-        assert_eq!(labels(&first), labels(&menu_entries(&c, true)));
+        assert_eq!(
+            labels(&first),
+            labels(&menu_entries(
+                &c,
+                true,
+                dejavu_core::issue::is_beta(env!("CARGO_PKG_VERSION"))
+            ))
+        );
         // The window fails after startup: the very next build is the full menu.
         window::mark_failed_for_test();
         assert_eq!(menu_shape(), MenuShape::Full);
@@ -3607,7 +3642,7 @@ mod tests {
         );
         let c = cfg();
         for entries in [
-            menu_entries(&c, true),
+            menu_entries(&c, true, true),
             full_menu_entries(&c, &FPS, true, false),
         ] {
             assert!(

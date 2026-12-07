@@ -95,6 +95,8 @@ pub struct Actions {
     pub settings: Box<dyn Fn()>,
     /// The rail's Ko-fi link.
     pub support: Box<dyn Fn()>,
+    /// The rail's Report a bug (beta builds).
+    pub report: Box<dyn Fn()>,
 }
 
 impl Actions {
@@ -106,6 +108,7 @@ impl Actions {
             change_folder: Box::new(|| {}),
             settings: Box::new(|| {}),
             support: Box::new(|| {}),
+            report: Box::new(|| {}),
         }
     }
 }
@@ -191,6 +194,7 @@ impl HomeView {
             }),
             settings: Box::new(super::show_settings),
             support: Box::new(|| crate::ui::shell_open(dejavu_core::issue::KOFI)),
+            report: Box::new(crate::issue::open_github),
         };
         let view = HomeView::with_parts(window, loader, actions);
         // Only when the first snapshot is slow.
@@ -211,6 +215,7 @@ impl HomeView {
         let model = Rc::new(VecModel::<HomeRow>::default());
         let vm = window.global::<LibraryVm>();
         vm.set_rows(ModelRc::from(model.clone()));
+        vm.set_beta(dejavu_core::issue::is_beta(env!("CARGO_PKG_VERSION")));
         let inner = Rc::new(RefCell::new(Inner {
             ui: window.as_weak(),
             snap: None,
@@ -293,6 +298,11 @@ impl HomeView {
             4 => {
                 if let Some(a) = me.actions.upgrade() {
                     (a.support)();
+                }
+            }
+            5 => {
+                if let Some(a) = me.actions.upgrade() {
+                    (a.report)();
                 }
             }
             _ => {
@@ -1714,7 +1724,7 @@ mod tests {
         assert!(vm.get_disk_low());
         assert_eq!(vm.get_disk_line(), "679 MB · 6.1 GB free, saves may fail");
         assert!(
-            count(&img, WARNING, 20, 560, 190, 640) > 20,
+            count(&img, WARNING, 20, 500, 190, 640) > 20,
             "the bar warns"
         );
     }
