@@ -6,7 +6,8 @@ rights and never shows a UAC prompt. It installs to `%LOCALAPPDATA%\Programs\Dej
 
 ## Build
 
-Install Inno Setup 6 per-user (no admin): download `innosetup-6.x.exe` from
+Install Inno Setup 6.6 or newer per-user (no admin; 6.6 brings the dark mode `WizardStyle=modern dynamic`
+uses, and older versions refuse the script): download `innosetup-6.x.exe` from
 <https://jrsoftware.org/isdl.php> and run it with
 `/CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`. It lands in
 `%LOCALAPPDATA%\Programs\Inno Setup 6`.

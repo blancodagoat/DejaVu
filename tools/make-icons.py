@@ -6,6 +6,7 @@ initial is always recording. Pure stdlib: the SVG masters are written from the
 same numbers the rasteriser fills, so the ICOs and the SVGs cannot drift apart.
 
 Writes  <out>/app.ico, tray-light.ico, tray-dark.ico, logo.png,
+        installer/wizard-small-*.png,
         tray-recording-light.ico, tray-recording-dark.ico
         <out>/brand/*.svg
 
@@ -122,6 +123,9 @@ TILE = {
 }
 APP_SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
 TRAY_SIZES = (16, 20, 24, 28, 32, 40, 48)
+# The installer's top-right image (Inno's WizardSmallImageFile): 58 px at 100 % and its
+# DPI steps, Inno picks the closest. Scaled from the 256 tile, not hand-cut.
+WIZARD_SIZES = (58, 77, 97, 116, 124, 143, 159)
 
 
 def recording(m, size):
@@ -371,6 +375,12 @@ def main():
         fh.write(ico(app))
     with open(os.path.join(out, "logo.png"), "wb") as fh:
         fh.write(app[-1][1])
+    installer = os.path.join(out, "installer")
+    os.makedirs(installer, exist_ok=True)
+    for n in WIZARD_SIZES:
+        mark = TILE[256].scaled(n / 256, about=0)
+        with open(os.path.join(installer, f"wizard-small-{n}.png"), "wb") as fh:
+            fh.write(png(n, raster(n, mark, CREAM, AMBER, tile=True)))
     # tray-light = light-coloured glyph for dark taskbars; tray-dark the reverse.
     # The recording pair keeps the glyph colour and lights a bigger red dot.
     for name, col, rec in (("tray-light.ico", WHITE, False), ("tray-dark.ico", INK, False),

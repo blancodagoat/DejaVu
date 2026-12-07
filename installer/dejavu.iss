@@ -85,7 +85,10 @@ VersionInfoCompany=DejaVu
 VersionInfoDescription=DejaVu Setup
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\DejaVu
-DisableDirPage=auto
+; A per-user app of 30 MB: the folder page only slows people down. /DIR= still works.
+DisableDirPage=yes
+; The Ready page would only repeat the folder: the tasks page ends with Install.
+DisableReadyPage=yes
 DefaultGroupName={#GroupName}
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64os
@@ -100,7 +103,12 @@ OutputBaseFilename=DejaVuTest-{#TestId}-Setup
 #else
 OutputBaseFilename=DejaVu-Setup-{#AppVersion}
 #endif
-WizardStyle=modern
+; Follows Windows' light or dark mode (Inno Setup 6.6+).
+WizardStyle=modern dynamic
+; The app tile in the top-right corner, one file per DPI step (tools\make-icons.py).
+WizardSmallImageFile=..\assets\installer\wizard-small-58.png,..\assets\installer\wizard-small-77.png,..\assets\installer\wizard-small-97.png,..\assets\installer\wizard-small-116.png,..\assets\installer\wizard-small-124.png,..\assets\installer\wizard-small-143.png,..\assets\installer\wizard-small-159.png
+; Dark mode has its own image slot; the tile reads on both.
+WizardSmallImageFileDynamicDark=..\assets\installer\wizard-small-58.png,..\assets\installer\wizard-small-77.png,..\assets\installer\wizard-small-97.png,..\assets\installer\wizard-small-116.png,..\assets\installer\wizard-small-124.png,..\assets\installer\wizard-small-143.png,..\assets\installer\wizard-small-159.png
 Compression=lzma2
 SolidCompression=yes
 ; Restart Manager would close (or in a silent run, end) whatever holds a file in {app}.
@@ -116,6 +124,10 @@ SignedUninstaller=yes
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+; The tasks page ends with Install (no Ready page).
+SelectTasksLabel2=Choose any extras, then click Install.
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
@@ -457,6 +469,14 @@ procedure CurPageChanged(CurPageID: Integer);
 var
   Note: String;
 begin
+  { No Ready page (DisableReadyPage): the tasks page is the last before installing. Inno
+    leaves Next's caption to the script then, so every page sets it (its help's example). }
+  if (CurPageID = wpSelectTasks) or (CurPageID = wpReady) then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall)
+  else if CurPageID = wpFinished then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonFinish)
+  else
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonNext);
   if CurPageID <> wpFinished then
     Exit;
   Note := '';
