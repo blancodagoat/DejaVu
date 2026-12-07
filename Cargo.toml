@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/dejavu-core", "crates/dejavu-win", "crates/dejavu", "crates/svt-av1-sys"]
 
 [workspace.package]
-version = "2.0.0-beta.1"
+version = "2.0.0-beta.2"
 edition = "2024"
 license = "MIT"
 
