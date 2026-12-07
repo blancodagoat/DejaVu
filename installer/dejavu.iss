@@ -87,7 +87,7 @@ PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\DejaVu
 ; A per-user app of 30 MB: the folder page only slows people down. /DIR= still works.
 DisableDirPage=yes
-; The Ready page would only repeat the folder: the tasks page ends with Install.
+; No Ready page and no tasks page: the welcome page ends with Install.
 DisableReadyPage=yes
 DefaultGroupName={#GroupName}
 DisableProgramGroupPage=yes
@@ -103,12 +103,13 @@ OutputBaseFilename=DejaVuTest-{#TestId}-Setup
 #else
 OutputBaseFilename=DejaVu-Setup-{#AppVersion}
 #endif
-; Follows Windows' light or dark mode (Inno Setup 6.6+).
-WizardStyle=modern dynamic
-; The app tile in the top-right corner, one file per DPI step (tools\make-icons.py).
-WizardSmallImageFile=..\assets\installer\wizard-small-58.png,..\assets\installer\wizard-small-77.png,..\assets\installer\wizard-small-97.png,..\assets\installer\wizard-small-116.png,..\assets\installer\wizard-small-124.png,..\assets\installer\wizard-small-143.png,..\assets\installer\wizard-small-159.png
-; Dark mode has its own image slot; the tile reads on both.
-WizardSmallImageFileDynamicDark=..\assets\installer\wizard-small-58.png,..\assets\installer\wizard-small-77.png,..\assets\installer\wizard-small-97.png,..\assets\installer\wizard-small-116.png,..\assets\installer\wizard-small-124.png,..\assets\installer\wizard-small-143.png,..\assets\installer\wizard-small-159.png
+; The app's own look (Inno Setup 6.6+): its dark background, no bevels, a dark title bar.
+; One welcome page carries the logo, the text, the shortcut box and Install ([Code]).
+WizardStyle=modern dark hidebevels includetitlebar
+WizardBackColor=#12100e
+WizardImageFile=
+WizardSmallImageFile=
+DisableWelcomePage=no
 Compression=lzma2
 SolidCompression=yes
 ; Restart Manager would close (or in a silent run, end) whatever holds a file in {app}.
@@ -126,8 +127,13 @@ SignedUninstaller=yes
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-; The tasks page ends with Install (no Ready page).
-SelectTasksLabel2=Choose any extras, then click Install.
+SetupWindowTitle=DejaVu Setup
+ClickFinish=
+FinishedHeadingLabel=DejaVu is installed
+FinishedLabelNoIcons=It runs from the tray and keeps the last few minutes of your screen. Press your save hotkey to keep a clip.
+FinishedLabel=It runs from the tray and keeps the last few minutes of your screen. Press your save hotkey to keep a clip.
+WizardInstalling=Installing DejaVu
+InstallingLabel=This takes a few seconds.
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
@@ -135,6 +141,8 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "DejaVu.exe"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+; The welcome logo, one per DPI step (tools\make-icons.py); setup-only.
+Source: "..\assets\installer\logo-*.png"; Flags: dontcopy
 #if FileExists(NoticesFile)
 Source: "{#NoticesFile}"; DestDir: "{app}"; Flags: ignoreversion
 #endif
@@ -167,6 +175,8 @@ var
   OldCopies: TArrayOfString;
   OldCopyBox: TNewCheckBox;
   TaskExists: Boolean;
+  ShortcutBox: TNewCheckBox;
+  ShortcutBoxSet: Boolean;
 
 function OpenMutexW(Access: Cardinal; Inherit: Boolean; Name: String): Cardinal;
   external 'OpenMutexW@kernel32.dll stdcall';
@@ -426,6 +436,158 @@ begin
     Log('setup stops: ' + Result);
 end;
 
+const
+  { The app's palette (crates\dejavu\ui\theme.slint), as TColor ($BBGGRR). }
+  ColText = $e2ecf2;
+  ColDim = $7a838b;
+  ColBg = $0e1012;
+
+{ The uninstall entry of an earlier 2.0 install: this setup is an update. }
+function IsUpdate(): Boolean;
+var
+  Id: String;
+begin
+  Id := '{#AppIdValue}';
+  StringChangeEx(Id, '{{', '{', True);
+  Result := RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + Id + '_is1');
+end;
+
+function NewText(Parent: TWinControl; const Caption: String; Size: Integer; Color: TColor;
+  Bold: Boolean): TNewStaticText;
+begin
+  Result := TNewStaticText.Create(WizardForm);
+  Result.Parent := Parent;
+  Result.AutoSize := False;
+  Result.WordWrap := True;
+  Result.Alignment := taCenter;
+  Result.Font.Name := 'Segoe UI';
+  Result.Font.Size := Size;
+  Result.Font.Color := Color;
+  if Bold then
+    Result.Font.Style := [fsBold];
+  Result.Caption := Caption;
+  { A measure that wraps into balanced lines, centred. }
+  Result.Width := ScaleX(400);
+  if Result.Width > Parent.ClientWidth - ScaleX(64) then
+    Result.Width := Parent.ClientWidth - ScaleX(64);
+  Result.Left := (Parent.ClientWidth - Result.Width) div 2;
+end;
+
+{ The smallest generated logo that covers Size pixels, extracted to the temp folder. }
+function LogoFile(Size: Integer): String;
+var
+  Sizes: array of Integer;
+  I: Integer;
+begin
+  Sizes := [88, 110, 132, 154, 176, 220];
+  Result := 'logo-220.png';
+  for I := 0 to GetArrayLength(Sizes) - 1 do
+    if Sizes[I] >= Size then begin
+      Result := 'logo-' + IntToStr(Sizes[I]) + '.png';
+      Break;
+    end;
+  ExtractTemporaryFile(Result);
+  Result := ExpandConstant('{tmp}\') + Result;
+end;
+
+{ The app tile, Size pixels, centred on Page at Top. }
+procedure AddLogo(Page: TWinControl; Top, Size: Integer);
+var
+  Logo: TBitmapImage;
+  Png: TPngImage;
+begin
+  Logo := TBitmapImage.Create(WizardForm);
+  Logo.Parent := Page;
+  Logo.BackColor := ColBg;
+  Logo.Stretch := True;
+  Logo.SetBounds((Page.ClientWidth - Size) div 2, Top, Size, Size);
+  try
+    Png := TPngImage.Create;
+    Png.LoadFromFile(LogoFile(Size));
+    Logo.PngImage := Png;
+  except
+    Log('logo not shown: ' + GetExceptionMessage);
+  end;
+end;
+
+{ Centres a label on its page with NewText's measure. }
+procedure Centre(L: TNewStaticText);
+begin
+  L.AutoSize := False;
+  L.WordWrap := True;
+  L.Alignment := taCenter;
+  L.Width := ScaleX(400);
+  if L.Width > L.Parent.ClientWidth - ScaleX(64) then
+    L.Width := L.Parent.ClientWidth - ScaleX(64);
+  L.Left := (L.Parent.ClientWidth - L.Width) div 2;
+end;
+
+procedure InitializeWizard();
+var
+  Page: TNewNotebookPage;
+  Title, Body, Foot: TNewStaticText;
+  Size, Y: Integer;
+begin
+  Page := WizardForm.WelcomePage;
+  WizardForm.WizardBitmapImage.Visible := False;
+  WizardForm.WelcomeLabel1.Visible := False;
+  WizardForm.WelcomeLabel2.Visible := False;
+
+  Size := ScaleY(88);
+  Y := (Page.ClientHeight - (Size + ScaleY(176))) div 2;
+  AddLogo(Page, Y, Size);
+  Y := Y + Size + ScaleY(16);
+
+  Title := NewText(Page, 'DejaVu', 22, ColText, True);
+  Title.Top := Y;
+  Title.Height := ScaleY(40);
+  Y := Y + ScaleY(46);
+
+  if IsUpdate() then
+    Body := NewText(Page, 'Updates DejaVu to {#AppVersion}. Your settings, hotkeys and clips stay as they are.',
+      10, ColDim, False)
+  else
+    Body := NewText(Page, 'Keeps the last few minutes of your screen, always. Press your save hotkey ' +
+      'and that moment becomes a clip.', 10, ColDim, False);
+  Body.Top := Y;
+  Body.Height := ScaleY(44);
+  Y := Y + ScaleY(58);
+
+  ShortcutBox := TNewCheckBox.Create(WizardForm);
+  ShortcutBox.Parent := Page;
+  ShortcutBox.Caption := 'Add a desktop shortcut';
+  ShortcutBox.Font.Name := 'Segoe UI';
+  ShortcutBox.Width := ScaleX(180);
+  ShortcutBox.Height := ScaleY(20);
+  ShortcutBox.Left := (Page.ClientWidth - ShortcutBox.Width) div 2;
+  ShortcutBox.Top := Y;
+
+  Foot := NewText(Page, 'Version {#AppVersion}  ' + #183 + '  Installs for you only, no admin rights needed',
+    8, ColDim, False);
+  Foot.Width := Page.ClientWidth - ScaleX(64);
+  Foot.Left := ScaleX(32);
+  Foot.Top := Page.ClientHeight - ScaleY(28);
+  Foot.Height := ScaleY(18);
+
+  { The finished page in the welcome page's layout (placed in CurPageChanged, once its
+    text is final). }
+  WizardForm.WizardBitmapImage2.Visible := False;
+  AddLogo(WizardForm.FinishedPage, ScaleY(72), ScaleY(64));
+  WizardForm.FinishedHeadingLabel.Font.Name := 'Segoe UI';
+  WizardForm.FinishedHeadingLabel.Font.Size := 16;
+  WizardForm.FinishedHeadingLabel.Font.Style := [fsBold];
+  WizardForm.FinishedHeadingLabel.Font.Color := ColText;
+  WizardForm.FinishedLabel.Font.Name := 'Segoe UI';
+  WizardForm.FinishedLabel.Font.Size := 10;
+  WizardForm.FinishedLabel.Font.Color := ColDim;
+end;
+
+{ The welcome page holds the shortcut box: the tasks page never shows. }
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := PageID = wpSelectTasks;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   NewData: String;
@@ -469,9 +631,18 @@ procedure CurPageChanged(CurPageID: Integer);
 var
   Note: String;
 begin
-  { No Ready page (DisableReadyPage): the tasks page is the last before installing. Inno
+  { No Ready page (DisableReadyPage): the welcome page is the last before installing. Inno
     leaves Next's caption to the script then, so every page sets it (its help's example). }
-  if (CurPageID = wpSelectTasks) or (CurPageID = wpReady) then
+  if (CurPageID = wpWelcome) and not ShortcutBoxSet then begin
+    { An update keeps the earlier choice (UsePreviousTasks). }
+    ShortcutBox.Checked := WizardIsTaskSelected('desktopicon');
+    ShortcutBoxSet := True;
+  end;
+  if CurPageID = wpWelcome then
+    WizardForm.ActiveControl := WizardForm.NextButton;
+  if (CurPageID = wpWelcome) and IsUpdate() then
+    WizardForm.NextButton.Caption := '&Update'
+  else if (CurPageID = wpWelcome) or (CurPageID = wpSelectTasks) or (CurPageID = wpReady) then
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall)
   else if CurPageID = wpFinished then
     WizardForm.NextButton.Caption := SetupMessage(msgButtonFinish)
@@ -484,6 +655,24 @@ begin
     Note := Note + #13#10#13#10 + TaskNote;
   if Note <> '' then
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + Note;
+  { Under the logo (AddLogo in InitializeWizard: 72 + 64 px), centred like the welcome page. }
+  with WizardForm.FinishedHeadingLabel do begin
+    Centre(WizardForm.FinishedHeadingLabel);
+    Top := ScaleY(72 + 64 + 16);
+    Height := ScaleY(32);
+  end;
+  with WizardForm.FinishedLabel do begin
+    Centre(WizardForm.FinishedLabel);
+    Top := WizardForm.FinishedHeadingLabel.Top + ScaleY(38);
+    AdjustHeight;
+  end;
+  with WizardForm.RunList do begin
+    Width := ScaleX(140);
+    Left := (WizardForm.FinishedPage.ClientWidth - Width) div 2;
+    { The label ends in a blank line (ClickFinish is empty): it is the gap. }
+    Top := WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height;
+  end;
+  WizardForm.ActiveControl := WizardForm.NextButton;
   { A silent run walks the pages too; it decides by /REMOVEOLD in CurStepChanged instead. }
   if (GetArrayLength(OldCopies) > 0) and (OldCopyBox = nil) and not WizardSilent() then begin
     OldCopyBox := TNewCheckBox.Create(WizardForm);
@@ -504,6 +693,12 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
+  if CurPageID = wpWelcome then begin
+    if ShortcutBox.Checked then
+      WizardSelectTasks('desktopicon')
+    else
+      WizardSelectTasks('!desktopicon');
+  end;
   if (CurPageID = wpFinished) and (OldCopyBox <> nil) and not WizardSilent() then begin
     if OldCopyBox.Checked then
       DeleteOldCopies()
