@@ -65,7 +65,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
-        let num = |v: &String| v.parse::<u64>().map_err(|_| format!("{flag}: not a number: {v}"));
+        let num = |v: &String| {
+            v.parse::<u64>()
+                .map_err(|_| format!("{flag}: not a number: {v}"))
+        };
         match flag.as_str() {
             "--secs" => a.secs = num(value()?)?.clamp(1, 3600),
             "--iters" => a.iters = num(value()?)?.clamp(1, 1 << 20) as u32,
@@ -289,10 +292,9 @@ fn game(a: &Args) -> windows::core::Result<()> {
             "frames {frames} secs {secs:.2} fps {:.1}\n",
             frames as f64 / secs
         );
-        std::fs::write(path, line).map_err(|e| windows::core::Error::new(
-            windows::core::HRESULT(0x8000_4005u32 as i32),
-            e.to_string(),
-        ))?;
+        std::fs::write(path, line).map_err(|e| {
+            windows::core::Error::new(windows::core::HRESULT(0x8000_4005u32 as i32), e.to_string())
+        })?;
     }
     Ok(())
 }

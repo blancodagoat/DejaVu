@@ -1028,9 +1028,11 @@ fn split_case(test: &str, colr: bool) {
         return;
     }
     let d = dir(test);
+    // 1080p: NVIDIA's AV1 MFT writes smaller AV1 that Media Foundation cannot read back
+    // (`Av1Gate::try_claim_self_test`).
     let spec = |audio: bool| FixtureSpec {
-        width: 1280,
-        height: 720,
+        width: 1920,
+        height: 1080,
         frames: 60,
         fps: 30,
         luma: 120,

@@ -750,7 +750,10 @@ mod tests {
         assert!(rejected.rejected());
 
         let mut test = Av1Gate::default();
-        assert!(test.try_claim_self_test(2560, 1440), "first start claims it");
+        assert!(
+            test.try_claim_self_test(2560, 1440),
+            "first start claims it"
+        );
         assert!(!test.try_claim_self_test(2560, 1440), "once per size");
         assert!(
             test.try_claim_self_test(1280, 720),

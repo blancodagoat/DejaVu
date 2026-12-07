@@ -214,8 +214,8 @@ pub fn process_windows_version() -> (u32, u32) {
 /// Whether this PC's hardware AV1 encoder writes AV1 at `width`x`height` that Media
 /// Foundation reads back: false without one, and false at the sizes NVIDIA's AV1 MFT
 /// pads (driver 621.47 on an RTX 5070 Ti: every frame below 1920x1088 is an override
-/// the reader refuses with MF_E_BUFFERTOOSMALL; see
-/// `docs/superpowers/notes/2026-12-07-av1-mft-small-frames.md`). One six-frame encode
+/// the reader refuses with MF_E_BUFFERTOOSMALL; `Av1Gate::try_claim_self_test`). One
+/// six-frame encode
 /// per size, cached for the process.
 pub fn av1_reads_back_at(width: u32, height: u32) -> bool {
     use std::collections::HashMap;
@@ -225,7 +225,11 @@ pub fn av1_reads_back_at(width: u32, height: u32) -> bool {
         return false;
     }
     let seen = SEEN.get_or_init(Mutex::default);
-    if let Some(&known) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(&(width, height)) {
+    if let Some(&known) = seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(width, height))
+    {
         return known;
     }
     let path = std::env::temp_dir().join(format!(
@@ -264,7 +268,7 @@ pub fn skip_unless_av1_reads_back(width: u32, height: u32) -> bool {
     }
     if crate::engine::av1_available() {
         println!(
-            "SKIP: this PC's AV1 encoder writes {width}x{height} AV1 that Media Foundation              cannot read back (NVIDIA's MFT pads frames below 1920x1088)"
+            "SKIP: this PC's AV1 encoder writes {width}x{height} AV1 that Media Foundation cannot read back (NVIDIA's MFT pads frames below 1920x1088)"
         );
     } else {
         println!("SKIP: no hardware AV1 encoder and decoder");
@@ -284,6 +288,14 @@ pub fn write_fixture_ex(
     extras: &FixtureExtras,
 ) -> std::result::Result<(), String> {
     if extras.codec == FixtureCodec::Av1 && !crate::engine::av1_available() {
+        return Err("no AV1 encoder".into());
+    }
+    if extras.codec == FixtureCodec::Av1 && !av1_reads_back_at(spec.width, spec.height) {
+        // Callers SKIP on this error; the line says why it is not "no encoder at all".
+        println!(
+            "AV1 at {}x{} does not read back through Media Foundation on this PC's encoder (NVIDIA's MFT pads frames below 1920x1088): no AV1 fixture",
+            spec.width, spec.height
+        );
         return Err("no AV1 encoder".into());
     }
     if extras.detail {

@@ -3331,7 +3331,10 @@ fn clip_rate(clip: &Path) -> (usize, f64, f64, f64) {
     assert!(t.len() > 2, "{} frames in {}", t.len(), clip.display());
     let span = (t[t.len() - 1] - t[0]) as f64 / 1e7;
     let gaps: Vec<i64> = t.windows(2).map(|w| w[1] - w[0]).collect();
-    let long = gaps.iter().filter(|&&g| g > frame_ticks(60) * 3 / 2).count();
+    let long = gaps
+        .iter()
+        .filter(|&&g| g > frame_ticks(60) * 3 / 2)
+        .count();
     let max = gaps.iter().copied().max().unwrap_or(0) as f64 / 1e4;
     (
         t.len(),
@@ -3409,12 +3412,7 @@ fn under_game_load_clips_keep_60_fps_and_saves_keep_a_short_gap() {
     b.shutdown();
 
     unsafe {
-        let _ = PostMessageW(
-            Some(HWND(hwnd as *mut _)),
-            WM_CLOSE,
-            WPARAM(0),
-            LPARAM(0),
-        );
+        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     assert!(game.wait_exit(secs(10)), "the stand-in game did not close");
     let drew = std::fs::read_to_string(&report).unwrap_or_default();
@@ -3446,7 +3444,10 @@ fn under_game_load_clips_keep_60_fps_and_saves_keep_a_short_gap() {
     for (name, clip, gap) in &rows[1..] {
         let (_, fps, _, _) = clip_rate(clip);
         assert!(fps >= 57.0, "{name}: {fps:.2} fps under game load");
-        assert!(*gap < 1000, "{name}: recording gap {gap} ms under game load");
+        assert!(
+            *gap < 1000,
+            "{name}: recording gap {gap} ms under game load"
+        );
     }
     assert!(
         failures.lock().unwrap().is_empty(),
@@ -3505,7 +3506,9 @@ fn a_small_window_after_the_monitor_still_saves_clips_that_read_back() {
     println!(
         "monitor {monitor_codec:?}, window {window_codec:?}, {} clip(s); AV1 lines: {:?}",
         clips.len(),
-        text.lines().filter(|l| l.contains("AV1")).collect::<Vec<_>>()
+        text.lines()
+            .filter(|l| l.contains("AV1"))
+            .collect::<Vec<_>>()
     );
     drop(spin);
     assert!(

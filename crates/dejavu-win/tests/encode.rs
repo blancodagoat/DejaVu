@@ -158,8 +158,10 @@ fn av1_when_available() {
         return;
     }
     let Some(gpu) = gpu() else { return };
-    let tex = texture(&gpu, 640, 360, 0x80);
-    let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::Av1).unwrap();
+    // 1080p: NVIDIA's AV1 MFT writes smaller sizes that Media Foundation cannot read back
+    // (`Av1Gate::try_claim_self_test`); the recorder routes those to H.264.
+    let tex = texture(&gpu, 1920, 1080, 0x80);
+    let mut sink = Sink::new(&gpu, 1920, 1080, 60, 70, Codec::Av1).unwrap();
     let out = dir("av1").until_exit().join("a.mp4");
     encode(&mut sink, &tex, 60, frame_ticks(60), &out);
     assert_eq!(sink.codec(), Codec::Av1);
@@ -342,13 +344,14 @@ fn tag_refusal_never_poisons_av1() {
     }
     let Some(gpu) = gpu() else { return };
     log_file();
-    let tex = texture(&gpu, 640, 360, 0x80);
+    // 1080p for AV1 that reads back everywhere (see `av1_when_available`).
+    let tex = texture(&gpu, 1920, 1080, 0x80);
     for step in [Step::AddStream, Step::SetInputMediaType, Step::BeginWriting] {
         let _reset = HookReset;
         sink::reset_colour_tags();
         sink::fail_tagged_at(Some(step));
         let before = log_count("encoder refused colour tags");
-        let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::Av1).unwrap();
+        let mut sink = Sink::new(&gpu, 1920, 1080, 60, 70, Codec::Av1).unwrap();
         let out = dir(&format!("refuse-{step:?}"))
             .until_exit()
             .join("seg.mp4");
@@ -775,7 +778,8 @@ fn a_timed_out_self_test_keeps_av1() {
     let no_answer_line = "AV1 self-test inconclusive: no answer within 200 ms";
     let (late, inconclusive) = (log_count(late_line), log_count(no_answer_line));
     let started = std::time::Instant::now();
-    let answer = engine::self_test_av1(640, 360, 60, 70, timeout, || {});
+    // 1080p: an AV1 size that reads back on every encoder seen (see `av1_when_available`).
+    let answer = engine::self_test_av1(1920, 1080, 60, 70, timeout, || {});
     let took = started.elapsed();
     println!("stalled self-test: {answer:?} in {} ms", took.as_millis());
     assert_eq!(answer, SelfTestAnswer::NoAnswer);

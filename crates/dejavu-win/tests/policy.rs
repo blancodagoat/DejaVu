@@ -1331,6 +1331,10 @@ fn audio_window_target_uses_its_monitor() {
     if !desktop_ok() || !ten_bit_or_skip() {
         return;
     }
+    // The 320x180 target window: HDR10 there needs AV1 at that size to read back.
+    if dejavu_win::testutil::skip_unless_av1_reads_back(320, 180) {
+        return;
+    }
     let _hooks = HdrHooks::reset();
     let _com = ComGuard::mta();
     let _activity = Activity::start();

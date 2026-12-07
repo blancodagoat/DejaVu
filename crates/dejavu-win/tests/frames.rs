@@ -305,11 +305,18 @@ fn texture(gpu: &GpuDevice, w: u32, h: u32, fill: u8) -> ID3D11Texture2D {
     tex
 }
 
+/// The AV1 clip's size: 1080p reads back on every AV1 encoder seen so far. NVIDIA's AV1
+/// MFT (driver 621.47, RTX 5070 Ti) writes anything smaller as overrides of a 1920x1088
+/// sequence that Media Foundation refuses (`Av1Gate::try_claim_self_test`), and the
+/// recorder routes such sizes to H.264.
+const AV1_CLIP: (u32, u32) = (1920, 1080);
+
 /// An engine-made AV1 segment, remuxed into a clip as a save does.
 fn av1_clip(dir: &Path) -> PathBuf {
     let gpu = GpuDevice::create().unwrap();
-    let tex = texture(&gpu, 640, 360, 0x80);
-    let mut sink = Sink::new(&gpu, 640, 360, 60, 70, Codec::Av1).unwrap();
+    let (w, h) = AV1_CLIP;
+    let tex = texture(&gpu, w, h, 0x80);
+    let mut sink = Sink::new(&gpu, w, h, 60, 70, Codec::Av1).unwrap();
     let seg = dir.join("seg.mp4");
     sink.create_writer(&seg).unwrap();
     for i in 0..60 {
@@ -333,7 +340,7 @@ fn av1_source() {
     let clip = av1_clip(&dir("av1").until_exit());
     let mut src = FrameSource::open(&clip, FrameSpec::default()).unwrap();
     assert!(src.hardware(), "AV1 clip did not decode on the GPU");
-    assert_eq!(src.size(), (640, 360));
+    assert_eq!(src.size(), AV1_CLIP);
     let frames = all_frames(&mut src);
     let expected = probe_video(&clip, 1000).unwrap().frames as usize;
     println!("{} frames (probe {expected})", frames.len());
@@ -463,7 +470,7 @@ fn no_hw_av1_probe_and_decode() {
         !src.hardware(),
         "the AV1 clip decoded on the GPU under the hook"
     );
-    assert_eq!(src.size(), (640, 360));
+    assert_eq!(src.size(), AV1_CLIP);
     let frames = all_frames(&mut src);
     let expected = probe_video(&clip, 1000).unwrap().frames as usize;
     println!("{} AV1 frames in software (probe {expected})", frames.len());
