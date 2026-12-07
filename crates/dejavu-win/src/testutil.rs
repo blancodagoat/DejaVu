@@ -211,6 +211,67 @@ pub fn process_windows_version() -> (u32, u32) {
 /// encoder, plus, with `audio`, a 440 Hz AAC 48 kHz stereo tone of the same length.
 /// The tone is only written to the file, never played.
 /// `fragmented` writes FMPEG4, shaped like 1.4 engine segments.
+/// Whether this PC's hardware AV1 encoder writes AV1 at `width`x`height` that Media
+/// Foundation reads back: false without one, and false at the sizes NVIDIA's AV1 MFT
+/// pads (driver 621.47 on an RTX 5070 Ti: every frame below 1920x1088 is an override
+/// the reader refuses with MF_E_BUFFERTOOSMALL; see
+/// `docs/superpowers/notes/2026-12-07-av1-mft-small-frames.md`). One six-frame encode
+/// per size, cached for the process.
+pub fn av1_reads_back_at(width: u32, height: u32) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<(u32, u32), bool>>> = OnceLock::new();
+    if !crate::engine::av1_available() {
+        return false;
+    }
+    let seen = SEEN.get_or_init(Mutex::default);
+    if let Some(&known) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(&(width, height)) {
+        return known;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "dejavu-av1-readback-{}-{width}x{height}.mp4",
+        std::process::id()
+    ));
+    let spec = FixtureSpec {
+        width,
+        height,
+        frames: 6,
+        fps: 30,
+        luma: 128,
+        fragmented: false,
+        audio: false,
+    };
+    let extras = FixtureExtras {
+        codec: FixtureCodec::Av1,
+        ..FixtureExtras::default()
+    };
+    let ok = write(&path, &spec, &extras, None, 1_000_000).is_ok()
+        && crate::mf::probe_video(&path, 3).is_ok_and(|p| p.frames > 0);
+    let _ = std::fs::remove_file(&path);
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((width, height), ok);
+    ok
+}
+
+/// For gated tests that encode AV1 at `width`x`height` through the hardware encoder and
+/// read it back: prints a SKIP line and returns true where that cannot work on this PC
+/// (no AV1 encoder, or one whose AV1 at this size does not read back,
+/// `av1_reads_back_at`). A SKIP is not coverage.
+pub fn skip_unless_av1_reads_back(width: u32, height: u32) -> bool {
+    if av1_reads_back_at(width, height) {
+        return false;
+    }
+    if crate::engine::av1_available() {
+        println!(
+            "SKIP: this PC's AV1 encoder writes {width}x{height} AV1 that Media Foundation              cannot read back (NVIDIA's MFT pads frames below 1920x1088)"
+        );
+    } else {
+        println!("SKIP: no hardware AV1 encoder and decoder");
+    }
+    true
+}
+
 pub fn write_fixture(path: &Path, spec: &FixtureSpec) -> std::result::Result<(), String> {
     write_fixture_ex(path, spec, &FixtureExtras::default())
 }
@@ -260,7 +321,7 @@ pub fn write_detail_fixture(
     seconds: u32,
     audio_tracks: u32,
 ) -> std::result::Result<(), String> {
-    let codec = if crate::engine::av1_available() {
+    let codec = if av1_reads_back_at(w, h) {
         FixtureCodec::Av1
     } else {
         FixtureCodec::H264
@@ -1109,6 +1170,20 @@ fn spawn_exe(
         Ok(_) => Err("the probe exited before printing".into()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// `dejavu-probe spin3d`: a small (320x240 client area) window that presents all the
+/// time, shown without activation, for at most 60 s. Returns once it printed its hwnd.
+pub fn child_spin3d() -> std::result::Result<ChildProc, String> {
+    spawn_probe(&["spin3d".to_string()])
+}
+
+/// `dejavu-probe game <args>`: a stand-in for a GPU-bound fullscreen game over the
+/// primary monitor (see the probe's `game.rs`). Returns once its window is up.
+pub fn child_game(args: &[&str]) -> std::result::Result<ChildProc, String> {
+    let mut all = vec!["game".to_string()];
+    all.extend(args.iter().map(|a| a.to_string()));
+    spawn_probe(&all)
 }
 
 /// A child process playing a `hz` sine for `ms` (at most 3000) at `TONE_PEAK`, or at

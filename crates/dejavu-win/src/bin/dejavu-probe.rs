@@ -19,6 +19,8 @@ use windows::Win32::Graphics::Direct3D11::{
 
 #[path = "dejavu-probe/apps.rs"]
 mod apps;
+#[path = "dejavu-probe/game.rs"]
+mod game;
 #[path = "dejavu-probe/hdr.rs"]
 mod hdr;
 #[path = "dejavu-probe/tracks.rs"]
@@ -32,6 +34,7 @@ fn main() -> ExitCode {
         Some("tracksspike" | "tone" | "idle") => tracks::run(&args[1..]),
         Some("apps" | "appsspike") => apps::run(&args[1..]),
         Some("hdrspike" | "hdrpattern") => hdr::run(&args[1..]),
+        Some("game") => game::run(&args[2..]),
         Some("pin") => report(pin()),
         Some("probe") => probe(),
         Some("probefile") if args.len() > 2 => probe_file(Path::new(&args[2])),

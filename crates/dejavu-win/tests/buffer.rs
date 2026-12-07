@@ -3323,3 +3323,195 @@ fn apps_s9_rotation_storm_and_saves() {
         "S9: the median save took {sm:?} in the storm against {am:?} with the Mix alone"
     );
 }
+
+/// Frame rate and timing of `clip`'s video: (frames, mean fps over its span, share of
+/// frame intervals over 1.5 frames at 60 fps, longest interval in ms).
+fn clip_rate(clip: &Path) -> (usize, f64, f64, f64) {
+    let t = dejavu_core::mp4::read_frame_times_path(clip).expect("frame times");
+    assert!(t.len() > 2, "{} frames in {}", t.len(), clip.display());
+    let span = (t[t.len() - 1] - t[0]) as f64 / 1e7;
+    let gaps: Vec<i64> = t.windows(2).map(|w| w[1] - w[0]).collect();
+    let long = gaps.iter().filter(|&&g| g > frame_ticks(60) * 3 / 2).count();
+    let max = gaps.iter().copied().max().unwrap_or(0) as f64 / 1e4;
+    (
+        t.len(),
+        (t.len() - 1) as f64 / span,
+        long as f64 / gaps.len() as f64,
+        max,
+    )
+}
+
+/// The recording gap (finalize + resume, ms) of the save of `name`, from its timing line.
+fn save_gap(text: &str, name: &str) -> u64 {
+    let line = text
+        .lines()
+        .find(|l| l.contains(" segments, ") && l.ends_with(&format!("({name})")))
+        .unwrap_or_else(|| panic!("no timing line for {name}"));
+    ms_after(line, "finalize").expect("finalize ms") + ms_after(line, "resume").expect("resume ms")
+}
+
+/// A real game's load, without a real game: `dejavu-probe game` covers the primary
+/// monitor with a GPU-bound, uncapped, always-moving picture at the monitor's own
+/// resolution. With the shipped 60 s segments and 60 fps, the buffer records it for 75 s
+/// (one rotation), then saves twice. Each clip must hold 60 fps (at least 57 over its
+/// span; 2.0 game captures read 48-49 fps on 2026-11-13), and each save's recording gap
+/// must stay under a second (331-426 ms measured on a quiet desktop). A first save with
+/// the desktop only is the baseline the numbers print beside.
+#[test]
+#[ignore = "desktop"]
+fn under_game_load_clips_keep_60_fps_and_saves_keep_a_short_gap() {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let d = dir("game-load");
+    let mark = log_text().len();
+
+    // Baseline: the desktop with the activity window, no game.
+    let (b, failures, _) = buffer(&d.join("base"), 60);
+    let base = {
+        let _activity = Activity::start();
+        b.start();
+        assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+        thread::sleep(secs(15));
+        let saved = b.save("baseline").expect("baseline save");
+        saved.newest().expect("a clip").to_path_buf()
+    };
+    b.shutdown();
+
+    let report = d.join("game-report.txt");
+    let report_arg = report.to_string_lossy().into_owned();
+    let mut game = dejavu_win::testutil::child_game(&["--secs", "300", "--report", &report_arg])
+        .expect("start the stand-in game");
+    let hwnd: isize = game
+        .said
+        .strip_prefix("hwnd ")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("game printed {:?}", game.said));
+    thread::sleep(secs(3));
+
+    let (b, failures, buffer_dir) = buffer(&d.join("load"), 60);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    thread::sleep(secs(75));
+    assert!(
+        segments(&buffer_dir).len() >= 2,
+        "no rotation in 75 s: {:?}",
+        segments(&buffer_dir)
+    );
+    let one = b.save("gameload1").expect("save under load");
+    let one = one.newest().expect("a clip").to_path_buf();
+    thread::sleep(secs(30));
+    let two = b.save("gameload2").expect("second save under load");
+    let two = two.newest().expect("a clip").to_path_buf();
+    b.shutdown();
+
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut _)),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+    assert!(game.wait_exit(secs(10)), "the stand-in game did not close");
+    let drew = std::fs::read_to_string(&report).unwrap_or_default();
+    let game_fps: f64 = drew
+        .split_whitespace()
+        .skip_while(|w| *w != "fps")
+        .nth(1)
+        .and_then(|f| f.parse().ok())
+        .unwrap_or(0.0);
+
+    let text = log_text()[mark..].to_string();
+    let rows = [
+        ("baseline", &base, save_gap(&text, "baseline")),
+        ("gameload1", &one, save_gap(&text, "gameload1")),
+        ("gameload2", &two, save_gap(&text, "gameload2")),
+    ];
+    println!("stand-in game: {}", drew.trim());
+    for (name, clip, gap) in &rows {
+        let (frames, fps, long, max) = clip_rate(clip);
+        println!(
+            "{name}: {frames} frames, {fps:.2} fps, {:.1}% intervals over 25 ms, longest {max:.1} ms, save gap {gap} ms",
+            long * 100.0
+        );
+    }
+    assert!(
+        game_fps > 60.0,
+        "the stand-in game drew {game_fps:.1} fps: not a load that outruns the capture"
+    );
+    for (name, clip, gap) in &rows[1..] {
+        let (_, fps, _, _) = clip_rate(clip);
+        assert!(fps >= 57.0, "{name}: {fps:.2} fps under game load");
+        assert!(*gap < 1000, "{name}: recording gap {gap} ms under game load");
+    }
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+}
+
+/// The AV1 self-test runs per capture size, not once per session. An encoder can write
+/// AV1 that reads back at one size and not at another (NVIDIA's AV1 encoder on an
+/// RTX 5070 Ti, driver 621.47: every frame smaller than 1920x1088 is an override the
+/// Media Foundation reader refuses with MF_E_BUFFERTOOSMALL). So a session that
+/// verified AV1 on the monitor and then records a small window must test that size
+/// first, and every clip of the save must read back, whichever codec each run took.
+#[test]
+#[ignore = "desktop"]
+fn a_small_window_after_the_monitor_still_saves_clips_that_read_back() {
+    let _com = ComGuard::mta();
+    if !desktop_ok() {
+        return;
+    }
+    let _activity = Activity::start();
+    let d = dir("small-window");
+    let mark = log_text().len();
+    let (b, failures, buffer_dir) = buffer(&d, 4);
+    b.start();
+    assert!(b.running(), "start: {:?}", failures.lock().unwrap());
+    let monitor_codec = b.status().codec;
+    // Past the first rotation: the monitor's first segment is verified by then.
+    thread::sleep(secs(9));
+    assert!(segments(&buffer_dir).len() >= 2);
+
+    // A small window that presents all the time (320x240 client area).
+    let spin = dejavu_win::testutil::child_spin3d().expect("spin3d");
+    let hwnd: isize = spin
+        .said
+        .strip_prefix("hwnd ")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("spin3d printed {:?}", spin.said));
+    b.set_window_target(hwnd);
+    assert!(
+        wait_for(secs(10), || b.running() && b.engine_monitor() == 0),
+        "the window target did not take"
+    );
+    let window_codec = b.status().codec;
+    thread::sleep(secs(9));
+    let saved = b.save("smallwin").expect("save");
+    let clips = saved.clips();
+    assert!(!clips.is_empty(), "no clip: {}", saved.text());
+    for clip in &clips {
+        let p = dejavu_win::mf::probe_video(clip, 3)
+            .unwrap_or_else(|e| panic!("{} does not read back: {e}", clip.display()));
+        assert!(p.frames > 0, "{} decoded to no frames", clip.display());
+    }
+    let text = log_text()[mark..].to_string();
+    println!(
+        "monitor {monitor_codec:?}, window {window_codec:?}, {} clip(s); AV1 lines: {:?}",
+        clips.len(),
+        text.lines().filter(|l| l.contains("AV1")).collect::<Vec<_>>()
+    );
+    drop(spin);
+    assert!(
+        failures.lock().unwrap().is_empty(),
+        "{:?}",
+        failures.lock().unwrap()
+    );
+    b.shutdown();
+}

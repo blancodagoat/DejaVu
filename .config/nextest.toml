@@ -76,6 +76,7 @@ filter = '''
     (binary_id(dejavu-win::idle) & test(/^(cpu_excludes_our_pids|windowed_game_detected|sample_is_cheap)$/))
   | (binary_id(dejavu-win::encode) & test(/^(pool_exhaustion_is_silent|av1_self_test_answers_within_its_timeout)$/))
   | (binary_id(dejavu-win::duplication) & test(=static_desktop_still_sends))
+  | (binary_id(dejavu-win::buffer) & test(=under_game_load_clips_keep_60_fps_and_saves_keep_a_short_gap))
   | (binary_id(dejavu::exe) & test(/^(idle_cpu_with_the_window_hidden|player_live_capture|second_launch_opens_the_window|window_is_not_in_clips)$/))
   | (binary_id(dejavu::bin/DejaVu) & test(/^(window::home::tests::apply_is_fast|library::tests::five_thousand_clips_scan)$/))
 '''
