@@ -1598,7 +1598,7 @@ fn announce_update(version: (u32, u32, u32), url: &str) {
     let action: Update = if dejavu_core::shell::scoop_active(&paths::exe_path()) {
         show_balloon(
             "Update available",
-            &format!("DejaVu v{a}.{b}.{c} is out \u{2014} click to update and restart now."),
+            &format!("DejaVu v{a}.{b}.{c} is out. Click to update and restart now."),
             Icon::Info,
         );
         Box::new(|| match update::run_scoop_update_and_relaunch() {
@@ -1613,7 +1613,7 @@ fn announce_update(version: (u32, u32, u32), url: &str) {
     } else {
         show_balloon(
             "Update available",
-            &format!("DejaVu v{a}.{b}.{c} is out \u{2014} click to download."),
+            &format!("DejaVu v{a}.{b}.{c} is out. Click to download."),
             Icon::Info,
         );
         let url = url.to_owned();

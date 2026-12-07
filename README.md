@@ -16,10 +16,10 @@
 
 ---
 
-## The whole app in 10 seconds
+## How it works
 
 1. **A tray icon** shows that your screen is being buffered. It starts with Windows and stays on.
-2. **Something clip-worthy happens.**
+2. **Something worth keeping happens.**
 3. **Press <kbd>Alt</kbd>+<kbd>F10</kbd>** and `eldenring_2026-08-11_224513.mp4` lands in `Videos\DejaVu`. A short chime plays and a balloon confirms it; clicking the balloon opens the file. Windows hides balloons while a game is fullscreen, so the chime is the confirmation you get mid-match.
 
 You do not have to wait for the buffer to fill: press the key ninety seconds after launch and you get a ninety-second clip.
@@ -45,7 +45,7 @@ Run the 2.0 setup. It asks before it closes a running DejaVu, and it never kills
 - Separate tracks, at most six per clip.
 - Per-game profiles for frame rate and quality.
 - HDR for a game whose profile turns it on.
-- A clean picture. The window, the hotkey dialog and the corner indicator are never in a clip.
+- The window, the hotkey dialog and the corner indicator are never in a clip.
 - A screenshot hotkey (<kbd>Alt</kbd>+<kbd>F11</kbd>, or None to turn it off) saves the current frame as a PNG in the clips folder.
 - Shrink for new clips only. Clips you saved before are left as they are.
 
@@ -59,7 +59,7 @@ Run the 2.0 setup. It asks before it closes a running DejaVu, and it never kills
 
 ---
 
-## Why it does not let you down
+## Compared with other recorders
 
 | The usual pain | DejaVu |
 |---|---|
@@ -69,7 +69,7 @@ Run the 2.0 setup. It asks before it closes a running DejaVu, and it never kills
 | Quitting throws away the last minutes | On an orderly exit with something buffered, DejaVu saves the buffer as an `_emergency` clip. 1.x cleared the buffer on exit |
 | Discord pings and voice chat leak into shared clips | Discord is recorded on no track. Recording it on its own track is a switch you turn on |
 | One mixed audio track, so you cannot cut the game from the voice chat | Per-app audio: each app is Off, Mix or Own. Own puts it on its own track |
-| `Replay_2024_final(3).mp4` filename chaos | Clips are named after the game that was on screen |
+| Clips get names like `Replay_2024_final(3).mp4` | Clips are named after the game that was on screen |
 
 ---
 

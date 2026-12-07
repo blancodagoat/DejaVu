@@ -76,11 +76,7 @@ impl<U> BalloonState<U> {
 
 /// The tray tooltip for the buffer state.
 pub fn tray_tip(running: bool) -> &'static str {
-    if running {
-        "DejaVu"
-    } else {
-        "DejaVu \u{2014} paused"
-    }
+    if running { "DejaVu" } else { "DejaVu (paused)" }
 }
 
 /// The "Corner indicator" choices, in menu order.
@@ -412,6 +408,6 @@ mod tests {
     #[test]
     fn tips() {
         assert_eq!(tray_tip(true), "DejaVu");
-        assert_eq!(tray_tip(false), "DejaVu \u{2014} paused");
+        assert_eq!(tray_tip(false), "DejaVu (paused)");
     }
 }

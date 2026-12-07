@@ -2249,7 +2249,7 @@ impl ReplayBuffer {
             && !room(available, need)
         {
             return Err(format!(
-                "Not enough free space on {root} \u{2014} the clip needs about {} MB.",
+                "Not enough free space on {root}. The clip needs about {} MB.",
                 need >> 20
             ));
         }
@@ -3605,9 +3605,9 @@ fn copy_sidecar(from: &Path, to: &Path) -> std::io::Result<()> {
     written
 }
 
-/// Why a save or a trim refuses a path the media stack can't open (1.4's text).
+/// Why a save or a trim refuses a path the media stack can't open (1.4's text, without its em dash).
 pub(crate) const PATH_TOO_LONG: &str =
-    "The save path is too long for Windows' media stack \u{2014} choose a shorter replays folder.";
+    "The save path is too long for Windows' media stack. Choose a shorter replays folder.";
 
 /// The root of `dir` as `GetPathRoot` names it (`C:\`), and the bytes free there for
 /// this user. `None` when the query fails: the write decides.

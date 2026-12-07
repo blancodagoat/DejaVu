@@ -61,7 +61,7 @@ Some gated suites (`apps`, `audio`, `buffer`, `engine`, `tracks` and the exe tes
 through the default output, so run them only when sound is fine.
 
 A test that prints `SKIP:` did not exercise its path (no hardware AV1, no second GPU, no
-microphone). A SKIP did not exercise its path, so do not count it as covered.
+microphone), so do not count it as covered.
 
 `paths_env` plays nothing and needs no desktop, but it sets process environment variables, so it
 is ignored by default and runs alone, in the release profile:

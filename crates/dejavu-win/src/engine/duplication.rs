@@ -447,7 +447,7 @@ fn duplicate(
     // number of duplications open; anything else is a driver saying no.
     unsafe { output.DuplicateOutput(device) }.map_err(|e| {
         format!(
-            "This display cannot be duplicated (0x{:08X}) \u{2014} switch capture back to Windows Graphics Capture.",
+            "This display cannot be duplicated (0x{:08X}). Switch capture back to Windows Graphics Capture.",
             e.code().0 as u32
         )
     })
@@ -498,7 +498,7 @@ fn find_output(device: &ID3D11Device, monitor: isize) -> std::result::Result<IDX
         Ok(Some(o)) => Ok(o),
         // A monitor driven by a second GPU: duplication only works from the adapter
         // that drives it, and the engine's device is bound to the default one.
-        Ok(None) => Err("That display is driven by a different GPU than the encoder \u{2014} switch capture back to Windows Graphics Capture.".into()),
+        Ok(None) => Err("That display is driven by a different GPU than the encoder. Switch capture back to Windows Graphics Capture.".into()),
         Err(e) => Err(hr_text(e)),
     }
 }

@@ -2,7 +2,7 @@
 
 ## The mark
 
-**Rec D.** The D's counter is a record button: the name's initial is always recording.
+**Rec D.** The D's counter holds a record dot.
 The D is a flat stem and a half-disc bowl; its counter is D-shaped too, so the letter, not a ring,
 owns the silhouette. The dot sits on the bowl's centre, which is also the centre of the 256 canvas.
 
@@ -16,7 +16,7 @@ owns the silhouette. The dot sits on the bowl's centre, which is also the centre
 | `dejavu-tray-16 … 48.svg` | Pixel-cut one-colour tray glyphs (16, 20, 24, 28, 32, 40, 48; 28 is for 175% scaling). Recolour to white or ink only. |
 | `dejavu-tray-recording-16 … 48.svg` | Tray glyph while recording: ink D, bigger red dot. Shipped as `tray-recording-light.ico` (white D, dark taskbars) and `tray-recording-dark.ico` (ink D, light taskbars). |
 | `dejavu-indicator-recording.svg`, `-16 … 64.svg` | Recording state on the tile: the dot lit warning red **and** enlarged (r24 to r30 on the 256 tile, +1 px at each cut), because red alone is darker than amber and reads as no change. |
-| `dejavu-indicator-paused.svg`, `-16 … 64.svg` | Paused state: the D stays cream, only the dot goes dim. The light is out; the brand is not. |
+| `dejavu-indicator-paused.svg`, `-16 … 64.svg` | Paused state: the D stays cream, only the dot goes dim. |
 | `dejavu-wordmark.svg` | "DejaVu", custom-drawn geometric sans, outlined. |
 | `dejavu-lockup-on-light.svg` / `-on-dark.svg` | Horizontal lockup. The symbol is its own lighter cut (strokes about 1.2x the wordmark's stems) so it doesn't overpower the word. |
 

@@ -1088,3 +1088,34 @@ fn video_claims_are_in_the_docs() {
         );
     }
 }
+
+/// A merge conflict once reached the release notes in a commit: no tracked text file may
+/// hold a conflict marker line.
+#[test]
+fn no_conflict_markers_in_tracked_text() {
+    let out = Command::new("git")
+        .args(["ls-files", "-z"])
+        .current_dir(root())
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git ls-files failed");
+    let listing = String::from_utf8(out.stdout).unwrap();
+    let mut hits = Vec::new();
+    for rel in listing.split('\0').filter(|s| !s.is_empty()) {
+        let Ok(bytes) = std::fs::read(root().join(rel)) else {
+            continue;
+        };
+        if !is_text(&bytes) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (n, line) in text.lines().enumerate() {
+            let marker =
+                ["<<<<<<< ", ">>>>>>> "].iter().any(|m| line.starts_with(m)) || line == "=======";
+            if marker {
+                hits.push(format!("{rel}:{}", n + 1));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "conflict markers: {hits:?}");
+}
