@@ -311,9 +311,10 @@ pub(crate) fn reject_av1() -> bool {
 }
 
 /// True for the one start that should run the AV1 self-test for an engine capturing
-/// at `width`x`height`: once per capture size this session (`Av1Gate::try_claim_self_test`).
-pub fn claim_av1_self_test(width: u32, height: u32) -> bool {
-    lock(&AV1).try_claim_self_test(width, height)
+/// at `width`x`height`: once per capture size and encoder (NVENC or the MFT) this
+/// session (`Av1Gate::try_claim_self_test`).
+pub fn claim_av1_self_test(width: u32, height: u32, nvenc: bool) -> bool {
+    lock(&AV1).try_claim_self_test(width, height, nvenc)
 }
 
 /// Clears the session's AV1 verdict. Only tests call it.
@@ -817,6 +818,11 @@ impl CaptureEngine {
     /// The capture size: the encoder input.
     pub fn size(&self) -> (u32, u32) {
         (self.inner.width, self.inner.height)
+    }
+
+    /// True while this engine's AV1 goes through NVENC (`Sink::uses_nvenc`).
+    pub fn uses_nvenc(&self) -> bool {
+        lock(&self.inner.sink).0.uses_nvenc()
     }
 
     /// Opens the first segment and starts frame delivery.

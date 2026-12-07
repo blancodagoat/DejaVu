@@ -2512,7 +2512,9 @@ fn shrink_fixture(
     let clip = home
         .clips
         .join(format!("testgame_{}.mp4", stamp.format("%Y-%m-%d_%H%M%S")));
-    let codec = if dejavu_win::engine::av1_available() {
+    // AV1 only where the fixture encoder writes AV1 that reads back at this size
+    // (NVIDIA's AV1 MFT does not below 1920x1088; the recorder uses NVENC there).
+    let codec = if dejavu_win::testutil::av1_reads_back_at(size.0, size.1) {
         FixtureCodec::Av1
     } else {
         FixtureCodec::H264

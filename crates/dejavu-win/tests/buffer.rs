@@ -3395,7 +3395,7 @@ fn under_game_load_clips_keep_60_fps_and_saves_keep_a_short_gap() {
         .unwrap_or_else(|| panic!("game printed {:?}", game.said));
     thread::sleep(secs(3));
 
-    let (b, failures, buffer_dir) = buffer(&d.join("load"), 60);
+    let (b, failures, buffer_dir) = buffer(&d.join("load"), 30);
     b.start();
     assert!(b.running(), "start: {:?}", failures.lock().unwrap());
     thread::sleep(secs(75));

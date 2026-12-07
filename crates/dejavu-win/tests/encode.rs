@@ -984,6 +984,14 @@ fn nvenc_av1_at(w: u32, h: u32) -> Option<()> {
     };
     let (seq, _) = find_sequence_header(enc.sequence_header()).expect("sequence header");
     assert_eq!((seq.max_width, seq.max_height), (w, h), "session header");
+    // BT.709 primaries, transfer and matrix, video range: the MFT path's tags.
+    assert_eq!(
+        seq.colour_description,
+        Some((1, 1, 1)),
+        "colour description"
+    );
+    assert!(!seq.full_range, "video range");
+    assert!(!seq.high_bitdepth, "8-bit");
     for i in 0..10u32 {
         let src = texture(&gpu, w, h, (i * 20) as u8);
         unsafe { gpu.context.CopyResource(enc.input(), &src) };
@@ -1025,16 +1033,139 @@ fn small_av1_segments_read_back() {
         println!("SKIP: no AV1 encoder");
         return;
     }
+    if sink::simulate_no_nvenc() {
+        // On NVIDIA the MFT path is the bug this test guards against.
+        println!("SKIP: NVENC turned off by the test hook");
+        return;
+    }
     for (w, h) in [(640u32, 360u32), (641, 361), (1280, 720), (2560, 1440)] {
         let tex = texture(&gpu, w, h, 0x80);
         let mut sink = Sink::new(&gpu, w, h, 60, 85, Codec::Av1).unwrap();
         let nvenc = sink.uses_nvenc();
+        // Where NVENC loads, the sink must use it: a quiet fall-back to the MFT would
+        // pass this test on a driver that fixed its padding and fail users on this one.
+        if dejavu_win::nvenc::api().is_ok() && !sink::simulate_no_nvenc() {
+            assert!(nvenc, "{w}x{h}: NVENC loads but the sink is on the MFT");
+        }
         let out = dir(&format!("small-av1-{w}")).until_exit().join("seg.mp4");
         let frames = encode(&mut sink, &tex, 120, frame_ticks(60), &out);
         assert_eq!(sink.codec(), Codec::Av1, "{w}x{h} fell back");
         let p = probe_video(&out, 120).unwrap_or_else(|e| panic!("{w}x{h} nvenc {nvenc}: {e}"));
-        println!("{w}x{h}: nvenc {nvenc}, {frames} written, {} read, luma {}", p.frames, p.luma);
+        println!(
+            "{w}x{h}: nvenc {nvenc}, {frames} written, {} read, luma {}",
+            p.frames, p.luma
+        );
         assert!(p.frames >= 100, "{w}x{h}: {} frames read", p.frames);
-        assert!((100.0..=160.0).contains(&p.luma), "{w}x{h}: luma {}", p.luma);
+        assert!(
+            (100.0..=160.0).contains(&p.luma),
+            "{w}x{h}: luma {}",
+            p.luma
+        );
+        // The segment's `av1C` is what the rest of the app reads (depth, joins, trim):
+        // 8-bit 4:2:0 with the stream's own sequence header.
+        // Through the save's concat: the core reader refuses fragmented segments.
+        let clip = out.with_file_name("clip.mp4");
+        concat(std::slice::from_ref(&out), &clip).unwrap();
+        let tracks = dejavu_core::mp4::read_tracks_path(&clip).unwrap();
+        let av1c = tracks
+            .iter()
+            .find_map(|t| t.av1c.clone())
+            .unwrap_or_else(|| panic!("{w}x{h}: no av1C"));
+        assert_eq!(av1c[0], 0x81, "{w}x{h}: av1C marker/version");
+        assert_eq!(av1c[2] & 0x40, 0, "{w}x{h}: av1C high_bitdepth");
+        let (seq, _) = dejavu_core::av1_obu::find_sequence_header(&av1c[4..])
+            .unwrap_or_else(|| panic!("{w}x{h}: av1C has no sequence header: {av1c:02x?}"));
+        assert_eq!(
+            (seq.max_width, seq.max_height),
+            (w & !1, h & !1),
+            "{w}x{h}: av1C size"
+        );
+    }
+}
+
+/// NVENC converts the B8G8R8A8 frame to YUV itself. Its luma must be BT.709 video range,
+/// what the tags say: BT.601 would put red at 81 (not 63) and green at 145 (not 173),
+/// full range white at 255. Measured 2026-12-07 (RTX 5070 Ti): NVENC 63/173/32/235/16
+/// exactly; the MFT H.264 path 61.6/169.1/31.3/229.7, printed beside it for reference.
+#[test]
+#[ignore = "desktop"]
+fn nvenc_colours_are_bt709_video_range() {
+    let _com = ComGuard::mta();
+    let Some(gpu) = gpu() else { return };
+    if !av1_available() || dejavu_win::nvenc::api().is_err() || sink::simulate_no_nvenc() {
+        println!("SKIP: no NVENC AV1");
+        return;
+    }
+    let (w, h) = (640u32, 360u32);
+    // B, G, R, A.
+    for (name, bgra, bt709) in [
+        ("red", [0u8, 0, 255, 255], 63.0),
+        ("green", [0, 255, 0, 255], 173.0),
+        ("blue", [255, 0, 0, 255], 32.0),
+        ("white", [255, 255, 255, 255], 235.0),
+        ("black", [0, 0, 0, 255], 16.0),
+    ] {
+        let tex = texture(&gpu, w, h, 0);
+        let fill: Vec<u8> = bgra
+            .iter()
+            .copied()
+            .cycle()
+            .take((w * h * 4) as usize)
+            .collect();
+        upload(&gpu, &tex, &fill, w * 4);
+        let mut luma = Vec::new();
+        for codec in [Codec::Av1, Codec::H264] {
+            let mut sink = Sink::new(&gpu, w, h, 60, 85, codec).unwrap();
+            assert_eq!(sink.uses_nvenc(), codec == Codec::Av1);
+            let out = dir(&format!("colour-{name}-{codec:?}"))
+                .until_exit()
+                .join("seg.mp4");
+            encode(&mut sink, &tex, 30, frame_ticks(60), &out);
+            luma.push(probe_video(&out, 30).unwrap().luma);
+        }
+        println!(
+            "{name}: NVENC luma {:.1}, MFT H.264 luma {:.1}",
+            luma[0], luma[1]
+        );
+        assert!(
+            (luma[0] - bt709).abs() <= 3.0,
+            "{name}: NVENC luma {:.1}, BT.709 video range is {bt709}",
+            luma[0]
+        );
+        assert!(
+            (luma[0] - luma[1]).abs() <= 8.0,
+            "{name}: NVENC luma {:.1}, the MFT's {:.1}",
+            luma[0],
+            luma[1]
+        );
+    }
+}
+
+/// NVENC still opens after one of NVIDIA's encoder MFTs ran in the process (an H.264
+/// sink, the AV1 → H.264 fallback, a self-test): without `Api::reassert` every later
+/// session failed with NV_ENC_ERR_INVALID_VERSION and AV1 went back to the MFT.
+#[test]
+#[ignore = "desktop"]
+fn nvenc_opens_after_an_mft_session() {
+    let _com = ComGuard::mta();
+    let Some(gpu) = gpu() else { return };
+    if !av1_available() || dejavu_win::nvenc::api().is_err() || sink::simulate_no_nvenc() {
+        println!("SKIP: no NVENC AV1");
+        return;
+    }
+    let tex = texture(&gpu, 640, 360, 0x80);
+    for i in 0..3 {
+        for codec in [Codec::Av1, Codec::H264] {
+            let mut sink = Sink::new(&gpu, 640, 360, 60, 85, codec).unwrap();
+            assert_eq!(
+                sink.uses_nvenc(),
+                codec == Codec::Av1,
+                "round {i} {codec:?}"
+            );
+            let out = dir(&format!("reopen-{i}-{codec:?}"))
+                .until_exit()
+                .join("seg.mp4");
+            encode(&mut sink, &tex, 30, frame_ticks(60), &out);
+        }
     }
 }

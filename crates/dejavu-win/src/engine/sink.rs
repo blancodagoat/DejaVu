@@ -217,6 +217,9 @@ pub struct Sink {
     /// long static gap collapses that gap, and the video track ends up shorter than the
     /// audio.
     held: Option<Held>,
+    /// NVENC: a frame was encoded but its packet never reached the writer, so the next
+    /// frame must be a key (the encoder's references include the lost frame).
+    need_key: bool,
     /// What comes in; `Argb` is the stage 1 path.
     input: SinkInput,
     /// Draws FP16 captures into the pool texture instead of `CopyResource`; `None` on the
@@ -364,6 +367,7 @@ impl Sink {
                 converter: None,
                 last: None,
                 nvenc: None,
+                need_key: false,
             })
         };
         let mut sink = run().map_err(hr_text)?;
@@ -451,19 +455,19 @@ impl Sink {
         if self.codec != Codec::Av1 {
             self.nvenc = None;
         }
-        let first = match self.create_writer_tagged(path, self.codec) {
-            Err(e) if self.nvenc.is_some() => {
-                // The MFT may still take AV1 at this size; the self-test decides.
-                log::write(&format!(
-                    "NVENC AV1 writer failed ({}); AV1 through the Media Foundation encoder",
-                    hr_text(e)
-                ));
-                self.nvenc = None;
-                self.create_writer_tagged(path, self.codec)
-            }
-            r => r,
-        };
-        let writer = match first {
+        if self.nvenc.is_some() {
+            // No fallback here, and nothing changes on failure: a rotation whose new
+            // writer fails puts the old pass-through writer back (`restore_writer`), and
+            // it must still get packets. Dropping to the MFT would also bring back its
+            // unreadable small AV1. A writer that never works fails the AV1 self-test,
+            // which moves the session to H.264.
+            let writer = self
+                .create_writer_tagged(path, Codec::Av1)
+                .map_err(hr_text)?;
+            self.writer_made(writer, path);
+            return Ok(());
+        }
+        let writer = match self.create_writer_tagged(path, self.codec) {
             Ok(w) => w,
             Err(_) if self.codec == Codec::Av1 => {
                 // AV1 MFTs carry their own type limits (frame-size minimums among them).
@@ -475,6 +479,12 @@ impl Sink {
             }
             Err(e) => return Err(hr_text(e)),
         };
+        self.writer_made(writer, path);
+        Ok(())
+    }
+
+    /// Makes `writer` current and logs the rate control on the sink's first writer.
+    fn writer_made(&mut self, writer: IMFSinkWriter, path: &Path) {
         self.codec_api = codec_api(&writer, self.stream);
         self.writer = Some(writer);
         self.path = Some(path.to_path_buf());
@@ -492,7 +502,6 @@ impl Sink {
                 log::write(&line);
             }
         }
-        Ok(())
     }
 
     /// `create_writer_for` with the colour tags, then once more without them when that
@@ -714,7 +723,9 @@ impl Sink {
         }
         // The clock sees every frame, the first too, so its keys land where the MFT's do.
         let due = self.key_control && self.keys.force_due(time);
-        let force = self.frames == 0 || due;
+        let force = self.frames == 0 || due || self.need_key;
+        // Cleared only once the packet is held, and the previous one sent.
+        self.need_key = true;
         let packet = enc.encode(force, time).map_err(text("encode"))?;
         let data = strip_for_mp4(&packet.data).map_err(|e| text("encode")(format!("{e:?}")))?;
         let sample = packet_sample(&data, time, packet.key).map_err(at("sample-buffer"))?;
@@ -728,6 +739,7 @@ impl Sink {
         if let Some(prev) = self.held.replace(next) {
             self.send(writer, prev, time).map_err(at("write"))?;
         }
+        self.need_key = false;
         self.frames += 1;
         Ok(())
     }

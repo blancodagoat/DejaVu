@@ -9,8 +9,9 @@
 //!
 //! The DLL (`nvEncodeAPI64.dll`, installed with the driver) is loaded at run time from
 //! System32, never linked: a PC without an NVIDIA driver just has no NVENC.
-//! Synchronous mode: `encode` maps the input, encodes and locks the bitstream on the
-//! calling thread. No B-frames and no lookahead, so every input gives its output at once.
+//! One frame at a time: `encode` maps the input, encodes and waits (with a deadline) for
+//! the frame's completion event on the calling thread. No B-frames and no lookahead, so
+//! every input gives its output at once.
 
 #[allow(
     non_camel_case_types,
@@ -27,7 +28,7 @@ pub mod sys;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
     ID3D11Texture2D,
@@ -36,6 +37,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s, w};
 
 use sys::*;
@@ -56,6 +58,7 @@ const CREATE_BITSTREAM_BUFFER_VER: u32 = struct_version(1);
 const PIC_PARAMS_VER: u32 = struct_version(6) | (1 << 31);
 const LOCK_BITSTREAM_VER: u32 = struct_version(2);
 const SEQUENCE_PARAM_PAYLOAD_VER: u32 = struct_version(1);
+const EVENT_PARAMS_VER: u32 = struct_version(1);
 
 /// `NV_ENC_CODEC_AV1_GUID`.
 const CODEC_AV1: GUID = GUID {
@@ -73,6 +76,10 @@ const PRESET_P4: GUID = GUID {
     Data4: [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81],
 };
 
+/// Longest wait for one encoded frame; well under the engine's 6 s op timeout. The
+/// frame thread holds the sink lock while it waits, and a save waits on that lock.
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `NVENCAPI_MAJOR_VERSION << 4 | NVENCAPI_MINOR_VERSION`, the form
 /// `NvEncodeAPIGetMaxSupportedVersion` reports.
 const NEEDED_VERSION: u32 = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
@@ -80,7 +87,29 @@ const NEEDED_VERSION: u32 = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSI
 /// The loaded DLL and its function table, for the life of the process.
 pub struct Api {
     fns: NV_ENCODE_API_FUNCTION_LIST,
+    create: CreateInstance,
     _module: HMODULE,
+}
+
+type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
+
+impl Api {
+    /// Asks the DLL for API 12.0 again before a session opens. Measured on driver
+    /// 621.47 (2026-12-07): once one of NVIDIA's encoder MFTs ran in this process,
+    /// opening a 12.0 session fails with NV_ENC_ERR_INVALID_VERSION until
+    /// `NvEncodeAPICreateInstance` is called again; the DLL seems to keep its last
+    /// caller's version process-wide. An MFT opening between this and the open could
+    /// still win; the sink then records on the MFT, as with any refusal.
+    fn reassert(&self) -> Result<(), String> {
+        let mut fns = NV_ENCODE_API_FUNCTION_LIST {
+            version: FUNCTION_LIST_VER,
+            ..Default::default()
+        };
+        check(
+            unsafe { (self.create)(&mut fns) },
+            "NvEncodeAPICreateInstance",
+        )
+    }
 }
 
 // The table holds function pointers into a DLL that stays loaded for the process.
@@ -96,7 +125,6 @@ pub fn api() -> Result<&'static Api, String> {
 
 fn load() -> Result<Api, String> {
     type MaxVersion = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
-    type CreateInstance = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
     let module =
         unsafe { LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
             .map_err(|e| format!("no nvEncodeAPI64.dll ({})", e.message()))?;
@@ -134,6 +162,7 @@ fn load() -> Result<Api, String> {
     check(unsafe { create(&mut fns) }, "NvEncodeAPICreateInstance")?;
     Ok(Api {
         fns,
+        create,
         _module: module,
     })
 }
@@ -182,7 +211,17 @@ pub struct Av1Encoder {
     api: &'static Api,
     encoder: *mut c_void,
     input: ID3D11Texture2D,
+    /// The session's device, held for the session's life (NVENC keeps the raw pointer).
+    /// Declared after `input`; `Drop` destroys the session before either goes.
+    _device: ID3D11Device,
     registered: NV_ENC_REGISTERED_PTR,
+    /// Signalled when a frame is encoded (async mode), so the wait has a deadline;
+    /// registered with the session once `registered_event` is set.
+    event: HANDLE,
+    registered_event: bool,
+    /// A frame missed its deadline: the session's state is unknown, every later
+    /// `encode` fails (the engine rebuilds and opens a new one).
+    stuck: bool,
     bitstream: NV_ENC_OUTPUT_PTR,
     settings: Av1Settings,
     sequence_header: Vec<u8>,
@@ -211,14 +250,28 @@ impl Av1Encoder {
             apiVersion: NVENCAPI_VERSION,
             ..Default::default()
         };
+        // Before the session, so nothing can fail between opening it and `Drop` owning it.
+        let input = texture(device, settings.width, settings.height)?;
+        api.reassert()?;
         let mut encoder: *mut c_void = std::ptr::null_mut();
-        call!(api, nvEncOpenEncodeSessionEx, &mut open, &mut encoder)?;
+        if let Err(e) = call!(api, nvEncOpenEncodeSessionEx, &mut open, &mut encoder) {
+            // The header: a failed open must still be destroyed (a session-cap refusal
+            // would otherwise leak driver state on every engine rebuild).
+            if !encoder.is_null() {
+                let _ = call!(api, nvEncDestroyEncoder, encoder);
+            }
+            return Err(e);
+        }
         // From here on `Drop` destroys what was made, a half-built session included.
         let mut enc = Av1Encoder {
             api,
             encoder,
-            input: texture(device, settings.width, settings.height)?,
+            input,
+            _device: device.clone(),
             registered: std::ptr::null_mut(),
+            event: HANDLE::default(),
+            registered_event: false,
+            stuck: false,
             bitstream: std::ptr::null_mut(),
             settings,
             sequence_header: Vec::new(),
@@ -305,7 +358,10 @@ impl Av1Encoder {
             darHeight: s.height,
             frameRateNum: s.fps,
             frameRateDen: 1,
-            enableEncodeAsync: 0,
+            // Async: each frame signals `event`, which `encode` waits on with a deadline.
+            // (A non-blocking bitstream lock in sync mode fails with
+            // NV_ENC_ERR_OUT_OF_MEMORY on driver 621.47.)
+            enableEncodeAsync: 1,
             enablePTD: 1,
             encodeConfig: &mut config,
             // The cause of the MFT's unreadable small AV1: a larger maximum makes the
@@ -316,7 +372,16 @@ impl Av1Encoder {
             bufferFormat: _NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
             ..Default::default()
         };
+        self.event = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|e| format!("NVENC completion event: {}", e.message()))?;
+        let mut event = NV_ENC_EVENT_PARAMS {
+            version: EVENT_PARAMS_VER,
+            completionEvent: self.event.0,
+            ..Default::default()
+        };
         call!(api, nvEncInitializeEncoder, self.encoder, &mut init)?;
+        call!(api, nvEncRegisterAsyncEvent, self.encoder, &mut event)?;
+        self.registered_event = true;
 
         let mut register = NV_ENC_REGISTER_RESOURCE {
             version: REGISTER_RESOURCE_VER,
@@ -372,6 +437,9 @@ impl Av1Encoder {
     /// Encodes what `input()` holds now. `force_idr`: this frame is a key frame (with
     /// a sequence header in front). `time` is any increasing stamp in 100 ns units.
     pub fn encode(&mut self, force_idr: bool, time: i64) -> Result<Packet, String> {
+        if self.stuck {
+            return Err("NVENC session stuck after a missed frame".into());
+        }
         let api = self.api;
         let mut map = NV_ENC_MAP_INPUT_RESOURCE {
             version: MAP_INPUT_RESOURCE_VER,
@@ -418,27 +486,50 @@ impl Av1Encoder {
             outputBitstream: self.bitstream,
             bufferFmt: format,
             pictureStruct: _NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME,
+            completionEvent: self.event.0,
             ..Default::default()
         };
         call!(api, nvEncEncodePicture, self.encoder, &mut pic)?;
         self.frame = self.frame.wrapping_add(1);
+        let waited = unsafe { WaitForSingleObject(self.event, LOCK_TIMEOUT.as_millis() as u32) };
+        if waited != WAIT_OBJECT_0 {
+            self.stuck = true;
+            return Err(format!(
+                "NVENC frame not done within {} ms",
+                LOCK_TIMEOUT.as_millis()
+            ));
+        }
+        let lock = self.lock_bitstream()?;
+        let data = if lock.bitstreamBufferPtr.is_null() || lock.bitstreamSizeInBytes == 0 {
+            Vec::new()
+        } else {
+            unsafe {
+                std::slice::from_raw_parts(
+                    lock.bitstreamBufferPtr.cast::<u8>(),
+                    lock.bitstreamSizeInBytes as usize,
+                )
+            }
+            .to_vec()
+        };
+        // Only an IDR is a random-access point; an intra-only frame is not.
+        let key = lock.pictureType == _NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
+        call!(api, nvEncUnlockBitstream, self.encoder, self.bitstream)?;
+        if data.is_empty() {
+            return Err("NVENC returned an empty frame".into());
+        }
+        Ok(Packet { data, key })
+    }
+
+    /// Locks the output of a frame whose completion event fired: it is done, so the
+    /// lock does not wait.
+    fn lock_bitstream(&mut self) -> Result<NV_ENC_LOCK_BITSTREAM, String> {
         let mut lock = NV_ENC_LOCK_BITSTREAM {
             version: LOCK_BITSTREAM_VER,
             outputBitstream: self.bitstream,
             ..Default::default()
         };
-        call!(api, nvEncLockBitstream, self.encoder, &mut lock)?;
-        let data = unsafe {
-            std::slice::from_raw_parts(
-                lock.bitstreamBufferPtr.cast::<u8>(),
-                lock.bitstreamSizeInBytes as usize,
-            )
-        }
-        .to_vec();
-        let key = lock.pictureType == _NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR
-            || lock.pictureType == _NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_I;
-        call!(api, nvEncUnlockBitstream, self.encoder, self.bitstream)?;
-        Ok(Packet { data, key })
+        call!(self.api, nvEncLockBitstream, self.encoder, &mut lock)?;
+        Ok(lock)
     }
 }
 
@@ -456,8 +547,19 @@ impl Drop for Av1Encoder {
         if !self.registered.is_null() {
             let _ = call!(api, nvEncUnregisterResource, self.encoder, self.registered);
         }
+        if self.registered_event {
+            let mut event = NV_ENC_EVENT_PARAMS {
+                version: EVENT_PARAMS_VER,
+                completionEvent: self.event.0,
+                ..Default::default()
+            };
+            let _ = call!(api, nvEncUnregisterAsyncEvent, self.encoder, &mut event);
+        }
         if !self.encoder.is_null() {
             let _ = call!(api, nvEncDestroyEncoder, self.encoder);
+        }
+        if !self.event.is_invalid() {
+            let _ = unsafe { CloseHandle(self.event) };
         }
     }
 }

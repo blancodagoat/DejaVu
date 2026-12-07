@@ -211,8 +211,9 @@ pub enum Av1Failure {
 pub struct Av1Gate {
     rejected: bool,
     verified: bool,
-    /// The capture sizes a self-test was claimed for (a ring; `0x0` is empty).
-    self_tested: [(u32, u32); AV1_SELF_TEST_SIZES],
+    /// The capture sizes (and whether through NVENC) a self-test was claimed for (a
+    /// ring; `0x0` is empty).
+    self_tested: [(u32, u32, bool); AV1_SELF_TEST_SIZES],
     next_tested: usize,
 }
 
@@ -225,7 +226,7 @@ impl Av1Gate {
     pub const NEW: Av1Gate = Av1Gate {
         rejected: false,
         verified: false,
-        self_tested: [(0, 0); AV1_SELF_TEST_SIZES],
+        self_tested: [(0, 0, false); AV1_SELF_TEST_SIZES],
         next_tested: 0,
     };
 
@@ -303,12 +304,15 @@ impl Av1Gate {
     /// 1920x1088 and signals every smaller frame as an override with that render size,
     /// which Media Foundation cannot read back (MF_E_BUFFERTOOSMALL), while 1920x1080
     /// and up read back fine. A session that verified AV1 on its monitor and then
-    /// captures a small window must test that size before recording it.
-    pub fn try_claim_self_test(&mut self, width: u32, height: u32) -> bool {
-        if self.rejected || self.self_tested.contains(&(width, height)) {
+    /// captures a small window must test that size before recording it. `nvenc`: the
+    /// engine encodes through the NVENC SDK rather than the encoder MFT; a pass with one
+    /// says nothing about the other, so each is tested on its own.
+    pub fn try_claim_self_test(&mut self, width: u32, height: u32, nvenc: bool) -> bool {
+        let key = (width, height, nvenc);
+        if self.rejected || self.self_tested.contains(&key) {
             return false;
         }
-        self.self_tested[self.next_tested] = (width, height);
+        self.self_tested[self.next_tested] = key;
         self.next_tested = (self.next_tested + 1) % AV1_SELF_TEST_SIZES;
         true
     }
@@ -751,24 +755,32 @@ mod tests {
 
         let mut test = Av1Gate::default();
         assert!(
-            test.try_claim_self_test(2560, 1440),
+            test.try_claim_self_test(2560, 1440, false),
             "first start claims it"
         );
-        assert!(!test.try_claim_self_test(2560, 1440), "once per size");
         assert!(
-            test.try_claim_self_test(1280, 720),
+            !test.try_claim_self_test(2560, 1440, false),
+            "once per size"
+        );
+        assert!(
+            test.try_claim_self_test(1280, 720, false),
             "a new capture size is tested again"
         );
-        assert!(!test.try_claim_self_test(1280, 720));
+        assert!(!test.try_claim_self_test(1280, 720, false));
+        assert!(
+            test.try_claim_self_test(1280, 720, true),
+            "the MFT passing says nothing about NVENC at the same size"
+        );
+        assert!(!test.try_claim_self_test(1280, 720, true));
         test.on_segment_verified();
         assert!(
-            test.try_claim_self_test(800, 600),
+            test.try_claim_self_test(800, 600, false),
             "a verified segment at one size proves nothing about another"
         );
         let mut none = Av1Gate::default();
         none.reject();
         assert!(
-            !none.try_claim_self_test(1920, 1080),
+            !none.try_claim_self_test(1920, 1080, false),
             "nothing to test once rejected"
         );
     }
@@ -778,14 +790,14 @@ mod tests {
         let mut g = Av1Gate::NEW;
         assert_eq!(g, Av1Gate::default());
         for i in 0..AV1_SELF_TEST_SIZES as u32 {
-            assert!(g.try_claim_self_test(100 + i, 100));
+            assert!(g.try_claim_self_test(100 + i, 100, false));
         }
         for i in 0..AV1_SELF_TEST_SIZES as u32 {
-            assert!(!g.try_claim_self_test(100 + i, 100), "remembered");
+            assert!(!g.try_claim_self_test(100 + i, 100, false), "remembered");
         }
-        assert!(g.try_claim_self_test(999, 999), "a ninth size");
+        assert!(g.try_claim_self_test(999, 999, false), "a ninth size");
         assert!(
-            g.try_claim_self_test(100, 100),
+            g.try_claim_self_test(100, 100, false),
             "the oldest fell out and is tested again"
         );
     }

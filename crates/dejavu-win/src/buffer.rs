@@ -2793,7 +2793,7 @@ impl ReplayBuffer {
             }
         } else if self_tests
             && engine.codec() == Codec::Av1
-            && engine::claim_av1_self_test(engine.size().0, engine.size().1)
+            && engine::claim_av1_self_test(engine.size().0, engine.size().1, engine.uses_nvenc())
         {
             // Once per capture size this session, before AV1's first writer at that
             // size, at this engine's size, fps and quality (#9, #10; a size of its own
