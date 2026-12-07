@@ -199,26 +199,27 @@ pub fn split_reason(r: &[StreamInfo], runs: &[Range<usize>]) -> Option<RunSplit>
     if runs.len() < 2 {
         return None;
     }
-    let size = |run: &Range<usize>| {
+    let video = |run: &Range<usize>| {
         r[run.clone()]
             .iter()
             .find(|m| m.has_video)
-            .map(|m| m.frame_size)
+            .map(|m| (m.frame_size, m.hdr))
     };
-    let sizes: Vec<_> = runs.iter().map(size).collect();
-    if sizes.windows(2).any(|w| w[0] != w[1]) {
-        Some(RunSplit::Size)
-    } else {
-        let hdrs: Vec<_> = runs
-            .iter()
-            .map(|run| r[run.clone()].iter().find(|m| m.has_video).map(|m| m.hdr))
-            .collect();
-        if hdrs.windows(2).any(|w| w[0] != w[1]) {
-            Some(RunSplit::Hdr)
-        } else {
-            Some(RunSplit::Format)
-        }
-    }
+    let firsts: Vec<_> = runs.iter().map(video).collect();
+    // Per seam: an HDR switch is that, even when the size reads differently too (the
+    // HDR10 encoder's stream says its own size: NVIDIA's AV1 MFT says 1920x1088 where
+    // NVENC's SDR stream says 1920x1080). A size change at a seam that kept HDR or SDR
+    // outranks everything.
+    let seam = |a: Option<(u64, bool)>, b: Option<(u64, bool)>| match (a, b) {
+        (Some((_, ha)), Some((_, hb))) if ha != hb => RunSplit::Hdr,
+        (a, b) if a.map(|v| v.0) != b.map(|v| v.0) => RunSplit::Size,
+        _ => RunSplit::Format,
+    };
+    let seams: Vec<_> = firsts.windows(2).map(|w| seam(w[0], w[1])).collect();
+    [RunSplit::Size, RunSplit::Hdr]
+        .into_iter()
+        .find(|s| seams.contains(s))
+        .or(Some(RunSplit::Format))
 }
 
 /// The balloon text of a save that split into `total` clips, `written` of them saved.
@@ -503,8 +504,13 @@ mod tests {
             runs_text(2, 2, Some(RunSplit::Hdr)),
             "Saved 2 clips: the recording switched between HDR and SDR."
         );
-        // A size change at another seam wins.
-        let r = [v(A, false), hdr, v(B, false)];
+        // An HDR switch whose stream also reads at another size is still an HDR switch.
+        let mut hdr_b = v(B, false);
+        hdr_b.hdr = true;
+        let r = [v(A, false), hdr_b.clone()];
+        assert_eq!(split_reason(&r, &split_runs(&r)), Some(RunSplit::Hdr));
+        // A size change at a seam that kept HDR wins.
+        let r = [v(A, false), hdr, hdr_b];
         assert_eq!(split_reason(&r, &split_runs(&r)), Some(RunSplit::Size));
     }
 

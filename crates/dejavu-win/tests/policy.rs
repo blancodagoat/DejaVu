@@ -1331,8 +1331,11 @@ fn audio_window_target_uses_its_monitor() {
     if !desktop_ok() || !ten_bit_or_skip() {
         return;
     }
-    // The 320x180 target window: HDR10 there needs AV1 at that size to read back.
-    if dejavu_win::testutil::skip_unless_av1_reads_back(320, 180) {
+    // The 320x180 target window: HDR10 there needs 10-bit AV1 at that size to read back.
+    // HDR10 stays on the encoder MFT (NVENC is 8-bit only here), and NVIDIA's AV1 MFT
+    // writes AV1 below 1920x1088 that Media Foundation cannot read (driver 621.47).
+    if !hdr10_reads_back_at(320, 180) {
+        println!("SKIP: 10-bit AV1 at 320x180 does not read back on this PC's encoder");
         return;
     }
     let _hooks = HdrHooks::reset();
@@ -1778,4 +1781,28 @@ fn audio_mixed_fps_save_is_one_clip() {
     );
     b.shutdown();
     assert!(wait_until(secs(2), || engine::live_engines() == 0));
+}
+
+/// True when an HDR10 fixture at `w`x`h` (the recorder's HDR10 sink) decodes back.
+fn hdr10_reads_back_at(w: u32, h: u32) -> bool {
+    let path = std::env::temp_dir().join(format!(
+        "dejavu-hdr10-readback-{}-{w}x{h}.mp4",
+        std::process::id()
+    ));
+    let spec = dejavu_win::testutil::FixtureSpec {
+        width: w,
+        height: h,
+        frames: 6,
+        fps: 30,
+        luma: 128,
+        fragmented: true,
+        audio: false,
+    };
+    let ok = {
+        let _com = ComGuard::mta();
+        dejavu_win::testutil_hdr::write_hdr_fixture(&path, &spec).is_ok()
+            && dejavu_win::mf::probe_video(&path, 6).is_ok_and(|p| p.frames > 0)
+    };
+    let _ = std::fs::remove_file(&path);
+    ok
 }
