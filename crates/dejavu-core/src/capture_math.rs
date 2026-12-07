@@ -211,15 +211,22 @@ pub enum Av1Failure {
 pub struct Av1Gate {
     rejected: bool,
     verified: bool,
-    self_test_claimed: bool,
+    /// The capture sizes a self-test was claimed for (a ring; `0x0` is empty).
+    self_tested: [(u32, u32); AV1_SELF_TEST_SIZES],
+    next_tested: usize,
 }
+
+/// How many capture sizes `Av1Gate` remembers as self-tested. A size that fell out of
+/// the ring is tested again: one more short encode, never a wrong verdict.
+pub const AV1_SELF_TEST_SIZES: usize = 8;
 
 impl Av1Gate {
     /// No verdict yet; the same as `default()`, usable in a `static`.
     pub const NEW: Av1Gate = Av1Gate {
         rejected: false,
         verified: false,
-        self_test_claimed: false,
+        self_tested: [(0, 0); AV1_SELF_TEST_SIZES],
+        next_tested: 0,
     };
 
     pub fn allows(&self, hardware_available: bool) -> bool {
@@ -288,13 +295,21 @@ impl Av1Gate {
         !std::mem::replace(&mut self.rejected, true)
     }
 
-    /// True for the one caller that should run the startup self-test; false once it was
-    /// claimed, or when AV1 is already out and there is nothing to test.
-    pub fn try_claim_self_test(&mut self) -> bool {
-        if self.self_test_claimed || self.rejected {
+    /// True for the one caller that should run the self-test for an engine capturing at
+    /// `width`x`height`; false once that size was claimed, or when AV1 is already out
+    /// and there is nothing to test. Per size, not once per session: an encoder can
+    /// write AV1 that reads back at one size and not at another. NVIDIA's AV1 encoder
+    /// on an RTX 5070 Ti (driver 621.47, 2026-12) writes a sequence header of at least
+    /// 1920x1088 and signals every smaller frame as an override with that render size,
+    /// which Media Foundation cannot read back (MF_E_BUFFERTOOSMALL), while 1920x1080
+    /// and up read back fine. A session that verified AV1 on its monitor and then
+    /// captures a small window must test that size before recording it.
+    pub fn try_claim_self_test(&mut self, width: u32, height: u32) -> bool {
+        if self.rejected || self.self_tested.contains(&(width, height)) {
             return false;
         }
-        self.self_test_claimed = true;
+        self.self_tested[self.next_tested] = (width, height);
+        self.next_tested = (self.next_tested + 1) % AV1_SELF_TEST_SIZES;
         true
     }
 
@@ -735,11 +750,41 @@ mod tests {
         assert!(rejected.rejected());
 
         let mut test = Av1Gate::default();
-        assert!(test.try_claim_self_test(), "first start claims it");
-        assert!(!test.try_claim_self_test(), "once per session");
+        assert!(test.try_claim_self_test(2560, 1440), "first start claims it");
+        assert!(!test.try_claim_self_test(2560, 1440), "once per size");
+        assert!(
+            test.try_claim_self_test(1280, 720),
+            "a new capture size is tested again"
+        );
+        assert!(!test.try_claim_self_test(1280, 720));
+        test.on_segment_verified();
+        assert!(
+            test.try_claim_self_test(800, 600),
+            "a verified segment at one size proves nothing about another"
+        );
         let mut none = Av1Gate::default();
         none.reject();
-        assert!(!none.try_claim_self_test(), "nothing to test once rejected");
+        assert!(
+            !none.try_claim_self_test(1920, 1080),
+            "nothing to test once rejected"
+        );
+    }
+
+    #[test]
+    fn av1_self_test_sizes_ring_retests_what_fell_out() {
+        let mut g = Av1Gate::NEW;
+        assert_eq!(g, Av1Gate::default());
+        for i in 0..AV1_SELF_TEST_SIZES as u32 {
+            assert!(g.try_claim_self_test(100 + i, 100));
+        }
+        for i in 0..AV1_SELF_TEST_SIZES as u32 {
+            assert!(!g.try_claim_self_test(100 + i, 100), "remembered");
+        }
+        assert!(g.try_claim_self_test(999, 999), "a ninth size");
+        assert!(
+            g.try_claim_self_test(100, 100),
+            "the oldest fell out and is tested again"
+        );
     }
 
     #[test]

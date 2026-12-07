@@ -310,9 +310,10 @@ pub(crate) fn reject_av1() -> bool {
     lock(&AV1).reject()
 }
 
-/// True for the one start that should run the AV1 self-test this session.
-pub fn claim_av1_self_test() -> bool {
-    lock(&AV1).try_claim_self_test()
+/// True for the one start that should run the AV1 self-test for an engine capturing
+/// at `width`x`height`: once per capture size this session (`Av1Gate::try_claim_self_test`).
+pub fn claim_av1_self_test(width: u32, height: u32) -> bool {
+    lock(&AV1).try_claim_self_test(width, height)
 }
 
 /// Clears the session's AV1 verdict. Only tests call it.

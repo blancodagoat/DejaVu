@@ -2791,12 +2791,18 @@ impl ReplayBuffer {
                     return Err(Built::Hdr("the HDR self-test failed".into()));
                 }
             }
-        } else if self_tests && engine.codec() == Codec::Av1 && engine::claim_av1_self_test() {
-            // Once per session, before AV1's first writer and at this engine's size,
-            // fps and quality (#9, #10). Bounded by `AV1_SELF_TEST_WORST_CASE`, inside
-            // the engine op. An explicit failure means H.264, which `start` then picks
-            // up; no answer keeps AV1 and leaves the verdict to the runtime gate,
-            // except that a failure arriving late still rebuilds this engine on H.264.
+        } else if self_tests
+            && engine.codec() == Codec::Av1
+            && engine::claim_av1_self_test(engine.size().0, engine.size().1)
+        {
+            // Once per capture size this session, before AV1's first writer at that
+            // size, at this engine's size, fps and quality (#9, #10; a size of its own
+            // because an encoder may write AV1 that reads back at one size and not at
+            // another, see `Av1Gate::try_claim_self_test`). Bounded by
+            // `AV1_SELF_TEST_WORST_CASE`, inside the engine op. An explicit failure
+            // means H.264, which `start` then picks up; no answer keeps AV1 and leaves
+            // the verdict to the runtime gate, except that a failure arriving late still
+            // rebuilds this engine on H.264.
             let (w, h) = engine.size();
             let weak = Arc::downgrade(&self.inner);
             let _ = engine::self_test_av1(w, h, fps, quality, AV1_SELF_TEST_TIMEOUT, move || {
